@@ -169,7 +169,8 @@ work in progress, so any interrupted command can be retried.
 
 Records are written in **batches**: one sync, one merge, one revert, one
 thread event. A batch is a run of lines with the same `batch` id, closed by a
-`{"kind":"batch_end","batch":"b_…","count":N}` line. The batch is appended
+`{"kind":"batch_end","batch":"b_…","count":N,"start":OFFSET}` line, where
+`start` is the byte offset of the batch's first line. The batch is appended
 with one write and fsynced.
 
 * Readers apply only batches that have their `batch_end` line. Anything after
@@ -177,6 +178,10 @@ with one write and fsynced.
 * Before appending, a writer holding the log's lock truncates the file back to
   the end of the last complete batch, so a torn write never merges into the
   next record.
+* So a crash can tear only the last append, and only from its `start`: the
+  bytes before it were fsynced, and must end with a complete batch. Damage
+  that a torn last append can't explain is reported as corruption, and
+  nothing is truncated.
 * `head.json` stores the sequence it reflects and is rebuilt from the log when
   it falls behind.
 
