@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/logo.jpg" alt="Pairtree logo: a pear tree whose branches are a commit graph" width="240">
+</p>
+
 # Pairtree
 
 Pairtree records every edit an agent or a person makes to a Git project,
