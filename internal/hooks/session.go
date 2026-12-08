@@ -1,0 +1,364 @@
+package hooks
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/fantashley/pair-tree/internal/engine"
+	"github.com/fantashley/pair-tree/internal/gitx"
+	"github.com/fantashley/pair-tree/internal/proc"
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+// sessionStart binds the session. A session already bound keeps its
+// binding (on resume, /clear or /compact), unless it was revoked, which
+// it never recovers from; otherwise the session is bound to the owner
+// thread of the checkout it starts in (see bind).
+func (h *handler) sessionStart() error {
+	s, err := h.session()
+	if err != nil {
+		return err
+	}
+	if s != nil && s.Thread != "" {
+		done, err := h.resume(s.Thread)
+		if err != nil || done {
+			return err
+		}
+	}
+	return h.bind()
+}
+
+// resume handles SessionStart for a session bound to thread. done is
+// false if the session must be bound afresh: its thread is gone, or its
+// checkout no longer belongs to it.
+func (h *handler) resume(thread string) (done bool, err error) {
+	if _, err := h.eng.Thread(thread); errors.Is(err, engine.ErrNotFound) {
+		return false, nil
+	}
+	p := h.findAgent()
+	err = h.withThreadLocks(thread, func(held *store.Locks) error {
+		s, err := h.session()
+		if err != nil || s == nil || s.Thread != thread {
+			return err
+		}
+		t, err := h.eng.Thread(thread)
+		if errors.Is(err, engine.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		done = true
+		if engine.Revoked(s, t) {
+			h.revokedContext(thread)
+			return nil
+		}
+		if r, err := h.eng.Reverting(thread); err != nil || r {
+			if r {
+				h.out.SystemMessage = h.revertingReason(thread)
+			}
+			return err
+		}
+		owned, err := h.checkoutOwned(s, thread)
+		if err != nil {
+			return err
+		}
+		if !owned {
+			// The worktree was detached or moved while the session was
+			// away: bind it afresh where it starts now.
+			done = false
+			s.Lease, s.Unbound = nil, fmt.Sprintf("its checkout %s no longer belongs to thread %s", s.Checkout, thread)
+			return h.eng.SaveSession(s)
+		}
+		if h.in.TranscriptPath != "" {
+			s.Transcript = h.in.TranscriptPath
+		}
+		state, err := h.eng.LeaseState(s, t)
+		if err != nil {
+			return err
+		}
+		if state == engine.LeaseLive && h.ownsLease(s.Lease) && s.Unbound == "" {
+			// Keep the lease (resume in the same process, /clear,
+			// /compact).
+			if s.Lease.PID == 0 && h.in.Source == "resume" {
+				// Without a process, a copy of this session still
+				// running elsewhere can't be told from this one.
+				msg := "Pairtree can't find Claude Code's process, so it can't tell whether this session is still open " +
+					"in another window: if it is, close that one, or both are recorded as one session."
+				h.warn("%s", msg)
+				h.out.SystemMessage = "Pairtree: " + msg
+			}
+			s.Lease.Seen = h.now()
+			return h.eng.SaveSession(s)
+		}
+		// The lease ended, or another process holds it: the session was
+		// resumed elsewhere, and this process takes it over, as a new
+		// lease, so the other process's hooks and windows stop counting.
+		other, takeover, err := h.liveHolder(held, t, s.ID, p, true)
+		if err != nil {
+			return err
+		}
+		if other != nil && !takeover {
+			return h.refuse(s, t, other)
+		}
+		s.Lease, s.Unbound = h.eng.NewLease(p), ""
+		return h.eng.SaveSession(s)
+	})
+	return done, err
+}
+
+// liveHolder looks at the other sessions bound to the thread with a
+// lease. It releases the stale and revoked ones. If sameProcess is
+// allowed, a live one run by the same process p (a new session in the
+// same agent process, as after /clear) loses its lease and its open
+// turn: takeover is true. Otherwise it returns the first other live
+// session. The caller holds ThreadLocks(t.ID).
+func (h *handler) liveHolder(held *store.Locks, t *engine.Thread, self string, p *proc.Process, allowTakeover bool) (other *engine.Session, takeover bool, err error) {
+	sessions, err := h.eng.ThreadSessions(t.ID)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, o := range sessions {
+		if o.ID == self && o.Agent == Agent || o.Lease == nil {
+			continue
+		}
+		state, err := h.eng.LeaseState(&o, t)
+		if err != nil {
+			return nil, false, err
+		}
+		// After /clear or /compact the new session runs in the same
+		// process, even if neither could be found.
+		sameProcess := allowTakeover && (p != nil && o.Lease.PID == p.PID && o.Lease.Start == p.Start ||
+			p == nil && o.Lease.PID == 0 && (h.in.Source == "clear" || h.in.Source == "compact"))
+		if state == engine.LeaseLive && !sameProcess {
+			if other == nil {
+				other = &o
+			}
+			continue
+		}
+		takeover = takeover || state == engine.LeaseLive
+		o.Lease = nil
+		if err := h.eng.SaveSession(&o); err != nil {
+			return nil, false, err
+		}
+		turn, err := h.eng.Turn(t.ID)
+		if err != nil {
+			return nil, false, err
+		}
+		if turn.Open != nil && turn.Open.Session == o.ID {
+			turn.Open = nil
+			if err := h.eng.SaveTurnHeld(held, t.ID, turn); err != nil {
+				return nil, false, err
+			}
+		}
+	}
+	return other, takeover && other == nil, nil
+}
+
+// refuse leaves the session unbound because another live session holds
+// the thread, and warns. A session bound before keeps its thread and
+// epoch, so a revert of that thread still revokes it.
+func (h *handler) refuse(s *engine.Session, t *engine.Thread, other *engine.Session) error {
+	s.Lease = nil
+	s.Unbound = fmt.Sprintf("session %s holds thread %s", other.ID, t.ID)
+	if err := h.eng.SaveSession(s); err != nil {
+		return err
+	}
+	msg := fmt.Sprintf("Pairtree: another live session (%s) is recording thread %s, so this session isn't recorded. "+
+		"Use `pair-tree thread fork` for a parallel agent, or end the other session and start this one again.", other.ID, t.ID)
+	h.warn("%s", msg)
+	h.out.SystemMessage = msg
+	return nil
+}
+
+func (h *handler) revokedContext(thread string) {
+	msg := h.revokedReason(thread)
+	h.out.SystemMessage = msg
+	h.out.HookSpecificOutput = &Specific{HookEventName: SessionStart, AdditionalContext: msg +
+		" Pairtree records nothing from this session. Tell the user this before doing anything else."}
+}
+
+// bind binds the session to the owner thread of the checkout around
+// its folder, creating a thread if the worktree is detached. In a
+// project folder that isn't a checkout, it does nothing unless the
+// project's .pairtree/settings.json says "adopt": true: then it records
+// a worktree from the working copy and adopts the folder first.
+func (h *handler) bind() error {
+	cwd := h.in.Cwd
+	if cwd == "" {
+		var err error
+		if cwd, err = os.Getwd(); err != nil {
+			return err
+		}
+	}
+	w, ref, err := h.eng.FindCheckout(cwd)
+	if errors.Is(err, engine.ErrNotFound) {
+		if w, ref, err = h.adopt(cwd); err != nil || w == nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	thread := w.Owner
+	for attempt := 0; thread == "" && attempt < 3; attempt++ {
+		res, err := h.eng.CreateThread(h.ctx, engine.ThreadOptions{Worktree: w.ID})
+		if errors.Is(err, engine.ErrOwned) {
+			if w, err = h.eng.Worktree(w.ID); err != nil {
+				return err
+			}
+			thread = w.Owner
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("making a thread for worktree %s: %w", w.ID, err)
+		}
+		thread = res.Thread.ID
+	}
+	if thread == "" {
+		return fmt.Errorf("worktree %s kept changing owner; not bound", w.ID)
+	}
+	p := h.findAgent()
+	return h.withThreadLocks(thread, func(held *store.Locks) error {
+		cur, err := h.eng.Worktree(w.ID)
+		if err != nil {
+			return err
+		}
+		if cur.Owner != thread {
+			h.warn("worktree %s changed owner while this session started; it isn't recorded", w.ID)
+			return nil
+		}
+		t, err := h.eng.Thread(thread)
+		if err != nil {
+			return err
+		}
+		if err := h.eng.CheckThreadSettled(thread); err != nil {
+			h.out.SystemMessage = fmt.Sprintf("Pairtree: this session isn't recorded: %v", err)
+			return nil
+		}
+		s, err := h.session()
+		if err != nil {
+			return err
+		}
+		if s == nil {
+			s = &engine.Session{ID: h.in.SessionID, Agent: Agent, Started: h.now()}
+		}
+		if engine.Revoked(s, t) {
+			// It was bound to this thread before a revert: never again.
+			h.revokedContext(thread)
+			return nil
+		}
+		if h.in.TranscriptPath != "" {
+			s.Transcript = h.in.TranscriptPath
+		}
+		other, _, err := h.liveHolder(held, t, s.ID, p, true)
+		if err != nil {
+			return err
+		}
+		if other != nil {
+			return h.refuse(s, t, other)
+		}
+		s.Thread, s.Epoch, s.Checkout, s.Bound = thread, t.Epoch, ref.ID, h.now()
+		s.Lease, s.Unbound = h.eng.NewLease(p), ""
+		if err := h.eng.SaveSession(s); err != nil {
+			return err
+		}
+		if t.Epoch > 0 {
+			ctxText, err := h.transcriptContext(t)
+			if err != nil {
+				return err
+			}
+			h.out.HookSpecificOutput = &Specific{HookEventName: SessionStart, AdditionalContext: ctxText}
+		}
+		return nil
+	})
+}
+
+// adopt adopts the project folder around dir as a checkout, if its
+// .pairtree/settings.json says "adopt": true, recording a worktree from
+// its working copy. It returns nil if the folder isn't to be adopted.
+func (h *handler) adopt(dir string) (*engine.Worktree, *engine.CheckoutRef, error) {
+	top, err := gitx.TopLevel(h.ctx, dir)
+	if err != nil {
+		return nil, nil, nil // not a Git project: nothing to record
+	}
+	settings, err := engine.ReadSettings(top)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !settings.Adopt {
+		return nil, nil, nil
+	}
+	created, err := h.eng.CreateWorktree(h.ctx, engine.CreateOptions{Repo: top, FromWorkingCopy: true})
+	if err != nil {
+		return nil, nil, fmt.Errorf("adopting %s: %w", top, err)
+	}
+	for _, w := range created.Warnings {
+		h.warn("%s", w)
+	}
+	m, err := h.eng.Mount(h.ctx, engine.MountOptions{Worktree: created.Worktree.ID, Dir: top, Existing: true})
+	if err != nil {
+		// Another session may have adopted it first.
+		if w, ref, ferr := h.eng.FindCheckout(dir); ferr == nil {
+			return w, ref, nil
+		}
+		return nil, nil, fmt.Errorf("adopting %s: %w", top, err)
+	}
+	for _, w := range m.Warnings {
+		h.warn("%s", w)
+	}
+	w, err := h.eng.Worktree(created.Worktree.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return w, &engine.CheckoutRef{ID: m.ID, Path: m.Path}, nil
+}
+
+// maxContext bounds the transcript given as context, in bytes: the
+// latest messages are kept.
+const maxContext = 200 << 10
+
+// transcriptContext describes the thread's conversation as it stands,
+// for a session that starts after a revert.
+func (h *handler) transcriptContext(t *engine.Thread) (string, error) {
+	events, err := h.eng.Events(t.ID)
+	if err != nil {
+		return "", err
+	}
+	var parts []string
+	for _, ev := range engine.Visible(events) {
+		switch ev.Kind {
+		case engine.EventMessage:
+			who := ev.Role
+			if ev.Author != "" {
+				who += " (" + ev.Author + ")"
+			}
+			parts = append(parts, fmt.Sprintf("[#%d %s]\n%s", ev.Seq, who, strings.TrimRight(ev.Text, "\n")))
+		case engine.EventRevert:
+			parts = append(parts, fmt.Sprintf("[#%d the thread was reverted to #%d]", ev.Seq, ev.Target))
+		}
+	}
+	size, keep := 0, len(parts)
+	for keep > 0 && size+len(parts[keep-1]) < maxContext {
+		keep--
+		size += len(parts[keep]) + 2
+	}
+	var b strings.Builder
+	title := ""
+	if t.Title != "" {
+		title = fmt.Sprintf(" (%q)", t.Title)
+	}
+	fmt.Fprintf(&b, "Pairtree: this session continues thread %s%s, which was reverted to an earlier point. "+
+		"The files in this checkout are as they were then. Earlier sessions of this thread may remember "+
+		"more; this is the conversation as it stands now, and you continue from it.\n", t.ID, title)
+	if keep > 0 {
+		fmt.Fprintf(&b, "(%d earlier entries are left out; `pair-tree thread show %s` shows them.)\n", keep, t.ID)
+	}
+	for _, p := range parts[keep:] {
+		b.WriteString("\n")
+		b.WriteString(p)
+		b.WriteString("\n")
+	}
+	return b.String(), nil
+}

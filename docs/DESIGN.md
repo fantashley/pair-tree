@@ -96,7 +96,7 @@ $PAIRTREE_HOME/
   threads/<thread-id>/
     thread.json             title, parent, archived, revert epoch, created time
     events.jsonl            messages, attaches, detaches, reverts (append-only)
-    turn.json               the open turn and tool window, if any
+    turn.json               the open turn and tool windows, if any
     revert.json             an unfinished revert's plan, if any
     delete.json             the worktrees an unfinished delete removes, if any
   worktrees/<worktree-id>/
@@ -116,6 +116,22 @@ $PAIRTREE_HOME/
 
 JSON documents are always replaced whole: written to a temporary file,
 fsynced, renamed over the old one, and the folder fsynced.
+
+`turn.json` holds the open turn (`open`: session, agent, start time and the
+event that recorded the prompt) and the open tool windows (`windows`, keyed
+by the tool call's id: session, agent, tool, subagent, open time, `limit`,
+the seconds it may stay open, and `lease`, the id of the session's lease
+it opened under), and `closing`, a capture of abandoned windows in
+progress (the windows, the author, the heads before it synced and the
+batch id of its `system` event), so an interrupted capture is finished as
+planned. It is written under the thread's lock, and removed when all three
+are empty. A session record holds the agent, the session id, the thread it
+is bound to and the epoch it was bound at (kept once it is unbound, with
+`unbound` saying why), the checkout, the agent's transcript path, and `lease` (`id`,
+new for each lease taken, `pid`, `start`, and `seen`, the time of the hook
+that took or renewed it; none once released). A record naming a thread
+is written under that thread's lock; binding it to another thread holds
+both.
 
 ### Manifest entries
 
@@ -419,8 +435,10 @@ changed, it releases everything and starts over.
 ## Sync
 
 A checkout remembers the manifest it last agreed on with its worktree. A sync
-holds the checkout's lock, its worktree's lock and the owner thread's lock,
-because it may also close abandoned windows and release stale leases.
+holds the checkout's lock, its worktree's lock and the owner thread's lock.
+While the owner thread has tool windows open, `sync` and `watch` take the
+locks of every checkout of the thread's worktrees too, because closing
+abandoned windows syncs all of them (see [Attribution](#attribution)).
 
 1. **Scan.** The paths to look at are the union of
    `git ls-files -co --exclude-standard`, the worktree's `included` paths
@@ -482,7 +500,10 @@ have several windows open at once.
 * Just before a tool runs, the integration opens its window. If no other
   window is open, it first syncs as the person.
 * When a tool finishes, whether it succeeded or failed, the integration
-  syncs as the agent and closes that tool's window only.
+  syncs as the agent and closes that tool's window only. A tool that never
+  ran because a permission check denied it is closed without a sync, when
+  the agent says so (Claude Code's `PermissionDenied`, sent for its auto
+  mode's denials only).
 * A sync while any window is open attributes changes to the agent. A person
   who saves a file in the checkout while a tool runs is recorded as the
   agent.
@@ -493,17 +514,38 @@ have several windows open at once.
   open. `watch` waits for every window to close, so it can't take an
   agent's write away from the agent.
 
-A window can be left open: the tool was cancelled (Claude Code runs no hook
-then), or the agent's process died. A window is **abandoned** when:
+A window can be left open: the tool was cancelled, or denied by a permission
+rule or prompt (Claude Code runs no hook after either), or the agent's process
+died. A window is **abandoned** when:
 
 * the turn ends: the session's `Stop` or next `UserPromptSubmit` finds it
   still open,
 * its session's lease is stale (see [Session leases](#session-leases)), or
 * it has been open longer than the longest a tool can run (10 minutes for
-  Claude Code, configurable).
+  Claude Code, configurable as `tool_window_limit` in the project's
+  `.pairtree/settings.json`, and recorded in each window when it opens).
 
-The capture that closes abandoned windows records the changes it finds as
-`unknown` if no window remains open, and adds a `system` event.
+A window whose session no longer holds a live lease on the thread (released,
+revoked, or bound elsewhere), or holds a newer lease than the one the window
+opened under, counts as one whose lease is stale.
+
+The capture that closes abandoned windows first records its plan in
+`turn.json` (`closing`), then syncs every checkout of the thread's
+worktrees, recording the changes it finds as `unknown` if no window remains
+open (else as the agent of one that does), adds a `system` event naming
+the windows, why they were abandoned and how many changes it found
+(counted from the heads in its plan), closes them, and releases the stale
+leases it found. A capture interrupted at any point is finished by the
+next one, with the same author and event, appended once (once the event
+is recorded, it doesn't sync again, so later edits aren't pulled into
+it); that one then closes any other window abandoned meanwhile. While the
+thread has an unfinished revert or delete, a capture closes nothing, and
+a sync that finds an abandoned window fails. Hooks run it
+first, and `sync` and `watch` run it when they find windows open, then
+refuse if any window stays open, deciding on the same look at the windows.
+A `watch` that sees a window open waits, syncing only to close windows
+abandoned meanwhile. While a window is open or a capture unfinished, the
+thread's worktrees can't be detached or attached elsewhere.
 
 A **turn** (prompt to reply) is also tracked in `turn.json`, for the
 transcript and for revert, but it does not affect attribution.
@@ -668,11 +710,43 @@ the process by walking up its parent processes to the agent's executable.
   as abandoned.
 * If the agent's process can't be found, the lease falls back to a time
   limit: it is stale after 12 hours without a hook.
+* The hook looks for Claude Code as the nearest parent process whose
+  executable or first argument is `claude`, a versioned install
+  (`…/claude/versions/<version>`), a wrapper's renamed copy
+  (`.claude-wrapped`, `claude-unwrapped`), or a JavaScript runtime running
+  the `@anthropic-ai/claude-code` package. `$PAIRTREE_AGENT_PID` names the
+  process instead.
 * `pair-tree session list` shows bindings, and
   `pair-tree session release SESSION` releases one by hand.
 * SessionStart for a session id that already holds the lease (on resume,
-  `/clear` or `/compact`) keeps it. A new session id from the **same
-  process** takes the lease over.
+  `/clear` or `/compact`) keeps it, on the process running it now. A new
+  session id from the **same process** takes the lease over (and closes the
+  old session's turn); after `/clear` or `/compact` that holds even when
+  neither process could be found, since both run in the same one. The same
+  session id resumed by **another process** while the first still runs
+  takes a new lease, in the new process.
+* A session records only while it holds a live lease, and only from the
+  process the lease names: a hook from another process (the session was
+  resumed elsewhere) records nothing, and its `SessionEnd` releases nothing.
+  A lease without a process belongs to hooks whose process can't be found
+  either. Two such processes running the same session id can't be told
+  apart: resuming a session whose lease has no process warns about it.
+  A session whose lease ended (released by hand or at `SessionEnd`, or
+  stale while it was in fact running) takes a **new** lease at its next
+  hook, so the windows it opened under the old one stay abandoned, unless
+  another live session holds the thread, or its checkout no longer belongs
+  to the thread: then it is unbound, and its next SessionStart binds it
+  where it runs. A session refused at SessionStart because another live
+  session holds the thread stays **unbound** (its record says why) and its
+  hooks do nothing until a later SessionStart binds it, except that its
+  `PreToolUse` still denies tools while the checkout's thread is being
+  reverted. An unbound session keeps the thread and epoch of its last
+  binding, so a revert of that thread still revokes it.
+* A thread's worktrees can't be detached while a session holds a live
+  lease on the thread: its hooks would stop recording the checkout it
+  works in. End the session or release it first.
+* `pair-tree status` releases stale leases holding the thread's lock
+  briefly; if the lock is busy, it leaves them for the next hook or sync.
 
 ## Checkouts
 
@@ -909,8 +983,9 @@ pair-tree worktree attach|detach REF [--thread T]
 pair-tree worktree diff REF [--merge SRC] [--since SEQ]
 pair-tree worktree merge SRC --into DEST
 
-pair-tree status [DIR]                  checkout, owner thread, turn, tool window,
-                                        lease, conflicts, unfinished revert
+pair-tree status [DIR]                  checkout, owner thread, turn, tool windows,
+                                        sessions and leases, conflicts, unfinished
+                                        revert
 pair-tree sync [DIR] [--author NAME | --agent NAME]
 pair-tree watch [DIR] [--author NAME | --agent NAME]
                                         sync continuously until interrupted
@@ -974,16 +1049,39 @@ its thread's worktrees, in the global order, for its whole run, so hooks,
 | Hook | Effect |
 |---|---|
 | `SessionStart` | In a checkout, bind the session to the checkout's owner thread, creating one if the worktree is detached. A revoked session is never rebound. If another session holds a live lease on the thread, warn and leave this one unbound (use `thread fork` for a parallel agent). See [Session leases](#session-leases) for resume, `/clear` and `/compact`. In a plain project folder, do nothing unless `.pairtree/settings.json` sets `"adopt": true`. After a revert, add the transcript as context. |
-| `UserPromptSubmit` | Close an abandoned tool window (changes become `unknown`), sync every checkout of the thread's worktrees as the person, append the prompt as a `user` message with heads taken after that sync, then open a turn. A turn still open from this session was interrupted; it is closed first. |
-| `PreToolUse` (matcher `*`) | A revoked session, or a thread being reverted: deny the tool. Otherwise open a window for this `tool_use_id`, syncing as the person first if no other window is open. |
+| `UserPromptSubmit` | Close an abandoned tool window (changes become `unknown`), sync every checkout of the thread's worktrees as the person, append the prompt as a `user` message with heads taken after that sync, then open a turn. A turn still open from this session was interrupted; it is closed first. A thread without a title takes the prompt's first line. |
+| `PreToolUse` (matcher `*`) | A revoked session, or a thread being reverted (the session's, or the thread of the checkout the hook's `cwd` is in): deny the tool. Otherwise open a window for this `tool_use_id`, syncing as the person first if no other window is open. |
 | `PostToolUse`, `PostToolUseFailure` (matcher `*`) | Sync as the agent and close this `tool_use_id`'s window. A failed tool can still have written files. |
-| `Stop` | Close any window still open as abandoned (changes become `unknown`), then sync as the person, append the reply as an `agent` message with heads taken after that sync, and close the turn. The reply is the hook input's `last_assistant_message`, or the last assistant text in `transcript_path` if that field is missing. |
+| `PermissionDenied` (matcher `*`) | Close this `tool_use_id`'s window without a sync: the tool didn't run. |
+| `Stop` | Close any window still open as abandoned (changes become `unknown`), then sync as the person, append the reply as an `agent` message with heads taken after that sync, and close the turn. The reply is the hook input's `last_assistant_message`, or the last assistant text in `transcript_path` after the last prompt if that field is missing or empty. Without a reply, it only syncs. |
 | `SessionEnd` | Release the lease. The session record stays, so a revert can still revoke it. |
 
 A hook never blocks the session, with one exception: `PreToolUse` denies
-tools to a revoked session or while the thread is being reverted. If a sync fails, the hook still records the
+tools to a revoked session or while the thread is being reverted
+(`hookSpecificOutput.permissionDecision: "deny"`, with a reason that tells
+the agent to have the user start a new session, and the same text as a
+`systemMessage` for the user). If a sync fails, the hook still records the
 message, adds a `system` event describing the failure, warns on stderr and
-exits 0. The message's heads are then the last good ones.
+exits 0. The message's heads are then the last good ones. A tool hook's
+failed sync adds a `system` event too, unless the thread's last event is
+the same one, so a failure that repeats at every tool call is recorded
+once. A hook that can't get its locks within a minute (a second for
+`SessionEnd`, which Claude Code gives 1.5 seconds) records nothing and
+warns. Hooks of a session Pairtree has no record of, or that is unbound,
+do nothing after reading that record (`PreToolUse` also looks up the
+thread of the checkout around `cwd`), so sessions outside checkouts cost little more than
+starting `pair-tree`. A bound session's hooks look up the agent's process,
+to check that they come from the lease's.
+
+SessionStart in a plain project folder with `"adopt": true` finds the Git
+top level above the session's folder, runs the equivalent of `worktree
+create --from-working-copy` and `worktree mount WT TOP --existing-checkout`,
+then binds as in a checkout. If another session adopted the folder first,
+it binds to that checkout instead. A revoked session's SessionStart adds
+context telling the agent it is revoked. A new session that binds to a
+thread that has been reverted (its epoch is above 0) gets the thread's
+visible messages as context (`hookSpecificOutput.additionalContext`), the
+latest 200 KiB of them.
 
 Writes outside the checkout, and writes by background processes after a tool
 returns, are captured by the next sync in whatever context it runs. A
@@ -1001,7 +1099,8 @@ internal/gitx/        thin wrapper over the git CLI
 internal/difftext/    Myers line diff and unified diff output
 internal/engine/      worktrees, checkouts, sync, merge, revert, fork, blame
 internal/cli/         commands (cobra)
-internal/hooks/       Claude Code hook handling and session leases
+internal/hooks/       Claude Code hook handling and session binding
+internal/proc/        process start times and parents, for session leases
 integrations/claude-code/   plugin manifest and hooks.json
 ```
 

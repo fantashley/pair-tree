@@ -629,9 +629,12 @@ type MessageOptions struct {
 	Author string
 	Text   string
 	// Sync syncs every checkout of the thread's worktrees first, as the
-	// person Author names, so the message's heads include their edits.
-	// Only a user message can sync.
+	// person SyncAuthor names, so the message's heads include their
+	// edits. A user or agent message can sync.
 	Sync bool
+	// SyncAuthor names the person the syncs attribute changes to: ""
+	// means Author for a user message, else Git's user.name.
+	SyncAuthor string
 }
 
 // Appended is the result of AppendMessage.
@@ -690,9 +693,6 @@ func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, threa
 	switch opts.Role {
 	case RoleUser:
 	case RoleAgent:
-		if opts.Sync {
-			return nil, errors.New("only a user message syncs first")
-		}
 		if opts.Author != "" {
 			if err := store.CheckObjectID(opts.Author); err != nil {
 				return nil, fmt.Errorf("agent name: %w (lowercase letters, digits, '-' and '_')", err)
@@ -700,7 +700,7 @@ func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, threa
 		}
 	case RoleSystem:
 		if opts.Sync {
-			return nil, errors.New("only a user message syncs first")
+			return nil, errors.New("a system message doesn't sync first")
 		}
 	default:
 		return nil, fmt.Errorf("a message's role is user, agent or system, not %q", opts.Role)
@@ -712,12 +712,16 @@ func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, threa
 	res := &Appended{}
 	author := opts.Author
 	if opts.Sync {
+		syncAuthor := opts.SyncAuthor
+		if syncAuthor == "" && opts.Role == RoleUser {
+			syncAuthor = opts.Author
+		}
 		for _, w := range owned {
 			for _, ref := range w.Checkouts {
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				sr, err := e.SyncHeld(ctx, held, ref.ID, SyncOptions{Author: opts.Author, IfChanged: true})
+				sr, err := e.SyncHeld(ctx, held, ref.ID, SyncOptions{Author: syncAuthor, IfChanged: true})
 				if err != nil {
 					if ctx.Err() != nil {
 						return nil, err
@@ -726,7 +730,7 @@ func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, threa
 					continue
 				}
 				res.Syncs = append(res.Syncs, *sr)
-				if author == "" {
+				if author == "" && opts.Role == RoleUser && sr.Author.Kind == AuthorHuman {
 					author = sr.Author.Name
 				}
 			}
@@ -768,4 +772,22 @@ func defaultUserName(ctx context.Context) string {
 		return name
 	}
 	return os.Getenv("USER")
+}
+
+// TitleFromPromptHeld gives a thread without a title one taken from a
+// prompt, as CreateThread does. The caller holds the thread's lock.
+func (e *Engine) TitleFromPromptHeld(held *store.Locks, thread, prompt string) error {
+	if err := e.checkHeld(held, "titling thread "+thread, []store.LockKey{store.ThreadLock(thread)}); err != nil {
+		return err
+	}
+	t, err := e.Thread(thread)
+	if err != nil {
+		return err
+	}
+	title := titleFrom(prompt)
+	if t.Title != "" || title == "" {
+		return nil
+	}
+	t.Title = title
+	return e.saveThread(t)
 }

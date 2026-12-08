@@ -1,0 +1,182 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/fantashley/pair-tree/internal/engine"
+	"github.com/fantashley/pair-tree/internal/hooks"
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+func (a *app) hookCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "hook",
+		Short: "Agent integration hooks",
+		Long: `Entry points for agent integrations. They are run by the agent, not by
+hand: see integrations/claude-code.`,
+	}
+	cc := &cobra.Command{
+		Use:   "claude-code",
+		Short: "Handle a Claude Code hook (reads the hook's JSON on stdin)",
+		Long: `Handle one Claude Code hook: SessionStart, UserPromptSubmit, PreToolUse,
+PostToolUse, PostToolUseFailure, Stop or SessionEnd, read as JSON from
+stdin. It binds the session to the thread of the checkout it runs in,
+records prompts and replies, and syncs around each tool call so that
+changes are attributed to the agent or the person.
+
+It always exits 0: problems are reported on stderr, and a failed sync is
+also recorded in the thread. Only PreToolUse can stop the session, by
+denying a tool to a session revoked by a revert, or while the thread is
+being reverted.`,
+		Args: cobra.NoArgs,
+		// A hook must never fail the session, not even when PairDB can't
+		// be opened.
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			s, err := store.OpenDefault()
+			if err != nil {
+				a.diag("pair-tree: warning: %v", err)
+				return nil
+			}
+			a.eng = engine.New(s)
+			return nil
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if a.eng == nil {
+				return nil
+			}
+			hooks.Run(cmd.Context(), a.eng, cmd.InOrStdin(), a.stdout, a.stderr, hooks.Options{})
+			return nil
+		},
+	}
+	cmd.AddCommand(cc)
+	return cmd
+}
+
+func (a *app) sessionCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "session",
+		Short: "List agent sessions and release their leases",
+		Long: `An agent session (a Claude Code session, say) is bound to a thread with a
+lease on the agent's process. At most one live session records a thread.`,
+	}
+	list := &cobra.Command{
+		Use:   "list",
+		Short: "List sessions, their threads and leases",
+		Long: `List every agent session Pairtree knows, oldest first, with the thread
+it is bound to and its lease's state:
+
+  live      its process is running: it records the thread
+  stale     its process is gone; the next hook, sync or status releases it
+  released  it ended, or was released by hand
+  revoked   its thread was reverted after it was bound; it never records again
+  unbound   it isn't bound to a thread`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ss, err := a.eng.ListSessions()
+			if err != nil {
+				return err
+			}
+			if a.json {
+				if ss == nil {
+					ss = []engine.SessionStatus{}
+				}
+				return a.printJSON(ss)
+			}
+			if len(ss) == 0 {
+				return nil
+			}
+			tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
+			fmt.Fprintln(tw, "SESSION\tAGENT\tTHREAD\tSTATE\tPROCESS\tSTARTED")
+			for _, s := range ss {
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", s.ID, s.Agent, orDash(s.Thread), s.State,
+					orDash(leaseProcess(s.Lease)), s.Started.Local().Format("2006-01-02 15:04"))
+			}
+			return tw.Flush()
+		},
+	}
+	release := &cobra.Command{
+		Use:   "release SESSION",
+		Short: "Release a session's lease by hand",
+		Long: `Release a session's lease, so another session can record its thread.
+The session's record stays (a revert can still revoke it), and its open
+tool windows are abandoned: the next sync records what they changed as
+unknown.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			s, err := a.eng.FindSession(args[0])
+			if err != nil {
+				return err
+			}
+			s, changed, err := a.eng.ReleaseSession(cmd.Context(), s.Agent, s.ID)
+			if err != nil {
+				return err
+			}
+			if a.json {
+				return a.printJSON(struct {
+					Session  *engine.Session `json:"session"`
+					Released bool            `json:"released"`
+				}{s, changed})
+			}
+			if !changed {
+				_, err = fmt.Fprintf(a.stdout, "session %s holds no lease\n", s.ID)
+				return err
+			}
+			_, err = fmt.Fprintf(a.stdout, "released session %s's lease on %s\n", s.ID, s.Thread)
+			return err
+		},
+	}
+	cmd.AddCommand(list, release)
+	return cmd
+}
+
+func leaseProcess(l *engine.Lease) string {
+	switch {
+	case l == nil:
+		return ""
+	case l.PID == 0:
+		return "none found (last hook " + l.Seen.Local().Format("2006-01-02 15:04") + ")"
+	}
+	return fmt.Sprintf("pid %d", l.PID)
+}
+
+// writeThreadStatus writes the turn, tool windows and sessions of a
+// status.
+func writeThreadStatus(b *strings.Builder, st *engine.CheckoutStatus) {
+	if t := st.Turn; t != nil {
+		fmt.Fprintf(b, "turn open since %s (session %s, prompt #%d)\n", t.Started.Local().Format(time.DateTime), t.Session, t.Prompt)
+	}
+	if len(st.Windows) > 0 {
+		fmt.Fprintf(b, "tool windows:\n")
+		for _, w := range st.Windows {
+			tool := w.Tool
+			if tool == "" {
+				tool = "tool"
+			}
+			state := "open: sync and watch wait for it"
+			if w.Abandoned != "" {
+				state = "abandoned (" + w.Abandoned + "): the next sync closes it, recording what changed as unknown"
+			}
+			fmt.Fprintf(b, "  %s %s, %s since %s, %s\n", tool, w.ToolUse, w.Agent, w.Opened.Local().Format(time.TimeOnly), state)
+		}
+	}
+	for _, s := range st.Sessions {
+		fmt.Fprintf(b, "session %s (%s): lease %s", s.ID, s.Agent, s.State)
+		if p := leaseProcess(s.Lease); p != "" && s.State == engine.LeaseLive {
+			fmt.Fprintf(b, ", %s", p)
+		}
+		b.WriteString("\n")
+	}
+	for _, id := range st.Released {
+		fmt.Fprintf(b, "released the stale lease of session %s\n", id)
+	}
+}
+
+// isToolRunning reports whether err is a sync's refusal while a tool
+// window is open.
+func isToolRunning(err error) bool { return errors.Is(err, engine.ErrToolRunning) }

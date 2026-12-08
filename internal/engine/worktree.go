@@ -337,6 +337,9 @@ func (e *Engine) setOwnerHeld(held *store.Locks, w *Worktree, thread string, att
 	case !attach && w.Owner != thread:
 		return nil, false, fmt.Errorf("worktree %s is %w %s, not %s", w.ID, ErrOwned, w.Owner, thread)
 	}
+	if err := e.checkAgentIdle(thread, !attach); err != nil {
+		return nil, false, err
+	}
 	head, err := e.Head(w.ID)
 	if err != nil {
 		return nil, false, err

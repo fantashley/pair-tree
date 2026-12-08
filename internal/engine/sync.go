@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -32,6 +33,17 @@ type SyncOptions struct {
 	// IfChanged skips the transaction when there is nothing to record or
 	// write back, instead of appending an empty batch. watch uses it.
 	IfChanged bool
+	// Unknown attributes the edits to no one (author kind unknown), as
+	// the capture that closes abandoned tool windows does.
+	Unknown bool
+	// Hook says an agent integration's hook runs the sync and has dealt
+	// with the owner thread's tool windows itself: it closed the
+	// abandoned ones and chose the author. Any other sync of a worktree
+	// whose owner thread has tool windows open first closes the
+	// abandoned ones (CloseAbandonedHeld, which needs the thread's
+	// ThreadLocks), then refuses with ErrToolRunning while any is still
+	// open, since an agent may be writing.
+	Hook bool
 }
 
 // SyncResult is what a sync did.
@@ -50,6 +62,9 @@ type SyncResult struct {
 	Batches []BatchResult `json:"batches"`
 	// UpToDate says IfChanged found nothing to do.
 	UpToDate bool `json:"up_to_date,omitempty"`
+	// Abandoned is what closing the owner thread's abandoned tool
+	// windows did first, if there were any.
+	Abandoned *Capture `json:"abandoned,omitempty"`
 	// Seq is the worktree record the checkout's last-synced state is at.
 	Seq      int64    `json:"seq"`
 	Warnings []string `json:"warnings,omitempty"`
@@ -159,8 +174,32 @@ func (e *Engine) SyncLocks(worktree, checkout string) ([]store.LockKey, error) {
 	return store.SortLockKeys(keys), nil
 }
 
+// syncPlan returns the locks a sync of the checkout needs: SyncLocks,
+// and, unless opts.Hook, while the owner thread has tool windows open,
+// ThreadLocks(owner), so the sync can close the abandoned ones.
+func (e *Engine) syncPlan(worktree, checkout string, opts SyncOptions) ([]store.LockKey, error) {
+	keys, err := e.SyncLocks(worktree, checkout)
+	if err != nil || opts.Hook {
+		return keys, err
+	}
+	w, err := e.Worktree(worktree)
+	if err != nil {
+		return nil, err
+	}
+	windows, err := e.hasWindows(w.Owner)
+	if err != nil || !windows {
+		return keys, err
+	}
+	more, err := e.ThreadLocks(w.Owner)
+	if err != nil {
+		return nil, err
+	}
+	return store.SortLockKeys(append(keys, more...)), nil
+}
+
 // Sync syncs the checkout at dir (or the nearest folder above it that is
-// one) with its worktree, holding SyncLocks. See SyncHeld.
+// one) with its worktree, holding SyncLocks (and ThreadLocks of the
+// owner while it has tool windows open). See SyncHeld.
 func (e *Engine) Sync(ctx context.Context, dir string, opts SyncOptions) (*SyncResult, error) {
 	w, ref, err := e.FindCheckout(dir)
 	if err != nil {
@@ -168,7 +207,7 @@ func (e *Engine) Sync(ctx context.Context, dir string, opts SyncOptions) (*SyncR
 	}
 	var res *SyncResult
 	err = e.s.WithLocks(ctx, func() ([]store.LockKey, error) {
-		return e.SyncLocks(w.ID, ref.ID)
+		return e.syncPlan(w.ID, ref.ID, opts)
 	}, func(held *store.Locks) error {
 		var err error
 		res, err = e.SyncHeld(ctx, held, ref.ID, opts)
@@ -190,6 +229,11 @@ func (e *Engine) Sync(ctx context.Context, dir string, opts SyncOptions) (*SyncR
 // after. A path changed on both sides fails the sync before anything is
 // written (ErrBothChanged), as does a change that would need a type
 // merge (ErrCantMerge).
+//
+// Unless opts.Hook, a sync of a worktree whose owner thread has tool
+// windows open first closes the abandoned ones (CloseAbandonedHeld,
+// which needs ThreadLocks(owner) held too), then refuses with
+// ErrToolRunning while any window is still open.
 //
 // The context can stop a sync only before its transaction is saved;
 // after that it runs to the end.
@@ -227,9 +271,19 @@ func (e *Engine) SyncHeld(ctx context.Context, held *store.Locks, checkout strin
 	}
 	res := &SyncResult{Checkout: co.ID, Worktree: w.ID, Path: co.Path, Thread: w.Owner, Author: author, Batches: []BatchResult{}}
 
-	// TODO(issue 10): while a tool window is open, sync and watch don't
-	// capture (see docs/DESIGN.md, "Attribution"); hooks pass the agent
-	// as Agent.
+	// While a tool window is open, only the hooks capture: see
+	// docs/DESIGN.md, "Attribution".
+	if !opts.Hook && w.Owner != "" {
+		if res.Abandoned, err = e.checkWindowsHeld(ctx, held, w.Owner); err != nil {
+			return res, err
+		}
+		if res.Abandoned != nil {
+			// The capture synced this checkout too.
+			if co, err = e.Checkout(checkout); err != nil {
+				return res, err
+			}
+		}
+	}
 
 	// Before anything is created in .pairtree/: Git must ignore the
 	// generated folders, and must not hide the project files there.
@@ -263,13 +317,46 @@ func (e *Engine) SyncHeld(ctx context.Context, held *store.Locks, checkout strin
 	return res, nil
 }
 
-// syncAuthor returns whom a sync attributes its edits to: the agent
-// opts.Agent names, else the person opts.Author names, else Git's
-// user.name in the checkout.
+// checkWindowsHeld closes the thread's abandoned tool windows, and
+// returns an error wrapping ErrToolRunning if any window stays open.
+func (e *Engine) checkWindowsHeld(ctx context.Context, held *store.Locks, thread string) (*Capture, error) {
+	windows, err := e.hasWindows(thread)
+	if err != nil || !windows {
+		return nil, err
+	}
+	// The windows still open are classified with the ones the capture
+	// closed, at one time, so a window can't be skipped by both.
+	c, statuses, err := e.CloseAbandonedHeld(ctx, held, thread, "")
+	if err != nil {
+		return nil, err
+	}
+	var open []string
+	for _, ws := range statuses {
+		tool := ws.Tool
+		if tool == "" {
+			tool = "a tool"
+		}
+		open = append(open, fmt.Sprintf("%s (%s, %s, open since %s)", tool, ws.ToolUse, ws.Agent, ws.Opened.Local().Format(time.TimeOnly)))
+	}
+	if len(open) > 0 {
+		return c, fmt.Errorf("thread %s: %w: %s; it may be writing, so this sync records nothing: its hooks sync when the tool finishes",
+			thread, ErrToolRunning, strings.Join(open, ", "))
+	}
+	return c, nil
+}
+
+// syncAuthor returns whom a sync attributes its edits to: no one with
+// opts.Unknown, else the agent opts.Agent names, else the person
+// opts.Author names, else Git's user.name in the checkout.
 func syncAuthor(ctx context.Context, repo *gitx.Repo, opts SyncOptions) (Author, error) {
 	switch {
 	case opts.Agent != "" && opts.Author != "":
 		return Author{}, errors.New("a sync is attributed to a person (--author) or an agent (--agent), not both")
+	case opts.Unknown:
+		if opts.Agent != "" || opts.Author != "" {
+			return Author{}, errors.New("a sync attributed to no one names no author")
+		}
+		return Author{Kind: AuthorUnknown}, nil
 	case opts.Agent != "":
 		if err := store.CheckObjectID(opts.Agent); err != nil {
 			return Author{}, fmt.Errorf("agent name: %w (lowercase letters, digits, '-' and '_')", err)

@@ -158,6 +158,29 @@ func Open(ctx context.Context, dir string) (*Repo, error) {
 	return &Repo{Dir: real}, nil
 }
 
+// TopLevel returns the top level of the working tree dir is in, with
+// symbolic links resolved, or an error wrapping ErrNotRepo.
+func TopLevel(ctx context.Context, dir string) (string, error) {
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	out, err := run(ctx, real, "rev-parse", "--show-toplevel")
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	top := strings.TrimSuffix(string(out), "\n")
+	if err != nil || top == "" {
+		var gerr *Error
+		if top == "" || errors.As(err, &gerr) && (strings.Contains(gerr.Stderr, "not a git repository") ||
+			strings.Contains(gerr.Stderr, "must be run in a work tree")) {
+			return "", fmt.Errorf("%s: %w", dir, ErrNotRepo)
+		}
+		return "", fmt.Errorf("%s: %w", dir, err)
+	}
+	return filepath.EvalSymlinks(top)
+}
+
 // Remote is a configured remote.
 type Remote struct {
 	Name string `json:"name"`

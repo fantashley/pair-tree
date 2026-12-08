@@ -1,0 +1,14 @@
+{
+  "name": "pair-tree",
+  "description": "Pairtree's Claude Code integration",
+  "owner": {
+    "name": "Ashley Nelson"
+  },
+  "plugins": [
+    {
+      "name": "pair-tree",
+      "source": "./",
+      "description": "Record every edit Claude Code makes, with the conversation that caused it, in Pairtree threads"
+    }
+  ]
+}

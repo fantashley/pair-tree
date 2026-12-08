@@ -1,0 +1,10 @@
+{
+  "name": "pair-tree",
+  "version": "0.1.0",
+  "description": "Record every edit Claude Code makes, with the conversation that caused it, in Pairtree threads",
+  "author": {
+    "name": "Ashley Nelson"
+  },
+  "repository": "https://github.com/fantashley/pair-tree",
+  "license": "MIT"
+}

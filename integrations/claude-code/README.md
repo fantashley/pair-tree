@@ -1,0 +1,90 @@
+# Pairtree for Claude Code
+
+This plugin records every Claude Code session in a Pairtree thread: your
+prompts, Claude's replies, and every edit, attributed to Claude or to you.
+Its hooks call `pair-tree hook claude-code`; see
+[DESIGN.md, Claude Code integration](../../docs/DESIGN.md#claude-code-integration).
+
+## Install
+
+1. Install the `pair-tree` binary. The hooks find it as `$PAIRTREE_BIN`,
+   else on `PATH`, else in `$GOBIN`, `$GOPATH/bin` or `~/go/bin`
+   (where `go install` puts it):
+
+   ```sh
+   go install ./cmd/pair-tree       # in a clone of the repository
+   ```
+
+2. Add this folder as a plugin marketplace and install the plugin from it.
+   From a clone of the repository:
+
+   ```sh
+   claude plugin marketplace add ./integrations/claude-code
+   claude plugin install pair-tree@pair-tree
+   ```
+
+   Both write to your user settings (`--scope project` or `--scope local`
+   puts them in the project's instead). A marketplace added from a folder
+   is read in place, so pulling a new version of the repository updates
+   the plugin; run `/reload-plugins` or start a new session to load it.
+   To try it for one session without installing it, run
+   `claude --plugin-dir ./integrations/claude-code`.
+
+3. Make sure Claude Code starts where Pairtree records:
+
+   * in a **checkout** (`pair-tree worktree mount`), or a folder adopted
+     as one (`pair-tree worktree mount WT DIR --existing-checkout`); or
+   * in a project whose `.pairtree/settings.json` says
+     `{"adopt": true}`: the first session there records a worktree from
+     the working copy and adopts the folder as its checkout.
+
+   Anywhere else the hooks do nothing.
+
+To remove it: `claude plugin uninstall pair-tree@pair-tree`, then
+`claude plugin marketplace remove pair-tree`.
+
+## What it does
+
+| Hook | What Pairtree does |
+|---|---|
+| `SessionStart` | Binds the session to the checkout's owner thread (making one for a detached worktree), with a lease on the Claude Code process. A second live session on the same thread isn't recorded, and says so. |
+| `UserPromptSubmit` | Syncs your edits, then records the prompt. |
+| `PreToolUse` | Opens a tool window (syncing your edits first). Denies the tool if a revert of the thread revoked this session, or while the thread is being reverted. |
+| `PostToolUse`, `PostToolUseFailure` | Records the tool's changes as Claude's and closes its window. |
+| `PermissionDenied` | Closes the window of a tool that didn't run. |
+| `Stop` | Syncs your edits, then records Claude's reply. |
+| `SessionEnd` | Releases the lease. |
+
+While a tool runs, `pair-tree sync` and `pair-tree watch` don't record:
+the hooks do, when it finishes. A tool you cancel, or deny at a
+permission prompt, runs no hook after it, so its window stays open
+until the turn ends: meanwhile your own edits may be attributed to
+Claude, and what the turn's end finds is recorded as `unknown`.
+
+`pair-tree status` shows the session, its lease and any open tool
+window; `pair-tree session list` lists sessions, and
+`pair-tree session release SESSION` frees a thread a session holds.
+
+Hooks never stop your session: when something fails, they warn on
+stderr (shown in Claude Code's hook debug output), record a failed sync
+in the thread as a system message, and exit 0.
+
+## Settings
+
+`.pairtree/settings.json` in the project (a file you commit):
+
+```json
+{
+  "adopt": true,
+  "tool_window_limit": "10m"
+}
+```
+
+* `adopt`: adopt the project folder when a session starts in it.
+* `tool_window_limit`: how long a tool may run before its window is
+  treated as abandoned (default `10m`). Raise it if you let Bash commands
+  run longer.
+
+`PAIRTREE_AGENT_PID` overrides the process the session's lease names,
+should Pairtree fail to find Claude Code among the hook's parent
+processes; without either, a lease lasts 12 hours after the last hook.

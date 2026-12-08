@@ -1,0 +1,284 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fantashley/pair-tree/internal/proc"
+)
+
+// windowThread makes a worktree with a checkout and an owner thread,
+// and returns the thread and the checkout's folder.
+func windowThread(t *testing.T, e *Engine) (w Worktree, thread, dir string) {
+	t.Helper()
+	r := syncRepo(t)
+	w = create(t, e, CreateOptions{Repo: r.Dir}).Worktree
+	dir = mount(t, e, MountOptions{Worktree: w.ID}).Path
+	res, err := e.CreateThread(context.Background(), ThreadOptions{Worktree: w.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return w, res.Thread.ID, dir
+}
+
+func saveTurn(t *testing.T, e *Engine, thread string, turn *Turn) {
+	t.Helper()
+	p, err := e.threadPath(thread, TurnFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.WriteJSON(p, turn); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func systemEvents(t *testing.T, e *Engine, thread string) []Event {
+	t.Helper()
+	var out []Event
+	for _, ev := range events(t, e, thread) {
+		if ev.Role == RoleSystem {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// An interrupted capture of abandoned windows is finished by the next
+// one as planned: its edits stay unknown, its system event says what it
+// found and is appended once.
+func TestCaptureInterrupted(t *testing.T) {
+	for _, step := range []string{"capture-sync", "capture-event", "capture-close"} {
+		t.Run(step, func(t *testing.T) {
+			e := newEngine(t)
+			w, thread, dir := windowThread(t, e)
+			saveTurn(t, e, thread, &Turn{Windows: map[string]Window{
+				"toolu_old": {Session: "s1", Agent: "claude-code", Tool: "Bash", Opened: e.now().Add(-time.Hour)},
+			}})
+			write(t, dir, "mod.txt", "while the tool ran\n", 0o644)
+			crash := errors.New("crash")
+			e.step = func(name string) error {
+				if name == step {
+					return crash
+				}
+				return nil
+			}
+			if _, err := e.Sync(context.Background(), dir, SyncOptions{Author: "Sam"}); !errors.Is(err, crash) {
+				t.Fatalf("sync: %v", err)
+			}
+			turn, err := e.Turn(thread)
+			if err != nil || turn.Closing == nil || len(turn.Windows) != 1 {
+				t.Fatalf("turn after the crash: %+v %v", turn, err)
+			}
+			st, err := e.Status(context.Background(), dir)
+			if err != nil || !st.Abandoning() || st.ToolRunning() {
+				t.Fatalf("status: %+v %v", st, err)
+			}
+			// The person edits after the crash. A capture that hadn't
+			// recorded its event yet syncs again and finds it; one that
+			// had leaves it to the person's sync.
+			write(t, dir, "after.txt", "the person's\n", 0o644)
+			found, after := "The 2 changes found then were recorded as unknown", Author{Kind: AuthorUnknown}
+			if step == "capture-close" {
+				found, after = "The 1 change found then was recorded as unknown", Author{Kind: AuthorHuman, Name: "Sam"}
+			}
+			e.step = nil
+			res := doSync(t, e, dir, SyncOptions{Author: "Sam"})
+			if res.Abandoned == nil || len(res.Abandoned.Closed) != 1 {
+				t.Fatalf("result: %+v", res)
+			}
+			sys := systemEvents(t, e, thread)
+			if len(sys) != 1 || !strings.Contains(sys[0].Text, found) ||
+				!strings.Contains(sys[0].Text, "Bash (toolu_old, session s1") {
+				t.Fatalf("system events: %+v", sys)
+			}
+			if a := lastEdit(t, e, w.ID, "mod.txt").Author; a.Kind != AuthorUnknown {
+				t.Errorf("mod.txt by %+v", a)
+			}
+			if a := lastEdit(t, e, w.ID, "after.txt").Author; a != after {
+				t.Errorf("after.txt by %+v", a)
+			}
+			if turn, err := e.Turn(thread); err != nil || turn.Closing != nil || len(turn.Windows) != 0 {
+				t.Fatalf("turn: %+v %v", turn, err)
+			}
+			doSync(t, e, dir, SyncOptions{Author: "Sam"})
+			if sys := systemEvents(t, e, thread); len(sys) != 1 {
+				t.Fatalf("system events: %+v", sys)
+			}
+		})
+	}
+}
+
+func lastEdit(t *testing.T, e *Engine, wt, path string) Edit {
+	t.Helper()
+	log, err := e.s.WorktreeLog(wt, EditsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batches, err := log.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last *Edit
+	for _, b := range batches {
+		for _, raw := range b.Records {
+			var ed Edit
+			if err := json.Unmarshal(raw, &ed); err != nil {
+				t.Fatal(err)
+			}
+			if ed.Path == path {
+				last = &ed
+			}
+		}
+	}
+	if last == nil {
+		t.Fatalf("no edit of %s", path)
+	}
+	return *last
+}
+
+// A sync decides on one look at the windows: a window that is live when
+// the capture looks isn't skipped because its process died by the time
+// the sync looked again.
+func TestSyncClassifiesWindowsOnce(t *testing.T) {
+	e := newEngine(t)
+	_, thread, dir := windowThread(t, e)
+	p := proc.Process{PID: 4242, Start: "1"}
+	lease := e.NewLease(&p)
+	if err := e.SaveSession(&Session{ID: "s1", Agent: "claude-code", Thread: thread, Lease: lease, Started: e.now()}); err != nil {
+		t.Fatal(err)
+	}
+	saveTurn(t, e, thread, &Turn{Windows: map[string]Window{
+		"toolu_1": {Session: "s1", Agent: "claude-code", Tool: "Bash", Opened: e.now(), Lease: lease.ID},
+	}})
+	calls := 0
+	e.ProcessAlive = func(proc.Process) (bool, error) {
+		calls++
+		return calls == 1, nil
+	}
+	write(t, dir, "mod.txt", "by the tool\n", 0o644)
+	if _, err := e.Sync(context.Background(), dir, SyncOptions{Author: "Sam"}); !errors.Is(err, ErrToolRunning) {
+		t.Fatalf("sync: %v", err)
+	}
+	// The process is gone now: the next sync captures it as unknown.
+	res := doSync(t, e, dir, SyncOptions{Author: "Sam"})
+	if res.Abandoned == nil || len(res.Abandoned.Closed) != 1 || !strings.Contains(res.Abandoned.Closed[0].Abandoned, "process is gone") {
+		t.Fatalf("result: %+v", res)
+	}
+}
+
+// A window opened under an earlier lease of its session is abandoned.
+func TestWindowFromEarlierLease(t *testing.T) {
+	e := newEngine(t)
+	_, thread, _ := windowThread(t, e)
+	if err := e.SaveSession(&Session{ID: "s1", Agent: "claude-code", Thread: thread, Lease: e.NewLease(nil), Started: e.now()}); err != nil {
+		t.Fatal(err)
+	}
+	saveTurn(t, e, thread, &Turn{Windows: map[string]Window{
+		"toolu_1": {Session: "s1", Agent: "claude-code", Opened: e.now(), Lease: "lease_earlier"},
+		"toolu_2": {Session: "s1", Agent: "claude-code", Opened: e.now()}, // written before leases had IDs
+	}})
+	ws, _, err := e.Windows(thread, "")
+	if err != nil || len(ws) != 2 {
+		t.Fatal(ws, err)
+	}
+	for _, w := range ws {
+		if got, want := w.Abandoned != "", w.ToolUse == "toolu_1"; got != want {
+			t.Errorf("%s abandoned: %q", w.ToolUse, w.Abandoned)
+		}
+	}
+}
+
+// A worktree isn't detached while its thread has a tool window open, or
+// a live session records it.
+func TestDetachWhileAgentWorks(t *testing.T) {
+	e := newEngine(t)
+	ctx := context.Background()
+	w, thread, _ := windowThread(t, e)
+	saveTurn(t, e, thread, &Turn{Windows: map[string]Window{
+		"toolu_1": {Session: "s1", Agent: "claude-code", Opened: e.now()},
+	}})
+	if _, _, err := e.Detach(ctx, w.ID, thread); !errors.Is(err, ErrToolRunning) {
+		t.Fatalf("detach during a window: %v", err)
+	}
+	saveTurn(t, e, thread, &Turn{})
+	if err := e.SaveSession(&Session{ID: "s1", Agent: "claude-code", Thread: thread, Lease: e.NewLease(nil), Started: e.now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.Detach(ctx, w.ID, thread); err == nil || !strings.Contains(err.Error(), "live claude-code session s1") {
+		t.Fatalf("detach during a session: %v", err)
+	}
+	if _, _, err := e.ReleaseSession(ctx, "claude-code", "s1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed, err := e.Detach(ctx, w.ID, thread); err != nil || !changed {
+		t.Fatalf("detach: %v %v", changed, err)
+	}
+}
+
+// With one window abandoned and another still running, status says
+// both (watch then syncs to close the abandoned one), and a sync closes
+// it, attributing what it finds to the running tool's agent, then
+// refuses.
+func TestMixedWindows(t *testing.T) {
+	e := newEngine(t)
+	_, thread, dir := windowThread(t, e)
+	saveTurn(t, e, thread, &Turn{Windows: map[string]Window{
+		"toolu_old": {Session: "s1", Agent: "claude-code", Opened: e.now().Add(-time.Hour)},
+		"toolu_new": {Session: "s1", Agent: "claude-code", Opened: e.now(), Limit: 3600},
+	}})
+	if err := e.SaveSession(&Session{ID: "s1", Agent: "claude-code", Thread: thread, Lease: e.NewLease(nil), Started: e.now()}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := e.Status(context.Background(), dir)
+	if err != nil || !st.ToolRunning() || !st.Abandoning() {
+		t.Fatalf("status: %+v %v", st, err)
+	}
+	res, err := e.Sync(context.Background(), dir, SyncOptions{})
+	if !errors.Is(err, ErrToolRunning) || res == nil || res.Abandoned == nil || len(res.Abandoned.Closed) != 1 ||
+		res.Abandoned.Author.Kind != AuthorAgent {
+		t.Fatalf("sync: %+v %v", res, err)
+	}
+	if st, err = e.Status(context.Background(), dir); err != nil || !st.ToolRunning() || st.Abandoning() {
+		t.Fatalf("status: %+v %v", st, err)
+	}
+}
+
+// Finishing an interrupted capture also closes windows abandoned since.
+func TestCaptureResumedThenMore(t *testing.T) {
+	e := newEngine(t)
+	_, thread, dir := windowThread(t, e)
+	saveTurn(t, e, thread, &Turn{Windows: map[string]Window{
+		"toolu_old": {Session: "s1", Agent: "claude-code", Tool: "Bash", Opened: e.now().Add(-time.Hour)},
+	}})
+	crash := errors.New("crash")
+	e.step = func(name string) error {
+		if name == "capture-close" {
+			return crash
+		}
+		return nil
+	}
+	if _, err := e.Sync(context.Background(), dir, SyncOptions{}); !errors.Is(err, crash) {
+		t.Fatalf("sync: %v", err)
+	}
+	e.step = nil
+	turn, err := e.Turn(thread)
+	if err != nil || turn.Closing == nil {
+		t.Fatal(turn, err)
+	}
+	turn.Windows["toolu_two"] = Window{Session: "s1", Agent: "claude-code", Tool: "Edit", Opened: e.now().Add(-time.Hour)}
+	saveTurn(t, e, thread, turn)
+	res := doSync(t, e, dir, SyncOptions{})
+	if res.Abandoned == nil || len(res.Abandoned.Closed) != 2 {
+		t.Fatalf("result: %+v", res.Abandoned)
+	}
+	if turn, err := e.Turn(thread); err != nil || turn.Closing != nil || len(turn.Windows) != 0 {
+		t.Fatalf("turn: %+v %v", turn, err)
+	}
+	if sys := systemEvents(t, e, thread); len(sys) != 2 || !strings.Contains(sys[1].Text, "toolu_two") {
+		t.Fatalf("system events: %+v", sys)
+	}
+}

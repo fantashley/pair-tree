@@ -29,8 +29,8 @@ us record our own work, so they come before 5, 7, 8 and 9.
 | 3 | 3 | Checkouts: mount, adopt, prepare, linked files | 2 | done |
 | 4 | 4 | Sync engine: scan, transactions, displacement, recovery | 3 | done |
 | 5 | 6 | Threads: create, list, show, append, archive, delete, search | 1, 2 | done |
-| 6 | 10 | Claude Code integration: hooks, tool windows, leases | 4, 6 | **next** |
-| 7 | 5 | Merge policy and conflicts, `resolve` | 4 | |
+| 6 | 10 | Claude Code integration: hooks, tool windows, leases | 4, 6 | done |
+| 7 | 5 | Merge policy and conflicts, `resolve` | 4 | **next** |
 | 8 | 7 | Revert a thread | 4, 5, 6 | |
 | 9 | 8 | Fork threads; diff and merge worktrees | 5, 6 | |
 | 10 | 9 | Agent blame and commit tracking | 4, 8 | |
@@ -61,7 +61,11 @@ to set it up.
      `PT="$(go env GOBIN)"; PT="${PT:-$(go env GOPATH)/bin}/pair-tree"`
      and use `"$PT"`.
    * Run `"$PT" sync --agent claude-code` (or your agent's name) before
-     every `jj describe`, `jj new` and `jj squash`.
+     every `jj describe`, `jj new` and `jj squash`. Once stage 2 is set
+     up, a Claude Code session with the plugin skips this: its hooks sync
+     around every tool call, and a `pair-tree sync` run by its own Bash
+     tool refuses, since that tool's window is open ("an agent's tool is
+     running").
    * After landing a change to Pairtree's code, reinstall with
      `go install ./cmd/pair-tree`. A change to an on-disk format must
      read the existing PairDB, or say in AGENTS.md how to recreate the
@@ -87,10 +91,40 @@ to set it up.
    otherwise attributed to Git's `user.name`. `pair-tree status` shows what
    the next sync would record. `internal/cli/sync_test.go`
    (`TestDogfoodSetup`) runs these commands on a jj-colocated repository.
-2. **Automatic recording** (needs 6 and 10; status: not yet). Install the
-   plugin from `integrations/claude-code/` and set `"adopt": true` in
-   `.pairtree/settings.json`, so every agent session is a thread with its
-   edits recorded.
+2. **Automatic recording** (needs 6 and 10; status: **ready**, waiting
+   for the lead to install the plugin, which changes their Claude Code
+   settings). Install it once, from the lead's clone:
+
+   ```sh
+   go install ./cmd/pair-tree       # the hooks need the new `hook` command
+   claude plugin marketplace add ./integrations/claude-code
+   claude plugin install pair-tree@pair-tree
+   ```
+
+   These write the user settings (`extraKnownMarketplaces` and
+   `enabledPlugins`); the marketplace is read in place, so the clone's
+   plugin files are the ones used. They were tested against an isolated
+   `CLAUDE_CONFIG_DIR`, and a real session (`claude --plugin-dir
+   ./integrations/claude-code -p …`) in an adopted temporary repository
+   recorded the prompt, the reply, and the `Write` tool's file as
+   `claude-code`'s. Start a new session (or `/reload-plugins`) afterwards.
+   Then commit this `.pairtree/settings.json`:
+
+   ```json
+   {"adopt": true}
+   ```
+
+   In the lead's clone it changes nothing: the folder is already checkout
+   `co_43ly8881ue5m` of `wt_ddu26z81abp8`, so the first session binds to
+   that worktree's owner thread, making one (and attaching the worktree)
+   since `wt_ddu26z81abp8` is detached; later sessions bind to the same
+   thread, one live session at a time. In a fresh clone, or a Git or jj
+   worktree of this repository, the first session adopts the folder
+   (recording a new worktree from its working copy), replacing stage 1's
+   setup steps there. `pair-tree status` shows the bound session and its
+   lease; a second live session in the same checkout is told it isn't
+   recorded. Codex, Antigravity and other agents without the plugin keep
+   stage 1's manual sync.
 3. **Using the history** (needs 7, 8, 9): use `thread revert`, `thread
    fork` and `blame` in real work instead of jj equivalents where they fit.
 
@@ -232,8 +266,8 @@ Sync (issue 4), `internal/engine/sync.go`, `scan.go`, `dirtree.go`,
   rescued. Result: `SyncResult{Recovered, Batches[]{Batch, Edits,
   Written, Kept, Rescued}, UpToDate, Seq, Warnings}`. `IfChanged` (watch)
   skips a sync with nothing to do instead of appending an empty batch.
-  A `TODO(issue 10)` in `SyncHeld` marks where an open tool window stops
-  `sync`/`watch` from capturing.
+  While the owner thread has a tool window open, only hook syncs capture
+  (see the Claude Code integration below).
 * Edits: `op` write/delete/rename (`From`), `Before`/`After`, `Thread` =
   the worktree's owner (or none), `Author{human, --author or Git
   user.name}` or `{agent, --agent}`, `Origin: sync`, one `Time` per
@@ -327,8 +361,68 @@ Threads (issue 6), `internal/engine/thread.go`, `thread_delete.go`,
   attach|detach` use it for `--thread`. `gitx.UserConfig` reads Git
   config outside a repository.
 
-Not written yet: `internal/difftext`, `internal/hooks`,
-`integrations/claude-code/`. The planned layout is in
+Claude Code integration (issue 10), `internal/engine/turn.go`,
+`session.go`, `settings.go`; `internal/proc`; `internal/hooks`;
+`integrations/claude-code/`; CLI `internal/cli/hook.go`:
+
+* `Turn{Open *OpenTurn, Windows map[toolUseID]Window, Closing}` in
+  `threads/<id>/turn.json` (`Turn(id)`, `SaveTurnHeld`, which removes an
+  empty one; `CloseTurnHeld` for **issue 7's revert**, which must also
+  refuse while `Windows(thread, "")` lists one not `Abandoned`).
+  `Window{Session, Agent, Tool, Subagent, Opened, Limit, Lease}` (a
+  window from an earlier lease ID is abandoned).
+  `Windows(thread, endTurn)` → `[]WindowStatus{ToolUse, Window,
+  Abandoned}` (why: turn ended, over the limit, lease not live).
+  `CloseAbandonedHeld(ctx, held, thread, endTurn)` (ThreadLocks) records
+  its plan in `Turn.Closing`, syncs every checkout as `unknown` (or as
+  the agent of a window still open), appends a `system` event (once, by
+  batch ID), closes them, releases stale leases → `*Capture` and the
+  windows still open, classified once; an interrupted capture is
+  finished by the next. It does nothing while `revert.json` or
+  `delete.json` exists, so **issue 7 closes abandoned windows before
+  writing its plan**. `setOwnerHeld` (attach, detach) refuses with
+  `ErrToolRunning` while the thread has windows or a capture open, and
+  detach while a session holds a live lease on it. `SyncThreadHeld` syncs every checkout of a thread
+  (failures as strings); `AppendSystemHeld` appends a `system` message
+  unless the last event is the same one.
+* `SyncOptions.Hook` (the caller handled windows) and `Unknown`
+  (`AuthorUnknown`). Without `Hook`, `SyncHeld` on an owner with windows
+  runs `CloseAbandonedHeld` (needs ThreadLocks; `Sync`'s plan adds them
+  while `turn.json` has windows) and then fails with `ErrToolRunning`
+  while one is open; `SyncResult.Abandoned`. **Any new caller that
+  syncs (issue 7's capture step, issue 8's merge write-back) calls
+  `SyncHeld` without `Hook` so the rule holds, or handles the windows
+  itself.**
+  `MessageOptions.SyncAuthor`: an agent message can sync first (as the
+  person), as `Stop` does. `TitleFromPromptHeld`.
+* Sessions: `Session{ID, Agent, Thread, Epoch, Checkout, Bound, Lease,
+  Unbound, Transcript, Started}` in `sessions/<agent>/<id>.json`
+  (`Session`, `SaveSession` under the thread's lock, `Sessions`,
+  `ThreadSessions`, `FindSession`, `ListSessions` →
+  `SessionStatus{Session, State}`, `ReleaseSession`). `Lease{ID, PID,
+  Start, Seen}` (`NewLease(p)`); `LeaseState` → live/stale/released/revoked/unbound;
+  An unbound session (`Unbound` set) keeps `Thread` and `Epoch`.
+  `Revoked(s, t)` is `s.Epoch < t.Epoch` (**issue 7 raises
+  `Thread.Epoch` and closes the turn; that alone revokes**);
+  `LeaseFallback` 12h; `Engine.ProcessAlive` (tests). `Status` adds
+  `Turn`, `Windows`, `Closing`, `Sessions`, `Released`, `ToolRunning()`
+  and `Abandoning()`.
+* `Settings{Adopt, ToolWindowLimit}` from `.pairtree/settings.json`
+  (`ReadSettings(dir)`, `WindowLimit()`, default 10m).
+* `proc`: `Lookup(pid)` → `Info{Process{PID, Start}, PPID, Exe, Args}`
+  (`/proc/<pid>/stat` field 22 on Linux, `ps -o lstart=` on macOS),
+  `Alive(Process)`, `FindAncestor`, `IsClaudeCode`.
+* `hooks.Run(ctx, eng, stdin, stdout, stderr, Options{FindAgent,
+  LockWait})` always returns 0; `Input`, `Output{SystemMessage,
+  HookSpecificOutput}`; `AgentProcess()` (`$PAIRTREE_AGENT_PID`, else
+  the nearest Claude Code ancestor); `LastAssistantText(transcript)`.
+  Each bound session's hook runs under `ThreadLocks` via `WithLocks`,
+  and records only from the process its lease names.
+* `gitx.TopLevel(ctx, dir)`. CLI: `hook claude-code` (opens the store
+  itself so it never fails), `session list|release`, `status` shows the
+  turn, windows and sessions, `watch` waits while a window is open.
+
+Not written yet: `internal/difftext`. The planned layout is in
 [DESIGN.md, Code layout](docs/DESIGN.md#code-layout).
 
 ## How to work

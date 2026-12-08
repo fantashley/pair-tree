@@ -36,7 +36,10 @@ folder) with its worktree.
 Changes on disk since the last sync are recorded as edits in the worktree,
 attributed to the person named by --author (default: Git's user.name in
 the checkout) or to the agent named by --agent, and to the worktree's
-owner thread. Changes the worktree has from elsewhere (another checkout of
+owner thread. While an agent's tool is running (a tool window is open on
+the owner thread), sync records nothing: the agent's hooks sync when the
+tool finishes. Windows left open by a cancelled tool or a dead agent are
+abandoned, and sync closes them, recording what changed as unknown. Changes the worktree has from elsewhere (another checkout of
 it) are written to the checkout. Files saved while the sync writes are
 never overwritten: they are kept, and recorded by the sync that follows.
 
@@ -73,6 +76,20 @@ before anything else.`,
 
 // reportSync writes what a sync did, path by path, to stderr.
 func (a *app) reportSync(res *engine.SyncResult) {
+	if c := res.Abandoned; c != nil {
+		for i := range c.Syncs {
+			a.reportSync(&c.Syncs[i])
+		}
+		for _, w := range c.Closed {
+			a.diag("closed the abandoned tool window %s (%s): %s", w.ToolUse, w.Tool, w.Abandoned)
+		}
+		for _, f := range c.Failed {
+			a.diag("warning: %s", f)
+		}
+		for _, id := range c.Released {
+			a.diag("released the stale lease of session %s", id)
+		}
+	}
 	if r := res.Recovered; r != nil {
 		if r.Finished {
 			a.diag("finished an interrupted sync (batch %s)", r.Batch)
@@ -135,8 +152,9 @@ func (a *app) watchCommand() *cobra.Command {
 		Short: "Sync the checkout continuously until interrupted",
 		Long: `Watch the checkout at DIR (default: the checkout containing the current
 folder) and sync it whenever it or its worktree changes, once the changes
-have settled for one polling interval. Interrupt it (Ctrl-C) to stop: a
-sync in progress finishes first.`,
+have settled for one polling interval. While an agent's tool is running
+(a tool window is open on the owner thread), it waits for every window to
+close. Interrupt it (Ctrl-C) to stop: a sync in progress finishes first.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dir, err := dirArg(args)
@@ -164,24 +182,32 @@ func (a *app) watch(ctx context.Context, dir string, opts engine.SyncOptions, in
 	}
 	a.diag("watching %s (checkout %s); interrupt to stop", ref.Path, ref.ID)
 	var last, lastErr string
+	waiting := false
 	sync := func() {
 		res, err := a.eng.Sync(ctx, ref.Path, opts)
 		if res != nil {
 			a.reportSync(res)
 			switch {
-			case res.UpToDate: // nothing to say
+			case res.UpToDate, err != nil: // nothing to say
 			case a.json:
 				a.printJSONLine(res)
 			default:
 				fmt.Fprintln(a.stdout, syncSummary(res))
 			}
 		}
-		if err != nil && ctx.Err() == nil {
+		switch {
+		case isToolRunning(err):
+			// A window opened since the status: wait for it.
+			if !waiting {
+				a.diag("waiting for the agent's tools to finish: %v", err)
+				waiting = true
+			}
+		case err != nil && ctx.Err() == nil:
 			if msg := err.Error(); msg != lastErr {
 				a.diag("pair-tree: %v", err)
 				lastErr = msg
 			}
-		} else if err == nil {
+		case err == nil:
 			lastErr = ""
 		}
 	}
@@ -199,7 +225,20 @@ func (a *app) watch(ctx context.Context, dir string, opts engine.SyncOptions, in
 				lastErr = msg
 			}
 			last = ""
+		case st.ToolRunning():
+			// The agent's hooks sync when its tools finish. Windows
+			// abandoned meanwhile are closed by a sync, which records
+			// nothing else while a tool runs.
+			if !waiting {
+				a.diag("waiting for the agent's tools to finish")
+				waiting = true
+			}
+			last = ""
+			if st.Abandoning() {
+				sync()
+			}
 		case needsSync(st):
+			waiting = false
 			// Sync once the changes have settled for an interval.
 			fp := fingerprint(st)
 			if fp != last {
@@ -209,6 +248,7 @@ func (a *app) watch(ctx context.Context, dir string, opts engine.SyncOptions, in
 			last = ""
 			sync()
 		default:
+			waiting = false
 			last = ""
 		}
 		t := time.NewTimer(interval)
@@ -224,7 +264,7 @@ func (a *app) watch(ctx context.Context, dir string, opts engine.SyncOptions, in
 
 func needsSync(st *engine.CheckoutStatus) bool {
 	return len(st.Local) > 0 || len(st.Remote) > 0 || len(st.Rescued) > 0 ||
-		st.Pending != nil || st.SyncedSeq != st.HeadSeq
+		st.Pending != nil || st.SyncedSeq != st.HeadSeq || len(st.Windows) > 0 || st.Closing
 }
 
 // fingerprint identifies what a status says needs syncing, to tell
@@ -322,7 +362,9 @@ func (a *app) statusCommand() *cobra.Command {
 		Long: `Show the checkout at DIR (default: the checkout containing the current
 folder): its worktree and owner thread, an interrupted sync, the changes
 on disk the next sync would record, and the worktree's changes it would
-write back. It takes no locks and changes nothing.`,
+write back; and the owner thread's open turn, tool windows and agent
+sessions. It changes nothing, except that it releases the leases of
+sessions whose process is gone.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			dir, err := dirArg(args)
@@ -349,6 +391,7 @@ write back. It takes no locks and changes nothing.`,
 			if st.Reverting {
 				fmt.Fprintf(&b, "thread %s has an unfinished revert: `pair-tree thread revert %s` resumes it\n", st.Thread, st.Thread)
 			}
+			writeThreadStatus(&b, st)
 			fmt.Fprintf(&b, "last synced at seq %d; the worktree is at seq %d\n", st.SyncedSeq, st.HeadSeq)
 			if p := st.Pending; p != nil {
 				fmt.Fprintf(&b, "an interrupted sync (batch %s, %d %s): the next sync finishes it\n",

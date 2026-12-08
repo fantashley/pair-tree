@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
+	"time"
 
 	"github.com/fantashley/pair-tree/internal/gitx"
 	"github.com/fantashley/pair-tree/internal/store"
@@ -51,8 +52,42 @@ type CheckoutStatus struct {
 	Remote []Change `json:"remote"`
 	// Rescued are saves that raced a writeback, kept in rescue slots,
 	// which the next sync records.
-	Rescued  []string `json:"rescued,omitempty"`
+	Rescued []string `json:"rescued,omitempty"`
+	// Turn is the owner thread's open turn, Windows its tool windows
+	// (sync and watch don't capture while one that isn't abandoned is
+	// open), and Sessions the agent sessions bound to it, with their
+	// leases.
+	Turn    *OpenTurn      `json:"turn,omitempty"`
+	Windows []WindowStatus `json:"windows,omitempty"`
+	// Closing says a capture of abandoned windows was interrupted: the
+	// next sync finishes it.
+	Closing  bool            `json:"closing,omitempty"`
+	Sessions []SessionStatus `json:"sessions,omitempty"`
+	// Released are sessions whose stale leases status released.
+	Released []string `json:"released,omitempty"`
 	Warnings []string `json:"warnings,omitempty"`
+}
+
+// ToolRunning reports whether a tool window that isn't abandoned is open:
+// then sync and watch don't capture.
+func (st *CheckoutStatus) ToolRunning() bool {
+	for _, w := range st.Windows {
+		if w.Abandoned == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// Abandoning reports whether a tool window is abandoned (or a capture
+// of abandoned ones unfinished): a sync closes it.
+func (st *CheckoutStatus) Abandoning() bool {
+	for _, w := range st.Windows {
+		if w.Abandoned != "" {
+			return true
+		}
+	}
+	return st.Closing
 }
 
 // PendingSummary describes an interrupted sync.
@@ -64,8 +99,11 @@ type PendingSummary struct {
 // Status describes the checkout at dir (or the nearest folder above it
 // that is one): its worktree and owner, an interrupted sync, the local
 // changes the next sync would record and the worktree's changes it would
-// write back. It takes no locks and writes nothing, so it may see a sync
-// halfway.
+// write back; and the owner thread's turn, tool windows and sessions.
+// It writes nothing and takes no locks, so it may see a sync halfway,
+// except that it releases the stale leases of the owner's sessions,
+// holding the thread's lock briefly (see docs/DESIGN.md, "Session
+// leases").
 func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error) {
 	_, ref, err := e.FindCheckout(dir)
 	if err != nil {
@@ -93,6 +131,9 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 	}
 	if w.Owner != "" {
 		if st.Reverting, err = e.Reverting(w.Owner); err != nil {
+			return nil, err
+		}
+		if err := e.threadStatus(ctx, w.Owner, st); err != nil {
 			return nil, err
 		}
 	}
@@ -255,4 +296,66 @@ func (e *Engine) Include(ctx context.Context, dir string, paths []string, force 
 		return nil, err
 	}
 	return res, nil
+}
+
+// statusLockWait bounds how long status waits for a thread's lock to
+// release stale leases; if it is busy, they are left for the next hook
+// or sync.
+const statusLockWait = 2 * time.Second
+
+// threadStatus fills in the thread's turn, windows and sessions,
+// releasing stale leases first.
+func (e *Engine) threadStatus(ctx context.Context, thread string, st *CheckoutStatus) error {
+	sessions, err := e.ThreadSessions(thread)
+	if err != nil {
+		return err
+	}
+	t, err := e.Thread(thread)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var stale []Session
+	for _, s := range sessions {
+		state, err := e.LeaseState(&s, t)
+		if err != nil {
+			return err
+		}
+		if s.Lease != nil && (state == LeaseStale || state == LeaseRevoked) {
+			stale = append(stale, s)
+		}
+	}
+	if len(stale) > 0 {
+		lctx, cancel := context.WithTimeout(ctx, statusLockWait)
+		held, err := e.s.Lock(lctx, store.ThreadLock(thread))
+		cancel()
+		if err == nil {
+			st.Released, err = e.releaseStaleHeld(held, thread, stale)
+			held.Release()
+			if err != nil {
+				return err
+			}
+			if sessions, err = e.ThreadSessions(thread); err != nil {
+				return err
+			}
+		} else if ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
+	for _, s := range sessions {
+		state, err := e.LeaseState(&s, t)
+		if err != nil {
+			return err
+		}
+		st.Sessions = append(st.Sessions, SessionStatus{s, state})
+	}
+	turn, err := e.Turn(thread)
+	if err != nil {
+		return err
+	}
+	st.Turn, st.Closing = turn.Open, turn.Closing != nil
+	st.Windows, _, err = e.windowStatuses(thread, turn, "")
+	return err
 }

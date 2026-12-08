@@ -7,6 +7,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/fantashley/pair-tree/internal/proc"
 	"github.com/fantashley/pair-tree/internal/store"
 )
 
@@ -18,6 +19,9 @@ type Engine struct {
 	s *store.Store
 	// Now returns the current time. Tests may replace it.
 	Now func() time.Time
+	// ProcessAlive reports whether a session lease's process is running;
+	// nil means proc.Alive. Tests may replace it.
+	ProcessAlive func(proc.Process) (bool, error)
 	// step, if set, is called before each durable step of a multi-step
 	// operation, by name; an error stops the operation there, as a crash
 	// would. Tests use it.

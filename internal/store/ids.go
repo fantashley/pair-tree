@@ -14,6 +14,7 @@ const (
 	PrefixProject  = "proj"
 	PrefixCheckout = "co"
 	PrefixOp       = "op"
+	PrefixLease    = "lease"
 )
 
 const idAlphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
