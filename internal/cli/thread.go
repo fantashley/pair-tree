@@ -54,7 +54,7 @@ $PAIRTREE_THREAD, else to the owner thread of the checkout that contains
 the current folder.`,
 	}
 	cmd.AddCommand(a.threadCreateCommand(), a.threadListCommand(), a.threadShowCommand(),
-		a.threadAppendCommand(), a.threadSearchCommand(),
+		a.threadAppendCommand(), a.threadSearchCommand(), a.threadRevertCommand(),
 		a.threadArchiveCommand(true), a.threadArchiveCommand(false), a.threadDeleteCommand())
 	return cmd
 }
@@ -464,6 +464,111 @@ A thread with an unfinished revert refuses new messages.`,
 	cmd.Flags().StringVar(&opts.Role, "role", "", "user or agent")
 	cmd.Flags().StringVar(&opts.Author, "author", "", "who wrote it (default for user: Git's user.name)")
 	return cmd
+}
+
+func (a *app) threadRevertCommand() *cobra.Command {
+	var to int64
+	var author string
+	cmd := &cobra.Command{
+		Use:   "revert [T] [--to EVENT]",
+		Short: "Revert a thread and its worktrees to an earlier event",
+		Long: `Restore thread T and the worktrees it owns to the state recorded at event
+EVENT (thread show numbers them; 0 is before the first).
+
+The revert first syncs every checkout, so edits not yet synced are
+recorded and can be recovered from history; then it appends revert edits
+that turn each worktree back into its files at EVENT and writes them to
+the checkouts. A worktree attached after EVENT is detached, its files
+left alone; one detached since EVENT is left alone. The events after
+EVENT are hidden from thread show (--all shows them).
+
+Sessions bound to the thread before the revert are revoked: their tools
+are blocked, and they record nothing. Start a new session to continue
+from the reverted conversation.
+
+It refuses while an agent's tool is running (stop the agent first), and
+while a conflicted path has changes on disk that no sync records
+(resolve the conflict first). There is no --force.
+
+Without --to, it resumes an interrupted revert. While one is unfinished,
+the thread can't change otherwise.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			arg := ""
+			if len(args) > 0 {
+				arg = args[0]
+			}
+			id, err := a.threadFor(arg, "give a thread T")
+			if err != nil {
+				return err
+			}
+			opts := engine.RevertOptions{Author: author}
+			if cmd.Flags().Changed("to") {
+				opts.To = &to
+			}
+			res, err := a.eng.Revert(cmd.Context(), id, opts)
+			if res != nil {
+				a.reportRevert(res)
+			}
+			if err != nil {
+				if res != nil && res.Op != "" {
+					a.diag("the revert stopped; `pair-tree thread revert %s` resumes it", id)
+				}
+				return err
+			}
+			if a.json {
+				return a.printJSON(res)
+			}
+			var b strings.Builder
+			verb := "reverted"
+			if res.Resumed {
+				verb = "finished reverting"
+			}
+			fmt.Fprintf(&b, "%s %s to #%d", verb, id, res.Target)
+			if res.Event != nil {
+				fmt.Fprintf(&b, " (event #%d)", res.Event.Seq)
+			}
+			b.WriteString("\n")
+			for _, w := range slices.Sorted(maps.Keys(res.Heads)) {
+				fmt.Fprintf(&b, "restored %s at seq %d", w, res.Heads[w])
+				if n, ok := res.Edits[w]; ok {
+					fmt.Fprintf(&b, " (%d %s)", n, plural(n, "edit", "edits"))
+				}
+				b.WriteString("\n")
+			}
+			for _, w := range res.Detached {
+				fmt.Fprintf(&b, "detached %s (attached after #%d); its files are left as they are\n", w, res.Target)
+			}
+			for _, w := range res.Left {
+				fmt.Fprintf(&b, "left %s alone: the thread no longer owns it\n", w)
+			}
+			b.WriteString("sessions started before the revert are revoked; start a new one to continue\n")
+			_, err = io.WriteString(a.stdout, b.String())
+			return err
+		},
+	}
+	cmd.Flags().Int64Var(&to, "to", 0, "the event to revert to; omit it to resume an interrupted revert")
+	cmd.Flags().StringVar(&author, "author", "", "who reverts (default: Git's user.name)")
+	return cmd
+}
+
+// reportRevert writes what a revert did besides its result to stderr.
+func (a *app) reportRevert(res *engine.RevertResult) {
+	if c := res.Abandoned; c != nil {
+		a.reportSync(&engine.SyncResult{Abandoned: c})
+	}
+	for i := range res.Captured {
+		a.reportSync(&res.Captured[i])
+	}
+	for i := range res.Written {
+		a.reportSync(&res.Written[i])
+	}
+	for _, f := range res.Failed {
+		a.diag("warning: %s", f)
+	}
+	for _, w := range res.Warnings {
+		a.diag("warning: %s", w)
+	}
 }
 
 func (a *app) threadSearchCommand() *cobra.Command {

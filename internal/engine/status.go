@@ -40,6 +40,9 @@ type CheckoutStatus struct {
 	Thread string `json:"thread,omitempty"`
 	// Reverting says the owner thread has an unfinished revert.
 	Reverting bool `json:"reverting,omitempty"`
+	// ReservedBy is the unfinished revert that holds the worktree, if
+	// any: see Worktree.ReservedBy.
+	ReservedBy string `json:"reserved_by,omitempty"`
 	// SyncedSeq is the worktree record the checkout last synced at, and
 	// HeadSeq the worktree's latest.
 	SyncedSeq int64 `json:"synced_seq"`
@@ -134,6 +137,7 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 	st := &CheckoutStatus{
 		Checkout: co.ID, Worktree: w.ID, Path: co.Path, Kind: co.Kind, Thread: w.Owner,
 		SyncedSeq: co.Synced.Seq, HeadSeq: head.Seq, Local: []Change{}, Remote: []Change{},
+		ReservedBy: w.ReservedBy,
 	}
 	if w.Owner != "" {
 		if st.Reverting, err = e.Reverting(w.Owner); err != nil {
@@ -155,8 +159,7 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 		return nil, err
 	}
 	st.Warnings = sc.warnings
-	S := co.Synced.Manifest
-	sOwner, hOwner := conflictOwner(S), conflictOwner(head.Manifest)
+	sOwner, hOwner := conflictOwner(co.Synced.Manifest), conflictOwner(head.Manifest)
 	for _, r := range sc.rescues {
 		if c := cmp.Or(sOwner(r.Path), hOwner(r.Path)); c != "" {
 			st.Warnings = append(st.Warnings, fmt.Sprintf("a save to %s, rescued in %s/%s, isn't recorded while %s is conflicted", r.Path, rescuedDir, r.Slot, c))
@@ -164,10 +167,33 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 		}
 		st.Rescued = append(st.Rescued, r.Path)
 	}
-	// Changes to an unresolved conflict's files aren't recorded, except
-	// a text conflict's file free of markers, which resolves it.
-	SV := co.Synced.View()
-	var paths []string
+	paths, unrecorded, err := classifyLocal(co, head.Manifest, sc)
+	if err != nil {
+		return nil, err
+	}
+	st.Unrecorded = unrecorded
+	st.Local = diffManifests(co.Synced.View(), sc.disk, paths)
+	st.Conflicts = conflictStatuses(head.Manifest)
+	var all []string
+	for _, m := range []Manifest{co.Synced.Manifest, head.Manifest} {
+		for p := range m {
+			all = append(all, p)
+		}
+	}
+	slices.Sort(all)
+	st.Remote = diffManifests(co.Synced.Manifest, head.Manifest, slices.Compact(all))
+	return st, nil
+}
+
+// classifyLocal sorts the paths a scan of the checkout looked at into
+// those whose changes on disk the next sync can record (paths) and the
+// conflicted ones changed on disk, which no sync records until the
+// conflict is resolved (unrecorded). head is the worktree's manifest.
+// Changes to an unresolved conflict's files aren't recorded, except a
+// text conflict's file free of markers, which resolves it.
+func classifyLocal(co *Checkout, head Manifest, sc *scanned) (paths, unrecorded []string, err error) {
+	S, SV := co.Synced.Manifest, co.Synced.View()
+	sOwner, hOwner := conflictOwner(S), conflictOwner(head)
 	for _, p := range sc.paths {
 		c := sOwner(p)
 		if c == "" && hOwner(p) == "" {
@@ -181,27 +207,44 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 		// Below a conflict the worktree made since the last sync, or
 		// one this checkout shows: the next sync can't record it.
 		sEnt := S[c]
-		if c != "" && p == c && sEnt.Kind == ConflictText && entryAt(head.Manifest, c).Equal(&sEnt) && co.Synced.Disk[c].Conflict == c {
-			if ok, err := resolvesOnDisk(co.Path, p, d); err != nil {
-				return nil, err
-			} else if ok {
+		if c != "" && p == c && sEnt.Kind == ConflictText && entryAt(head, c).Equal(&sEnt) && co.Synced.Disk[c].Conflict == c {
+			ok, err := resolvesOnDisk(co.Path, p, d)
+			if err != nil {
+				return nil, nil, err
+			}
+			if ok {
 				paths = append(paths, p)
 				continue
 			}
 		}
-		st.Unrecorded = append(st.Unrecorded, p)
+		unrecorded = append(unrecorded, p)
 	}
-	st.Local = diffManifests(SV, sc.disk, paths)
-	st.Conflicts = conflictStatuses(head.Manifest)
-	var all []string
-	for _, m := range []Manifest{co.Synced.Manifest, head.Manifest} {
-		for p := range m {
-			all = append(all, p)
-		}
+	return paths, unrecorded, nil
+}
+
+// unrecordedHeld returns the checkout's conflicted paths changed on disk
+// (see classifyLocal): work no sync records, which replacing the
+// conflict's files would move aside. The caller holds the checkout's and
+// its worktree's locks.
+func (e *Engine) unrecordedHeld(ctx context.Context, co *Checkout, w *Worktree) ([]string, error) {
+	head, err := e.Head(w.ID)
+	if err != nil {
+		return nil, err
 	}
-	slices.Sort(all)
-	st.Remote = diffManifests(co.Synced.Manifest, head.Manifest, slices.Compact(all))
-	return st, nil
+	repo, err := gitx.Open(ctx, co.Path)
+	if err != nil {
+		return nil, fmt.Errorf("checkout %s: %w", co.ID, err)
+	}
+	synced, heads := scanSources(co.Synced, head.Manifest)
+	sc, err := e.scan(ctx, scanInput{
+		repo: repo, dir: co.Path, synced: synced, head: heads,
+		included: w.Included, cache: co.Stat, consumed: consumedSlots(co),
+	})
+	if err != nil {
+		return nil, err
+	}
+	_, unrecorded, err := classifyLocal(co, head.Manifest, sc)
+	return unrecorded, err
 }
 
 // diffManifests lists the paths among paths (sorted) where b differs

@@ -123,7 +123,7 @@ $PAIRTREE_HOME/
     worktree.json           project, source folder, source (commit or working
                             copy), base commit, fork origin, owner,
                             included paths, checkouts (ID and path), tombstone,
-                            pending owner event
+                            pending owner event, the revert that reserves it
     start.json              the starting manifest (self-contained)
     edits.jsonl             edits, merge records, commit records (append-only)
     head.json               cache of the manifest at the latest record, with
@@ -708,34 +708,52 @@ command that creates a conflict exits 1.
 ## Revert
 
 `pair-tree thread revert T --to EVENT` restores the conversation and the
-thread's worktrees to the state recorded in `EVENT`.
+thread's worktrees to the state recorded in `EVENT` (`0` is before the
+first event). The worktrees the thread owned then, and their heads, come
+from its events: each message's and revert's `heads` name them all, and
+attaches and detaches change the set in between.
 
 1. **Lock.** Take the locks of every checkout of every worktree the thread
-   owns, then those worktrees, then the thread, in the global order. Then
-   re-read ownership, checkouts and `turn.json`.
+   owns, then those worktrees, then the thread, in the global order (and the
+   thread of any pending owner event of those worktrees). Then re-read
+   ownership, checkouts and `turn.json`, and record the pending owner events
+   (with a detach of this thread still pending on a worktree it no longer
+   owns, whose lock it takes too), so the events the plan reads are complete and none lands after the
+   revert.
 2. **Check.** Refuse if a tool window is open and not abandoned: an agent may
    be writing. Stop the agent (interrupt or exit it) and retry. An abandoned
    window is closed as described in [Attribution](#attribution). Also refuse
-   if a conflicted path has changes on disk that are not recorded (see
+   (after finishing any interrupted sync of the checkout, whose writeback
+   isn't the person's work) if a conflicted path has changes on disk that
+   are not recorded (see
    [Conflicts](#conflicts)): those are the person's work in progress, and
    revert would replace them. Resolve the conflict, then retry. There is no
    `--force`.
 3. **Plan.** Write the operation record `threads/<id>/revert.json`: an
    operation id, the target event, the target head of each worktree, the set
-   of worktrees to detach, and the new revert epoch. Then mark every one of
-   those worktrees `reserved_by` the operation id in its `worktree.json`. From
-   here on the thread is **reverting**, and a reserved worktree can't be
-   attached, bound or merged into by anyone else.
+   of worktrees to detach, and the new revert epoch (also the worktrees left
+   alone, the person the revert is attributed to, the batch id of its
+   event, and `restored`, with the capture's failed syncs, once step 6 has
+   appended its edits). Then mark
+   every one of those worktrees `reserved_by` the operation id in its
+   `worktree.json`. From here on the thread is **reverting**, and a
+   reserved worktree can't be attached, bound or merged into by anyone
+   else, and hooks deny tools in its checkouts. No sync but the revert's
+   own records into a reserved worktree, or one whose owner is reverting
+   (`pair-tree watch` waits), so the heads the revert restores and records
+   are its own.
 4. **Revoke.** Write the new epoch to `thread.json` and close the turn.
    Sessions bound at an older epoch are now revoked (see below).
-5. **Capture.** Sync every checkout, so unsynced edits become recorded
-   history and can be recovered. A conflict found here doesn't stop the
-   revert: the next step replaces the path anyway, and both sides stay in
-   history.
+5. **Capture.** Sync every checkout, as the person, so unsynced edits
+   become recorded history and can be recovered. A conflict found here
+   doesn't stop the revert: the next step replaces the path anyway, and both
+   sides stay in history.
 6. **Restore.** For each worktree in the plan, append `revert` edits that
-   turn the current head into the manifest at the target head, then write the
-   checkouts back. Detach the worktrees the plan lists: set the owner to none
-   only if it is still this thread. The reservation stays.
+   turn the current head into the manifest at the target head (one batch
+   per worktree, attributed to the person), mark the plan `restored`, then
+   write the checkouts back. Detach the worktrees the plan lists: set the
+   owner to none only if it is still this thread, with no `detach` event
+   (the `revert` event names them). The reservation stays.
 7. **Record.** Append a `revert` event with the operation id, naming the
    target event, the resulting heads, and any worktree it left alone or
    detached. Later messages are hidden from the default transcript but stay
@@ -743,13 +761,26 @@ thread's worktrees to the state recorded in `EVENT`.
    `revert.json`. A resumed revert that finds an event with its operation id
    already in the log skips straight to this cleanup.
 
+A sync in step 5 or 6 that fails (the checkout's folder is gone, say) doesn't
+stop the revert: that checkout keeps its files, its next sync records them
+and merges them with the revert's edits, so nothing is lost, and a `system`
+event in the revert event's batch names the failed syncs. Stopping instead
+would leave the thread reverting, its sessions revoked, until the checkout
+was repaired.
+
 While `revert.json` exists, nothing else may change the thread: hooks record
 nothing, no session can bind, and `thread append`, `fork`, `attach`, `detach`
 and `delete` refuse. Any `pair-tree` command that finds the record says so,
-and `pair-tree thread revert T` with no `--to` resumes it. Resuming follows
-the saved plan, not current ownership. Each step is idempotent: a worktree
-already at its target produces no edits, and detaching a detached worktree
-does nothing. New sessions can bind only once the revert event is recorded.
+and `pair-tree thread revert T` with no `--to` resumes it (with `--to`, only
+the same target does). Resuming follows the saved plan, not current
+ownership: it takes the locks of every worktree the plan names, skips step
+2, and captures again only if the plan isn't `restored`. Each step is
+idempotent: a worktree already at its target produces no edits, and
+detaching a detached worktree does nothing. New sessions can bind only once
+the revert event is recorded. Step 2 needs to look only at checkouts whose
+worktree head, last sync or interrupted sync has a conflict (any other
+checkout, even one whose folder is gone, is the capture's to report); resuming relies on displacement,
+which moves any conflicted work it replaces to a kept rescue slot.
 
 Ownership can change between `EVENT` and now:
 

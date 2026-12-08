@@ -469,6 +469,9 @@ func (e *Engine) CreateThread(ctx context.Context, opts ThreadOptions) (*ThreadC
 			if w.Owner != "" {
 				return fmt.Errorf("worktree %s is %w %s; detach it first", w.ID, ErrOwned, w.Owner)
 			}
+			if err := CheckNotReserved(w); err != nil {
+				return err
+			}
 		}
 		t := &Thread{ID: id, Title: title, Created: e.now()}
 		if err := e.saveThread(t); err != nil {

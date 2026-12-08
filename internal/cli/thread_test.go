@@ -218,3 +218,53 @@ func TestThreadCLI(t *testing.T) {
 	mustFail(t, "not found", "thread", "show", th)
 	mustFail(t, "PAIRTREE_THREAD", "thread", "show")
 }
+
+func TestThreadRevertCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	out, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt := strings.TrimSpace(out)
+	dir := filepath.Join(t.TempDir(), "co")
+	mustRun(t, "worktree", "mount", wt, dir)
+	dir, _ = filepath.EvalSymlinks(dir)
+	out, _ = mustRun(t, "thread", "create", "--prompt", "first", "--author", "Pat", "--worktree", wt) // #1, #2
+	th := strings.TrimSpace(out)
+	mustRun(t, "thread", "append", th, "--role", "agent", "--author", "claude-code", "kept reply") // #3
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main // later\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, "thread", "append", th, "--role", "user", "--author", "Pat", "hidden prompt")         // #4
+	mustRun(t, "thread", "append", th, "--role", "agent", "--author", "claude-code", "hidden reply") // #5
+
+	mustFail(t, "has no unfinished revert", "thread", "revert", th)
+	mustFail(t, "no event #9", "thread", "revert", th, "--to", "9")
+	out, _ = mustRun(t, "thread", "revert", th, "--to", "3", "--author", "Pat")
+	if !strings.Contains(out, "reverted "+th+" to #3 (event #6)") || !strings.Contains(out, "restored "+wt) {
+		t.Fatalf("revert: %q", out)
+	}
+	if data, _ := os.ReadFile(filepath.Join(dir, "main.go")); string(data) != "package main\n" {
+		t.Fatalf("main.go: %q", data)
+	}
+	// Hidden by default, shown (marked) with --all.
+	out, _ = mustRun(t, "thread", "show", th)
+	if strings.Contains(out, "hidden prompt") || !strings.Contains(out, "kept reply") || !strings.Contains(out, "#6 reverted to #3") {
+		t.Fatalf("show:\n%s", out)
+	}
+	out, _ = mustRun(t, "thread", "show", th, "--all")
+	if !strings.Contains(out, "hidden prompt") || !strings.Contains(out, "(hidden by a revert)") {
+		t.Fatalf("show --all:\n%s", out)
+	}
+	_, evs := showJSON(t, th)
+	if len(evs) != 4 || evs[3].Kind != engine.EventRevert || evs[3].Target != 3 {
+		t.Fatalf("visible events %+v", evs)
+	}
+	thread, _ := showJSON(t, th)
+	if thread.Epoch != 1 {
+		t.Fatalf("epoch %d", thread.Epoch)
+	}
+	out, _ = mustRun(t, "--json", "thread", "revert", th, "--to", "1")
+	var res engine.RevertResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil || res.Target != 1 || res.Event == nil || res.Event.Target != 1 {
+		t.Fatalf("revert --json: %v %s", err, out)
+	}
+}

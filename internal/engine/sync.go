@@ -41,6 +41,10 @@ type SyncOptions struct {
 	// conflicted path, the side to record (ResolveDisk, ResolveOurs or
 	// ResolveTheirs). See docs/DESIGN.md, "Conflicts".
 	Resolve map[string]string
+	// Revert is the ID of the revert operation running the sync: only
+	// its own syncs may change a worktree it reserves, or one whose
+	// owner thread it is reverting.
+	Revert string
 	// Hook says an agent integration's hook runs the sync and has dealt
 	// with the owner thread's tool windows itself: it closed the
 	// abandoned ones and chose the author. Any other sync of a worktree
@@ -307,6 +311,9 @@ func (e *Engine) SyncHeld(ctx context.Context, held *store.Locks, checkout strin
 			return nil, fmt.Errorf("syncing checkout %s: %w: %s", co.ID, store.ErrLockNotHeld, k)
 		}
 	}
+	if err := e.checkSyncAllowed(w, opts); err != nil {
+		return nil, err
+	}
 	repo, err := gitx.Open(ctx, co.Path)
 	if err != nil {
 		return nil, fmt.Errorf("checkout %s: %w", co.ID, err)
@@ -401,6 +408,20 @@ func (e *Engine) SyncHeld(ctx context.Context, held *store.Locks, checkout strin
 		res.Warnings = append(res.Warnings, fmt.Sprintf("writing the other sides of conflicts in %s: %v", ConflictsDir, err))
 	}
 	return res, nil
+}
+
+// checkSyncAllowed refuses a sync of a worktree an unfinished revert
+// reserves, or whose owner thread is being reverted, unless that revert
+// runs it (opts.Revert). The caller holds the worktree's and owner
+// thread's locks.
+func (e *Engine) checkSyncAllowed(w *Worktree, opts SyncOptions) error {
+	if w.ReservedBy != "" && w.ReservedBy != opts.Revert {
+		return fmt.Errorf("syncing %w", CheckNotReserved(w))
+	}
+	if w.Owner == "" || opts.Revert != "" {
+		return nil
+	}
+	return e.CheckNotReverting(w.Owner)
 }
 
 // checkResolvable checks that each path resolve names is a conflict in

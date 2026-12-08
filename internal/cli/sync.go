@@ -326,6 +326,13 @@ func (a *app) watch(ctx context.Context, dir string, opts engine.SyncOptions, in
 				lastErr = msg
 			}
 			last = ""
+		case st.Reverting || st.ReservedBy != "":
+			// Syncs refuse until the revert finishes.
+			if !waiting {
+				a.diag("waiting for the unfinished revert to finish (`pair-tree thread revert` resumes it)")
+				waiting = true
+			}
+			last = ""
 		case st.ToolRunning():
 			// The agent's hooks sync when its tools finish. Windows
 			// abandoned meanwhile are closed by a sync, which records
@@ -500,6 +507,8 @@ sessions whose process is gone.`,
 			fmt.Fprintf(&b, "worktree %s, %s\n", st.Worktree, owner)
 			if st.Reverting {
 				fmt.Fprintf(&b, "thread %s has an unfinished revert: `pair-tree thread revert %s` resumes it\n", st.Thread, st.Thread)
+			} else if st.ReservedBy != "" {
+				fmt.Fprintf(&b, "the worktree is held by an unfinished revert (%s) until it finishes\n", st.ReservedBy)
 			}
 			writeThreadStatus(&b, st)
 			fmt.Fprintf(&b, "last synced at seq %d; the worktree is at seq %d\n", st.SyncedSeq, st.HeadSeq)

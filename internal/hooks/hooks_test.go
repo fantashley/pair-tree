@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1094,4 +1095,122 @@ func TestToolInRevertingCheckout(t *testing.T) {
 	if w := e.turn(e.owner()).Windows; len(w) != 0 {
 		t.Fatalf("windows %+v", w)
 	}
+}
+
+// A real revert, end to end: refused while a tool runs; then the files
+// go back, the old session is revoked, and a new one continues from the
+// reverted conversation.
+func TestRevertEndToEnd(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	e.start("s1") // #1 attach
+	thread := e.owner()
+	e.prompt("s1", "Write the parser") // #2
+	e.pre("s1", "toolu_1", "Write")
+	e.repo.Write("parser.go", "package parser\n", 0o644)
+	e.post("s1", "toolu_1", "Write")
+	e.stop("s1", "Parser written.") // #3
+	target := int64(len(e.events(thread)))
+	e.prompt("s1", "Now the lexer")
+	e.pre("s1", "toolu_2", "Write")
+	e.repo.Write("lexer.go", "package lexer\n", 0o644)
+
+	// The tool is still running: the revert refuses, changing nothing.
+	if _, err := e.eng.Revert(ctx, thread, engine.RevertOptions{To: &target}); !errors.Is(err, engine.ErrToolWindowOpen) {
+		t.Fatalf("revert while a tool runs: %v", err)
+	}
+	if r, _ := e.eng.Reverting(thread); r {
+		t.Fatal("a refused revert left a plan")
+	}
+	e.post("s1", "toolu_2", "Write")
+	e.stop("s1", "Lexer written.")
+	n := len(e.events(thread))
+
+	res, err := e.eng.Revert(ctx, thread, engine.RevertOptions{To: &target})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Event == nil || res.Event.Seq != int64(n+1) {
+		t.Fatalf("revert %+v", res)
+	}
+	if _, err := os.Stat(filepath.Join(e.repo.Dir, "lexer.go")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lexer.go: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(e.repo.Dir, "parser.go")); err != nil || string(data) != "package parser\n" {
+		t.Fatalf("parser.go: %q %v", data, err)
+	}
+	// lexer.go stays in history, the agent's.
+	if eds := e.edits()["lexer.go"]; len(eds) != 2 || eds[0].Author != agentAuthor || eds[1].Origin != engine.OriginRevert {
+		t.Fatalf("lexer.go's edits %+v", eds)
+	}
+
+	// The old session is revoked: denied, and records nothing.
+	out, _ := e.pre("s1", "toolu_3", "Edit")
+	checkDeny(t, out, "start a new Claude Code session")
+	e.prompt("s1", "ignored")
+	e.repo.Write("late.txt", "late\n", 0o644)
+	e.post("s1", "toolu_3", "Edit")
+	e.stop("s1", "ignored")
+	if got := len(e.events(thread)); got != n+1 {
+		t.Fatalf("%d events after the revoked session's hooks, want %d", got, n+1)
+	}
+	// Resuming it never rebinds it.
+	out, _ = e.hook(map[string]any{"hook_event_name": SessionStart, "session_id": "s1", "source": "resume"})
+	if out == nil || out.HookSpecificOutput == nil || !strings.Contains(out.HookSpecificOutput.AdditionalContext, "revoked") {
+		t.Fatalf("resume: %+v", out)
+	}
+	out, _ = e.pre("s1", "toolu_4", "Edit")
+	checkDeny(t, out, "revoked")
+
+	// A new session gets the conversation as it stands.
+	out, _ = e.start("s2")
+	if out == nil || out.HookSpecificOutput == nil {
+		t.Fatalf("SessionStart s2: %+v", out)
+	}
+	ctxText := out.HookSpecificOutput.AdditionalContext
+	for _, want := range []string{"Write the parser", "Parser written.", fmt.Sprintf("reverted to #%d", target)} {
+		if !strings.Contains(ctxText, want) {
+			t.Errorf("context lacks %q:\n%s", want, ctxText)
+		}
+	}
+	for _, hidden := range []string{"Now the lexer", "Lexer written."} {
+		if strings.Contains(ctxText, hidden) {
+			t.Errorf("context has the hidden %q", hidden)
+		}
+	}
+	if s := e.session("s2"); s.Thread != thread || s.Epoch != 1 || s.Lease == nil {
+		t.Fatalf("s2 %+v", s)
+	}
+	if out, _ := e.pre("s2", "toolu_5", "Edit"); out != nil {
+		t.Fatalf("PreToolUse of s2: %+v", out)
+	}
+	e.repo.Write("late.txt", "later\n", 0o644)
+	e.post("s2", "toolu_5", "Edit")
+	if got := e.author("late.txt"); got != agentAuthor {
+		t.Fatalf("late.txt by %+v", got)
+	}
+}
+
+// A worktree an unfinished revert detached but still holds: no session
+// binds to it, and tools are denied in its checkout.
+func TestReservedCheckout(t *testing.T) {
+	e := newEnv(t)
+	w, err := e.eng.Worktree(e.wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.ReservedBy = "op_x"
+	dir, _ := e.eng.Store().WorktreeDir(e.wt)
+	if err := e.eng.Store().WriteJSON(filepath.Join(dir, engine.WorktreeFile), w); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := e.start("s1")
+	if out == nil || !strings.Contains(out.SystemMessage, "isn't recorded") || e.owner() != "" {
+		t.Fatalf("SessionStart: %+v, owner %q", out, e.owner())
+	}
+	if ts, _ := e.eng.ListThreads(false); len(ts) != 0 {
+		t.Fatalf("threads %+v", ts)
+	}
+	out, _ = e.pre("s1", "toolu_1", "Edit")
+	checkDeny(t, out, "held by an unfinished revert")
 }

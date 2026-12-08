@@ -510,10 +510,11 @@ func (h *handler) preToolUse() error {
 		return nil
 	}
 	// The thread of the checkout the tool runs in may be another than
-	// the session's: it mustn't write there during a revert either.
-	if owner := h.checkoutOwner(); owner != "" && owner != s.Thread {
-		if r, err := h.eng.Reverting(owner); err == nil && r {
-			h.deny(h.revertingReason(owner))
+	// the session's: it mustn't write there during a revert either, nor
+	// in a worktree a revert has detached but still holds.
+	if w := h.checkoutWorktree(); w != nil && w.Owner != s.Thread {
+		if reason := h.revertReason(w); reason != "" {
+			h.deny(reason)
 			return nil
 		}
 	}
@@ -567,28 +568,44 @@ func (h *handler) preToolUse() error {
 // recording there (not bound, unbound, or bound to another thread) still
 // mustn't write.
 func (h *handler) denyIfCheckoutReverting() {
-	if thread := h.checkoutOwner(); thread != "" {
-		if r, err := h.eng.Reverting(thread); err == nil && r {
-			h.deny(h.revertingReason(thread))
+	if w := h.checkoutWorktree(); w != nil {
+		if reason := h.revertReason(w); reason != "" {
+			h.deny(reason)
 		}
 	}
 }
 
-// checkoutOwner returns the owner thread of the checkout the hook runs
-// in, or "".
-func (h *handler) checkoutOwner() string {
+// revertReason says why tools are denied in a checkout of w: its owner
+// thread is being reverted, or an unfinished revert holds it (it
+// detached it). It returns "" if neither.
+func (h *handler) revertReason(w *engine.Worktree) string {
+	if w.Owner != "" {
+		if r, err := h.eng.Reverting(w.Owner); err == nil && r {
+			return h.revertingReason(w.Owner)
+		}
+	}
+	if w.ReservedBy != "" {
+		return fmt.Sprintf("Pairtree: worktree %s is held by an unfinished revert (%s), so tools are blocked in its checkouts until the revert finishes. "+
+			"`pair-tree thread revert` in the reverted thread resumes it.", w.ID, w.ReservedBy)
+	}
+	return ""
+}
+
+// checkoutWorktree returns the worktree of the checkout the hook runs
+// in, or nil.
+func (h *handler) checkoutWorktree() *engine.Worktree {
 	cwd := h.in.Cwd
 	if cwd == "" {
 		var err error
 		if cwd, err = os.Getwd(); err != nil {
-			return ""
+			return nil
 		}
 	}
 	w, _, err := h.eng.FindCheckout(cwd)
 	if err != nil {
-		return ""
+		return nil
 	}
-	return w.Owner
+	return w
 }
 
 // windowLimit reads the tool window limit from the settings of the

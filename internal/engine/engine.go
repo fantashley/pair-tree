@@ -32,7 +32,24 @@ func (e *Engine) atStep(name string) error {
 	if e.step == nil {
 		return nil
 	}
-	return e.step(name)
+	if err := e.step(name); err != nil {
+		return &stopped{err}
+	}
+	return nil
+}
+
+// stopped is the error of an operation a test stopped at a step, as a
+// crash would: callers that carry on past a failed sync (a revert's)
+// must stop on it instead.
+type stopped struct{ err error }
+
+func (s *stopped) Error() string { return s.err.Error() }
+func (s *stopped) Unwrap() error { return s.err }
+
+// isStopped reports whether err is a test's stop (see stopped).
+func isStopped(err error) bool {
+	var s *stopped
+	return errors.As(err, &s)
 }
 
 // New returns an engine for s.

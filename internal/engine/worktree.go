@@ -63,8 +63,12 @@ type Worktree struct {
 	// PendingEvent is an attach or detach event that may not be in its
 	// thread's log yet: see OwnerEvent.
 	PendingEvent *OwnerEvent `json:"pending_event,omitempty"`
-	Tombstone    bool        `json:"tombstone,omitempty"`
-	Created      time.Time   `json:"created"`
+	// ReservedBy is the ID of the unfinished revert (its op) that holds
+	// the worktree: until it finishes, no one else can attach it, bind
+	// a session to it or merge into it. See CheckNotReserved.
+	ReservedBy string    `json:"reserved_by,omitempty"`
+	Tombstone  bool      `json:"tombstone,omitempty"`
+	Created    time.Time `json:"created"`
 }
 
 // Start is a worktree's starting state: start.json. It is self-contained,
@@ -152,6 +156,21 @@ func (e *Engine) listWorktrees(thread string, tombstoned bool) ([]Worktree, erro
 // ErrOwned is returned by Attach and Detach for a worktree another thread
 // owns.
 var ErrOwned = errors.New("owned by another thread")
+
+// ErrReserved is wrapped by the error a command returns for a worktree
+// an unfinished revert holds (Worktree.ReservedBy).
+var ErrReserved = errors.New("is reserved by an unfinished revert")
+
+// CheckNotReserved returns an error wrapping ErrReserved if an unfinished
+// revert holds the worktree. Attach and thread create call it; issue 8's
+// merge must call it for the worktree it merges into, holding its lock.
+func CheckNotReserved(w *Worktree) error {
+	if w.ReservedBy == "" {
+		return nil
+	}
+	return fmt.Errorf("worktree %s %w (%s): it can't change hands until the revert finishes; `pair-tree thread revert` resumes it in its thread",
+		w.ID, ErrReserved, w.ReservedBy)
+}
 
 // CheckThreadID reports whether id is a well-formed thread ID.
 func CheckThreadID(id string) error {
@@ -329,6 +348,11 @@ func (e *Engine) setOwnerHeld(held *store.Locks, w *Worktree, thread string, att
 	if err := e.CheckThreadSettled(thread); err != nil {
 		return nil, false, err
 	}
+	if attach && w.Owner != thread {
+		if err := CheckNotReserved(w); err != nil {
+			return nil, false, err
+		}
+	}
 	switch {
 	case attach && w.Owner == thread, !attach && w.Owner == "":
 		return w, false, nil
@@ -414,10 +438,36 @@ func (e *Engine) head(ref string, save bool) (*State, error) {
 	return st, nil
 }
 
+// StateAt returns the worktree's state after record seq (0 is its
+// start), by applying records 1 to seq of edits.jsonl to start.json. It
+// fails if the log has fewer records.
+func (e *Engine) StateAt(ref string, seq int64) (*State, error) {
+	if seq < 0 {
+		return nil, fmt.Errorf("worktree %s has no record %d", ref, seq)
+	}
+	st, err := e.replay(ref, seq)
+	if err != nil {
+		return nil, err
+	}
+	if st.Seq != seq {
+		return nil, fmt.Errorf("worktree %s has no record %d: its head is %d", ref, seq, st.Seq)
+	}
+	return st, nil
+}
+
 // Replay returns the worktree's state at the end of its log, by applying
 // every record of edits.jsonl to start.json. The worktree must be
 // published (have worktree.json).
 func (e *Engine) Replay(ref string) (*State, error) {
+	return e.replay(ref, -1)
+}
+
+// errStop ends a log read early.
+var errStop = errors.New("stop")
+
+// replay applies the records of edits.jsonl to start.json, up to record
+// upTo (all of them if it is negative).
+func (e *Engine) replay(ref string, upTo int64) (*State, error) {
 	startPath, err := e.worktreePath(ref, StartFile)
 	if err != nil {
 		return nil, err
@@ -442,6 +492,9 @@ func (e *Engine) Replay(ref string) (*State, error) {
 	}
 	err = log.ReadBatches(func(b store.Batch) error {
 		for _, raw := range b.Records {
+			if upTo >= 0 && st.Seq >= upTo {
+				return errStop
+			}
 			if err := st.apply(raw); err != nil {
 				return fmt.Errorf("worktree %s: %w", ref, err)
 			}
@@ -449,7 +502,7 @@ func (e *Engine) Replay(ref string) (*State, error) {
 		st.Offset = b.End
 		return nil
 	})
-	if err != nil {
+	if err != nil && !errors.Is(err, errStop) {
 		return nil, err
 	}
 	return st, nil

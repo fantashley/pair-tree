@@ -204,6 +204,11 @@ func (h *handler) bind() error {
 	thread := w.Owner
 	for attempt := 0; thread == "" && attempt < 3; attempt++ {
 		res, err := h.eng.CreateThread(h.ctx, engine.ThreadOptions{Worktree: w.ID})
+		if errors.Is(err, engine.ErrReserved) {
+			// A revert detached it and hasn't finished.
+			h.out.SystemMessage = fmt.Sprintf("Pairtree: this session isn't recorded: %v", err)
+			return nil
+		}
 		if errors.Is(err, engine.ErrOwned) {
 			if w, err = h.eng.Worktree(w.ID); err != nil {
 				return err
