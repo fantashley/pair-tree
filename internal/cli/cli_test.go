@@ -159,7 +159,11 @@ func TestWorktreeListAttachDetachCLI(t *testing.T) {
 	w1 := strings.TrimSpace(out)
 	out, _ = mustRun(t, "worktree", "create", r.Dir)
 	w2 := strings.TrimSpace(out)
-	t1, t2 := store.NewID(store.PrefixThread), store.NewID(store.PrefixThread)
+	mustFail(t, "not found", "worktree", "attach", w1, "--thread", store.NewID(store.PrefixThread))
+	out, _ = mustRun(t, "thread", "create")
+	t1 := strings.TrimSpace(out)
+	out, _ = mustRun(t, "thread", "create")
+	t2 := strings.TrimSpace(out)
 
 	out, _ = mustRun(t, "worktree", "attach", w1, "--thread", t1)
 	if out != "attached "+w1+" to "+t1+"\n" {

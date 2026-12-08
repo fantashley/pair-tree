@@ -895,7 +895,7 @@ func TestMountedListedInWorktreeJSON(t *testing.T) {
 	w := create(t, e, CreateOptions{Repo: r.Dir}).Worktree
 	res := mount(t, e, MountOptions{Worktree: w.ID})
 	// Attaching rewrites worktree.json and keeps the list.
-	thread := store.NewID(store.PrefixThread)
+	thread := newThread(t, e)
 	if _, _, err := e.Attach(context.Background(), w.ID, thread); err != nil {
 		t.Fatal(err)
 	}

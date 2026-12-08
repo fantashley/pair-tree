@@ -44,6 +44,10 @@ type Worktree struct {
 	// or HEAD for a working copy. It is empty for a working copy recorded
 	// before the repository had any commits.
 	BaseCommit string `json:"base_commit,omitempty"`
+	// ForkOrigin is the state a fork started from, for a worktree made
+	// by forking another. Deleting a thread keeps (tombstones) a
+	// worktree that a surviving one reaches through it.
+	ForkOrigin *StateRef `json:"fork_origin,omitempty"`
 	// Owner is the thread that owns the worktree, or empty while it is
 	// detached. It is the only record of ownership.
 	Owner string `json:"owner,omitempty"`
@@ -55,9 +59,12 @@ type Worktree struct {
 	// that every sync records even though Git ignores them or, for
 	// untracked files, they are over the size limit: see
 	// Engine.Include. Sorted.
-	Included  []string  `json:"included,omitempty"`
-	Tombstone bool      `json:"tombstone,omitempty"`
-	Created   time.Time `json:"created"`
+	Included []string `json:"included,omitempty"`
+	// PendingEvent is an attach or detach event that may not be in its
+	// thread's log yet: see OwnerEvent.
+	PendingEvent *OwnerEvent `json:"pending_event,omitempty"`
+	Tombstone    bool        `json:"tombstone,omitempty"`
+	Created      time.Time   `json:"created"`
 }
 
 // Start is a worktree's starting state: start.json. It is self-contained,
@@ -147,9 +154,6 @@ func (e *Engine) listWorktrees(thread string, tombstoned bool) ([]Worktree, erro
 var ErrOwned = errors.New("owned by another thread")
 
 // CheckThreadID reports whether id is a well-formed thread ID.
-//
-// TODO(issue 6): Attach and Detach must also check that the thread exists
-// and record attach and detach events in its log.
 func CheckThreadID(id string) error {
 	if !store.HasPrefix(id, store.PrefixThread) {
 		return fmt.Errorf("%q is not a thread ID (like thread_7k2m9q4x1c0p)", id)
@@ -157,15 +161,18 @@ func CheckThreadID(id string) error {
 	return nil
 }
 
-// Attach makes thread the owner of the worktree ref. It refuses a
-// worktree another thread owns; attaching the owner again changes nothing.
-// changed reports whether the owner was set.
+// Attach makes thread, which must exist, the owner of the worktree ref,
+// and records an attach event in the thread's log. It refuses a worktree
+// another thread owns, and a thread with an unfinished revert; attaching
+// the owner again changes nothing. changed reports whether the owner was
+// set.
 func (e *Engine) Attach(ctx context.Context, ref, thread string) (w *Worktree, changed bool, err error) {
 	return e.setOwner(ctx, ref, thread, true)
 }
 
-// Detach leaves the worktree ref without an owner. thread must be its
-// owner; detaching a detached worktree changes nothing.
+// Detach leaves the worktree ref without an owner and records a detach
+// event in the thread's log. thread must exist and be its owner;
+// detaching a detached worktree changes nothing.
 func (e *Engine) Detach(ctx context.Context, ref, thread string) (w *Worktree, changed bool, err error) {
 	return e.setOwner(ctx, ref, thread, false)
 }
@@ -174,37 +181,181 @@ func (e *Engine) setOwner(ctx context.Context, ref, thread string, attach bool) 
 	if err := CheckThreadID(thread); err != nil {
 		return nil, false, err
 	}
-	path, err := e.worktreePath(ref, WorktreeFile)
+	if _, err := e.worktreePath(ref, WorktreeFile); err != nil {
+		return nil, false, err
+	}
+	var w *Worktree
+	var changed bool
+	err := e.s.WithLocks(ctx, func() ([]store.LockKey, error) {
+		return e.ownerLocks(ref, thread)
+	}, func(held *store.Locks) error {
+		var err error
+		if w, err = e.ownableWorktree(ref); err != nil {
+			return err
+		}
+		w, changed, err = e.setOwnerHeld(held, w, thread, attach)
+		return err
+	})
 	if err != nil {
 		return nil, false, err
 	}
-	held, err := e.s.Lock(ctx, store.WorktreeLock(ref), store.ThreadLock(thread))
-	if err != nil {
-		return nil, false, err
-	}
-	defer held.Release()
+	return w, changed, nil
+}
+
+// ownerLocks returns the locks an attach or detach of the worktree by
+// thread needs: the worktree's, the thread's, and the thread named by the
+// worktree's pending owner event, if any, which the change records first.
+func (e *Engine) ownerLocks(ref, thread string) ([]store.LockKey, error) {
 	w, err := e.Worktree(ref)
 	if err != nil {
-		return nil, false, err
+		return nil, err
+	}
+	keys := []store.LockKey{store.WorktreeLock(ref), store.ThreadLock(thread)}
+	if pe := w.PendingEvent; pe != nil && CheckThreadID(pe.Thread) == nil {
+		keys = append(keys, store.ThreadLock(pe.Thread))
+	}
+	return store.SortLockKeys(keys), nil
+}
+
+// ownableWorktree reads a worktree that can be attached or detached: one
+// that exists and isn't tombstoned.
+func (e *Engine) ownableWorktree(ref string) (*Worktree, error) {
+	w, err := e.Worktree(ref)
+	if err != nil {
+		return nil, err
 	}
 	if w.Tombstone {
-		return nil, false, fmt.Errorf("worktree %s: %w", ref, ErrNotFound)
+		return nil, fmt.Errorf("worktree %s: %w", ref, ErrNotFound)
+	}
+	return w, nil
+}
+
+// OwnerEvent is an attach or detach event not yet known to be in its
+// thread's log: Worktree.PendingEvent. The owner change and this record
+// are one write; the event, with this batch ID, head and time, is
+// appended next, and then the record cleared. Whoever next changes the
+// worktree's owner finishes it first, appending the event unless the
+// log already has its batch, so it is recorded exactly once, as it was.
+type OwnerEvent struct {
+	Thread string    `json:"thread"`
+	Kind   string    `json:"kind"`
+	Head   int64     `json:"head"`
+	Time   time.Time `json:"time"`
+	Batch  string    `json:"batch"`
+}
+
+// finishOwnerEvent appends w's pending owner event, if any, to its
+// thread's log, unless the log has its batch or the thread is gone, and
+// clears it. The caller holds the locks of w and the event's thread.
+func (e *Engine) finishOwnerEvent(held *store.Locks, w *Worktree) error {
+	pe := w.PendingEvent
+	if pe == nil {
+		return nil
+	}
+	if err := e.checkHeld(held, "recording an owner event of "+w.ID,
+		[]store.LockKey{store.WorktreeLock(w.ID), store.ThreadLock(pe.Thread)}); err != nil {
+		return err
+	}
+	if _, err := e.Thread(pe.Thread); err == nil {
+		log, err := e.eventsLog(pe.Thread)
+		if err != nil {
+			return err
+		}
+		has, err := log.HasBatch(pe.Batch)
+		if err != nil {
+			return err
+		}
+		if has {
+			// Another process may have written it and stopped before
+			// its fsync: make it durable before forgetting the record.
+			if err := log.Sync(held); err != nil {
+				return err
+			}
+		} else {
+			head := pe.Head
+			ev := Event{Kind: pe.Kind, Worktree: w.ID, Head: &head, Time: pe.Time, Batch: pe.Batch}
+			if err := e.AppendEventHeld(held, pe.Thread, &ev); err != nil {
+				return err
+			}
+		}
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if err := e.atStep("owner-clear"); err != nil {
+		return err
+	}
+	w.PendingEvent = nil
+	path, err := e.worktreePath(w.ID, WorktreeFile)
+	if err != nil {
+		return err
+	}
+	return e.s.WriteJSON(path, w)
+}
+
+// setOwnerHeld attaches w to thread, or detaches it, holding the locks of
+// w, the thread and the thread of w's pending owner event (ownerLocks); w
+// was read under them. It finishes a pending owner event, checks that the
+// thread exists and has no unfinished revert or delete, then writes the
+// owner and its pending event in one write, appends the event and clears
+// it (see OwnerEvent).
+//
+// A worktree attached before threads were recorded can name a thread
+// with no thread.json. Detaching it with that ID clears the owner,
+// without an event, so it can be attached to a real thread.
+func (e *Engine) setOwnerHeld(held *store.Locks, w *Worktree, thread string, attach bool) (*Worktree, bool, error) {
+	want := []store.LockKey{store.WorktreeLock(w.ID), store.ThreadLock(thread)}
+	if w.PendingEvent != nil {
+		want = append(want, store.ThreadLock(w.PendingEvent.Thread))
+	}
+	if err := e.checkHeld(held, "changing the owner of "+w.ID, want); err != nil {
+		return nil, false, err
+	}
+	if err := e.finishOwnerEvent(held, w); err != nil {
+		return nil, false, err
+	}
+	path, err := e.worktreePath(w.ID, WorktreeFile)
+	if err != nil {
+		return nil, false, err
+	}
+	if _, err := e.Thread(thread); errors.Is(err, ErrNotFound) && !attach && w.Owner == thread {
+		w.Owner = ""
+		if err := e.s.WriteJSON(path, w); err != nil {
+			return nil, false, err
+		}
+		return w, true, nil
+	} else if err != nil {
+		return nil, false, err
+	}
+	if err := e.CheckThreadSettled(thread); err != nil {
+		return nil, false, err
 	}
 	switch {
 	case attach && w.Owner == thread, !attach && w.Owner == "":
 		return w, false, nil
 	case attach && w.Owner != "":
-		return nil, false, fmt.Errorf("worktree %s is %w %s; detach it first", ref, ErrOwned, w.Owner)
+		return nil, false, fmt.Errorf("worktree %s is %w %s; detach it first", w.ID, ErrOwned, w.Owner)
 	case !attach && w.Owner != thread:
-		return nil, false, fmt.Errorf("worktree %s is %w %s, not %s", ref, ErrOwned, w.Owner, thread)
+		return nil, false, fmt.Errorf("worktree %s is %w %s, not %s", w.ID, ErrOwned, w.Owner, thread)
 	}
+	head, err := e.Head(w.ID)
+	if err != nil {
+		return nil, false, err
+	}
+	pe := &OwnerEvent{Thread: thread, Kind: EventDetach, Head: head.Seq, Time: e.now(), Batch: store.NewID(store.PrefixBatch)}
 	if attach {
-		w.Owner = thread
+		w.Owner, pe.Kind = thread, EventAttach
 	} else {
 		w.Owner = ""
 	}
+	w.PendingEvent = pe
 	if err := e.s.WriteJSON(path, w); err != nil {
 		return nil, false, err
+	}
+	if err := e.atStep("owner-event"); err != nil {
+		return nil, false, err
+	}
+	if err := e.finishOwnerEvent(held, w); err != nil {
+		return w, true, err
 	}
 	return w, true, nil
 }

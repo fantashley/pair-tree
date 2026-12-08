@@ -671,3 +671,16 @@ func (r *Repo) Config(ctx context.Context, key string) (string, bool, error) {
 	}
 	return strings.TrimSuffix(string(out), "\n"), true, nil
 }
+
+// UserConfig returns the value of key in the user's and the system's Git
+// configuration, outside any repository. ok is false if it isn't set.
+func UserConfig(ctx context.Context, key string) (value string, ok bool, err error) {
+	out, err := run(ctx, string(filepath.Separator), "config", "--get", key)
+	if err != nil {
+		if exitCode(err) == 1 {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return strings.TrimSuffix(string(out), "\n"), true, nil
+}

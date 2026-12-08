@@ -94,14 +94,16 @@ $PAIRTREE_HOME/
     commits.jsonl           commit SHA → worktree and record (blame index, rebuildable)
     commits-index.json      per worktree, the last log sequence indexed
   threads/<thread-id>/
-    thread.json             title, parent, archived, revert epoch
-    events.jsonl            messages, attaches, reverts (append-only)
+    thread.json             title, parent, archived, revert epoch, created time
+    events.jsonl            messages, attaches, detaches, reverts (append-only)
     turn.json               the open turn and tool window, if any
     revert.json             an unfinished revert's plan, if any
+    delete.json             the worktrees an unfinished delete removes, if any
   worktrees/<worktree-id>/
     worktree.json           project, source folder, source (commit or working
                             copy), base commit, fork origin, owner,
-                            included paths, checkouts (ID and path), tombstone
+                            included paths, checkouts (ID and path), tombstone,
+                            pending owner event
     start.json              the starting manifest (self-contained)
     edits.jsonl             edits, merge records, commit records (append-only)
     head.json               cache of the manifest at the latest record, with
@@ -189,6 +191,44 @@ These records carry `"kind":"merge"` or `"kind":"commit"`; an edit has no
 attach and detach, and reverts. Each message records the **heads** (latest
 sequence) of the thread's worktrees at the moment it was recorded. That makes
 revert exact: the files at any point in the conversation are known.
+
+```json
+{"batch":"b_…","seq":3,"time":"2026-12-08T10:00:00Z","kind":"message",
+ "role":"user","author":"Ashley","text":"…","heads":{"wt_…":12}}
+{"batch":"b_…","seq":4,"time":"…","kind":"attach","worktree":"wt_…","head":0}
+{"batch":"b_…","seq":9,"time":"…","kind":"revert","op":"op_…","target":3,
+ "heads":{"wt_…":12},"detached":["wt_…"],"left":["wt_…"]}
+```
+
+* Each event is its own batch, except that a message whose syncs failed
+  shares its batch with the `system` message that says so. Events are numbered 1, 2, 3… (`seq`) in log
+  order; `EVENT` and `--messages A-B` use these numbers. A writer holds the
+  thread's lock and numbers the next event from the log's last batch.
+* `heads` maps each worktree the thread owned when the event was recorded
+  to its latest sequence (`0` before its first edit). A message's heads are
+  read holding those worktrees' locks, after any sync that comes first.
+* `attach` and `detach` name the worktree and its head (`head`) at that
+  moment. They are history only (see [Ownership](#ownership)):
+  The new owner and a `pending_event` (thread, kind, head, time and
+  batch ID of the event) are one write of `worktree.json`; then the event
+  is appended with that batch ID, and `pending_event` cleared. The next
+  attach or detach of the worktree, by any thread, finishes a pending
+  event first (taking that thread's lock too), appending it unless the
+  log has its batch, so each change is recorded exactly once, with the
+  head and time it had.
+* A worktree attached before threads were recorded can name a thread
+  that has no `thread.json`. Detaching it with that ID clears the owner,
+  with no event, so it can be attached to a real thread.
+* `revert` names its operation (`op`), the event it went back to
+  (`target`), the heads it left, and the worktrees it detached or left
+  alone. The transcript after a revert is the one that stood right after
+  `target`, followed by the revert: it hides the events in between, and
+  undoes the hiding of any revert among them. They stay in the log.
+* `author` is a person's name for a `user` message (default: Git's
+  `user.name`) and an agent's name for an `agent` one.
+* A `user` message that syncs first still gets recorded if a sync fails,
+  with the heads as they are, followed in the same batch by a `system`
+  message that names the failed syncs.
 
 ## Durability and locking
 
@@ -773,6 +813,31 @@ as a merge source, directly or through other tombstoned worktrees, is
 so that merge bases and blame still work. It is removed once no live worktree
 reaches it. Blobs are not deleted; `pair-tree gc` is a roadmap item.
 
+* The edges are `fork_origin` in `worktree.json` and the `src` of merge
+  records and merge edits in `edits.jsonl`. Reachability starts from every
+  worktree that is neither tombstoned nor the thread's.
+* A delete also removes earlier tombstones that nothing reaches any more.
+* The checkouts of the deleted and tombstoned worktrees stop being
+  checkouts (their worktrees no longer list them, and their records go),
+  but their folders are left on disk as they are: a checkout may be the
+  person's own project folder, or hold changes no sync recorded.
+* The delete holds the locks of every checkout of the thread's worktrees,
+  those worktrees and the old tombstones it removes, and the thread. A fork
+  or merge holds its source worktree's lock, so no new edge to a worktree
+  being deleted can appear.
+* It refuses while one of those checkouts has an interrupted sync
+  (`pending`) or rescued saves no sync has recorded: unregistering it would
+  lose the plan that puts its files right. Sync it first.
+* An interrupted delete is finished by running it again; until then,
+  every other command that would change the thread (append, attach,
+  detach, archive) refuses. It first writes `delete.json`, listing the worktrees it removes; then for each worktree
+  it deletes the checkouts' records before writing the worktree without
+  them (a tombstone loses its owner in that write); then removes each
+  listed worktree's folder, and last the thread's. A folder is removed by
+  renaming it to a temporary name next to it and then deleting that, and a
+  removal of the same name finishes a leftover first.
+* Without `--force` it prints what would go and changes nothing.
+
 ## Agent blame
 
 `pair-tree blame FILE` attributes each line to the thread, person or agent,
@@ -840,7 +905,7 @@ pair-tree worktree mount REF [DIR] [--existing-checkout]
                                         <worktree or checkout ID>), or adopt DIR
                                         as it is
 pair-tree worktree list [--thread T]
-pair-tree worktree attach|detach REF --thread T
+pair-tree worktree attach|detach REF [--thread T]
 pair-tree worktree diff REF [--merge SRC] [--since SEQ]
 pair-tree worktree merge SRC --into DEST
 
@@ -853,7 +918,7 @@ pair-tree add PATH... [--force]         record ignored or untracked paths
 pair-tree resolve PATH... [--ours | --theirs]
 
 pair-tree thread create [--title T] [--prompt P] [--worktree REF]
-pair-tree thread list [--archived]
+pair-tree thread list [--archived]       --archived lists only archived threads
 pair-tree thread show T [--format transcript|messages|prose|json] [--messages A-B] [--all]
 pair-tree thread append T --role user|agent [--author NAME] [TEXT]   (stdin if TEXT omitted)
 pair-tree thread search QUERY            title:, repo:, body:, is:archived,
@@ -878,7 +943,26 @@ folder).
 Inside a checkout, commands that take a thread default to the checkout's
 owner thread; `$PAIRTREE_THREAD` overrides it. `thread append --role user`
 syncs every checkout of the thread's worktrees first, so the message's heads
-include the edits the person made before it.
+include the edits the person made before it. Given one argument, `thread
+append` takes it as `T` if it is a thread ID, else as `TEXT`.
+
+`thread create --prompt P` appends `P` as the first `user` message (syncing
+first, as `append` does); without `--title`, its first line is the title.
+
+`thread search` matches every part of the query. Words match the title or
+any message; `"double quotes"` group words; text matches ignore case.
+`repo:` matches a worktree the thread owns or ever attached, by project ID,
+or by the project's identity or folder. `is:archived` searches archived
+threads instead of the others. `after:` and `before:` take `YYYY-MM-DD`
+(local time; `after:` a day means after it ends) or an RFC 3339 time, and
+match a thread created, or with an event, in that window. `wrote:PATH`
+matches threads whose recorded edits (`thread` in `edits.jsonl`) wrote,
+deleted or renamed `PATH`; with `#La-Lb`, a write must also change a line in
+that range, where an edit's changed lines are the span from the first to
+the last line of the new contents that differs from the old (found by
+trimming the lines both share at the start and the end). An edit with two
+changes far apart therefore also matches the lines between them; deleting
+or renaming away the file matches any range.
 
 ## Claude Code integration
 

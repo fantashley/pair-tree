@@ -1,0 +1,771 @@
+package engine
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/fantashley/pair-tree/internal/gitx"
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+// Files in a thread's folder. See docs/DESIGN.md, "PairDB layout".
+const (
+	ThreadFile = "thread.json"
+	EventsLog  = "events.jsonl"
+	RevertFile = "revert.json"
+)
+
+// Event kinds in events.jsonl.
+const (
+	EventMessage = "message"
+	EventAttach  = "attach"
+	EventDetach  = "detach"
+	EventRevert  = "revert"
+)
+
+// Message roles.
+const (
+	RoleUser   = "user"
+	RoleAgent  = "agent"
+	RoleSystem = "system"
+)
+
+// ErrReverting is wrapped by the error a command returns for a thread
+// with an unfinished revert (threads/<id>/revert.json): nothing else may
+// change the thread until the revert finishes.
+var ErrReverting = errors.New("has an unfinished revert")
+
+// Thread is a thread's document: threads/<id>/thread.json.
+type Thread struct {
+	ID    string `json:"id"`
+	Title string `json:"title,omitempty"`
+	// Parent is the thread and event this thread was forked from, if it
+	// is a fork.
+	Parent   *ThreadParent `json:"parent,omitempty"`
+	Archived bool          `json:"archived,omitempty"`
+	// Epoch is the revert epoch: each revert raises it, revoking the
+	// sessions bound at an older one. A new thread is at 0.
+	Epoch   int64     `json:"epoch"`
+	Created time.Time `json:"created"`
+}
+
+// ThreadParent names the point a fork was taken from.
+type ThreadParent struct {
+	Thread string `json:"thread"`
+	Event  int64  `json:"event"`
+}
+
+// Heads maps worktree IDs to their head: the sequence of their latest
+// record.
+type Heads map[string]int64
+
+// Event is a record of events.jsonl. Events are numbered 1, 2, 3… (Seq) in
+// log order, one event per batch, except that a message whose syncs
+// failed shares its batch with the system message that says so.
+//
+//   - message: Role (user, agent or system), Author, Text, and Heads: the
+//     head of every worktree the thread owned when it was recorded.
+//   - attach, detach: Worktree, and Head, its head at that moment.
+//   - revert: Op, the revert operation's ID; Target, the event reverted
+//     to; Heads, the heads it left; Detached and Left, the worktrees it
+//     detached and left alone. Events after Target and before the revert
+//     are hidden from the default transcript.
+type Event struct {
+	Seq      int64     `json:"seq"`
+	Batch    string    `json:"batch,omitempty"`
+	Time     time.Time `json:"time"`
+	Kind     string    `json:"kind"`
+	Role     string    `json:"role,omitempty"`
+	Author   string    `json:"author,omitempty"`
+	Text     string    `json:"text,omitempty"`
+	Heads    Heads     `json:"heads,omitempty"`
+	Worktree string    `json:"worktree,omitempty"`
+	Head     *int64    `json:"head,omitempty"`
+	Op       string    `json:"op,omitempty"`
+	Target   int64     `json:"target,omitempty"`
+	Detached []string  `json:"detached,omitempty"`
+	Left     []string  `json:"left,omitempty"`
+}
+
+func (e *Engine) threadPath(id, name string) (string, error) {
+	if err := CheckThreadID(id); err != nil {
+		return "", err
+	}
+	dir, err := e.s.ThreadDir(id)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, name), nil
+}
+
+// Thread reads the thread with the given ID, or returns ErrNotFound.
+func (e *Engine) Thread(id string) (*Thread, error) {
+	path, err := e.threadPath(id, ThreadFile)
+	if err != nil {
+		return nil, err
+	}
+	var t Thread
+	if err := store.ReadJSON(path, &t); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("thread %s: %w", id, ErrNotFound)
+		}
+		return nil, err
+	}
+	if t.ID != id {
+		return nil, fmt.Errorf("%s names thread %q", path, t.ID)
+	}
+	return &t, nil
+}
+
+func (e *Engine) saveThread(t *Thread) error {
+	path, err := e.threadPath(t.ID, ThreadFile)
+	if err != nil {
+		return err
+	}
+	return e.s.WriteJSON(path, t)
+}
+
+// Reverting reports whether the thread has an unfinished revert: whether
+// threads/<id>/revert.json exists.
+func (e *Engine) Reverting(id string) (bool, error) {
+	path, err := e.threadPath(id, RevertFile)
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Lstat(path); err == nil {
+		return true, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	return false, nil
+}
+
+// CheckNotReverting returns an error wrapping ErrReverting if the thread
+// has an unfinished revert. Append, attach, detach, delete and fork call
+// it holding the thread's lock.
+func (e *Engine) CheckNotReverting(id string) error {
+	r, err := e.Reverting(id)
+	if err != nil {
+		return err
+	}
+	if r {
+		return fmt.Errorf("thread %s %w (%s): it must finish before the thread can change; `pair-tree thread revert %s` resumes it",
+			id, ErrReverting, RevertFile, id)
+	}
+	return nil
+}
+
+// Deleting reports whether the thread has an unfinished delete: whether
+// threads/<id>/delete.json exists.
+func (e *Engine) Deleting(id string) (bool, error) {
+	path, err := e.threadPath(id, DeleteFile)
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Lstat(path); err == nil {
+		return true, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return false, err
+	}
+	return false, nil
+}
+
+// ErrDeleting is wrapped by the error a command returns for a thread
+// whose delete was interrupted: only finishing the delete may change it.
+var ErrDeleting = errors.New("has an unfinished delete")
+
+// CheckThreadSettled returns an error wrapping ErrReverting or
+// ErrDeleting if the thread has an unfinished revert or delete. Commands
+// that change a thread call it holding the thread's lock.
+func (e *Engine) CheckThreadSettled(id string) error {
+	if err := e.CheckNotReverting(id); err != nil {
+		return err
+	}
+	d, err := e.Deleting(id)
+	if err != nil {
+		return err
+	}
+	if d {
+		return fmt.Errorf("thread %s %w (%s): `pair-tree thread delete %s --force` finishes it", id, ErrDeleting, DeleteFile, id)
+	}
+	return nil
+}
+
+func (e *Engine) eventsLog(id string) (*store.Log, error) {
+	if err := CheckThreadID(id); err != nil {
+		return nil, err
+	}
+	return e.s.ThreadLog(id, EventsLog)
+}
+
+// Events returns every event in the thread's log, in order, hidden ones
+// included (see Visible).
+func (e *Engine) Events(id string) ([]Event, error) {
+	log, err := e.eventsLog(id)
+	if err != nil {
+		return nil, err
+	}
+	var out []Event
+	err = log.ReadBatches(func(b store.Batch) error {
+		for _, raw := range b.Records {
+			var ev Event
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				return fmt.Errorf("thread %s, batch %s: %w", id, b.ID, err)
+			}
+			out = append(out, ev)
+		}
+		return nil
+	})
+	return out, err
+}
+
+// Visible returns the events a transcript shows: every event, except
+// those a revert hid. A revert to event T recorded as event R makes the
+// conversation what it was right after T, followed by R; so it hides the
+// events between them, and undoes the hiding of reverts it hides.
+func Visible(events []Event) []Event {
+	type node struct {
+		i    int
+		prev *node
+	}
+	after := map[int64]*node{} // the visible list right after each event
+	var cur *node
+	for i, ev := range events {
+		prev := cur
+		if ev.Kind == EventRevert {
+			if n, ok := after[ev.Target]; ok || ev.Target == 0 {
+				prev = n
+			}
+		}
+		cur = &node{i, prev}
+		after[ev.Seq] = cur
+	}
+	var idx []int
+	for n := cur; n != nil; n = n.prev {
+		idx = append(idx, n.i)
+	}
+	out := make([]Event, 0, len(idx))
+	for _, i := range slices.Backward(idx) {
+		out = append(out, events[i])
+	}
+	return out
+}
+
+// ThreadLocks returns the locks a command needs to change the thread
+// together with everything it owns: the lock of each checkout of each
+// worktree it owns, those worktrees' locks, and the thread's, in the
+// global order. Ownership changes only under the thread's lock, so a
+// store.WithLocks plan built on it sees a worktree attached while it
+// waited.
+func (e *Engine) ThreadLocks(id string) ([]store.LockKey, error) {
+	if err := CheckThreadID(id); err != nil {
+		return nil, err
+	}
+	owned, err := e.ListWorktrees(id)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(owned))
+	for _, w := range owned {
+		ids = append(ids, w.ID)
+	}
+	keys, err := e.WorktreeLocks(ids...)
+	if err != nil {
+		return nil, err
+	}
+	return store.SortLockKeys(append(keys, store.ThreadLock(id))), nil
+}
+
+// checkHeld returns an error unless every key is held in this store.
+func (e *Engine) checkHeld(held *store.Locks, what string, keys []store.LockKey) error {
+	for _, k := range keys {
+		if !held.HoldsIn(e.s, k) {
+			return fmt.Errorf("%s: %w: %s", what, store.ErrLockNotHeld, k)
+		}
+	}
+	return nil
+}
+
+// AppendEventHeld appends ev to the thread's log as one batch, numbering
+// it after the last event and setting its time (if zero) and batch. The
+// caller holds the thread's lock in held; for a message or revert, which
+// record heads, it also holds the locks of the worktrees whose heads it
+// read. It doesn't check revert.json: a revert appends its own event
+// while the record exists. Issue 7's revert calls it.
+func (e *Engine) AppendEventHeld(held *store.Locks, thread string, ev *Event) error {
+	return e.AppendEventsHeld(held, thread, ev)
+}
+
+// AppendEventsHeld appends events to the thread's log as one batch, so
+// they are recorded together or not at all, numbered in order. See
+// AppendEventHeld.
+func (e *Engine) AppendEventsHeld(held *store.Locks, thread string, evs ...*Event) error {
+	if err := e.checkHeld(held, "appending to thread "+thread, []store.LockKey{store.ThreadLock(thread)}); err != nil {
+		return err
+	}
+	if _, err := e.Thread(thread); err != nil {
+		return err
+	}
+	if len(evs) == 0 {
+		return errors.New("appending no events")
+	}
+	for _, ev := range evs {
+		switch ev.Kind {
+		case EventMessage:
+			switch ev.Role {
+			case RoleUser, RoleAgent, RoleSystem:
+			default:
+				return fmt.Errorf("a message's role is user, agent or system, not %q", ev.Role)
+			}
+		case EventAttach, EventDetach, EventRevert:
+		default:
+			return fmt.Errorf("unknown event kind %q", ev.Kind)
+		}
+	}
+	log, err := e.eventsLog(thread)
+	if err != nil {
+		return err
+	}
+	last, err := log.Last()
+	if err != nil {
+		return err
+	}
+	seq := int64(1)
+	if last != nil {
+		if len(last.Records) == 0 {
+			return fmt.Errorf("thread %s: %w: batch %s has no event", thread, store.ErrLogCorrupt, last.ID)
+		}
+		var prev Event
+		if err := json.Unmarshal(last.Records[len(last.Records)-1], &prev); err != nil {
+			return fmt.Errorf("thread %s: %w", thread, err)
+		}
+		seq = prev.Seq + 1
+	}
+	batch := evs[0].Batch // set when recording a pending owner event
+	if batch == "" {
+		batch = store.NewID(store.PrefixBatch)
+	}
+	now := e.now()
+	recs := make([]any, len(evs))
+	for i, ev := range evs {
+		ev.Seq, ev.Batch = seq+int64(i), batch
+		if ev.Time.IsZero() {
+			ev.Time = now
+		}
+		recs[i] = ev
+	}
+	if _, err := log.Append(held, batch, recs); err != nil {
+		return err
+	}
+	return nil
+}
+
+// headsHeld returns the heads of the given worktrees. The caller holds
+// their locks.
+func (e *Engine) headsHeld(held *store.Locks, wts []Worktree) (Heads, error) {
+	heads := Heads{}
+	for _, w := range wts {
+		if err := e.checkHeld(held, "reading the head of "+w.ID, []store.LockKey{store.WorktreeLock(w.ID)}); err != nil {
+			return nil, err
+		}
+		st, err := e.Head(w.ID)
+		if err != nil {
+			return nil, err
+		}
+		heads[w.ID] = st.Seq
+	}
+	return heads, nil
+}
+
+// ThreadOptions say what CreateThread makes.
+type ThreadOptions struct {
+	Title string
+	// Prompt, if not empty, is appended as the thread's first message,
+	// from the person Author names ("" means Git's user.name), after a
+	// sync of every checkout of Worktree.
+	Prompt string
+	Author string
+	// Worktree, if not empty, is attached to the new thread. It must
+	// have no owner.
+	Worktree string
+}
+
+// ThreadCreated is the result of CreateThread.
+type ThreadCreated struct {
+	Thread *Thread `json:"thread"`
+	// Attached is the worktree attached, if any.
+	Attached string `json:"attached,omitempty"`
+	// Message is the prompt's message, if any.
+	Message  *Appended `json:"message,omitempty"`
+	Warnings []string  `json:"warnings,omitempty"`
+}
+
+// maxTitle is the longest title taken from a prompt, in runes.
+const maxTitle = 72
+
+// titleFrom returns a title for a thread from its prompt: the first
+// non-empty line, shortened.
+func titleFrom(prompt string) string {
+	for line := range strings.SplitSeq(prompt, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if r := []rune(line); len(r) > maxTitle {
+			return strings.TrimSpace(string(r[:maxTitle-1])) + "…"
+		}
+		return line
+	}
+	return ""
+}
+
+// CreateThread makes a new thread, attaches opts.Worktree to it, and
+// appends opts.Prompt as its first message (after syncing the worktree's
+// checkouts, as AppendMessage does for a user message). Without a title,
+// the prompt's first line is the title.
+func (e *Engine) CreateThread(ctx context.Context, opts ThreadOptions) (*ThreadCreated, error) {
+	id := store.NewID(store.PrefixThread)
+	plan := func() ([]store.LockKey, error) {
+		keys := []store.LockKey{store.ThreadLock(id)}
+		if opts.Worktree != "" {
+			wk, err := e.WorktreeLocks(opts.Worktree)
+			if err != nil {
+				return nil, err
+			}
+			ok, err := e.ownerLocks(opts.Worktree, id)
+			if err != nil {
+				return nil, err
+			}
+			keys = append(append(keys, wk...), ok...)
+		}
+		return keys, nil
+	}
+	if opts.Worktree != "" {
+		if _, err := e.worktreePath(opts.Worktree, WorktreeFile); err != nil {
+			return nil, err
+		}
+	}
+	title := opts.Title
+	if title == "" {
+		title = titleFrom(opts.Prompt)
+	}
+	var res *ThreadCreated
+	err := e.s.WithLocks(ctx, plan, func(held *store.Locks) error {
+		var w *Worktree
+		if opts.Worktree != "" {
+			var err error
+			if w, err = e.ownableWorktree(opts.Worktree); err != nil {
+				return err
+			}
+			if w.Owner != "" {
+				return fmt.Errorf("worktree %s is %w %s; detach it first", w.ID, ErrOwned, w.Owner)
+			}
+		}
+		t := &Thread{ID: id, Title: title, Created: e.now()}
+		if err := e.saveThread(t); err != nil {
+			return err
+		}
+		res = &ThreadCreated{Thread: t}
+		if w != nil {
+			if _, _, err := e.setOwnerHeld(held, w, id, true); err != nil {
+				return err
+			}
+			res.Attached = w.ID
+		}
+		if opts.Prompt != "" {
+			ap, err := e.AppendMessageHeld(ctx, held, id, MessageOptions{
+				Role: RoleUser, Author: opts.Author, Text: opts.Prompt, Sync: true,
+			})
+			if err != nil {
+				return err
+			}
+			res.Message = ap
+		}
+		return nil
+	})
+	if err != nil {
+		return res, err
+	}
+	return res, nil
+}
+
+// ThreadSummary is a thread with what lists show about it.
+type ThreadSummary struct {
+	Thread
+	// Worktrees are the worktrees it owns, oldest first.
+	Worktrees []string `json:"worktrees"`
+	// Updated is the time of its latest event, or its creation.
+	Updated time.Time `json:"updated"`
+	// Reverting says it has an unfinished revert.
+	Reverting bool `json:"reverting,omitempty"`
+}
+
+// readThreads returns every thread, in no particular order. A folder
+// without thread.json is skipped (a create that never finished).
+func (e *Engine) readThreads() ([]Thread, error) {
+	ents, err := os.ReadDir(filepath.Join(e.s.Root(), "threads"))
+	if err != nil {
+		return nil, err
+	}
+	var out []Thread
+	for _, ent := range ents {
+		if !ent.IsDir() || !store.HasPrefix(ent.Name(), store.PrefixThread) {
+			continue
+		}
+		t, err := e.Thread(ent.Name())
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, nil
+}
+
+// summaries returns the summaries of threads, most recently updated first.
+func (e *Engine) summaries(threads []Thread) ([]ThreadSummary, error) {
+	wts, err := e.ListWorktrees("")
+	if err != nil {
+		return nil, err
+	}
+	owned := map[string][]string{}
+	for _, w := range wts {
+		if w.Owner != "" {
+			owned[w.Owner] = append(owned[w.Owner], w.ID)
+		}
+	}
+	out := make([]ThreadSummary, 0, len(threads))
+	for _, t := range threads {
+		s := ThreadSummary{Thread: t, Worktrees: owned[t.ID], Updated: t.Created}
+		if s.Worktrees == nil {
+			s.Worktrees = []string{}
+		}
+		log, err := e.eventsLog(t.ID)
+		if err != nil {
+			return nil, err
+		}
+		last, err := log.Last()
+		if err != nil {
+			return nil, err
+		}
+		if last != nil && len(last.Records) > 0 {
+			var ev Event
+			if err := json.Unmarshal(last.Records[len(last.Records)-1], &ev); err == nil && ev.Time.After(s.Updated) {
+				s.Updated = ev.Time
+			}
+		}
+		if s.Reverting, err = e.Reverting(t.ID); err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	slices.SortFunc(out, func(a, b ThreadSummary) int {
+		return cmp.Or(b.Updated.Compare(a.Updated), cmp.Compare(a.ID, b.ID))
+	})
+	return out, nil
+}
+
+// ListThreads returns the threads that aren't archived, or with archived
+// only those that are, most recently updated first.
+func (e *Engine) ListThreads(archived bool) ([]ThreadSummary, error) {
+	all, err := e.readThreads()
+	if err != nil {
+		return nil, err
+	}
+	var keep []Thread
+	for _, t := range all {
+		if t.Archived == archived {
+			keep = append(keep, t)
+		}
+	}
+	return e.summaries(keep)
+}
+
+// SetArchived archives or unarchives the thread. changed reports whether
+// it was not already so.
+func (e *Engine) SetArchived(ctx context.Context, id string, archived bool) (t *Thread, changed bool, err error) {
+	if err := CheckThreadID(id); err != nil {
+		return nil, false, err
+	}
+	held, err := e.s.Lock(ctx, store.ThreadLock(id))
+	if err != nil {
+		return nil, false, err
+	}
+	defer held.Release()
+	if t, err = e.Thread(id); err != nil {
+		return nil, false, err
+	}
+	if err := e.CheckThreadSettled(id); err != nil {
+		return nil, false, err
+	}
+	if t.Archived == archived {
+		return t, false, nil
+	}
+	t.Archived = archived
+	if err := e.saveThread(t); err != nil {
+		return nil, false, err
+	}
+	return t, true, nil
+}
+
+// MessageOptions say what AppendMessage records.
+type MessageOptions struct {
+	Role string
+	// Author names who wrote the message: for a user message, "" means
+	// Git's user.name (in the first checkout synced, else the user's
+	// configuration, else $USER); an agent's name must pass
+	// store.CheckObjectID.
+	Author string
+	Text   string
+	// Sync syncs every checkout of the thread's worktrees first, as the
+	// person Author names, so the message's heads include their edits.
+	// Only a user message can sync.
+	Sync bool
+}
+
+// Appended is the result of AppendMessage.
+type Appended struct {
+	Event Event `json:"event"`
+	// Syncs are the syncs run first.
+	Syncs []SyncResult `json:"syncs,omitempty"`
+	// Failed describes the syncs that failed; the message was recorded
+	// anyway, with the heads as they were, followed by a system event
+	// that says so.
+	Failed []string `json:"failed,omitempty"`
+	// System is that system event.
+	System *Event `json:"system,omitempty"`
+}
+
+// AppendMessage appends a message to the thread, holding ThreadLocks.
+// See AppendMessageHeld.
+func (e *Engine) AppendMessage(ctx context.Context, thread string, opts MessageOptions) (*Appended, error) {
+	if _, err := e.Thread(thread); err != nil {
+		return nil, err
+	}
+	var res *Appended
+	err := e.s.WithLocks(ctx, func() ([]store.LockKey, error) {
+		return e.ThreadLocks(thread)
+	}, func(held *store.Locks) error {
+		var err error
+		res, err = e.AppendMessageHeld(ctx, held, thread, opts)
+		return err
+	})
+	return res, err
+}
+
+// AppendMessageHeld appends a message to the thread, recording the heads
+// of every worktree it owns. The caller holds ThreadLocks(thread), taken
+// in this store; it is read again here. With opts.Sync, every checkout of
+// those worktrees is synced first (SyncHeld), so the heads include what
+// the person changed. A sync that fails doesn't stop the message: it is
+// recorded with the heads as they are, then a system event describes the
+// failure. Issue 10's hooks call this under their own lock set.
+//
+// It refuses while the thread has an unfinished revert.
+func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, thread string, opts MessageOptions) (*Appended, error) {
+	want, err := e.ThreadLocks(thread)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.checkHeld(held, "appending to thread "+thread, want); err != nil {
+		return nil, err
+	}
+	if _, err := e.Thread(thread); err != nil {
+		return nil, err
+	}
+	if err := e.CheckThreadSettled(thread); err != nil {
+		return nil, err
+	}
+	switch opts.Role {
+	case RoleUser:
+	case RoleAgent:
+		if opts.Sync {
+			return nil, errors.New("only a user message syncs first")
+		}
+		if opts.Author != "" {
+			if err := store.CheckObjectID(opts.Author); err != nil {
+				return nil, fmt.Errorf("agent name: %w (lowercase letters, digits, '-' and '_')", err)
+			}
+		}
+	case RoleSystem:
+		if opts.Sync {
+			return nil, errors.New("only a user message syncs first")
+		}
+	default:
+		return nil, fmt.Errorf("a message's role is user, agent or system, not %q", opts.Role)
+	}
+	owned, err := e.ListWorktrees(thread)
+	if err != nil {
+		return nil, err
+	}
+	res := &Appended{}
+	author := opts.Author
+	if opts.Sync {
+		for _, w := range owned {
+			for _, ref := range w.Checkouts {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				sr, err := e.SyncHeld(ctx, held, ref.ID, SyncOptions{Author: opts.Author, IfChanged: true})
+				if err != nil {
+					if ctx.Err() != nil {
+						return nil, err
+					}
+					res.Failed = append(res.Failed, fmt.Sprintf("syncing checkout %s at %s: %v", ref.ID, ref.Path, err))
+					continue
+				}
+				res.Syncs = append(res.Syncs, *sr)
+				if author == "" {
+					author = sr.Author.Name
+				}
+			}
+		}
+	}
+	if author == "" && opts.Role == RoleUser {
+		author = defaultUserName(ctx)
+	}
+	heads, err := e.headsHeld(held, owned)
+	if err != nil {
+		return nil, err
+	}
+	res.Event = Event{Kind: EventMessage, Role: opts.Role, Author: author, Text: opts.Text, Heads: heads}
+	evs := []*Event{&res.Event}
+	if len(res.Failed) > 0 {
+		// In the message's batch, so the warning can't be lost.
+		res.System = &Event{Kind: EventMessage, Role: RoleSystem, Author: "pair-tree", Heads: heads,
+			Text: fmt.Sprintf("Before the message above, %s, so its heads may miss changes made on disk:\n%s",
+				plural(len(res.Failed), "a sync failed", "syncs failed"), strings.Join(res.Failed, "\n"))}
+		evs = append(evs, res.System)
+	}
+	if err := e.AppendEventsHeld(held, thread, evs...); err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+func plural(n int, one, many string) string {
+	if n == 1 {
+		return one
+	}
+	return many
+}
+
+// defaultUserName returns Git's user.name from the user's configuration,
+// else $USER.
+func defaultUserName(ctx context.Context) string {
+	if name, ok, err := gitx.UserConfig(ctx, "user.name"); err == nil && ok && name != "" {
+		return name
+	}
+	return os.Getenv("USER")
+}

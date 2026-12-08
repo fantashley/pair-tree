@@ -36,6 +36,8 @@ type CheckoutStatus struct {
 	Kind     string `json:"kind"`
 	// Thread is the worktree's owner; "" if it is detached.
 	Thread string `json:"thread,omitempty"`
+	// Reverting says the owner thread has an unfinished revert.
+	Reverting bool `json:"reverting,omitempty"`
 	// SyncedSeq is the worktree record the checkout last synced at, and
 	// HeadSeq the worktree's latest.
 	SyncedSeq int64 `json:"synced_seq"`
@@ -88,6 +90,11 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 	st := &CheckoutStatus{
 		Checkout: co.ID, Worktree: w.ID, Path: co.Path, Kind: co.Kind, Thread: w.Owner,
 		SyncedSeq: co.Synced.Seq, HeadSeq: head.Seq, Local: []Change{}, Remote: []Change{},
+	}
+	if w.Owner != "" {
+		if st.Reverting, err = e.Reverting(w.Owner); err != nil {
+			return nil, err
+		}
 	}
 	if p := co.Pending; p != nil {
 		st.Pending = &PendingSummary{Batch: p.Batch, Ops: len(p.Ops)}

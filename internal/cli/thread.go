@@ -1,0 +1,603 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/fantashley/pair-tree/internal/engine"
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+// threadFor returns the thread a command works on: arg if it isn't
+// empty, else $PAIRTREE_THREAD, else the owner of the checkout that
+// contains the current folder. hint says how to name one.
+func (a *app) threadFor(arg, hint string) (string, error) {
+	id := arg
+	if id == "" {
+		id = os.Getenv("PAIRTREE_THREAD")
+	}
+	if id != "" {
+		return id, engine.CheckThreadID(id)
+	}
+	w, ref, err := a.eng.FindCheckout(".")
+	if err != nil && !errors.Is(err, engine.ErrNotFound) {
+		return "", err
+	}
+	if err != nil {
+		return "", fmt.Errorf("%s, set $PAIRTREE_THREAD, or run it in a checkout whose worktree a thread owns", hint)
+	}
+	if w.Owner == "" {
+		return "", fmt.Errorf("%s or set $PAIRTREE_THREAD: the worktree %s of the checkout at %s has no owner thread", hint, w.ID, ref.Path)
+	}
+	return w.Owner, nil
+}
+
+func (a *app) threadCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "thread",
+		Short: "Create, show, append to, search and delete threads",
+		Long: `A thread is a conversation with an agent, recorded with the heads of the
+worktrees it owns at every message.
+
+Commands that take a thread T default, when T is omitted, to
+$PAIRTREE_THREAD, else to the owner thread of the checkout that contains
+the current folder.`,
+	}
+	cmd.AddCommand(a.threadCreateCommand(), a.threadListCommand(), a.threadShowCommand(),
+		a.threadAppendCommand(), a.threadSearchCommand(),
+		a.threadArchiveCommand(true), a.threadArchiveCommand(false), a.threadDeleteCommand())
+	return cmd
+}
+
+func (a *app) threadCreateCommand() *cobra.Command {
+	var opts engine.ThreadOptions
+	cmd := &cobra.Command{
+		Use:   "create [--title T] [--prompt P] [--worktree REF]",
+		Short: "Make a new thread",
+		Long: `Make a new thread and print its ID.
+
+--worktree attaches a worktree that no thread owns. --prompt appends the
+first message, from the person --author names (default: Git's
+user.name), after syncing the worktree's checkouts; without --title, its
+first line is the title.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			res, err := a.eng.CreateThread(cmd.Context(), opts)
+			if res != nil && res.Message != nil {
+				a.reportAppend(res.Message)
+			}
+			if err != nil {
+				if res != nil {
+					a.diag("thread %s was made, but not finished", res.Thread.ID)
+				}
+				return err
+			}
+			if res.Attached != "" {
+				a.diag("attached %s to %s", res.Attached, res.Thread.ID)
+			}
+			if a.json {
+				return a.printJSON(res)
+			}
+			_, err = fmt.Fprintln(a.stdout, res.Thread.ID)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&opts.Title, "title", "", "the thread's title")
+	cmd.Flags().StringVar(&opts.Prompt, "prompt", "", "the first message, from the person")
+	cmd.Flags().StringVar(&opts.Author, "author", "", "who wrote the prompt (default: Git's user.name)")
+	cmd.Flags().StringVar(&opts.Worktree, "worktree", "", "a worktree to attach")
+	return cmd
+}
+
+// printThreads writes thread summaries as a table, or JSON.
+func (a *app) printThreads(ts []engine.ThreadSummary) error {
+	if a.json {
+		if ts == nil {
+			ts = []engine.ThreadSummary{}
+		}
+		return a.printJSON(ts)
+	}
+	if len(ts) == 0 {
+		return nil
+	}
+	tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "THREAD\tUPDATED\tWORKTREES\tTITLE")
+	for _, t := range ts {
+		title := t.Title
+		if t.Reverting {
+			title += " (reverting)"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", t.ID, t.Updated.Local().Format("2006-01-02 15:04"),
+			orDash(strings.Join(t.Worktrees, ", ")), orDash(title))
+	}
+	return tw.Flush()
+}
+
+func (a *app) threadListCommand() *cobra.Command {
+	var archived bool
+	cmd := &cobra.Command{
+		Use:   "list [--archived]",
+		Short: "List threads, most recently updated first",
+		Long: `List the threads that aren't archived, most recently updated first; with
+--archived, list the archived ones instead.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ts, err := a.eng.ListThreads(archived)
+			if err != nil {
+				return err
+			}
+			return a.printThreads(ts)
+		},
+	}
+	cmd.Flags().BoolVar(&archived, "archived", false, "list archived threads instead")
+	return cmd
+}
+
+// parseRange parses --messages: A-B, A-, -B or A.
+func parseRange(s string) (from, to int64, err error) {
+	bad := fmt.Errorf("--messages %q: want A-B, A-, -B or A (event numbers)", s)
+	a, b, isRange := strings.Cut(s, "-")
+	num := func(x string, def int64) (int64, error) {
+		if x == "" {
+			return def, nil
+		}
+		n, err := strconv.ParseInt(x, 10, 64)
+		if err != nil || n < 1 {
+			return 0, bad
+		}
+		return n, nil
+	}
+	if from, err = num(a, 1); err != nil {
+		return 0, 0, err
+	}
+	if !isRange {
+		if a == "" {
+			return 0, 0, bad
+		}
+		return from, from, nil
+	}
+	if a == "" && b == "" {
+		return 0, 0, bad
+	}
+	if to, err = num(b, 1<<62); err != nil {
+		return 0, 0, err
+	}
+	if to < from {
+		return 0, 0, bad
+	}
+	return from, to, nil
+}
+
+// Formats of thread show.
+const (
+	formatTranscript = "transcript"
+	formatMessages   = "messages"
+	formatProse      = "prose"
+	formatJSON       = "json"
+)
+
+func (a *app) threadShowCommand() *cobra.Command {
+	var format, messages string
+	var all bool
+	cmd := &cobra.Command{
+		Use:   "show [T] [--format transcript|messages|prose|json] [--messages A-B] [--all]",
+		Short: "Show a thread's conversation",
+		Long: `Show thread T's events. Events are numbered 1, 2, 3… in the order they
+were recorded.
+
+Formats:
+  transcript  every event: messages with their role, author, time and the
+              heads of the thread's worktrees, and attaches, detaches
+              and reverts (the default)
+  messages    the messages only, each under a numbered header
+  prose       the messages only, as "Role (author): text" paragraphs
+  json        the thread and its events (also --json)
+
+--messages A-B shows only events A to B (A-, -B and A work too). A revert
+hides the events after the one it went back to; --all shows them, marked
+as hidden.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			arg := ""
+			if len(args) > 0 {
+				arg = args[0]
+			}
+			id, err := a.threadFor(arg, "give a thread T")
+			if err != nil {
+				return err
+			}
+			if a.json {
+				format = formatJSON
+			}
+			switch format {
+			case formatTranscript, formatMessages, formatProse, formatJSON:
+			default:
+				return fmt.Errorf("--format %q: want transcript, messages, prose or json", format)
+			}
+			var from, to int64 = 1, 1 << 62
+			if messages != "" {
+				if from, to, err = parseRange(messages); err != nil {
+					return err
+				}
+			}
+			t, err := a.eng.Thread(id)
+			if err != nil {
+				return err
+			}
+			events, err := a.eng.Events(id)
+			if err != nil {
+				return err
+			}
+			reverting, err := a.eng.Reverting(id)
+			if err != nil {
+				return err
+			}
+			if reverting {
+				a.diag("thread %s has an unfinished revert: `pair-tree thread revert %s` resumes it", id, id)
+			}
+			visible := map[int64]bool{}
+			for _, ev := range engine.Visible(events) {
+				visible[ev.Seq] = true
+			}
+			type shown struct {
+				engine.Event
+				Hidden bool `json:"hidden,omitempty"`
+			}
+			var out []shown
+			for _, ev := range events {
+				if ev.Seq < from || ev.Seq > to || !all && !visible[ev.Seq] {
+					continue
+				}
+				if (format == formatMessages || format == formatProse) && ev.Kind != engine.EventMessage {
+					continue
+				}
+				out = append(out, shown{ev, !visible[ev.Seq]})
+			}
+			if format == formatJSON {
+				if out == nil {
+					out = []shown{}
+				}
+				return a.printJSON(struct {
+					Thread    *engine.Thread `json:"thread"`
+					Reverting bool           `json:"reverting,omitempty"`
+					Events    []shown        `json:"events"`
+				}{t, reverting, out})
+			}
+			var b strings.Builder
+			if format == formatTranscript {
+				fmt.Fprintf(&b, "thread %s", t.ID)
+				if t.Title != "" {
+					fmt.Fprintf(&b, ": %s", t.Title)
+				}
+				if t.Archived {
+					b.WriteString(" (archived)")
+				}
+				b.WriteString("\n")
+			}
+			for i, s := range out {
+				hidden := ""
+				if s.Hidden {
+					hidden = " (hidden by a revert)"
+				}
+				switch format {
+				case formatTranscript:
+					b.WriteString("\n")
+					writeTranscriptEvent(&b, s.Event, hidden)
+				case formatMessages:
+					if i > 0 {
+						b.WriteString("\n")
+					}
+					fmt.Fprintf(&b, "#%d %s%s%s\n", s.Seq, s.Role, byAuthor(s.Author), hidden)
+					b.WriteString(withNewline(s.Text))
+				case formatProse:
+					if i > 0 {
+						b.WriteString("\n")
+					}
+					role := strings.ToUpper(s.Role[:1]) + s.Role[1:]
+					fmt.Fprintf(&b, "%s%s%s: %s", role, byAuthor(s.Author), hidden, withNewline(s.Text))
+				}
+			}
+			_, err = io.WriteString(a.stdout, b.String())
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&format, "format", formatTranscript, "transcript, messages, prose or json")
+	cmd.Flags().StringVar(&messages, "messages", "", "only events A to B (A-B, A-, -B or A)")
+	cmd.Flags().BoolVar(&all, "all", false, "include events a revert hid")
+	return cmd
+}
+
+func byAuthor(name string) string {
+	if name == "" {
+		return ""
+	}
+	return " (" + name + ")"
+}
+
+func withNewline(s string) string {
+	if s == "" || strings.HasSuffix(s, "\n") {
+		return s
+	}
+	return s + "\n"
+}
+
+func formatHeads(h engine.Heads) string {
+	if len(h) == 0 {
+		return "none"
+	}
+	var parts []string
+	for _, id := range slices.Sorted(maps.Keys(h)) {
+		parts = append(parts, fmt.Sprintf("%s@%d", id, h[id]))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func writeTranscriptEvent(b *strings.Builder, ev engine.Event, hidden string) {
+	when := ev.Time.Local().Format(time.DateTime)
+	head := func() string {
+		if ev.Head == nil {
+			return ""
+		}
+		return fmt.Sprintf(" at seq %d", *ev.Head)
+	}
+	switch ev.Kind {
+	case engine.EventMessage:
+		fmt.Fprintf(b, "#%d %s%s · %s · heads %s%s\n", ev.Seq, ev.Role, byAuthor(ev.Author), when, formatHeads(ev.Heads), hidden)
+		for line := range strings.SplitSeq(strings.TrimSuffix(ev.Text, "\n"), "\n") {
+			fmt.Fprintf(b, "    %s\n", line)
+		}
+	case engine.EventAttach:
+		fmt.Fprintf(b, "#%d attached %s%s · %s%s\n", ev.Seq, ev.Worktree, head(), when, hidden)
+	case engine.EventDetach:
+		fmt.Fprintf(b, "#%d detached %s%s · %s%s\n", ev.Seq, ev.Worktree, head(), when, hidden)
+	case engine.EventRevert:
+		fmt.Fprintf(b, "#%d reverted to #%d · %s · heads %s%s\n", ev.Seq, ev.Target, when, formatHeads(ev.Heads), hidden)
+		if len(ev.Detached) > 0 {
+			fmt.Fprintf(b, "    detached %s\n", strings.Join(ev.Detached, ", "))
+		}
+		if len(ev.Left) > 0 {
+			fmt.Fprintf(b, "    left alone %s\n", strings.Join(ev.Left, ", "))
+		}
+	default:
+		fmt.Fprintf(b, "#%d %s · %s%s\n", ev.Seq, ev.Kind, when, hidden)
+	}
+}
+
+// reportAppend writes what an append did besides the message to stderr.
+func (a *app) reportAppend(ap *engine.Appended) {
+	for i := range ap.Syncs {
+		a.reportSync(&ap.Syncs[i])
+	}
+	for _, f := range ap.Failed {
+		a.diag("warning: %s", f)
+	}
+	if ap.System != nil {
+		a.diag("warning: the message was recorded with the heads as they were; event #%d says so", ap.System.Seq)
+	}
+}
+
+func (a *app) threadAppendCommand() *cobra.Command {
+	var opts engine.MessageOptions
+	cmd := &cobra.Command{
+		Use:   "append [T] --role user|agent [--author NAME] [TEXT]",
+		Short: "Append a message to a thread",
+		Long: `Append a message to thread T, with the heads of the worktrees it owns.
+TEXT is read from stdin when it is omitted. With a single argument, it is
+T if it is a thread ID, else TEXT.
+
+--role user first syncs every checkout of the thread's worktrees as the
+person --author names (default: Git's user.name), so the message's heads
+include their edits. If a sync fails, the message is still recorded, with
+the heads as they were, followed by a system event that says so.
+
+--role agent records an agent's message without syncing; --author is the
+agent's name (lowercase letters, digits, '-' and '_').
+
+A thread with an unfinished revert refuses new messages.`,
+		Args: cobra.MaximumNArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			arg, text, hasText := "", "", false
+			switch {
+			case len(args) == 2:
+				arg, text, hasText = args[0], args[1], true
+			case len(args) == 1 && store.HasPrefix(args[0], store.PrefixThread):
+				arg = args[0]
+			case len(args) == 1:
+				text, hasText = args[0], true
+			}
+			switch opts.Role {
+			case engine.RoleUser:
+				opts.Sync = true
+			case engine.RoleAgent:
+			case "":
+				return errors.New("--role is required: user or agent")
+			default:
+				return fmt.Errorf("--role %q: want user or agent", opts.Role)
+			}
+			id, err := a.threadFor(arg, "give a thread T")
+			if err != nil {
+				return err
+			}
+			if !hasText {
+				data, err := io.ReadAll(cmd.InOrStdin())
+				if err != nil {
+					return fmt.Errorf("reading the message from stdin: %w", err)
+				}
+				text = strings.TrimRight(string(data), "\r\n")
+			}
+			if strings.TrimSpace(text) == "" {
+				return errors.New("empty message")
+			}
+			opts.Text = text
+			res, err := a.eng.AppendMessage(cmd.Context(), id, opts)
+			if res != nil {
+				a.reportAppend(res)
+			}
+			if err != nil {
+				return err
+			}
+			if a.json {
+				return a.printJSON(res)
+			}
+			_, err = fmt.Fprintf(a.stdout, "appended #%d to %s\n", res.Event.Seq, id)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&opts.Role, "role", "", "user or agent")
+	cmd.Flags().StringVar(&opts.Author, "author", "", "who wrote it (default for user: Git's user.name)")
+	return cmd
+}
+
+func (a *app) threadSearchCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "search QUERY",
+		Short: "Find threads",
+		Long: `List the threads that match every part of QUERY, most recently updated
+first. Words match the title or any message; "double quotes" group words.
+Text matches ignore case. Qualifiers:
+
+  title:TEXT        the title contains TEXT
+  body:TEXT         a message contains TEXT
+  repo:TEXT         a worktree the thread owns or attached comes from a
+                    project whose ID is TEXT, or whose identity (origin
+                    URL or folder) or folder contains TEXT
+  is:archived       archived threads, instead of the others
+  after:DATE        the thread was created or recorded an event after DATE
+  before:DATE       ... before DATE (with after:, both at once)
+  wrote:PATH        the thread's recorded edits wrote, deleted or renamed
+                    PATH (relative to the project's top folder)
+  wrote:PATH#La-Lb  ... and changed a line from a to b
+
+DATE is YYYY-MM-DD (local time; after: means after that day) or an RFC
+3339 time. For wrote: with lines, an edit's changed lines are the span
+from the first to the last line of its new contents that differs from
+the old, so an edit with two changes far apart also matches the lines
+between them; deleting the file matches any lines.`,
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			q, err := engine.ParseQuery(strings.Join(args, " "))
+			if err != nil {
+				return err
+			}
+			ts, err := a.eng.SearchThreads(q)
+			if err != nil {
+				return err
+			}
+			return a.printThreads(ts)
+		},
+	}
+}
+
+func (a *app) threadArchiveCommand(archive bool) *cobra.Command {
+	name, summary := "unarchive", "Bring an archived thread back into thread list"
+	if archive {
+		name, summary = "archive", "Hide a thread from thread list and search"
+	}
+	return &cobra.Command{
+		Use:   name + " [T]",
+		Short: summary,
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			arg := ""
+			if len(args) > 0 {
+				arg = args[0]
+			}
+			id, err := a.threadFor(arg, "give a thread T")
+			if err != nil {
+				return err
+			}
+			t, changed, err := a.eng.SetArchived(cmd.Context(), id, archive)
+			if err != nil {
+				return err
+			}
+			if a.json {
+				return a.printJSON(struct {
+					Thread  *engine.Thread `json:"thread"`
+					Changed bool           `json:"changed"`
+				}{t, changed})
+			}
+			switch {
+			case changed:
+				_, err = fmt.Fprintf(a.stdout, "%sd %s\n", name, id)
+			default:
+				_, err = fmt.Fprintf(a.stdout, "%s is already %sd\n", id, name)
+			}
+			return err
+		},
+	}
+}
+
+func (a *app) threadDeleteCommand() *cobra.Command {
+	var force bool
+	cmd := &cobra.Command{
+		Use:   "delete [T] [--force]",
+		Short: "Delete a thread and the worktrees it owns",
+		Long: `Delete thread T and the worktrees it owns. Without --force, print what
+would go and change nothing.
+
+A worktree that a surviving worktree names as its fork origin or a merge
+source, directly or through other tombstoned worktrees, is tombstoned
+instead: hidden, with its history kept. Tombstones that nothing surviving
+reaches any more are removed. The checkouts of these worktrees stop being
+checkouts, but their folders are left on disk as they are.
+
+A thread with an unfinished revert can't be deleted, nor one whose
+checkouts have an interrupted sync or rescued saves not yet recorded:
+sync them first. An interrupted delete is finished by running it again.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			arg := ""
+			if len(args) > 0 {
+				arg = args[0]
+			}
+			id, err := a.threadFor(arg, "give a thread T")
+			if err != nil {
+				return err
+			}
+			p, err := a.eng.DeleteThread(cmd.Context(), id, force)
+			if err != nil {
+				return err
+			}
+			if a.json {
+				return a.printJSON(p)
+			}
+			verb := func(would, did string) string {
+				if p.Done {
+					return did
+				}
+				return "would " + would
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "%s thread %s\n", verb("delete", "deleted"), id)
+			for _, w := range p.Deleted {
+				fmt.Fprintf(&b, "%s worktree %s\n", verb("delete", "deleted"), w)
+			}
+			for _, w := range p.Tombstoned {
+				fmt.Fprintf(&b, "%s worktree %s: a surviving worktree reaches it\n", verb("tombstone", "tombstoned"), w)
+			}
+			for _, w := range p.Removed {
+				fmt.Fprintf(&b, "%s tombstoned worktree %s: nothing surviving reaches it\n", verb("remove", "removed"), w)
+			}
+			for _, c := range p.Checkouts {
+				fmt.Fprintf(&b, "%s %s (checkout %s) as it is; it is no longer a checkout\n", verb("leave", "left"), c.Path, c.ID)
+			}
+			if !p.Done {
+				b.WriteString("run again with --force to delete\n")
+			}
+			_, err = io.WriteString(a.stdout, b.String())
+			return err
+		},
+	}
+	cmd.Flags().BoolVar(&force, "force", false, "delete, instead of printing what would go")
+	return cmd
+}

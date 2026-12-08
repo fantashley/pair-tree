@@ -346,6 +346,9 @@ write back. It takes no locks and changes nothing.`,
 				owner = "owned by " + st.Thread
 			}
 			fmt.Fprintf(&b, "worktree %s, %s\n", st.Worktree, owner)
+			if st.Reverting {
+				fmt.Fprintf(&b, "thread %s has an unfinished revert: `pair-tree thread revert %s` resumes it\n", st.Thread, st.Thread)
+			}
 			fmt.Fprintf(&b, "last synced at seq %d; the worktree is at seq %d\n", st.SyncedSeq, st.HeadSeq)
 			if p := st.Pending; p != nil {
 				fmt.Fprintf(&b, "an interrupted sync (batch %s, %d %s): the next sync finishes it\n",

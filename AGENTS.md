@@ -28,8 +28,8 @@ us record our own work, so they come before 5, 7, 8 and 9.
 | 2 | 2 | Projects and `worktree create` | 1 | done |
 | 3 | 3 | Checkouts: mount, adopt, prepare, linked files | 2 | done |
 | 4 | 4 | Sync engine: scan, transactions, displacement, recovery | 3 | done |
-| 5 | 6 | Threads: create, list, show, append, archive, delete, search | 1, 2 | **next** |
-| 6 | 10 | Claude Code integration: hooks, tool windows, leases | 4, 6 | |
+| 5 | 6 | Threads: create, list, show, append, archive, delete, search | 1, 2 | done |
+| 6 | 10 | Claude Code integration: hooks, tool windows, leases | 4, 6 | **next** |
 | 7 | 5 | Merge policy and conflicts, `resolve` | 4 | |
 | 8 | 7 | Revert a thread | 4, 5, 6 | |
 | 9 | 8 | Fork threads; diff and merge worktrees | 5, 6 | |
@@ -50,31 +50,39 @@ the last of them switches this section's status to "active" and says how
 to set it up.
 
 1. **Manual recording** (needs 2, 3, 4; status: **active** since
-   2026-12-08: this repo folder is adopted as checkout `co_43ly8881ue5m`
-   of worktree `wt_ddu26z81abp8` in the default `$PAIRTREE_HOME`).
+   2026-12-08: the lead's local clone, `/home/ashley/src/pair-tree`, is
+   adopted as checkout `co_43ly8881ue5m` of worktree `wt_ddu26z81abp8` in
+   the default `$PAIRTREE_HOME`). An agent working in any other clone or
+   worktree must first adopt its folder with the setup steps below.
    What every agent does now:
-   * Run `$(go env GOPATH)/bin/pair-tree sync --agent claude-code` (or
-     your agent's name) before every `jj describe`, `jj new` and
-     `jj squash` (`$(go env GOPATH)/bin` may not be on `PATH`).
+   * Find the binary one way everywhere: `go install` puts it in
+     `$GOBIN` when that is set, else in `$(go env GOPATH)/bin`, and
+     neither may be on `PATH`. So run
+     `PT="$(go env GOBIN)"; PT="${PT:-$(go env GOPATH)/bin}/pair-tree"`
+     and use `"$PT"`.
+   * Run `"$PT" sync --agent claude-code` (or your agent's name) before
+     every `jj describe`, `jj new` and `jj squash`.
    * After landing a change to Pairtree's code, reinstall with
      `go install ./cmd/pair-tree`. A change to an on-disk format must
      read the existing PairDB, or say in AGENTS.md how to recreate the
      dog-fooding worktree.
    * Never point tests or experiments at the default `$PAIRTREE_HOME`.
 
-   How it was set up (once): Adopt the repo
-   folder as a checkout, so jj keeps working as usual. Once, from the
-   repo's top folder, with the default `$PAIRTREE_HOME` (never a test's):
+   Setup steps (done once for the lead's clone; do them once in any
+   other clone or worktree you work in): adopt the folder as a checkout,
+   so jj keeps working as usual. From its top folder, with the default
+   `$PAIRTREE_HOME` (never a test's):
 
    ```sh
-   go install ./cmd/pair-tree       # puts pair-tree in $(go env GOPATH)/bin
-   WT=$(pair-tree worktree create --from-working-copy)
-   pair-tree worktree mount "$WT" . --existing-checkout
-   pair-tree sync                   # records nothing: nothing differs yet
+   go install ./cmd/pair-tree       # into $GOBIN, else $(go env GOPATH)/bin
+   PT="$(go env GOBIN)"; PT="${PT:-$(go env GOPATH)/bin}/pair-tree"
+   WT=$("$PT" worktree create --from-working-copy)
+   "$PT" worktree mount "$WT" . --existing-checkout
+   "$PT" sync                       # records nothing: nothing differs yet
    ```
 
-   Then run `pair-tree watch` while you work (Ctrl-C stops it), or
-   `pair-tree sync` before every `jj describe` / `jj new`; add
+   Then run `"$PT" watch` while you work (Ctrl-C stops it), or
+   `"$PT" sync` before every `jj describe` / `jj new`; add
    `--agent claude-code` when an agent made the changes, since edits are
    otherwise attributed to Git's `user.name`. `pair-tree status` shows what
    the next sync would record. `internal/cli/sync_test.go`
@@ -161,13 +169,21 @@ untracked non-ignored paths with none; sorted), `ReadBlobs` (one
   when its `offset` equals `Log.End`, else `Replay`s and saves it).
 * `Attach` / `Detach(ctx, wt, thread)`: `owner` in `worktree.json` is the
   only ownership record; attach refuses another thread's worktree
-  (`ErrOwned`). They check only that the thread ID is well formed:
-  **issue 6 must add the check that the thread exists and the `attach` /
-  `detach` events in the thread log.**
+  (`ErrOwned`). Both need the thread to exist (`ErrNotFound`), refuse
+  while it has an unfinished revert (`ErrReverting`), write the owner,
+  then append an `attach` / `detach` event (see Threads below). The owner
+  and `PendingEvent` (`OwnerEvent`) are written together, then the event
+  appended and the record cleared; the next owner change of the worktree
+  finishes a pending one (`ownerLocks` adds its thread's lock). A legacy owner with no `thread.json` can be
+  detached by its ID. **Issue 7's revert detaches while `revert.json`
+  exists, so it needs a path around `setOwnerHeld`'s refusal.**
+  `Worktree.ForkOrigin` (`fork_origin`, a `StateRef`) is there for issue
+  8 to fill in.
 
 `internal/cli` (cobra) and `cmd/pair-tree`: `worktree create|mount|list|attach|
 detach`, `--json` on every command; the root opens `store.OpenDefault()`.
-`--thread` defaults to `$PAIRTREE_THREAD`. `internal/gittest` builds
+`--thread` defaults to `$PAIRTREE_THREAD`, else the current checkout's
+owner thread. `internal/gittest` builds
 temporary repositories and isolates git config and `$PAIRTREE_HOME`
 (`gittest.Setup`).
 
@@ -260,6 +276,56 @@ Sync (issue 4), `internal/engine/sync.go`, `scan.go`, `dirtree.go`,
   `Worktree.Included` (`ErrIgnored` without force). `MaxUntrackedSize`.
 * gitx: `Config(ctx, key)`. CLI: `sync`, `watch` (polls, debounced,
   `--interval`), `add [--force]`, `status`.
+
+Threads (issue 6), `internal/engine/thread.go`, `thread_delete.go`,
+`thread_search.go`; CLI `internal/cli/thread.go`:
+
+* `Thread{ID, Title, Parent{Thread, Event}, Archived, Epoch, Created}` in
+  `threads/<id>/thread.json` (`Thread(id)`, `ErrNotFound`). `Epoch` is the
+  revert epoch issue 7 raises. `Reverting(id)` / `CheckNotReverting(id)`
+  (`ErrReverting`) look for `revert.json` (`RevertFile`): append, attach,
+  detach and delete refuse while it exists, and **issue 8's fork must
+  call it (or `CheckThreadSettled`) too**; `status`, `thread show` and `thread list` say so.
+* Events in `events.jsonl`, one per batch: `Event{Seq, Batch, Time, Kind,
+  Role, Author, Text, Heads, Worktree, Head, Op, Target, Detached, Left}`;
+  kinds `message` / `attach` / `detach` / `revert`, roles `user` /
+  `agent` / `system`. `Heads` is `map[worktree]seq` of the worktrees the
+  thread owned. `Events(id)` reads them all; `Visible(events)` drops what
+  reverts hid (DESIGN, Thread events). `AppendEventHeld(held, thread,
+  *Event)` numbers, stamps and appends one, `AppendEventsHeld` several in
+  one batch (thread lock required; they don't check `revert.json`, so
+  **issue 7's revert records its event with them**). `store.Log.Last()` reads only the last batch.
+* Locking: `ThreadLocks(id)` = every checkout of every worktree the
+  thread owns, those worktrees, the thread. `AppendMessage(ctx, thread,
+  MessageOptions{Role, Author, Text, Sync})` takes them with `WithLocks`
+  and calls `AppendMessageHeld(ctx, held, …)`, which **issue 10's hooks
+  call under their own set**: with `Sync` (user only) it `SyncHeld`s
+  every checkout (`IfChanged`) as the person, then reads heads; a failed
+  sync still records the message, then a `system` event. Result
+  `Appended{Event, Syncs, Failed, System}`.
+* `CreateThread(ctx, ThreadOptions{Title, Prompt, Author, Worktree})`
+  (attach + first user message; the title defaults to the prompt's first
+  line), `ListThreads(archived)` → `[]ThreadSummary{Thread, Worktrees,
+  Updated, Reverting}` (newest first), `SetArchived`.
+* `DeleteThread(ctx, id, force)` → `DeletePlan{Deleted, Tombstoned,
+  Removed, Checkouts, Done}`: reachability from surviving worktrees over
+  `fork_origin` and the `src` of records in `edits.jsonl`; checkouts are
+  unregistered, folders left; refuses a checkout with an unfinished sync
+  or unrecorded rescues (`ErrUnsettled`); `delete.json` and an ordered,
+  repeatable sequence make a retry finish an interrupted delete, and
+  while it exists `CheckThreadSettled` (`ErrDeleting`, also covering
+  `ErrReverting`) refuses append, attach, detach and archive. **Issue 8's fork and merge must hold the
+  source worktree's lock** so a delete can't race a new edge.
+  `store.RemoveTree` removes a folder with one rename first
+  (`RemoveTreeTemp`), finishing a leftover of the same name.
+* `ParseQuery` / `SearchThreads(*Query)`: see DESIGN, Command surface, for
+  the qualifiers and how `wrote:PATH#La-Lb` approximates changed lines
+  (`changedSpan`).
+* CLI: `thread create|list|show|append|search|archive|unarchive|delete`.
+  `threadFor` resolves a thread: the argument, else `$PAIRTREE_THREAD`,
+  else the owner of the checkout around the current folder; `worktree
+  attach|detach` use it for `--thread`. `gitx.UserConfig` reads Git
+  config outside a repository.
 
 Not written yet: `internal/difftext`, `internal/hooks`,
 `integrations/claude-code/`. The planned layout is in

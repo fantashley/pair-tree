@@ -556,3 +556,49 @@ func TestLogEnd(t *testing.T) {
 		t.Fatalf("damaged log: %v", err)
 	}
 }
+
+func TestLogLast(t *testing.T) {
+	_, l, held := newLog(t)
+	if b, err := l.Last(); err != nil || b != nil {
+		t.Fatalf("missing log: %+v, %v", b, err)
+	}
+	appendN(t, l, held, "b_1", 2, "x")
+	want := appendN(t, l, held, "b_2", 3, strings.Repeat("y", 10000))
+	check := func(what string) {
+		t.Helper()
+		got, err := l.Last()
+		if err != nil || got == nil || got.ID != want.ID || got.Start != want.Start || got.End != want.End ||
+			len(got.Records) != len(want.Records) {
+			t.Fatalf("%s: %+v, %v", what, got, err)
+		}
+		for i := range got.Records {
+			if string(got.Records[i]) != string(want.Records[i]) {
+				t.Errorf("%s: record %d: %s", what, i, got.Records[i])
+			}
+		}
+	}
+	check("last")
+	// A torn tail is not the last batch.
+	f, err := os.OpenFile(l.Path(), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"batch":"b_3","seq":1}` + "\n"); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	check("torn tail")
+	// An empty batch is a batch with no records.
+	empty, err := l.Append(held, "b_4", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := l.Last(); err != nil || got.ID != "b_4" || len(got.Records) != 0 || got.Start != empty.Start {
+		t.Fatalf("empty batch: %+v, %v", got, err)
+	}
+	// The only batch starts the file.
+	_, l2, held2 := newLog(t)
+	want = appendN(t, l2, held2, "b_1", 1, "z")
+	l = l2
+	check("first batch")
+}

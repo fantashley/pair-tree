@@ -302,3 +302,58 @@ func TestBlobCorrupt(t *testing.T) {
 		t.Errorf("garbage: %v", err)
 	}
 }
+
+func TestRemoveTree(t *testing.T) {
+	s := newStore(t)
+	dir := filepath.Join(s.Root(), "threads", "thread_x")
+	if err := s.WriteFile(filepath.Join(dir, "sub", "a.json"), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveTree(dir); err != nil {
+		t.Fatal(err)
+	}
+	ents, err := os.ReadDir(filepath.Join(s.Root(), "threads"))
+	if err != nil || len(ents) != 0 {
+		t.Fatalf("left %v %v", ents, err)
+	}
+	if err := s.RemoveTree(dir); err != nil {
+		t.Errorf("missing folder: %v", err)
+	}
+	for _, bad := range []string{s.Root(), filepath.Join(s.Root(), "threads"), filepath.Dir(s.Root())} {
+		if err := s.RemoveTree(bad); err == nil {
+			t.Errorf("%s: removed", bad)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(s.Root(), "threads")); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestRemoveTreeFinishesLeftover(t *testing.T) {
+	s := newStore(t)
+	dir := filepath.Join(s.Root(), "worktrees", "wt_x")
+	left := filepath.Join(s.Root(), "worktrees", RemoveTreeTemp(dir))
+	if err := os.MkdirAll(filepath.Join(left, "deep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// dir is gone; only an interrupted removal's leftover remains.
+	if err := s.RemoveTree(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(left); !os.IsNotExist(err) {
+		t.Errorf("leftover: %v", err)
+	}
+	// A leftover and a new folder of the same name.
+	if err := os.MkdirAll(left, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteFile(filepath.Join(dir, "a"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveTree(dir); err != nil {
+		t.Fatal(err)
+	}
+	if ents, _ := os.ReadDir(filepath.Dir(dir)); len(ents) != 0 {
+		t.Errorf("left %v", ents)
+	}
+}

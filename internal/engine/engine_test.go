@@ -437,8 +437,11 @@ func TestAttachDetach(t *testing.T) {
 	r.Commit("one")
 	w := create(t, e, CreateOptions{Repo: r.Dir}).Worktree
 	w2 := create(t, e, CreateOptions{Repo: r.Dir}).Worktree
-	t1, t2 := store.NewID(store.PrefixThread), store.NewID(store.PrefixThread)
+	t1, t2 := newThread(t, e), newThread(t, e)
 
+	if _, _, err := e.Attach(ctx, w.ID, store.NewID(store.PrefixThread)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("attach to a thread that doesn't exist: %v", err)
+	}
 	if _, changed, err := e.Attach(ctx, w.ID, t1); err != nil || !changed {
 		t.Fatalf("attach: %v %v", changed, err)
 	}
@@ -499,8 +502,9 @@ func TestAttachConcurrent(t *testing.T) {
 	const n = 8
 	errs := make(chan error, n)
 	for range n {
+		th := newThread(t, e)
 		go func() {
-			_, _, err := e.Attach(context.Background(), w.ID, store.NewID(store.PrefixThread))
+			_, _, err := e.Attach(context.Background(), w.ID, th)
 			errs <- err
 		}()
 	}
@@ -541,7 +545,7 @@ func TestListSkipsUnfinishedAndTombstoned(t *testing.T) {
 	if err != nil || len(wts) != 1 || wts[0].ID != w.ID {
 		t.Fatalf("list: %+v %v", wts, err)
 	}
-	if _, _, err := e.Attach(context.Background(), gone.ID, store.NewID(store.PrefixThread)); !errors.Is(err, ErrNotFound) {
+	if _, _, err := e.Attach(context.Background(), gone.ID, newThread(t, e)); !errors.Is(err, ErrNotFound) {
 		t.Errorf("attach tombstoned: %v", err)
 	}
 }

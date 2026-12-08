@@ -634,3 +634,66 @@ func (l *Log) Sync(held *Locks) error {
 	}
 	return SyncDir(filepath.Dir(l.path))
 }
+
+// Last returns the log's last complete batch, reading only the end of the
+// file, or nil if the log has none (or doesn't exist). A writer holding
+// the log's lock uses it to number the next record without reading the
+// whole log. Damage a torn append can't explain is ErrLogCorrupt.
+func (l *Log) Last() (*Batch, error) {
+	f, err := os.Open(l.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	end, err := validEnd(f, st.Size())
+	if err != nil || end == 0 {
+		return nil, err
+	}
+	// The closing line ends at end; find where it starts.
+	window := int64(4 << 10)
+	var closing []byte
+	for {
+		from := max(0, end-window)
+		buf := make([]byte, end-from)
+		if _, err := f.ReadAt(buf, from); err != nil && err != io.EOF {
+			return nil, err
+		}
+		if i := bytes.LastIndexByte(buf[:len(buf)-1], '\n'); i >= 0 {
+			closing = buf[i+1 : len(buf)-1]
+			break
+		}
+		if from == 0 {
+			closing = buf[:len(buf)-1]
+			break
+		}
+		window *= 4
+	}
+	h, ok := parseLine(closing)
+	if !ok || !isEnd(h) || h.Start > end-int64(len(closing))-1 {
+		return nil, fmt.Errorf("%w: %s: the last batch has no closing line", ErrLogCorrupt, l.path)
+	}
+	body := make([]byte, end-h.Start-int64(len(closing))-1)
+	if _, err := f.ReadAt(body, h.Start); err != nil && err != io.EOF {
+		return nil, err
+	}
+	b := Batch{ID: h.Batch, Start: h.Start, End: end}
+	for len(body) > 0 {
+		i := bytes.IndexByte(body, '\n')
+		if i < 0 {
+			return nil, fmt.Errorf("%w: %s: the last batch is cut short", ErrLogCorrupt, l.path)
+		}
+		b.Records = append(b.Records, json.RawMessage(bytes.Clone(body[:i])))
+		body = body[i+1:]
+	}
+	if len(b.Records) != h.Count {
+		return nil, fmt.Errorf("%w: %s: the last batch has %d records, not %d", ErrLogCorrupt, l.path, len(b.Records), h.Count)
+	}
+	return &b, nil
+}

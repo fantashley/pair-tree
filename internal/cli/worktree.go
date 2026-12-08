@@ -3,7 +3,6 @@ package cli
 import (
 	"errors"
 	"fmt"
-	"os"
 	"strings"
 	"text/tabwriter"
 
@@ -214,14 +213,15 @@ func (a *app) worktreeOwnerCommand(attach bool) *cobra.Command {
 		Long: summary + `.
 
 A worktree has at most one owner thread. attach refuses a worktree another
-thread owns: detach it first. --thread defaults to $PAIRTREE_THREAD.`,
+thread owns: detach it first. The thread must exist, and a thread with an
+unfinished revert refuses both. The thread's log records the attach or
+detach. --thread defaults to $PAIRTREE_THREAD, else to the owner thread of
+the checkout that contains the current folder.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if thread == "" {
-				thread = os.Getenv("PAIRTREE_THREAD")
-			}
-			if thread == "" {
-				return errors.New("--thread is required")
+			thread, err := a.threadFor(thread, "--thread is required: pass it")
+			if err != nil {
+				return err
 			}
 			op := a.eng.Detach
 			if attach {

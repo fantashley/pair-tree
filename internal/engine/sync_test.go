@@ -180,7 +180,7 @@ func TestSyncRecordsLocalChanges(t *testing.T) {
 	r := syncRepo(t)
 	w, a, _ := twoCheckouts(t, e, r)
 	git(t, a, "config", "user.name", "Pat Person")
-	thread := store.NewID(store.PrefixThread)
+	thread := newThread(t, e)
 	if _, _, err := e.Attach(context.Background(), w.ID, thread); err != nil {
 		t.Fatal(err)
 	}
@@ -761,7 +761,7 @@ func TestSyncNeedsLocks(t *testing.T) {
 	r := syncRepo(t)
 	w, a, _ := twoCheckouts(t, e, r)
 	co := checkoutAt(t, e, a)
-	thread := store.NewID(store.PrefixThread)
+	thread := newThread(t, e)
 	if _, _, err := e.Attach(context.Background(), w.ID, thread); err != nil {
 		t.Fatal(err)
 	}
