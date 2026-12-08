@@ -117,6 +117,42 @@ func (l *Locks) Release() error {
 	return errors.Join(errs...)
 }
 
+// Retain releases every held lock except those in keep, which must all be
+// held, and goes on holding those. Releasing never breaks the global
+// order, so a command can keep part of its set, say a checkout's lock
+// while it runs something slow, without letting another command in
+// between.
+func (l *Locks) Retain(keep ...LockKey) error {
+	for _, k := range keep {
+		if !l.Holds(k) {
+			return fmt.Errorf("%s: %w", k, ErrLockNotHeld)
+		}
+	}
+	var errs []error
+	var keys []LockKey
+	var files []*os.File
+	for i := len(l.keys) - 1; i >= 0; i-- {
+		if slices.Contains(keep, l.keys[i]) {
+			continue
+		}
+		f := l.files[i]
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+			errs = append(errs, err)
+		}
+		if err := f.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for i, k := range l.keys {
+		if slices.Contains(keep, k) {
+			keys = append(keys, k)
+			files = append(files, l.files[i])
+		}
+	}
+	l.keys, l.files = keys, files
+	return errors.Join(errs...)
+}
+
 func (s *Store) lockPath(k LockKey) (string, error) {
 	switch k.Class {
 	case LockCheckout, LockWorktree, LockThread, LockProject:

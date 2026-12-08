@@ -26,8 +26,8 @@ us record our own work, so they come before 5, 7, 8 and 9.
 |---|---|---|---|---|
 | 1 | 1 | PairDB store: blobs, framed logs, atomic documents, locks | | done |
 | 2 | 2 | Projects and `worktree create` | 1 | done |
-| 3 | 3 | Checkouts: mount, adopt, prepare, linked files | 2 | **next** |
-| 4 | 4 | Sync engine: scan, transactions, displacement, recovery | 3 | |
+| 3 | 3 | Checkouts: mount, adopt, prepare, linked files | 2 | done |
+| 4 | 4 | Sync engine: scan, transactions, displacement, recovery | 3 | **next** |
 | 5 | 6 | Threads: create, list, show, append, archive, delete, search | 1, 2 | can run in parallel with 3 and 4 |
 | 6 | 10 | Claude Code integration: hooks, tool windows, leases | 4, 6 | |
 | 7 | 5 | Merge policy and conflicts, `resolve` | 4 | |
@@ -142,11 +142,41 @@ untracked non-ignored paths with none; sorted), `ReadBlobs` (one
   **issue 6 must add the check that the thread exists and the `attach` /
   `detach` events in the thread log.**
 
-`internal/cli` (cobra) and `cmd/pair-tree`: `worktree create|list|attach|
+`internal/cli` (cobra) and `cmd/pair-tree`: `worktree create|mount|list|attach|
 detach`, `--json` on every command; the root opens `store.OpenDefault()`.
 `--thread` defaults to `$PAIRTREE_THREAD`. `internal/gittest` builds
 temporary repositories and isolates git config and `$PAIRTREE_HOME`
 (`gittest.Setup`).
+
+Checkouts (issue 3), `internal/engine/checkout.go`, `setup.go`,
+`materialize.go`:
+
+* `Mount(ctx, MountOptions{Worktree, Dir, Existing, Output})`: a managed
+  clone (remotes, `local`, detached at the base commit with its tree as
+  the index, files = head manifest) or an adopted folder (nothing
+  written). Built in a staging folder, linked files included, then
+  renamed onto `DIR` (fails unless empty); then published; then prepare,
+  holding only the checkout's lock (`Locks.Retain`): its failure returns
+  the result and an error wrapping `ErrSetup`. Steps for tests: `clone`,
+  `materialize`, `link`, `place`, `record`, `register`, `prepare`.
+* Record `checkouts/<id>.json` = `Checkout{ID, Worktree, Path, Kind,
+  Synced{Seq, Manifest}, Pending}`; `Pending{Batch, Synced, Ops[]{Path,
+  From, To}}` is a placeholder for issue 4 to fill in and change as
+  needed. **`Worktree.Checkouts` (`[]CheckoutRef{ID, Path}`) is the
+  source of truth**: a record no worktree lists is ignored. Read with
+  `Checkout(id)`, `Checkouts(w)`, `CheckoutAt(path)` (path absolute,
+  symlinks resolved); lock sets with `WorktreeLocks(ids...)`.
+* `EnsureExcluded(ctx, repo)` adds `/.pairtree/` to info/exclude. Adopt
+  doesn't call it: sync must, before it creates `.pairtree/` in a
+  checkout.
+* The `tree` writer in `materialize.go` creates entries without following
+  links (`os.Root` per folder, checked against `Lstat`) and fsyncs them.
+* gitx: `Clone`, `AddRemote`, `RemoveRemote`, `RenameRemote`,
+  `RemoteURLs` (effective fetch and push URLs), `AddURL`, `AddPushURL`, `Fetch`, `HasCommit`, `DetachAt`, `SetUnborn`,
+  `GitPath`, `Ignored` (check-ignore), `Env`. store: `Locks.Retain`
+  releases all but some held locks.
+* CLI: `worktree mount REF [DIR] [--existing-checkout]` prints the
+  folder; `worktree list` shows checkouts.
 
 Not written yet: `internal/difftext`, `internal/hooks`,
 `integrations/claude-code/`. The planned layout is in

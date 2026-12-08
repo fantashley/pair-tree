@@ -57,6 +57,38 @@ func TestLockHolds(t *testing.T) {
 	}
 }
 
+func TestLockRetain(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	held, err := s.Lock(ctx, CheckoutLock("c"), WorktreeLock("w"), ProjectLock("p"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := held.Retain(ThreadLock("t")); !errors.Is(err, ErrLockNotHeld) {
+		t.Errorf("retaining a lock not held: %v", err)
+	}
+	if err := held.Retain(CheckoutLock("c")); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(held.Keys()) != fmt.Sprint([]LockKey{CheckoutLock("c")}) || !held.HoldsIn(s, CheckoutLock("c")) {
+		t.Errorf("keys: %v", held.Keys())
+	}
+	// The others are free; the checkout's isn't.
+	other, err := s.Lock(ctx, WorktreeLock("w"), ProjectLock("p"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Release()
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := s.Lock(short, CheckoutLock("c")); err == nil {
+		t.Error("took a retained lock")
+	}
+	if err := held.Release(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLockExcludesAndTimesOut(t *testing.T) {
 	s := newStore(t)
 	held, err := s.Lock(context.Background(), WorktreeLock("w"))

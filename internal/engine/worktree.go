@@ -46,9 +46,13 @@ type Worktree struct {
 	BaseCommit string `json:"base_commit,omitempty"`
 	// Owner is the thread that owns the worktree, or empty while it is
 	// detached. It is the only record of ownership.
-	Owner     string    `json:"owner,omitempty"`
-	Tombstone bool      `json:"tombstone,omitempty"`
-	Created   time.Time `json:"created"`
+	Owner string `json:"owner,omitempty"`
+	// Checkouts lists the worktree's checkouts. It is the record of which
+	// checkouts exist: a checkout record that isn't listed here is a mount
+	// that never finished, and is ignored. See checkout.go.
+	Checkouts []CheckoutRef `json:"checkouts,omitempty"`
+	Tombstone bool          `json:"tombstone,omitempty"`
+	Created   time.Time     `json:"created"`
 }
 
 // Start is a worktree's starting state: start.json. It is self-contained,
@@ -102,6 +106,10 @@ func (e *Engine) Worktree(ref string) (*Worktree, error) {
 // A folder without worktree.json is a create that never finished and is
 // skipped.
 func (e *Engine) ListWorktrees(thread string) ([]Worktree, error) {
+	return e.listWorktrees(thread, false)
+}
+
+func (e *Engine) listWorktrees(thread string, tombstoned bool) ([]Worktree, error) {
 	ents, err := os.ReadDir(filepath.Join(e.s.Root(), "worktrees"))
 	if err != nil {
 		return nil, err
@@ -118,7 +126,7 @@ func (e *Engine) ListWorktrees(thread string) ([]Worktree, error) {
 		if err != nil {
 			return nil, err
 		}
-		if w.Tombstone || thread != "" && w.Owner != thread {
+		if w.Tombstone && !tombstoned || thread != "" && w.Owner != thread {
 			continue
 		}
 		out = append(out, *w)

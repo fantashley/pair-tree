@@ -228,3 +228,58 @@ func TestHelpDoesNotNeedTheStore(t *testing.T) {
 		t.Errorf("help created PairDB: %v", err)
 	}
 }
+
+func TestWorktreeMountCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	out, _ := mustRun(t, "worktree", "create", r.Dir)
+	id := strings.TrimSpace(out)
+
+	out, errs := mustRun(t, "worktree", "mount", id)
+	dir := filepath.Join(r.Dir, ".pairtree", "worktrees", id)
+	if out != dir+"\n" {
+		t.Errorf("stdout %q, want %s", out, dir)
+	}
+	if !strings.Contains(errs, "mounted "+id+" at "+dir) || !strings.Contains(errs, "4 files and 2 symlinks") {
+		t.Errorf("stderr: %q", errs)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "run.sh")); err != nil || string(data) != "#!/bin/sh\n" {
+		t.Errorf("run.sh: %q %v", data, err)
+	}
+
+	out, _ = mustRun(t, "worktree", "list")
+	if !strings.Contains(out, "CHECKOUTS") || !strings.Contains(out, dir) {
+		t.Errorf("list:\n%s", out)
+	}
+
+	// Adopt the project folder, with --json.
+	out, errs = mustRun(t, "worktree", "mount", id, r.Dir, "--existing-checkout", "--json")
+	var res engine.Mounted
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if res.Kind != engine.CheckoutAdopted || res.Path != r.Dir || !strings.Contains(errs, "adopted "+r.Dir) {
+		t.Errorf("adopt: %+v %q", res, errs)
+	}
+	out, _ = mustRun(t, "worktree", "list", "--json")
+	var wts []engine.Worktree
+	if err := json.Unmarshal([]byte(out), &wts); err != nil || len(wts) != 1 || len(wts[0].Checkouts) != 2 ||
+		wts[0].Checkouts[1] != (engine.CheckoutRef{ID: res.ID, Path: r.Dir}) {
+		t.Errorf("list --json: %s %v", out, err)
+	}
+
+	mustFail(t, "not empty", "worktree", "mount", id, r.Dir)
+	mustFail(t, "needs the folder", "worktree", "mount", id, "--existing-checkout")
+	mustFail(t, "already checkout", "worktree", "mount", id, r.Dir, "--existing-checkout")
+	mustFail(t, "not a worktree ID", "worktree", "mount", "nope")
+	mustFail(t, "accepts between 1 and 2 arg", "worktree", "mount")
+
+	// A failing prepare: the checkout is made and printed, and the
+	// command fails. Prepare's output goes to stderr.
+	r.Write(".pairtree/prepare", "#!/bin/sh\necho from-prepare\nexit 1\n", 0o755)
+	code, out, errs := run(t, "worktree", "mount", id)
+	if code == 0 || !strings.HasPrefix(out, filepath.Join(r.Dir, ".pairtree", "worktrees", "co_")) ||
+		!strings.Contains(errs, "from-prepare") || !strings.Contains(errs, "prepare failed") {
+		t.Errorf("failing prepare: %d %q %q", code, out, errs)
+	}
+}

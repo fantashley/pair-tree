@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -14,9 +15,9 @@ import (
 func (a *app) worktreeCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "worktree",
-		Short: "Create, list and attach Pairtree worktrees",
+		Short: "Create, mount, list and attach Pairtree worktrees",
 	}
-	cmd.AddCommand(a.worktreeCreateCommand(), a.worktreeListCommand(),
+	cmd.AddCommand(a.worktreeCreateCommand(), a.worktreeMountCommand(), a.worktreeListCommand(),
 		a.worktreeOwnerCommand(true), a.worktreeOwnerCommand(false))
 	return cmd
 }
@@ -87,6 +88,76 @@ Prints the new worktree's ID.`,
 	return cmd
 }
 
+func (a *app) worktreeMountCommand() *cobra.Command {
+	var existing bool
+	cmd := &cobra.Command{
+		Use:   "mount REF [DIR] [--existing-checkout]",
+		Short: "Materialize a worktree as a checkout, or adopt DIR as one",
+		Long: `Make a checkout of the worktree REF: real files that Pairtree keeps in
+sync with the worktree.
+
+Without --existing-checkout, DIR (default
+<project>/.pairtree/worktrees/<worktree ID>, or <checkout ID> if that is
+taken) must be new or empty. It becomes a Git clone of the project folder
+with the project's remotes under their names, plus a remote named local
+for the project folder. HEAD is detached at the worktree's base commit and
+the files are exactly the worktree's. /.pairtree/ is added to
+.git/info/exclude in the project and the checkout. The ignored files
+listed in the project's .pairtree/linked (else .agents/linked) are
+symlinked to the project's copies. Then the project's .pairtree/prepare
+(else .agents/prepare) runs in the checkout; if it fails, the checkout
+still exists, and the command fails.
+
+With --existing-checkout, DIR must be the top level of a Git repository of
+the same project. Nothing in it is written: whatever differs from the
+worktree becomes a local change on the first sync.
+
+Prints the checkout's folder.`,
+		Args: cobra.RangeArgs(1, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			opts := engine.MountOptions{Worktree: args[0], Existing: existing, Output: a.stderr}
+			if len(args) > 1 {
+				if args[1] == "" {
+					return errors.New("empty folder")
+				}
+				opts.Dir = args[1]
+			}
+			res, err := a.eng.Mount(cmd.Context(), opts)
+			if res == nil {
+				return err
+			}
+			for _, w := range res.Warnings {
+				a.diag("warning: %s", w)
+			}
+			if res.Kind == engine.CheckoutAdopted {
+				a.diag("adopted %s as checkout %s of %s; what differs from the worktree becomes a local change on the first sync",
+					res.Path, res.ID, res.Worktree)
+			} else {
+				a.diag("mounted %s at %s as checkout %s: %d %s and %d %s",
+					res.Worktree, res.Path, res.ID,
+					res.Files, plural(res.Files, "file", "files"),
+					res.Symlinks, plural(res.Symlinks, "symlink", "symlinks"))
+			}
+			for _, p := range res.Linked {
+				a.diag("linked %s", p)
+			}
+			if res.Prepare != "" && err == nil {
+				a.diag("ran %s", res.Prepare)
+			}
+			if a.json {
+				if perr := a.printJSON(res); perr != nil {
+					return perr
+				}
+			} else if _, perr := fmt.Fprintln(a.stdout, res.Path); perr != nil {
+				return perr
+			}
+			return err
+		},
+	}
+	cmd.Flags().BoolVar(&existing, "existing-checkout", false, "adopt DIR as it is, without writing to it")
+	return cmd
+}
+
 func (a *app) worktreeListCommand() *cobra.Command {
 	var thread string
 	cmd := &cobra.Command{
@@ -113,10 +184,15 @@ func (a *app) worktreeListCommand() *cobra.Command {
 				return nil
 			}
 			tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "WORKTREE\tPROJECT\tOWNER\tBASE\tSOURCE\tREPO")
+			fmt.Fprintln(tw, "WORKTREE\tPROJECT\tOWNER\tBASE\tSOURCE\tREPO\tCHECKOUTS")
 			for _, w := range wts {
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", w.ID, w.Project,
-					orDash(w.Owner), orDash(short(w.BaseCommit)), w.Source, w.Repo)
+				var paths []string
+				for _, c := range w.Checkouts {
+					paths = append(paths, c.Path)
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", w.ID, w.Project,
+					orDash(w.Owner), orDash(short(w.BaseCommit)), w.Source, w.Repo,
+					orDash(strings.Join(paths, ", ")))
 			}
 			return tw.Flush()
 		},

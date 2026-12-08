@@ -74,6 +74,14 @@ var repoEnv = []string{
 
 func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = Env()
+	return cmd
+}
+
+// Env returns the process's environment without the variables that would
+// point git at another repository or index (GIT_DIR and friends), for git
+// and for programs that run git, such as a checkout's prepare script.
+func Env() []string {
 	env := os.Environ()
 	out := env[:0]
 	for _, kv := range env {
@@ -89,8 +97,7 @@ func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 			out = append(out, kv)
 		}
 	}
-	cmd.Env = out
-	return cmd
+	return out
 }
 
 // run runs git in dir and returns its standard output.
@@ -444,4 +451,209 @@ func (r *Repo) ReadBlobs(ctx context.Context, oids []string, fn func(oid string,
 		}
 	}
 	return nil
+}
+
+// Clone makes a new clone of the repository at src in the folder dst,
+// which must be absent or empty, without checking out any files. The
+// clone's remote is named origin, whatever clone.defaultRemoteName says,
+// and is src.
+func Clone(ctx context.Context, src, dst string) (*Repo, error) {
+	if !filepath.IsAbs(src) || !filepath.IsAbs(dst) {
+		return nil, fmt.Errorf("clone %s into %s: paths must be absolute", src, dst)
+	}
+	if _, err := run(ctx, filepath.Dir(dst), "clone", "--quiet", "--no-checkout", "--origin", "origin", "--", src, dst); err != nil {
+		return nil, err
+	}
+	return Open(ctx, dst)
+}
+
+// AddRemote adds a remote with the given name and URL.
+func (r *Repo) AddRemote(ctx context.Context, name, url string) error {
+	_, err := run(ctx, r.Dir, "remote", "add", "--", name, url)
+	return hideURL(err, url)
+}
+
+// RemoveRemote removes a remote and its remote-tracking branches.
+func (r *Repo) RemoveRemote(ctx context.Context, name string) error {
+	_, err := run(ctx, r.Dir, "remote", "remove", "--", name)
+	return err
+}
+
+// RenameRemote renames a remote, and its remote-tracking branches with it.
+func (r *Repo) RenameRemote(ctx context.Context, from, to string) error {
+	_, err := run(ctx, r.Dir, "remote", "rename", "--no-progress", "--", from, to)
+	return err
+}
+
+// Fetch fetches refspecs from url, without tags. A glob refspec that
+// matches nothing is not an error.
+func (r *Repo) Fetch(ctx context.Context, url string, refspecs ...string) error {
+	args := append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", url}, refspecs...)
+	_, err := run(ctx, r.Dir, args...)
+	return err
+}
+
+// HasCommit reports whether the repository holds the commit oid.
+func (r *Repo) HasCommit(ctx context.Context, oid string) (bool, error) {
+	_, err := run(ctx, r.Dir, "cat-file", "-e", "--end-of-options", oid+"^{commit}")
+	if err != nil {
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if exitCode(err) == 1 || exitCode(err) == 128 {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// DetachAt points HEAD straight at commit (a detached HEAD) and makes the
+// index commit's tree, without touching the files in the working tree or
+// any branch.
+func (r *Repo) DetachAt(ctx context.Context, commit string) error {
+	if _, err := run(ctx, r.Dir, "update-ref", "--no-deref", "-m", "pair-tree: detach", "HEAD", commit); err != nil {
+		return err
+	}
+	_, err := run(ctx, r.Dir, "read-tree", "--end-of-options", commit)
+	return err
+}
+
+// GitPath returns the absolute path of p inside the repository's Git
+// folder, as `git rev-parse --git-path` resolves it: a .git file (a
+// gitdir pointer) is followed, and in a linked worktree, shared files
+// such as info/exclude are in the common folder.
+func (r *Repo) GitPath(ctx context.Context, p string) (string, error) {
+	out, err := run(ctx, r.Dir, "rev-parse", "--git-path", p)
+	if err != nil {
+		return "", err
+	}
+	gp := strings.TrimSuffix(string(out), "\n")
+	if gp == "" {
+		return "", fmt.Errorf("git rev-parse --git-path %s: no path", p)
+	}
+	if !filepath.IsAbs(gp) {
+		gp = filepath.Join(r.Dir, gp)
+	}
+	return gp, nil
+}
+
+// Ignored returns the paths among paths (slash-separated, relative to the
+// top level) that git ignores, as `git check-ignore` reports them: a
+// tracked path is never ignored, and the type on disk decides whether a
+// pattern that ends in a slash matches.
+func (r *Repo) Ignored(ctx context.Context, paths []string) (map[string]bool, error) {
+	ignored := map[string]bool{}
+	if len(paths) == 0 {
+		return ignored, nil
+	}
+	var in bytes.Buffer
+	for _, p := range paths {
+		if strings.ContainsRune(p, 0) || strings.HasPrefix(p, "/") {
+			return nil, fmt.Errorf("bad path %q", p)
+		}
+		// check-ignore takes pathspecs, and doesn't support
+		// --literal-pathspecs: after "./", a leading ":" is no longer
+		// pathspec magic.
+		in.WriteString("./" + p)
+		in.WriteByte(0)
+	}
+	cmd := command(ctx, r.Dir, "check-ignore", "-z", "--stdin")
+	cmd.Stdin = &in
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// Exit code 1 means none of the paths is ignored.
+		if exitCode(err) != 1 {
+			return nil, &Error{Args: []string{"check-ignore", "-z", "--stdin"}, Stderr: stderr.String(), Err: err}
+		}
+	}
+	for _, p := range splitZ(stdout.Bytes()) {
+		ignored[strings.TrimPrefix(p, "./")] = true
+	}
+	return ignored, nil
+}
+
+// RemoteURLs returns where a remote fetches from and pushes to, as git
+// reports them (`remote get-url --all` and `--push --all`: insteadOf and
+// pushInsteadOf applied, push URLs falling back to the URLs), with local
+// paths anchored and resolved as in Remotes.
+func (r *Repo) RemoteURLs(ctx context.Context, name string) (urls, pushURLs []string, err error) {
+	get := func(push bool) ([]string, error) {
+		args := []string{"remote", "get-url", "--all"}
+		if push {
+			args = append(args, "--push")
+		}
+		out, err := run(ctx, r.Dir, append(args, "--", name)...)
+		if err != nil {
+			return nil, err
+		}
+		var vals []string
+		for _, u := range strings.Split(string(out), "\n") {
+			if u == "" {
+				continue
+			}
+			if IsLocalPath(u) {
+				u = resolveLocal(r.Dir, u)
+			}
+			vals = append(vals, u)
+		}
+		return vals, nil
+	}
+	if urls, err = get(false); err != nil {
+		return nil, nil, err
+	}
+	if pushURLs, err = get(true); err != nil {
+		return nil, nil, err
+	}
+	return urls, pushURLs, nil
+}
+
+// AddURL adds a URL to a remote.
+func (r *Repo) AddURL(ctx context.Context, name, url string) error {
+	_, err := run(ctx, r.Dir, "remote", "set-url", "--add", "--", name, url)
+	return hideURL(err, url)
+}
+
+// AddPushURL adds a push URL to a remote.
+func (r *Repo) AddPushURL(ctx context.Context, name, url string) error {
+	_, err := run(ctx, r.Dir, "remote", "set-url", "--add", "--push", "--", name, url)
+	return hideURL(err, url)
+}
+
+// SetUnborn points HEAD at branch, which must not exist yet, and empties
+// the index, without touching the files in the working tree: the state of
+// a repository before its first commit.
+func (r *Repo) SetUnborn(ctx context.Context, branch string) error {
+	ref := "refs/heads/" + branch
+	if _, err := run(ctx, r.Dir, "check-ref-format", ref); err != nil {
+		return err
+	}
+	if _, err := run(ctx, r.Dir, "rev-parse", "--verify", "--quiet", ref); err == nil {
+		return fmt.Errorf("branch %s already exists", branch)
+	}
+	if _, err := run(ctx, r.Dir, "symbolic-ref", "HEAD", ref); err != nil {
+		return err
+	}
+	_, err := run(ctx, r.Dir, "read-tree", "--empty")
+	return err
+}
+
+// hideURL replaces url in a failed git command's arguments and message,
+// since a URL can hold credentials.
+func hideURL(err error, url string) error {
+	var gerr *Error
+	if url == "" || !errors.As(err, &gerr) {
+		return err
+	}
+	args := slices.Clone(gerr.Args)
+	for i, a := range args {
+		if a == url {
+			args[i] = "<url>"
+		}
+	}
+	return &Error{Args: args, Stderr: strings.ReplaceAll(gerr.Stderr, url, "<url>"), Err: gerr.Err}
 }

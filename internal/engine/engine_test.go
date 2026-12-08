@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -173,7 +174,7 @@ func TestCreateFromCommit(t *testing.T) {
 		t.Errorf("edits.jsonl: %v", err)
 	}
 	got, err := e.Worktree(w.ID)
-	if err != nil || *got != w {
+	if err != nil || !reflect.DeepEqual(*got, w) {
 		t.Errorf("Worktree(%s) = %+v, %v", w.ID, got, err)
 	}
 }

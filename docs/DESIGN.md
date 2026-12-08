@@ -101,12 +101,13 @@ $PAIRTREE_HOME/
   worktrees/<worktree-id>/
     worktree.json           project, source folder, source (commit or working
                             copy), base commit, fork origin, owner,
-                            included paths, checkouts, tombstone
+                            included paths, checkouts (ID and path), tombstone
     start.json              the starting manifest (self-contained)
     edits.jsonl             edits, merge records, commit records (append-only)
     head.json               cache of the manifest at the latest record, with
                             its sequence and log offset
-  checkouts/<checkout-id>.json   path, worktree, last-synced manifest, pending sync
+  checkouts/<checkout-id>.json   path, worktree, kind, last-synced sequence and
+                                 manifest, pending sync
   sessions/claude-code/<session-id>.json   binding, epoch, lease
   locks/                    advisory lock files
 ```
@@ -551,25 +552,98 @@ the process by walking up its parent processes to the agent's executable.
 
 ## Checkouts
 
-Managed checkouts live in `<project>/.pairtree/worktrees/<name>`. Pairtree adds
-`/.pairtree/` to `.git/info/exclude` in the project and in each checkout. Each
-managed checkout is its own Git clone, not a `git worktree`:
+`pair-tree worktree mount REF [DIR]` makes a **managed checkout**. The
+project folder is the one the worktree was recorded from (or, if that is
+gone or now belongs to another project, the project's latest folder).
+`DIR` defaults to `<project>/.pairtree/worktrees/<name>`, where `<name>` is
+the worktree's ID, or the new checkout's ID (`co_…`) if that folder is
+already taken (not empty, or already a checkout), so a worktree can have
+several. `DIR` must be absent or an empty folder; anything else is refused
+rather than adopted. Each managed checkout is its own Git clone of the
+project folder, not a `git worktree`:
 
-* the project's remotes keep their names (e.g. `origin`), and
-* a `local` remote points back at your project folder, so an agent can
-  `git push local <branch>` to hand you a branch.
+* the project's remotes keep their names (e.g. `origin`) and fetch from
+  and push to where they do in the project (the URLs Git reports there,
+  rewrite rules applied, set as explicit URLs and push URLs; a warning
+  says if the checkout's own rules send them elsewhere), and their
+  remote-tracking branches are copied from the project, and
+* a `local` remote points back at your project folder (its branches are
+  `local/*`), so an agent can `git push local <branch>` to hand you a
+  branch. If the project already has a remote named `local`, that one is
+  kept, with a warning.
 
-When a checkout is created Pairtree runs `.pairtree/prepare` (or
-`.agents/prepare`) and symlinks the ignored files listed in `.pairtree/linked`
-(or `.agents/linked`) from the project folder.
+The clone's `HEAD` is detached at the worktree's base commit, with that
+commit's tree as its index, and its files are exactly the worktree head's
+manifest: file bytes and modes, symlinks as symlinks, nothing written
+through a symlink. So `git status` in the checkout shows the worktree's
+changes against its base commit. A worktree without a base commit gets an
+unborn `HEAD` (on a branch named after the worktree, if the project has
+commits by now) and an empty index. The checkout's last-synced manifest is
+that head.
+
+Pairtree adds `/.pairtree/` to `.git/info/exclude` (wherever
+`git rev-parse --git-path` puts it, so a `.git` file is followed) in the
+project, and in each managed checkout, whose exclude file starts as a copy
+of the project's so the same files are ignored in both. A line that
+already excludes `/.pairtree` is left alone. If the checkout's folder is
+inside the project and another ignore rule un-ignores it anyway (a later
+`!` pattern), the mount is refused.
+
+1. **Linked files.** Each path in the project's `.pairtree/linked` (else
+   `.agents/linked`) is symlinked into the checkout, pointing at the
+   project's copy. One path per line, relative to the project; blank lines
+   and lines starting with `#` are skipped, and surrounding spaces and a
+   trailing `/` are dropped. An entry that is absolute, has an empty, `.`
+   or `..` part or a `.git` part in any letter case, or starts with
+   `.pairtree`, fails the whole mount before anything is written. A path
+   that the project doesn't have, that the checkout already has (a
+   recorded file, say), that is below something in the checkout that isn't
+   a folder, or that Git doesn't ignore in the checkout once it is a link
+   (a pattern ending in `/` matches folders, not links to them), is
+   skipped with a warning, since a sync would otherwise record it.
+2. **Placing.** All of the above happens in a staging folder that the
+   mount creates, only its owner can enter, and Git ignores: in the
+   project's `.pairtree/staging/` for a checkout inside the project (if
+   that is on the same file system as `DIR`), else next to `DIR`. It is then renamed onto `DIR`, taking the permissions of
+   the empty folder it replaces, or else the umask's. The rename fails if
+   `DIR` holds anything by then, so nothing someone else put there is ever
+   replaced or removed; a failure up to here removes only the staging
+   folder. The checkout is then published. If publishing
+   fails, the files stay in `DIR` (the checkout may be listed already) and
+   the error says so.
+3. **Prepare.** The project's `.pairtree/prepare` (else `.agents/prepare`)
+   runs with the checkout as its working folder, after linking so it can
+   use the links, with `PAIRTREE_PROJECT`, `PAIRTREE_CHECKOUT` and
+   `PAIRTREE_WORKTREE` set. Its output goes to stderr. The first of the two
+   that exists is the one: if it isn't executable, nothing runs, with a
+   warning. It runs holding only the checkout's lock, kept from the
+   mount's lock set, so it doesn't hold up the worktree's other checkouts
+   and no sync of this one starts before it ends. If it fails, the
+   checkout exists and the command reports the error.
 
 A project folder can also be **adopted** as a checkout with
 `pair-tree worktree mount REF DIR --existing-checkout`. That is not isolated.
-Adopting never writes to `DIR`: the checkout's last-synced manifest starts as
-the worktree head, so anything in `DIR` that differs becomes a local change
-on the first sync, attributed to the person. With `"adopt": true` in
+`DIR` must be the top level of a Git repository of the same project (the
+same identity). Adopting never writes to `DIR`, not even its `.git`: the
+checkout's last-synced manifest starts as the worktree head, so anything in
+`DIR` that differs becomes a local change on the first sync, attributed to
+the person. A sync that is about to create `.pairtree/` in a checkout adds
+the exclude line first. With `"adopt": true` in
 `.pairtree/settings.json`, the Claude Code integration creates the worktree
 with `--from-working-copy`, so there is no difference to begin with.
+
+**Records.** `checkouts/<id>.json` holds the checkout's path (absolute,
+symlinks resolved), worktree, kind (`managed` or `adopted`), last-synced
+state (`synced`: the worktree's sequence and manifest) and `pending`
+(`null` outside a sync). `worktree.json`'s `checkouts` lists each checkout's
+ID and path, and is the record of which checkouts exist: a mount writes the
+checkout record first and publishes it by adding it to the list, under the
+checkout's, worktree's and project's locks. A record no worktree lists is a
+mount that never finished, and is ignored. So the locks for every checkout
+of a worktree are computed from `worktree.json`, and re-read under the
+worktree's lock; and finding the checkout at a folder reads only
+`worktree.json` files. A folder can be only one checkout. A worktree with
+unresolved conflicts can't be mounted yet.
 
 ## Merging worktrees
 
@@ -672,8 +746,10 @@ pair-tree worktree create [REPO] [REV] [--from-working-copy]
                                         files) and cannot be combined with REV;
                                         a repository with no commits needs it
 pair-tree worktree mount REF [DIR] [--existing-checkout]
-                                        materialize a checkout (default
-                                        <project>/.pairtree/worktrees/<name>), or adopt DIR
+                                        materialize a checkout in a new or empty
+                                        DIR (default <project>/.pairtree/worktrees/
+                                        <worktree or checkout ID>), or adopt DIR
+                                        as it is
 pair-tree worktree list [--thread T]
 pair-tree worktree attach|detach REF --thread T
 pair-tree worktree diff REF [--merge SRC] [--since SEQ]

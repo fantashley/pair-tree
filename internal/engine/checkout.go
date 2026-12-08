@@ -1,0 +1,838 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/fantashley/pair-tree/internal/gitx"
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+// Checkout kinds.
+const (
+	// CheckoutManaged is a Git clone of the project that Pairtree made and
+	// filled with the worktree's files.
+	CheckoutManaged = "managed"
+	// CheckoutAdopted is an existing folder that Pairtree took on as it
+	// was, without writing to it.
+	CheckoutAdopted = "adopted"
+)
+
+// PairtreeDir is Pairtree's folder inside a project or checkout. Managed
+// checkouts live in <project>/.pairtree/worktrees/<name>.
+const PairtreeDir = ".pairtree"
+
+// CheckoutRef is a worktree's entry for one of its checkouts, in
+// worktree.json. The list of these is the record of which checkouts exist
+// (see Checkout). A checkout's path never changes, so it is kept here
+// too: finding the checkout at a folder reads no checkout record.
+type CheckoutRef struct {
+	ID   string `json:"id"`
+	Path string `json:"path"`
+}
+
+// Synced is the state a checkout last agreed on with its worktree: the
+// worktree's manifest after record Seq. Paths where the files on disk
+// differ from Manifest are local changes; paths where the worktree's head
+// differs from it are remote changes.
+type Synced struct {
+	Seq      int64    `json:"seq"`
+	Manifest Manifest `json:"manifest"`
+}
+
+// Pending is an unfinished sync transaction, saved in the checkout record
+// before its batch is appended. See docs/DESIGN.md, "Sync transactions".
+// The sync engine (issue 4) owns its contents.
+type Pending struct {
+	Batch string `json:"batch"`
+	// Synced is the last-synced state once the transaction finishes.
+	Synced Synced `json:"synced"`
+	// Ops are the writeback's operations, in order.
+	Ops []PendingOp `json:"ops"`
+}
+
+// PendingOp is one path a sync writes back: the entry on disk before
+// (From) and the entry expected after (To); nil is absent.
+type PendingOp struct {
+	Path string `json:"path"`
+	From *Entry `json:"from"`
+	To   *Entry `json:"to"`
+}
+
+// Checkout is a worktree materialized as real files: checkouts/<id>.json.
+//
+// The record is written before its worktree lists it, and only the
+// worktree's list (Worktree.Checkouts, under the worktree's lock) says that
+// it exists: a record that no worktree lists is a mount that never
+// finished. Worktree and Path never change.
+type Checkout struct {
+	ID       string `json:"id"`
+	Worktree string `json:"worktree"`
+	// Path is the checkout's folder: absolute, with symbolic links
+	// resolved.
+	Path string `json:"path"`
+	Kind string `json:"kind"`
+	// Synced is the last-synced state.
+	Synced Synced `json:"synced"`
+	// Pending is an unfinished sync, or nil.
+	Pending *Pending  `json:"pending"`
+	Created time.Time `json:"created"`
+}
+
+// Checkout reads the checkout record with the given ID. It doesn't check
+// that the checkout's worktree lists it.
+func (e *Engine) Checkout(id string) (*Checkout, error) {
+	if !store.HasPrefix(id, store.PrefixCheckout) {
+		return nil, fmt.Errorf("%q is not a checkout ID (like co_3f8h2n5r0b6d)", id)
+	}
+	path, err := e.s.CheckoutPath(id)
+	if err != nil {
+		return nil, err
+	}
+	var c Checkout
+	if err := store.ReadJSON(path, &c); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("checkout %s: %w", id, ErrNotFound)
+		}
+		return nil, err
+	}
+	if c.ID != id {
+		return nil, fmt.Errorf("%s names checkout %q", path, c.ID)
+	}
+	return &c, nil
+}
+
+// Checkouts returns the records of the checkouts the worktree lists, in
+// the order they were mounted.
+func (e *Engine) Checkouts(w *Worktree) ([]Checkout, error) {
+	out := make([]Checkout, 0, len(w.Checkouts))
+	for _, ref := range w.Checkouts {
+		c, err := e.Checkout(ref.ID)
+		if err != nil {
+			return nil, fmt.Errorf("worktree %s lists checkout %s: %w", w.ID, ref.ID, err)
+		}
+		if c.Worktree != w.ID || c.Path != ref.Path {
+			return nil, fmt.Errorf("worktree %s lists checkout %s at %s, but its record says worktree %s at %s",
+				w.ID, ref.ID, ref.Path, c.Worktree, c.Path)
+		}
+		out = append(out, *c)
+	}
+	return out, nil
+}
+
+// CheckoutAt returns the worktree and checkout whose folder is path, which
+// must be absolute with symbolic links resolved, or ErrNotFound.
+func (e *Engine) CheckoutAt(path string) (*Worktree, *CheckoutRef, error) {
+	wts, err := e.listWorktrees("", true)
+	if err != nil {
+		return nil, nil, err
+	}
+	for i := range wts {
+		for _, ref := range wts[i].Checkouts {
+			if ref.Path == path {
+				return &wts[i], &ref, nil
+			}
+		}
+	}
+	return nil, nil, fmt.Errorf("checkout at %s: %w", path, ErrNotFound)
+}
+
+// WorktreeLocks returns the locks a command needs to work on every
+// checkout of the given worktrees: each worktree's lock and the lock of
+// each checkout it lists. Checkouts are listed and unlisted only under the
+// worktree's lock, so a store.WithLocks plan built on it sees a checkout
+// mounted while it waited.
+func (e *Engine) WorktreeLocks(ids ...string) ([]store.LockKey, error) {
+	var keys []store.LockKey
+	for _, id := range ids {
+		w, err := e.Worktree(id)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, store.WorktreeLock(id))
+		for _, ref := range w.Checkouts {
+			keys = append(keys, store.CheckoutLock(ref.ID))
+		}
+	}
+	return store.SortLockKeys(keys), nil
+}
+
+// MountOptions say what Mount does.
+type MountOptions struct {
+	// Worktree is the worktree's ID.
+	Worktree string
+	// Dir is the checkout's folder. "" means a managed checkout in
+	// <project>/.pairtree/worktrees/<name>: <name> is the worktree's ID,
+	// or the new checkout's ID if that folder is taken.
+	Dir string
+	// Existing adopts Dir, the top level of a Git repository of the same
+	// project, as it is, without writing to it.
+	Existing bool
+	// Output receives the prepare script's output. nil discards it.
+	Output io.Writer
+}
+
+// Mounted is the result of Mount.
+type Mounted struct {
+	ID       string `json:"id"`
+	Worktree string `json:"worktree"`
+	Path     string `json:"path"`
+	Kind     string `json:"kind"`
+	// Seq is the worktree record the checkout's last-synced state is at.
+	Seq      int64 `json:"seq"`
+	Files    int   `json:"files"`
+	Symlinks int   `json:"symlinks"`
+	// Linked lists the paths symlinked to the project's copies.
+	Linked []string `json:"linked,omitempty"`
+	// Prepare is the prepare script that ran, relative to the project.
+	Prepare string `json:"prepare,omitempty"`
+	// Warnings are problems that didn't stop the mount.
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// ErrSetup is wrapped by the error Mount returns, together with a result,
+// when the checkout was made and listed but its prepare script failed.
+// The checkout exists and can be synced.
+var ErrSetup = errors.New("setting up the checkout failed")
+
+// ErrDirNotEmpty is returned for a managed checkout's folder that already
+// holds something.
+var ErrDirNotEmpty = errors.New("exists and is not empty; pass an empty or new folder, or --existing-checkout to adopt it as it is")
+
+// ErrConflicted is returned when mounting a worktree with unresolved
+// conflicts, which can't be materialized yet.
+var ErrConflicted = errors.New("has unresolved conflicts")
+
+// Mount makes a checkout of a worktree.
+//
+// A managed checkout (the default) is a new Git clone of the project
+// folder in opts.Dir, which must be absent or empty. The clone keeps the
+// project's remotes under their names, fetching from and pushing to where
+// they do in the project, and gets a
+// remote named local that points at the project folder. Its HEAD is
+// detached at the worktree's base commit, with the base commit's tree as
+// its index (or unborn, for a worktree without one), and its files are
+// exactly the worktree head's manifest. /.pairtree/ is added to
+// .git/info/exclude in the project and the clone (the clone's starts as a
+// copy of the project's). The ignored files the project's
+// .pairtree/linked (else .agents/linked) lists are symlinked to the
+// project's copies. All this happens in a staging folder that is renamed
+// into place, which fails if the folder isn't empty by then; a failure
+// before that removes only the staging folder. The record is then
+// published, and the project's .pairtree/prepare (else .agents/prepare)
+// runs in the checkout holding only the checkout's lock: if it fails,
+// Mount returns the result and an error wrapping ErrSetup.
+//
+// Adopting (opts.Existing) writes nothing to opts.Dir, which must be the
+// top level of a Git repository of the worktree's project: anything there
+// that differs from the worktree's head becomes a local change on the
+// first sync.
+//
+// Either way the checkout's last-synced state is the worktree's head, and
+// the record is written under the checkout's, worktree's and project's
+// locks and published by listing it in worktree.json.
+func (e *Engine) Mount(ctx context.Context, opts MountOptions) (*Mounted, error) {
+	w, err := e.Worktree(opts.Worktree)
+	if err != nil {
+		return nil, err
+	}
+	if w.Tombstone {
+		return nil, fmt.Errorf("worktree %s: %w", w.ID, ErrNotFound)
+	}
+	p, err := e.Project(w.Project)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Existing {
+		if opts.Dir == "" {
+			return nil, errors.New("--existing-checkout needs the folder to adopt")
+		}
+		return e.adopt(ctx, w, opts.Dir)
+	}
+	return e.mountManaged(ctx, w, p, opts)
+}
+
+// lockedWorktree re-reads the worktree and its head under its lock.
+func (e *Engine) lockedWorktree(id string) (*Worktree, *State, error) {
+	w, err := e.Worktree(id)
+	if err != nil {
+		return nil, nil, err
+	}
+	if w.Tombstone {
+		return nil, nil, fmt.Errorf("worktree %s: %w", id, ErrNotFound)
+	}
+	st, err := e.Head(id)
+	if err != nil {
+		return nil, nil, err
+	}
+	for path, ent := range st.Manifest {
+		if ent.Type == TypeConflict {
+			return nil, nil, fmt.Errorf("worktree %s %w (%s, for one); mounting one isn't supported yet", id, ErrConflicted, path)
+		}
+	}
+	return w, st, nil
+}
+
+func (e *Engine) adopt(ctx context.Context, w *Worktree, dir string) (*Mounted, error) {
+	repo, err := gitx.Open(ctx, dir)
+	if err != nil {
+		return nil, fmt.Errorf("adopting %s: %w", dir, err)
+	}
+	remotes, err := repo.Remotes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	kind, ident := ProjectIdentity(repo.Dir, remotes)
+	if id := ProjectID(kind, ident); id != w.Project {
+		return nil, fmt.Errorf("%s belongs to project %s (%s %s), not to worktree %s's project %s",
+			repo.Dir, id, kind, ident, w.ID, w.Project)
+	}
+	co := Checkout{ID: store.NewID(store.PrefixCheckout), Worktree: w.ID, Path: repo.Dir, Kind: CheckoutAdopted}
+	held, err := e.s.Lock(ctx, store.CheckoutLock(co.ID), store.WorktreeLock(w.ID), store.ProjectLock(w.Project))
+	if err != nil {
+		return nil, err
+	}
+	defer held.Release()
+	w, st, err := e.lockedWorktree(w.ID)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.checkPathFree(co.Path); err != nil {
+		return nil, err
+	}
+	co.Synced = Synced{Seq: st.Seq, Manifest: st.Manifest}
+	if err := e.register(ctx, w, &co); err != nil {
+		return nil, err
+	}
+	return &Mounted{ID: co.ID, Worktree: w.ID, Path: co.Path, Kind: co.Kind, Seq: st.Seq}, nil
+}
+
+// checkPathFree refuses a folder that is already a checkout.
+func (e *Engine) checkPathFree(path string) error {
+	w, ref, err := e.CheckoutAt(path)
+	switch {
+	case errors.Is(err, ErrNotFound):
+		return nil
+	case err != nil:
+		return err
+	}
+	return fmt.Errorf("%s is already checkout %s of worktree %s", path, ref.ID, w.ID)
+}
+
+// register writes the checkout's record and publishes it by listing it in
+// its worktree. The caller holds the checkout's and worktree's locks and
+// read w under them.
+//
+// A record is never removed on failure: a write that fails may still have
+// landed (the rename done, the folder sync failed), so a worktree.json
+// that lists the checkout always has its record. A record no worktree
+// lists is ignored.
+func (e *Engine) register(ctx context.Context, w *Worktree, co *Checkout) error {
+	co.Created = e.now()
+	recPath, err := e.s.CheckoutPath(co.ID)
+	if err != nil {
+		return err
+	}
+	wtPath, err := e.worktreePath(w.ID, WorktreeFile)
+	if err != nil {
+		return err
+	}
+	if err := e.atStep("record"); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := e.s.WriteJSON(recPath, co); err != nil {
+		return err
+	}
+	if err := e.atStep("register"); err != nil {
+		return err
+	}
+	listed := *w
+	listed.Checkouts = append(slices.Clone(w.Checkouts), CheckoutRef{ID: co.ID, Path: co.Path})
+	if err := e.s.WriteJSON(wtPath, &listed); err != nil {
+		return err
+	}
+	*w = listed
+	return nil
+}
+
+// projectFolder returns the folder to clone a worktree's project from: the
+// folder the worktree was recorded from, else the project's latest folder,
+// whichever is still the top level of a repository of the project.
+func (e *Engine) projectFolder(ctx context.Context, w *Worktree, p *Project) (*gitx.Repo, []gitx.Remote, error) {
+	var errs []error
+	for i, dir := range []string{w.Repo, p.Root} {
+		if i == 1 && dir == w.Repo {
+			break
+		}
+		repo, err := gitx.Open(ctx, dir)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		remotes, err := repo.Remotes(ctx)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if ProjectID(ProjectIdentity(repo.Dir, remotes)) != w.Project {
+			errs = append(errs, fmt.Errorf("%s is no longer a repository of project %s", repo.Dir, w.Project))
+			continue
+		}
+		return repo, remotes, nil
+	}
+	return nil, nil, fmt.Errorf("can't find worktree %s's project folder: %w", w.ID, errors.Join(errs...))
+}
+
+func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts MountOptions) (*Mounted, error) {
+	proj, remotes, err := e.projectFolder(ctx, w, p)
+	if err != nil {
+		return nil, err
+	}
+	// An unsafe linked list refuses the mount before anything is written.
+	linkedFile, linked, err := readLinked(proj.Dir)
+	if err != nil {
+		return nil, err
+	}
+	co := Checkout{ID: store.NewID(store.PrefixCheckout), Worktree: w.ID, Kind: CheckoutManaged}
+	coLock := store.CheckoutLock(co.ID)
+	held, err := e.s.Lock(ctx, coLock, store.WorktreeLock(w.ID), store.ProjectLock(w.Project))
+	if err != nil {
+		return nil, err
+	}
+	defer held.Release()
+	w, st, err := e.lockedWorktree(w.ID)
+	if err != nil {
+		return nil, err
+	}
+	res := &Mounted{ID: co.ID, Worktree: w.ID, Kind: co.Kind, Seq: st.Seq}
+
+	// Excluded before a checkout's folder appears below the project.
+	if _, err := EnsureExcluded(ctx, proj); err != nil {
+		return nil, fmt.Errorf("excluding %s in %s: %w", ExcludeLine, proj.Dir, err)
+	}
+	dir := opts.Dir
+	if dir == "" {
+		dir, err = e.defaultDir(proj.Dir, w.ID, co.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	co.Path, err = checkoutTarget(dir)
+	if err != nil {
+		return nil, err
+	}
+	res.Path = co.Path
+	if err := e.checkPathFree(co.Path); err != nil {
+		return nil, err
+	}
+	if err := checkExcludedIn(ctx, proj, co.Path); err != nil {
+		return nil, err
+	}
+
+	// Everything is made in a staging folder this mount creates, and so
+	// owns: a failure removes only that. It is moved into place with a
+	// rename that fails if the target holds anything, so nothing anyone
+	// else put there is ever replaced or removed.
+	staging, err := stagingDir(proj.Dir, co)
+	if err != nil {
+		return nil, err
+	}
+	// Made with the umask's permissions, which the checkout gets unless
+	// it replaces a folder, whose permissions it keeps. Until then only
+	// the owner can look inside.
+	if err := os.Mkdir(staging, 0o777); err != nil {
+		return nil, err
+	}
+	placed := false
+	defer func() {
+		if !placed {
+			os.RemoveAll(staging)
+		}
+	}()
+	perm, err := stagingPerm(staging, co.Path)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(staging, 0o700); err != nil {
+		return nil, err
+	}
+	if err := checkExcludedIn(ctx, proj, staging); err != nil {
+		return nil, err
+	}
+	if err := e.atStep("clone"); err != nil {
+		return nil, err
+	}
+	clone, err := gitx.Clone(ctx, proj.Dir, staging)
+	if err != nil {
+		return nil, err
+	}
+	warn, err := setupClone(ctx, clone, proj, remotes, w)
+	if err != nil {
+		return nil, err
+	}
+	res.Warnings = append(res.Warnings, warn...)
+	if err := e.atStep("materialize"); err != nil {
+		return nil, err
+	}
+	res.Files, res.Symlinks, err = e.materialize(ctx, clone.Dir, st.Manifest)
+	if err != nil {
+		return nil, err
+	}
+	// Links are made and checked before the checkout is published, so
+	// one Git doesn't ignore never survives in a checkout.
+	if err := e.atStep("link"); err != nil {
+		return nil, err
+	}
+	res.Linked, err = link(ctx, proj, clone, linkedFile, linked, &res.Warnings)
+	if err != nil {
+		return nil, fmt.Errorf("linking the files %s lists: %w", linkedFile, err)
+	}
+	if err := e.atStep("place"); err != nil {
+		return nil, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(staging, perm); err != nil {
+		return nil, err
+	}
+	// rename(2), unlike os.Rename, replaces an empty folder, and only an
+	// empty one.
+	if err := syscall.Rename(staging, co.Path); err != nil {
+		if errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, fmt.Errorf("%s %w", co.Path, ErrDirNotEmpty)
+		}
+		return nil, &os.LinkError{Op: "rename", Old: staging, New: co.Path, Err: err}
+	}
+	placed = true
+	if err := store.SyncDir(filepath.Dir(co.Path)); err != nil {
+		return nil, fmt.Errorf("%w; the checkout's files were left at %s, unregistered: remove them before mounting there again", err, co.Path)
+	}
+	co.Synced = Synced{Seq: st.Seq, Manifest: st.Manifest}
+	if err := e.register(ctx, w, &co); err != nil {
+		return nil, fmt.Errorf("%w; the checkout's files were left at %s, unregistered unless worktree %s lists %s: remove them before mounting there again",
+			err, co.Path, w.ID, co.ID)
+	}
+
+	// The checkout exists. Prepare runs holding only its lock, so a long
+	// prepare doesn't hold up the worktree's other checkouts, and no
+	// sync of this one starts before it ends.
+	if err := held.Retain(coLock); err != nil {
+		return res, fmt.Errorf("checkout %s was created at %s, but %w: %w", co.ID, co.Path, ErrSetup, err)
+	}
+	if err := e.prepare(ctx, &co, proj, opts.Output, res); err != nil {
+		return res, fmt.Errorf("checkout %s was created at %s, but %w: %w", co.ID, co.Path, ErrSetup, err)
+	}
+	return res, nil
+}
+
+// defaultDir returns <project>/.pairtree/worktrees/<worktree ID>, or
+// <checkout ID> instead if that folder is taken: anything but absent or
+// an empty folder, or already a checkout.
+func (e *Engine) defaultDir(project, wt, co string) (string, error) {
+	base := filepath.Join(project, PairtreeDir, "worktrees")
+	cand := filepath.Join(base, wt)
+	real, err := checkoutTarget(cand)
+	if errors.Is(err, ErrDirNotEmpty) {
+		return filepath.Join(base, co), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if _, _, err := e.CheckoutAt(real); errors.Is(err, ErrNotFound) {
+		return cand, nil
+	} else if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, co), nil
+}
+
+// checkoutTarget returns the absolute path, with symbolic links resolved,
+// that a managed checkout in dir goes to. dir must be absent or an empty
+// folder (or a link to one), else the error wraps ErrDirNotEmpty. Missing
+// folders above it are created. Nothing that isn't a folder is opened, so
+// a FIFO can't block it.
+func checkoutTarget(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	st, err := os.Stat(abs)
+	if errors.Is(err, fs.ErrNotExist) {
+		if _, lerr := os.Lstat(abs); lerr == nil {
+			return "", fmt.Errorf("%s is a dangling symbolic link: %w", abs, ErrDirNotEmpty)
+		}
+		parent := filepath.Dir(abs)
+		if err := mkdirAllDurable(parent); err != nil {
+			return "", err
+		}
+		realParent, err := filepath.EvalSymlinks(parent)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(realParent, filepath.Base(abs)), nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !st.IsDir() {
+		return "", fmt.Errorf("%s is not a folder: %w", abs, ErrDirNotEmpty)
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	f, err := os.OpenFile(real, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(1)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	if len(names) > 0 {
+		return "", fmt.Errorf("%s %w", abs, ErrDirNotEmpty)
+	}
+	return real, nil
+}
+
+// stagingDir returns the folder a managed checkout is built in before it
+// is renamed onto co.Path. It must be on the same file system as co.Path,
+// and for a checkout inside the project Git must ignore it there (the
+// caller checks), so a staging folder, or one a killed mount left behind,
+// never shows in the project. Outside the project it is next to co.Path.
+// Inside, it is in the project's .pairtree/staging, unless that is on
+// another file system (co.Path is below a mount point); then it is next
+// to co.Path too.
+func stagingDir(project string, co Checkout) (string, error) {
+	parent := filepath.Dir(co.Path)
+	sibling := filepath.Join(parent, "."+filepath.Base(co.Path)+".pairtree-"+co.ID)
+	rel, err := filepath.Rel(project, co.Path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return sibling, nil
+	}
+	dir := filepath.Join(project, PairtreeDir, "staging")
+	if err := mkdirAllDurable(dir); err != nil {
+		return "", err
+	}
+	same, err := sameFileSystem(dir, parent)
+	if err != nil {
+		return "", err
+	}
+	if !same {
+		return sibling, nil
+	}
+	return filepath.Join(dir, co.ID), nil
+}
+
+// sameFileSystem reports whether the folders a and b are on the same file
+// system, so a rename can move an entry from one to the other.
+func sameFileSystem(a, b string) (bool, error) {
+	sa, err := os.Stat(a)
+	if err != nil {
+		return false, err
+	}
+	sb, err := os.Stat(b)
+	if err != nil {
+		return false, err
+	}
+	da, ok1 := sa.Sys().(*syscall.Stat_t)
+	db, ok2 := sb.Sys().(*syscall.Stat_t)
+	if !ok1 || !ok2 {
+		return false, fmt.Errorf("can't tell which file system %s and %s are on", a, b)
+	}
+	return da.Dev == db.Dev, nil
+}
+
+// stagingPerm returns the permissions the checkout's folder gets: those
+// of the empty folder at target if there is one, else those that staging,
+// just made, got from the umask.
+func stagingPerm(staging, target string) (fs.FileMode, error) {
+	st, err := os.Stat(target)
+	if errors.Is(err, fs.ErrNotExist) {
+		st, err = os.Stat(staging)
+	}
+	if err != nil {
+		return 0, err
+	}
+	return st.Mode().Perm(), nil
+}
+
+// checkExcludedIn refuses a checkout folder inside the project that Git
+// wouldn't ignore there despite the exclude line (a later "!" pattern,
+// say): the project would show it, and a broad add would take it in.
+func checkExcludedIn(ctx context.Context, proj *gitx.Repo, path string) error {
+	rel, err := filepath.Rel(proj.Dir, path)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return nil
+	}
+	rel = filepath.ToSlash(rel)
+	// Git decides by what is on disk whether a pattern ending in "/"
+	// matches, so the folder must exist as one while it looks. One made
+	// here is removed with rmdir, which removes only an empty folder.
+	if err := os.Mkdir(path, 0o777); err == nil {
+		defer os.Remove(path)
+	} else if !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	ignored, err := proj.Ignored(ctx, []string{rel})
+	if err != nil {
+		return err
+	}
+	if !ignored[rel] {
+		return fmt.Errorf("Git doesn't ignore %s in %s, though %s is in its info/exclude: another ignore rule un-ignores it; fix that, or mount in another folder", rel, proj.Dir, ExcludeLine)
+	}
+	return nil
+}
+
+// mkdirAllDurable creates dir and any missing parents, fsyncing the folder
+// each new one is in.
+func mkdirAllDurable(dir string) error {
+	if _, err := os.Lstat(dir); err == nil {
+		return nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	parent := filepath.Dir(dir)
+	if parent != dir {
+		if err := mkdirAllDurable(parent); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(dir, 0o777); err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	return store.SyncDir(parent)
+}
+
+// setupClone gives a new managed clone the project's remotes (with their
+// push URLs) and remote-tracking branches, a remote named local for the
+// project folder, the project's info/exclude, and a detached HEAD at the
+// worktree's base commit with its tree as the index. A worktree without a
+// base commit gets an unborn HEAD and an empty index.
+func setupClone(ctx context.Context, clone, proj *gitx.Repo, remotes []gitx.Remote, w *Worktree) (warnings []string, err error) {
+	hasLocal := false
+	for _, r := range remotes {
+		hasLocal = hasLocal || r.Name == "local"
+	}
+	// The clone's origin is the project folder: it becomes local, with
+	// its remote-tracking branches (the project's own branches).
+	if hasLocal {
+		if err := clone.RemoveRemote(ctx, "origin"); err != nil {
+			return nil, err
+		}
+		warnings = append(warnings, "the project has a remote named local, so the checkout keeps it and has no remote for the project folder")
+	} else if err := clone.RenameRemote(ctx, "origin", "local"); err != nil {
+		return nil, err
+	}
+	var refspecs []string
+	for _, r := range remotes {
+		// Where the project fetches from and pushes to, with every
+		// rewrite rule it sees applied (its own config's too), as
+		// explicit URLs and push URLs.
+		urls, push, err := proj.RemoteURLs(ctx, r.Name)
+		if err != nil {
+			return nil, err
+		}
+		if len(urls) == 0 {
+			return nil, fmt.Errorf("remote %s in %s has no URL", r.Name, proj.Dir)
+		}
+		if err := clone.AddRemote(ctx, r.Name, urls[0]); err != nil {
+			return nil, err
+		}
+		for _, u := range urls[1:] {
+			if err := clone.AddURL(ctx, r.Name, u); err != nil {
+				return nil, err
+			}
+		}
+		for _, u := range push {
+			if err := clone.AddPushURL(ctx, r.Name, u); err != nil {
+				return nil, err
+			}
+		}
+		// The checkout's rewrite rules apply to those again; say so if
+		// that sends it anywhere else.
+		gotURLs, gotPush, err := clone.RemoteURLs(ctx, r.Name)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Equal(gotURLs, urls) || !slices.Equal(gotPush, push) {
+			// URLs can hold credentials: name the remote only.
+			warnings = append(warnings, fmt.Sprintf("remote %s fetches from or pushes to other URLs in the checkout than in the project, because of URL rewrite rules; check git remote -v there",
+				r.Name))
+		}
+		refspecs = append(refspecs, "+refs/remotes/"+r.Name+"/*:refs/remotes/"+r.Name+"/*",
+			"^refs/remotes/"+r.Name+"/HEAD")
+	}
+	if len(refspecs) > 0 {
+		if err := clone.Fetch(ctx, proj.Dir, refspecs...); err != nil {
+			return nil, err
+		}
+	}
+
+	// The project's own ignore rules hold in the clone too, so the same
+	// files are ignored in both.
+	src, err := proj.GitPath(ctx, "info/exclude")
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(src)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if err == nil {
+		dst, err := clone.GitPath(ctx, "info/exclude")
+		if err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(filepath.Dir(dst), 0o777); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(dst, data, 0o666); err != nil {
+			return nil, err
+		}
+	}
+	if _, err := EnsureExcluded(ctx, clone); err != nil {
+		return nil, err
+	}
+
+	base := w.BaseCommit
+	if base == "" {
+		// A worktree recorded before the project had commits. If the
+		// project has some now, HEAD moves to a new, unborn branch named
+		// after the worktree, so that Git still sees no base.
+		_, err := clone.Head(ctx)
+		if errors.Is(err, gitx.ErrNoCommits) {
+			return warnings, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err := clone.SetUnborn(ctx, w.ID); err != nil {
+			return nil, err
+		}
+		return warnings, nil
+	}
+	if ok, err := clone.HasCommit(ctx, base); err != nil {
+		return nil, err
+	} else if !ok {
+		return nil, fmt.Errorf("the worktree's base commit %s is not in %s", base, proj.Dir)
+	}
+	if err := clone.DetachAt(ctx, base); err != nil {
+		return nil, err
+	}
+	return warnings, nil
+}
