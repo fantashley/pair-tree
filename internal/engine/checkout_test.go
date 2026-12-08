@@ -349,7 +349,7 @@ func TestMountWorkingCopy(t *testing.T) {
 		t.Fatal("untracked file not recorded")
 	}
 
-	dir := filepath.Join(t.TempDir(), "co")
+	dir := filepath.Join(tempDir(t), "co")
 	res := mount(t, e, MountOptions{Worktree: w.ID, Dir: dir})
 	if res.Path != dir {
 		t.Errorf("path %s, want %s", res.Path, dir)
@@ -379,7 +379,7 @@ func TestMountRefusesNonEmptyDir(t *testing.T) {
 	r := checkoutRepo(t)
 	w := create(t, e, CreateOptions{Repo: r.Dir}).Worktree
 
-	dir := t.TempDir()
+	dir := tempDir(t)
 	if err := os.WriteFile(filepath.Join(dir, "keep.txt"), []byte("mine\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -399,7 +399,7 @@ func TestMountRefusesNonEmptyDir(t *testing.T) {
 	}
 
 	// An empty folder is used as it is.
-	empty := t.TempDir()
+	empty := tempDir(t)
 	res := mount(t, e, MountOptions{Worktree: w.ID, Dir: empty})
 	if res.Path != empty {
 		t.Errorf("path %s", res.Path)
@@ -459,7 +459,7 @@ func TestAdopt(t *testing.T) {
 	// A managed checkout of the same project can be adopted (by another
 	// worktree), through a symbolic link to it too.
 	managed := mount(t, e, MountOptions{Worktree: w.ID})
-	link := filepath.Join(t.TempDir(), "link")
+	link := filepath.Join(tempDir(t), "link")
 	if err := os.Symlink(managed.Path, link); err != nil {
 		t.Fatal(err)
 	}
@@ -479,7 +479,7 @@ func TestAdopt(t *testing.T) {
 	if _, err := e.Mount(context.Background(), MountOptions{Worktree: w2.ID, Existing: true}); err == nil {
 		t.Error("adopting without a folder")
 	}
-	clone := filepath.Join(t.TempDir(), "clone")
+	clone := filepath.Join(tempDir(t), "clone")
 	git(t, r.Dir, "clone", "-q", "--no-checkout", r.Dir, clone)
 	git(t, clone, "remote", "set-url", "origin", "https://example.com/proj.git")
 	before = fullListing(t, clone)
@@ -720,7 +720,7 @@ func TestEnsureExcluded(t *testing.T) {
 
 	// A linked worktree, whose .git is a file: the line goes in the
 	// common folder's info/exclude, where Git reads it.
-	linked := filepath.Join(t.TempDir(), "linked")
+	linked := filepath.Join(tempDir(t), "linked")
 	r.Git("worktree", "add", "-q", "--detach", linked)
 	if fi, err := os.Lstat(filepath.Join(linked, ".git")); err != nil || !fi.Mode().IsRegular() {
 		t.Fatalf(".git in a linked worktree: %v %v", fi, err)
@@ -748,7 +748,7 @@ func TestEnsureExcluded(t *testing.T) {
 func TestMountFromLinkedWorktree(t *testing.T) {
 	e := newEngine(t)
 	r := checkoutRepo(t)
-	linked := filepath.Join(t.TempDir(), "linked")
+	linked := filepath.Join(tempDir(t), "linked")
 	r.Git("worktree", "add", "-q", "-b", "side", linked)
 	if err := os.WriteFile(filepath.Join(linked, "side.txt"), []byte("side\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -865,7 +865,7 @@ func TestMountRaceForTheFolder(t *testing.T) {
 	e := newEngine(t)
 	r := checkoutRepo(t)
 	w := create(t, e, CreateOptions{Repo: r.Dir}).Worktree
-	dir := t.TempDir()
+	dir := tempDir(t)
 	e.step = func(name string) error {
 		if name == "place" {
 			return os.WriteFile(filepath.Join(dir, "mine.txt"), []byte("mine\n"), 0o644)
@@ -998,7 +998,7 @@ func TestMountRefusesUnignoredFolder(t *testing.T) {
 	r.Commit("checkouts")
 	mount(t, e, MountOptions{Worktree: w.ID, Dir: r.Path("checkouts")})
 	// Outside the project, the project's rules don't matter.
-	mount(t, e, MountOptions{Worktree: w.ID, Dir: filepath.Join(t.TempDir(), "co")})
+	mount(t, e, MountOptions{Worktree: w.ID, Dir: filepath.Join(tempDir(t), "co")})
 
 	// A line with a leading space excludes nothing, so it doesn't count.
 	r2 := checkoutRepo(t)
@@ -1028,7 +1028,7 @@ func TestMountRefusesSpecialFiles(t *testing.T) {
 	e := newEngine(t)
 	r := checkoutRepo(t)
 	w := create(t, e, CreateOptions{Repo: r.Dir}).Worktree
-	fifo := filepath.Join(t.TempDir(), "fifo")
+	fifo := filepath.Join(tempDir(t), "fifo")
 	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1046,15 +1046,15 @@ func TestMountRefusesSpecialFiles(t *testing.T) {
 	if filepath.Base(res.Path) != res.ID {
 		t.Errorf("path %s", res.Path)
 	}
-	dangling := filepath.Join(t.TempDir(), "dangling")
+	dangling := filepath.Join(tempDir(t), "dangling")
 	os.Symlink("nowhere", dangling)
 	if _, err := e.Mount(context.Background(), MountOptions{Worktree: w.ID, Dir: dangling}); !errors.Is(err, ErrDirNotEmpty) {
 		t.Errorf("dangling link: %v", err)
 	}
 	// A link to an empty folder: the checkout goes in the folder, and
 	// the link stays.
-	target := t.TempDir()
-	link := filepath.Join(t.TempDir(), "link")
+	target := tempDir(t)
+	link := filepath.Join(tempDir(t), "link")
 	os.Symlink(target, link)
 	res = mount(t, e, MountOptions{Worktree: w.ID, Dir: link})
 	if res.Path != target {
@@ -1123,7 +1123,7 @@ func TestMountStagingIsPrivateAndIgnored(t *testing.T) {
 		t.Errorf("new checkout folder: %v %v, want %v", fi, err, want.Mode())
 	}
 	// An existing empty folder keeps its permissions.
-	private := filepath.Join(t.TempDir(), "private")
+	private := filepath.Join(tempDir(t), "private")
 	if err := os.Mkdir(private, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1150,4 +1150,16 @@ func TestMountRewriteWarningHidesURLs(t *testing.T) {
 	if !strings.Contains(all, "remote secret ") || strings.Contains(all, "tok3n") {
 		t.Errorf("warnings: %q", all)
 	}
+}
+
+// tempDir returns a new temporary folder with symlinks in its path
+// resolved. On macOS the temporary folder is under /var, a link to
+// /private/var, and Pairtree records checkout paths resolved.
+func tempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }

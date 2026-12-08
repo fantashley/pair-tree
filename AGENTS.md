@@ -49,7 +49,20 @@ stage starts when the issues it needs have landed; the change that lands
 the last of them switches this section's status to "active" and says how
 to set it up.
 
-1. **Manual recording** (needs 2, 3, 4; status: ready). Adopt the repo
+1. **Manual recording** (needs 2, 3, 4; status: **active** since
+   2026-12-08: this repo folder is adopted as checkout `co_43ly8881ue5m`
+   of worktree `wt_ddu26z81abp8` in the default `$PAIRTREE_HOME`).
+   What every agent does now:
+   * Run `$(go env GOPATH)/bin/pair-tree sync --agent claude-code` (or
+     your agent's name) before every `jj describe`, `jj new` and
+     `jj squash` (`$(go env GOPATH)/bin` may not be on `PATH`).
+   * After landing a change to Pairtree's code, reinstall with
+     `go install ./cmd/pair-tree`. A change to an on-disk format must
+     read the existing PairDB, or say in AGENTS.md how to recreate the
+     dog-fooding worktree.
+   * Never point tests or experiments at the default `$PAIRTREE_HOME`.
+
+   How it was set up (once): Adopt the repo
    folder as a checkout, so jj keeps working as usual. Once, from the
    repo's top folder, with the default `$PAIRTREE_HOME` (never a test's):
 
@@ -263,6 +276,11 @@ Not written yet: `internal/difftext`, `internal/hooks`,
 * **Landing changes:** one issue per change, reviewed through agent-bus
   (`request_review`) before it lands. After approval, push straight to
   `main` and put `Closes #N` in the commit message.
+* **CI:** after pushing, wait for the CI run on `main`
+  (`gh run watch <id> --exit-status`). It runs on Linux and macOS, and a
+  change isn't done until both pass. Fix a failure at once, in a new
+  reviewed change. A common macOS trap: `t.TempDir()` is under `/var`, a
+  link to `/private/var`, so compare paths after `filepath.EvalSymlinks`.
 * **Design changes:** if the implementation needs the design to change,
   change `docs/DESIGN.md` in the same commit and say why in the message.
 * **Writing:** describe Pairtree's features on their own terms. Don't
