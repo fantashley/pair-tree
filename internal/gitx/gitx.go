@@ -241,6 +241,46 @@ func IsLocalPath(url string) bool {
 	return colon < 0 || slash >= 0 && slash < colon
 }
 
+// StripUserinfo returns a remote URL without the credentials it may carry.
+// In a URL (scheme://…, also after a remote helper's "transport::"), the
+// userinfo before the host, the text up to the last "@" before the first
+// "/", "?" or "#", is removed: the user name and the password. A user name
+// alone is removed too, since Git sends a token written in its place
+// (https://TOKEN@host/…) like a password, and the two can't be told apart.
+// The exception is an ssh URL (ssh, git+ssh, ssh+git), whose user name is a
+// login, not a secret: only a password is removed from it. Anything else
+// (an scp-style address such as git@host:path, a local path, or a URL
+// without userinfo) is returned unchanged, byte for byte.
+func StripUserinfo(url string) string {
+	sep := strings.Index(url, "://")
+	if sep < 0 {
+		return url
+	}
+	start := sep + len("://")
+	end := len(url)
+	if i := strings.IndexAny(url[start:], "/?#"); i >= 0 {
+		end = start + i
+	}
+	at := strings.LastIndexByte(url[start:end], '@')
+	if at < 0 {
+		return url
+	}
+	userinfo := url[start : start+at]
+	keep := ""
+	scheme := url[:sep]
+	if i := strings.LastIndex(scheme, "::"); i >= 0 {
+		scheme = scheme[i+len("::"):]
+	}
+	switch strings.ToLower(scheme) {
+	case "ssh", "git+ssh", "ssh+git":
+		user, _, _ := strings.Cut(userinfo, ":")
+		if user != "" {
+			keep = user + "@"
+		}
+	}
+	return url[:start] + keep + url[start+at+1:]
+}
+
 // Head returns the commit HEAD points at, or ErrNoCommits if HEAD names a
 // branch with no commits yet.
 func (r *Repo) Head(ctx context.Context) (string, error) {

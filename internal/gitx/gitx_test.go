@@ -166,3 +166,44 @@ func TestOpenRefuses(t *testing.T) {
 		t.Error("missing folder: no error")
 	}
 }
+
+func TestStripUserinfo(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		// User and password, or a token alone, are removed.
+		{"https://user:pass@example.com/team/app.git", "https://example.com/team/app.git"},
+		{"https://ghp_t0ken@example.com/team/app.git", "https://example.com/team/app.git"},
+		{"http://user:@example.com:8080/app", "http://example.com:8080/app"},
+		{"HTTPS://x-access-token:t0k@example.com/app", "HTTPS://example.com/app"},
+		{"ftps://user:pass@example.com/app.git", "ftps://example.com/app.git"},
+		// A user name alone, outside ssh, is removed too.
+		{"https://alice@example.com/app.git", "https://example.com/app.git"},
+		// The userinfo runs to the last "@" before the path, so an "@"
+		// in the password goes with it; one in the path stays.
+		{"https://u:p@ss@example.com/a@b.git", "https://example.com/a@b.git"},
+		{"https://u:p@example.com", "https://example.com"},
+		{"https://u:p@example.com?q=a@b", "https://example.com?q=a@b"},
+		{"https://u:p@[::1]:8443/app", "https://[::1]:8443/app"},
+		// After a remote helper's transport.
+		{"persistent-https::https://u:p@example.com/app", "persistent-https::https://example.com/app"},
+		// ssh keeps its login, and loses only a password.
+		{"ssh://git@example.com/team/app.git", "ssh://git@example.com/team/app.git"},
+		{"ssh://git:secret@example.com:22/app.git", "ssh://git@example.com:22/app.git"},
+		{"git+ssh://me:pw@example.com/app", "git+ssh://me@example.com/app"},
+		{"ssh+git://me@example.com/app", "ssh+git://me@example.com/app"},
+		{"ssh://:pw@example.com/app", "ssh://example.com/app"},
+		// Unchanged: scp-style addresses, local paths, URLs without
+		// userinfo.
+		{"git@example.com:team/app.git", "git@example.com:team/app.git"},
+		{"user@example.com:a@b.git", "user@example.com:a@b.git"},
+		{"/srv/git/a@b.git", "/srv/git/a@b.git"},
+		{"../upstream.git", "../upstream.git"},
+		{"https://example.com/team/app.git", "https://example.com/team/app.git"},
+		{"https://example.com/%7Euser/app.git", "https://example.com/%7Euser/app.git"},
+		{"file:///srv/git/app.git", "file:///srv/git/app.git"},
+		{"", ""},
+	} {
+		if got := gitx.StripUserinfo(c.in); got != c.want {
+			t.Errorf("StripUserinfo(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}

@@ -27,11 +27,14 @@ const ProjectFile = "project.json"
 type Project struct {
 	ID string `json:"id"`
 	// IdentityKind and Identity identify the project: the URL of the
-	// remote named origin, or of the only remote if there is just one;
-	// otherwise the folder's absolute path. The ID is derived from them.
+	// remote named origin, or of the only remote if there is just one,
+	// without credentials (gitx.StripUserinfo); otherwise the folder's
+	// absolute path. The ID is derived from them.
 	IdentityKind string `json:"identity_kind"`
 	Identity     string `json:"identity"`
 	// Root and Remotes describe the folder of the latest worktree create.
+	// Remote URLs are stored without credentials; managed checkouts take
+	// their remotes from the project folder's Git config, not from here.
 	Root    string        `json:"root"`
 	Remotes []gitx.Remote `json:"remotes"`
 	Created time.Time     `json:"created"`
@@ -39,17 +42,29 @@ type Project struct {
 
 // ProjectIdentity returns the identity of the project at root with the
 // given remotes: the URL of the remote named origin; else the URL of the
-// only remote; else root.
+// only remote; else root. A URL's credentials are removed first
+// (gitx.StripUserinfo), so a clone with them and one without are the same
+// project.
 func ProjectIdentity(root string, remotes []gitx.Remote) (kind, identity string) {
 	for _, r := range remotes {
 		if r.Name == "origin" {
-			return IdentityRemote, r.URL
+			return IdentityRemote, gitx.StripUserinfo(r.URL)
 		}
 	}
 	if len(remotes) == 1 {
-		return IdentityRemote, remotes[0].URL
+		return IdentityRemote, gitx.StripUserinfo(remotes[0].URL)
 	}
 	return IdentityPath, root
+}
+
+// storedRemotes returns remotes as project.json stores them: never nil,
+// and with each URL's credentials removed.
+func storedRemotes(remotes []gitx.Remote) []gitx.Remote {
+	out := make([]gitx.Remote, len(remotes))
+	for i, r := range remotes {
+		out[i] = gitx.Remote{Name: r.Name, URL: gitx.StripUserinfo(r.URL)}
+	}
+	return out
 }
 
 // ProjectID returns the ID of the project with the given identity:
@@ -100,10 +115,7 @@ func (e *Engine) findProject(held *store.Locks, kind, ident, root string, remote
 	default:
 		return p, false, nil
 	}
-	if remotes == nil {
-		remotes = []gitx.Remote{}
-	}
-	p = &Project{ID: id, IdentityKind: kind, Identity: ident, Root: root, Remotes: remotes, Created: e.now()}
+	p = &Project{ID: id, IdentityKind: kind, Identity: ident, Root: root, Remotes: storedRemotes(remotes), Created: e.now()}
 	if err := e.writeProject(p); err != nil {
 		return nil, false, err
 	}
@@ -111,14 +123,14 @@ func (e *Engine) findProject(held *store.Locks, kind, ident, root string, remote
 }
 
 // updateProject sets p's root and remotes, if they differ, and saves it.
-// The caller holds the project's lock in held.
+// Remotes are compared as stored, so a document written with credentials
+// in a URL is rewritten without them. The caller holds the project's lock
+// in held.
 func (e *Engine) updateProject(held *store.Locks, p *Project, root string, remotes []gitx.Remote) error {
 	if !held.HoldsIn(e.s, store.ProjectLock(p.ID)) {
 		return fmt.Errorf("project %s: %w", p.ID, store.ErrLockNotHeld)
 	}
-	if remotes == nil {
-		remotes = []gitx.Remote{}
-	}
+	remotes = storedRemotes(remotes)
 	if p.Root == root && slices.Equal(p.Remotes, remotes) {
 		return nil
 	}

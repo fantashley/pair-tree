@@ -30,6 +30,7 @@ us record our own work, so they come before 5, 7, 8 and 9.
 | 4 | 4 | Sync engine: scan, transactions, displacement, recovery | 3 | done |
 | 5 | 6 | Threads: create, list, show, append, archive, delete, search | 1, 2 | done |
 | 6 | 10 | Claude Code integration: hooks, tool windows, leases | 4, 6 | done |
+| 6a | 26 | Don't store credentials embedded in remote URLs | 2 | done |
 | 7 | 5 | Merge policy and conflicts, `resolve` | 4 | **next** |
 | 8 | 7 | Revert a thread | 4, 5, 6 | |
 | 9 | 8 | Fork threads; diff and merge worktrees | 5, 6 | |
@@ -186,8 +187,11 @@ untracked non-ignored paths with none; sorted), `ReadBlobs` (one
   and the op, origin and kind constants, `Manifest.Apply(edit)` (checks
   `before`). Reuse these for sync, merge and blame.
 * `project.go`: `ProjectIdentity` (origin URL, else the only remote's,
-  else the path) and `ProjectID`, derived from the identity, so a create
-  finds its project without a search: hold `ProjectLock(id)`.
+  else the path; URLs without credentials, `gitx.StripUserinfo`) and
+  `ProjectID`, derived from the identity, so a create finds its project
+  without a search: hold `ProjectLock(id)`. `project.json` stores remote
+  URLs stripped too (`storedRemotes`); mount reads the real ones from the
+  project folder's Git config (`RemoteURLs`), never from `project.json`.
 * `CreateWorktree(ctx, CreateOptions{Repo, Rev, FromWorkingCopy})`: blobs
   committed, then a new `project.json`, `start.json`, `head.json`, and
   `worktree.json`, which publishes it (every reader, `Head` included,

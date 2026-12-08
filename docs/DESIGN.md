@@ -42,6 +42,26 @@ derived from that identity, so every `worktree create` from a clone of the
 same `origin`, or from the same folder, finds the same project.
 `project.json` keeps the folder and remotes of the latest completed create.
 
+PairDB never stores credentials from a remote URL. Before a URL becomes the
+identity or is written to `project.json`, its userinfo is removed: in
+`scheme://user:password@host/path` and `scheme://token@host/path`, all of
+the text before the host (to the last `@` before the first `/`, `?` or
+`#`). A user name alone is removed too, outside ssh: Git sends a token
+written in the user name's place as a password, and the two can't be told
+apart. An `ssh://` (or `git+ssh://`, `ssh+git://`) URL keeps its user
+name, a login rather than a secret, and loses only a password. An
+scp-style address (`git@host:path`), a local path and a URL without
+userinfo are kept byte for byte, so their identities are the ones recorded
+before this rule. Clones of the same repository with and without
+credentials are therefore one project, and the next create that rewrites a
+`project.json` written with credentials drops them. A project whose
+identity was recorded from a credentialed URL before the rule would be
+found again under a new ID; no such PairDB exists (the only one that
+predates the rule, the dog-fooding one, is identified by an scp-style
+address). Managed checkouts don't read remotes from `project.json`: they
+take every URL and push URL from the project folder's own Git config, so a
+credential configured there keeps working in the checkout.
+
 `worktree create` records a commit (`HEAD` by default) from Git's objects,
 or with `--from-working-copy` the folder as it is on disk. Either way the
 worktree records its **base commit**: the commit recorded, or `HEAD` for
