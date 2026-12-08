@@ -33,8 +33,8 @@ us record our own work, so they come before 5, 7, 8 and 9.
 | 6a | 26 | Don't store credentials embedded in remote URLs | 2 | done |
 | 7 | 5 | Merge policy and conflicts, `resolve` | 4 | done |
 | 8 | 7 | Revert a thread | 4, 5, 6 | done |
-| 9 | 8 | Fork threads; diff and merge worktrees | 5, 6 | **next** |
-| 10 | 9 | Agent blame and commit tracking | 4, 8 | |
+| 9 | 8 | Fork threads; diff and merge worktrees | 5, 6 | done |
+| 10 | 9 | Agent blame and commit tracking | 4, 8 | **next** |
 
 Issues labelled `roadmap` are out of scope until the MVP is done.
 
@@ -210,8 +210,8 @@ untracked non-ignored paths with none; sorted), `ReadBlobs` (one
   finishes a pending one (`ownerLocks` adds its thread's lock). A legacy owner with no `thread.json` can be
   detached by its ID. Attach and `thread create --worktree` refuse a
   worktree an unfinished revert reserves (`ErrReserved`).
-  `Worktree.ForkOrigin` (`fork_origin`, a `StateRef`) is there for issue
-  8 to fill in.
+  `Worktree.ForkOrigin` (`fork_origin`, a `StateRef`): set by fork
+  (issue 8, below).
 
 `internal/cli` (cobra) and `cmd/pair-tree`: `worktree create|mount|list|attach|
 detach`, `--json` on every command; the root opens `store.OpenDefault()`.
@@ -509,8 +509,58 @@ Revert (issue 7), `internal/engine/revert.go`; CLI `thread revert`:
   revert`, the thread, the person. The `revert` event: `op`, `target`,
   `heads`, `detached`, `left`; `Visible` hides what it reverted.
 
-Not written yet: `internal/difftext`. The planned layout is in
-[DESIGN.md, Code layout](docs/DESIGN.md#code-layout).
+Fork, diff and merge (issue 8), `internal/difftext`,
+`internal/engine/fork.go`, `mergebase.go`, `worktree_merge.go`,
+`diff.go`; CLI `internal/cli/merge.go` (`thread fork`, `worktree diff`,
+`worktree merge`):
+
+* `difftext`: `Lines`, `Diff(a, b []string) []Change{I1, I2, Del, Ins}`
+  (Myers, linear space, a cost limit (`costLimit`) past which a box
+  splits at the furthest point reached, then runs slid as `git diff
+  --no-indent-heuristic` slides them; the tests compare with `git diff
+  --no-index` exactly on a corpus and on shuffled distinct lines, and on
+  repetitive files check the hunks apply and change no more lines),
+  `Hunks(a, b, context) []Hunk{OldStart, OldLines, NewStart, NewLines,
+  Section, Lines[]{Op, Text, NoNewline}}`, `Hunk.Header`, `WriteHunks`,
+  `Unified(w, oldName, newName, a, b)` (binary: "Binary files … differ"),
+  `IsBinary`. **Issue 9's blame** can replay a file's history with `Diff`
+  over `Lines`.
+* `e.ForkThread(ctx, T, ForkOptions{Name, At *int64, Author})` →
+  `Forked{Thread, Events, Worktrees[]{From StateRef, Worktree}, Synced,
+  Failed}`. `Thread.Parent{Thread, Event}`; each forked worktree has
+  `ForkOrigin` = the parent worktree at its head then, `start.json` = that
+  state in full (conflicts included), the parent's base commit, project,
+  `included`. Copied events keep their numbers; forked worktrees in them
+  become the fork's at seq 0 (`forkEvents`). Locks: `forkLocks`. Steps:
+  `fork-start`, `fork-thread`, `fork-worktree`, `fork-events`.
+* `MergeRecord{Seq, Batch, Kind: "merge", Time, Src StateRef, Base
+  *MergeBase, Thread, Author}` closes a merge's batch in `edits.jsonl`;
+  merge edits (`origin: merge`) carry `Src` (the source head), conflict
+  edits don't. `MergeBase{Kind: state|commit|empty, State, Commit}`.
+* The state DAG (`mergebase.go`): `e.newDAG()`, `dag.node(wt)`
+  (`created`, `fork`, record `times`, `merges`), `ancestors(ref)` (per
+  worktree, the highest sequence reached), `commonAncestor(a, b)`,
+  `isAncestor(a, b)`. `e.FindMergeBase(ctx, dest, src, blobs)` → base,
+  its manifest (conflicts in disk form), warnings; `reposWith` /
+  `repoWith` find repositories holding commits (full history first,
+  then shallow), `gitMergeBase`; `gitx.MergeBase`, `gitx.IsShallow`. **For issue 9's blame:**
+  a worktree's history continues before its start in
+  `ForkOrigin.Worktree` at `ForkOrigin.Seq`, and a line a `merge` edit
+  took from the source continues in `Edit.Src.Worktree` at
+  `Edit.Src.Seq`; tombstoned worktrees keep their logs, and `StateAt`
+  works on them.
+* `e.MergeWorktrees(ctx, src, dest, MergeOptions{Author, Agent})` →
+  `WorktreeMerge{Src, Dest, Base, UpToDate, Synced, Batch, Edits,
+  Record, Conflicts, Written, Failed, Warnings}`; `ErrMergeConflicted`;
+  `mergeLocks`, `mergeable` (refuses tombstoned or reserved worktrees and
+  owners being reverted or deleted). Sync failures are reported, not
+  fatal, as in a revert. Steps: `merge-sync`, `merge-append`,
+  `merge-writeback`.
+* `e.DiffWorktree(ctx, ref, DiffOptions{Since *int64, Merge})` →
+  `WorktreeDiff{Worktree, From, To DiffSide, Files []FileDiff{Path, From,
+  Status, Old, New, Binary, Hunks, Conflict}, Conflicts, Merge}`;
+  `WorktreeDiff.WriteText` writes Git's format (renames, modes, type
+  changes as delete + add, quoted paths).
 
 ## How to work
 

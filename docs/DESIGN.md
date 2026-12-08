@@ -87,6 +87,46 @@ thread (conversation with an agent)
                                └─ mounted as ─▶ checkout (real files on disk)
 ```
 
+### Forking a thread
+
+`pair-tree thread fork T [--at EVENT]` makes a new thread from the point
+right after `EVENT` (default: now, T's last event; forking now syncs T's
+checkouts first, and a sync that fails, while an agent's tool runs say,
+leaves that checkout's unsynced edits out, with a warning). It refuses
+while T is reverting or being deleted.
+
+* **Worktrees.** Each worktree T owned at that point (as revert works it
+  out from the events; forking now, the worktrees T owns, at their heads)
+  is forked into a new worktree owned by the new thread: `start.json` is
+  the parent's manifest at that sequence in full, conflict entries
+  included, so the fork replays without its parent; `fork_origin` names
+  the parent worktree and sequence; the project, source folder, base
+  commit and `included` list are the parent's. It has no checkouts until
+  `worktree mount` makes one.
+* **Conversation.** The new thread's log starts with a copy of T's events
+  up to `EVENT`, hidden ones included, numbered as they were, so
+  `thread show` gives the transcript as it stood at `EVENT` and event
+  numbers mean the same in both. In the copies, a forked worktree is
+  replaced by its fork at sequence 0 (in `heads`, attach and detach
+  events, and a revert's lists): before the fork point, a fork's worktree
+  stands where it started, so reverting the fork to an event before the
+  fork point rewinds its conversation and leaves its worktrees at their
+  start. A worktree that wasn't forked (T had detached it by `EVENT`)
+  leaves `heads` and a revert's lists, and its attach and detach events
+  keep its ID, as history, without a head, so they give the fork no
+  claim on it: a revert of the fork, or a fork of it `--at` an earlier
+  event, leaves it alone. A forked worktree the copies
+  don't show as owned gets an `attach` event at sequence 0 after them.
+  `thread.json` names the parent thread and event (`parent`), and the
+  title is `--name`, else T's title marked as a fork.
+* **Order and locks.** The fork holds T's lock, the locks of the worktrees
+  it forks (forking now: `ThreadLocks(T)`, since it syncs), and the new
+  thread's. It writes each new worktree's `start.json` and `head.json`,
+  then `thread.json`, then each `worktree.json` (which publishes it),
+  then the copied events in one batch. An interrupted fork leaves a
+  thread with fewer worktrees or events than planned, or unpublished
+  folders, which every reader ignores; deleting the thread removes it.
+
 ### Ownership
 
 Every worktree has exactly **one owning thread** at a time, or none while
@@ -216,8 +256,11 @@ from (an import, or the parent's state at a fork), so a worktree can be
 replayed without its parent. Two other record kinds share the log and the
 sequence:
 
-* `merge`: the source worktree and source sequence that a merge integrated.
-  Merge-base selection uses these.
+* `merge`: the source worktree and source sequence that a merge integrated
+  (`src`), with the base it used (`base`: `{"kind":"state","state":{…}}`,
+  `{"kind":"commit","commit":"…"}` or `{"kind":"empty"}`), the thread,
+  author and time. It closes the merge's batch. Merge-base selection uses
+  these: see [Merging worktrees](#merging-worktrees).
 * `commit`: a commit made in a checkout, with, for each path the commit
   changed, the sequence of the edit whose content matches the committed blob.
   See [Agent blame](#agent-blame).
@@ -971,9 +1014,30 @@ taken for a resolution.
 `pair-tree worktree diff DEST --merge SRC` previews and
 `pair-tree worktree merge SRC --into DEST` applies, with the
 [merge policy](#merge-policy). A merge takes the locks of both worktrees' checkouts
-and both worktrees, in the global order, and syncs every one of those checkouts
-first. It merges recorded states only, and the writeback to `DEST`'s
-checkouts meets no local changes.
+and both worktrees, and their owner threads (with `ThreadLocks` of an
+owner that has tool windows open, as a sync needs), in the global order,
+and syncs every one of those checkouts first, as the person (or agent)
+the merge is attributed to. It merges recorded states only, and the
+writeback to `DEST`'s checkouts meets no local changes. As in a revert,
+a checkout that can't be synced (its folder is gone, an agent's tool is
+running) doesn't stop the merge: it keeps its files, and its next sync
+records them and merges them with the worktree's; the merge reports it.
+
+It refuses while either worktree has a conflict entry (see
+[Conflicts](#conflicts)), or is reserved by an unfinished revert, or has
+an owner thread being reverted or deleted. The design first named only
+`DEST` here; a reserved `SRC` is refused too, because its checkouts can't
+be synced while the revert holds it, and its head may be halfway through
+being restored. If `SRC`'s head is already an ancestor of `DEST`'s head,
+there is nothing to merge, and nothing is recorded, whatever conflicts
+are open (this is checked first). The `included` lists are merged as a
+union, written after the batch; since that case writes them too, running
+a merge stopped between the two again finishes it.
+
+The preview, `worktree diff DEST --merge SRC`, takes no locks, syncs
+nothing and writes nothing but blobs: it merges the recorded heads as the
+merge would and shows `DEST`'s head against the result, conflicts in
+their disk form, and lists the conflicts and the base.
 
 ### Merge base
 
@@ -988,11 +1052,36 @@ parent. The merge base is:
    base commits; otherwise
 3. empty, so every path both sides have is an add/add.
 
+In detail: a state's ancestors are, in each worktree they reach, every
+sequence up to the highest one reached, so the common ancestors are, per
+worktree both reach, every state up to the lower of the two. Of each
+worktree's newest common ancestor, those that are an ancestor of another
+are dropped; of the rest (several after criss-cross merges), the newest
+by time wins, then the higher sequence, then the lower worktree ID. A
+state's time is its record's, and state 0's is the worktree's creation.
+A base state's conflict entries are taken in their disk form (the marker
+file, or ours), the files both sides went on from. For (2), the
+repositories tried are the worktrees' checkouts, the folders they were
+recorded from and the project's folder, those with full history first:
+the first that holds both commits answers, except that a shallow clone
+showing no common ancestor may only have lost it, so the next is tried.
+If none holds both, or only shallow ones do and none shows a common
+ancestor, the base is empty, with a warning.
+
+A merge record stays in the log when a revert later undoes the merge's
+edits, so, as with Git, merging the same source again doesn't bring the
+reverted changes back: its base is the state the reverted merge
+integrated.
+
 ### Recording a merge
 
-Applying a merge appends, in one batch, the merged paths as `merge` edits,
-the conflicts as `conflict` edits, and a `merge` record naming the source
-head. The record is written even when there are conflicts: their sides are
+Applying a merge appends, in one batch, the merged paths as `merge` edits
+(writes and deletes, each with `src`, the source head), the conflicts as
+`conflict` edits, and a `merge` record naming the source head, all
+attributed to the person or agent who merges and to `DEST`'s owner
+thread. The one batch makes the merge atomic: a crash leaves it recorded
+whole or not at all, and the writeback to `DEST`'s checkouts that follows
+is an ordinary sync, which the next sync finishes if it is interrupted. The record is written even when there are conflicts: their sides are
 kept in the conflict entries until resolved, so nothing from the source is
 lost. A later merge from the same source uses that state as its base.
 
@@ -1099,8 +1188,10 @@ pair-tree worktree mount REF [DIR] [--existing-checkout]
                                         as it is
 pair-tree worktree list [--thread T]
 pair-tree worktree attach|detach REF [--thread T]
-pair-tree worktree diff REF [--merge SRC] [--since SEQ]
-pair-tree worktree merge SRC --into DEST
+pair-tree worktree diff REF [--merge SRC | --since SEQ]
+                                        REF's head against its base commit's tree,
+                                        its state after SEQ, or a merge of SRC
+pair-tree worktree merge SRC --into DEST [--author NAME | --agent NAME]
 
 pair-tree status [DIR]                  checkout, owner thread, turn, tool windows,
                                         sessions and leases, conflicts, unfinished
@@ -1118,7 +1209,7 @@ pair-tree thread append T --role user|agent [--author NAME] [TEXT]   (stdin if T
 pair-tree thread search QUERY            title:, repo:, body:, is:archived,
                                          after:, before:, wrote:PATH#La-Lb
 pair-tree thread revert T [--to EVENT]     without --to, resume an interrupted revert
-pair-tree thread fork T [--name N] [--at EVENT]
+pair-tree thread fork T [--name N] [--at EVENT] [--author NAME]
 pair-tree thread archive|unarchive T
 pair-tree thread delete T [--force]      without --force, print what would go
 
@@ -1139,6 +1230,23 @@ owner thread; `$PAIRTREE_THREAD` overrides it. `thread append --role user`
 syncs every checkout of the thread's worktrees first, so the message's heads
 include the edits the person made before it. Given one argument, `thread
 append` takes it as `T` if it is a thread ID, else as `TEXT`.
+
+`worktree diff` prints a unified diff with three lines of context, as
+`git diff` does: a Myers line diff (`internal/difftext`: a shortest
+edit script, or past a cost limit of about the square root of the
+lines, at least 256, an approximate one, so very different large files
+take bounded time; runs of changed lines slide as Git's default diff
+slides them, without the indent heuristic), hunk headers with the nearest preceding line that
+starts with a letter, `_` or `$`, and "\ No newline at end of file".
+Files are compared as a checkout shows them (conflicts in their disk
+form). A deleted and an added path with the same contents and type are a
+rename (`similarity index 100%`, the same name preferred); a mode change
+shows as `old mode`/`new mode`, a type change as a deletion and an
+addition, and a binary file (a NUL in its first 8000 bytes) as `Binary
+files … differ`. Paths are quoted as Git quotes them. Lines before the
+first `diff --git` summarize the comparison (the merge base) and list
+the conflicts. `--json` gives each file's status, old and new entries,
+and hunks.
 
 `thread create --prompt P` appends `P` as the first `user` message (syncing
 first, as `append` does); without `--title`, its first line is the title.

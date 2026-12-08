@@ -571,6 +571,29 @@ func (r *Repo) HasCommit(ctx context.Context, oid string) (bool, error) {
 	return true, nil
 }
 
+// MergeBase returns the best common ancestor of the commits a and b, as
+// `git merge-base` chooses it, or "" if they have none.
+func (r *Repo) MergeBase(ctx context.Context, a, b string) (string, error) {
+	out, err := run(ctx, r.Dir, "merge-base", "--end-of-options", a, b)
+	if err != nil {
+		if ctx.Err() == nil && exitCode(err) == 1 {
+			return "", nil
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+// IsShallow reports whether the repository is a shallow clone, whose
+// history stops short of some commits' parents.
+func (r *Repo) IsShallow(ctx context.Context) (bool, error) {
+	out, err := run(ctx, r.Dir, "rev-parse", "--is-shallow-repository")
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) == "true", nil
+}
+
 // DetachAt points HEAD straight at commit (a detached HEAD) and makes the
 // index commit's tree, without touching the files in the working tree or
 // any branch.

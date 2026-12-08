@@ -1,0 +1,425 @@
+package engine
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"path"
+	"slices"
+	"strings"
+
+	"github.com/fantashley/pair-tree/internal/difftext"
+)
+
+// DiffOptions say what DiffWorktree compares the worktree's head with.
+type DiffOptions struct {
+	// Since compares with the worktree's state after record Since.
+	Since *int64
+	// Merge previews merging the worktree Merge into this one: the head
+	// compared with the merged result.
+	Merge string
+}
+
+// Diff side kinds.
+const (
+	DiffCommit = "commit" // a commit's tree (the base commit)
+	DiffEmpty  = "empty"  // nothing (a worktree with no base commit)
+	DiffState  = "state"  // a recorded state
+	DiffMerge  = "merge"  // the result of merging another worktree in
+)
+
+// DiffSide names one side of a diff.
+type DiffSide struct {
+	Kind   string    `json:"kind"`
+	Commit string    `json:"commit,omitempty"`
+	State  *StateRef `json:"state,omitempty"`
+}
+
+func (s DiffSide) String() string {
+	switch s.Kind {
+	case DiffCommit:
+		return "commit " + shortCommit(s.Commit)
+	case DiffState:
+		return fmt.Sprintf("%s (seq %d)", s.State.Worktree, s.State.Seq)
+	}
+	return s.Kind
+}
+
+// File statuses in a diff.
+const (
+	DiffAdded       = "added"
+	DiffDeleted     = "deleted"
+	DiffModified    = "modified" // contents, mode or both
+	DiffRenamed     = "renamed"  // the same contents at a new path (and maybe a new mode)
+	DiffTypeChanged = "type-changed"
+)
+
+// FileDiff is one path's change. Old and New are the entries as a
+// checkout shows them: a conflict's files in its disk form (Conflict
+// names the conflict New belongs to). Hunks are the line diff of their
+// contents (a symbolic link's target, for links), none if either is
+// binary (Binary).
+type FileDiff struct {
+	Path     string          `json:"path"`
+	From     string          `json:"from,omitempty"`
+	Status   string          `json:"status"`
+	Old      *Entry          `json:"old"`
+	New      *Entry          `json:"new"`
+	Binary   bool            `json:"binary,omitempty"`
+	Hunks    []difftext.Hunk `json:"hunks,omitempty"`
+	Conflict string          `json:"conflict,omitempty"`
+}
+
+// WorktreeDiff is a diff of a worktree from one state to another.
+type WorktreeDiff struct {
+	Worktree string     `json:"worktree"`
+	From     DiffSide   `json:"from"`
+	To       DiffSide   `json:"to"`
+	Files    []FileDiff `json:"files"`
+	// Conflicts are the unresolved conflicts of To.
+	Conflicts []ConflictStatus `json:"conflicts,omitempty"`
+	// Merge is the previewed merge: its source head, base and warnings.
+	Merge    *WorktreeMerge `json:"merge,omitempty"`
+	Warnings []string       `json:"warnings,omitempty"`
+}
+
+// DiffWorktree compares the worktree ref's head with its base commit's
+// tree (nothing, if it has none), with its state after record
+// opts.Since, or, with opts.Merge, with the result of merging that
+// worktree's head into it: a preview of MergeWorktrees that reads the
+// recorded states only (no sync) and writes nothing but blobs. The merge
+// preview refuses as the merge does while either side has a conflict.
+func (e *Engine) DiffWorktree(ctx context.Context, ref string, opts DiffOptions) (*WorktreeDiff, error) {
+	w, err := e.ownableWorktree(ref)
+	if err != nil {
+		return nil, err
+	}
+	if opts.Since != nil && opts.Merge != "" {
+		return nil, fmt.Errorf("a diff compares with one state: give --since or --merge, not both")
+	}
+	head, err := e.PeekHead(ref)
+	if err != nil {
+		return nil, err
+	}
+	d := &WorktreeDiff{Worktree: ref, Files: []FileDiff{}}
+	headRef := StateRef{Worktree: ref, Seq: head.Seq}
+	from, to := Manifest{}, head.Manifest
+	d.From = DiffSide{Kind: DiffEmpty}
+	d.To = DiffSide{Kind: DiffState, State: &headRef}
+	blobs := e.s.NewBlobBatch()
+	switch {
+	case opts.Merge != "":
+		src, err := e.ownableWorktree(opts.Merge)
+		if err != nil {
+			return nil, err
+		}
+		if src.ID == ref {
+			return nil, fmt.Errorf("can't merge worktree %s into itself", ref)
+		}
+		sh, err := e.PeekHead(src.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, x := range []struct {
+			w string
+			m Manifest
+		}{{src.ID, sh.Manifest}, {ref, head.Manifest}} {
+			if c := conflictPaths(x.m); len(c) > 0 {
+				return nil, fmt.Errorf("worktree %s %w (%s): a merge would refuse; resolve them first", x.w, ErrMergeConflicted, joinPaths(c))
+			}
+		}
+		srcRef := StateRef{Worktree: src.ID, Seq: sh.Seq}
+		d.Merge = &WorktreeMerge{Src: srcRef, Dest: ref, Edits: []Edit{}}
+		d.From, d.To = DiffSide{Kind: DiffState, State: &headRef}, DiffSide{Kind: DiffMerge}
+		from = head.Manifest
+		up, err := e.newDAG().isAncestor(srcRef, headRef)
+		if err != nil {
+			return nil, err
+		}
+		if up {
+			d.Merge.UpToDate = true
+			to = head.Manifest
+			break
+		}
+		merged, err := e.previewMerge(ctx, blobs, headRef, head.Manifest, srcRef, sh.Manifest, d.Merge)
+		if err != nil {
+			return nil, err
+		}
+		to = merged.Manifest
+	case opts.Since != nil:
+		st, err := e.StateAt(ref, *opts.Since)
+		if err != nil {
+			return nil, err
+		}
+		from = st.Manifest
+		d.From = DiffSide{Kind: DiffState, State: &StateRef{Worktree: ref, Seq: st.Seq}}
+	case w.BaseCommit != "":
+		repo, err := e.repoWith(ctx, []string{w.BaseCommit}, w)
+		if err != nil {
+			return nil, err
+		}
+		if repo == nil {
+			return nil, fmt.Errorf("no repository of project %s holds worktree %s's base commit %s", w.Project, ref, shortCommit(w.BaseCommit))
+		}
+		if from, err = recordCommit(ctx, repo, w.BaseCommit, blobs, &Created{}); err != nil {
+			return nil, err
+		}
+		d.From = DiffSide{Kind: DiffCommit, Commit: w.BaseCommit}
+	}
+	if err := blobs.Commit(); err != nil {
+		return nil, err
+	}
+	d.Conflicts = conflictStatuses(to)
+	if d.Files, err = e.diffFiles(from, to); err != nil {
+		return nil, err
+	}
+	return d, nil
+}
+
+// diffFiles lists the changes from the manifest a to b, as a checkout
+// shows them, with their line diffs (none for a type change, which
+// WriteText shows as a deletion and an addition).
+func (e *Engine) diffFiles(a, b Manifest) ([]FileDiff, error) {
+	av, _ := diskFiles(a)
+	bv, owned := diskFiles(b)
+	var added, deleted []string
+	out := []FileDiff{}
+	for _, p := range manifestPaths(av, bv) {
+		before, after := entryAt(av, p), entryAt(bv, p)
+		if before.Equal(after) {
+			continue
+		}
+		switch {
+		case before == nil:
+			added = append(added, p)
+			continue
+		case after == nil:
+			deleted = append(deleted, p)
+			continue
+		}
+		fd := FileDiff{Path: p, Status: DiffModified, Old: before, New: after}
+		if before.Type != after.Type {
+			fd.Status = DiffTypeChanged
+		}
+		out = append(out, fd)
+	}
+	// Renames: a deleted and an added path with the same contents and
+	// type, the same name preferred.
+	type key struct{ typ, hash string }
+	gone := map[key][]string{}
+	for _, p := range deleted {
+		k := key{av[p].Type, av[p].Hash}
+		gone[k] = append(gone[k], p)
+	}
+	used := map[string]bool{}
+	for _, p := range added {
+		after := entryAt(bv, p)
+		fd := FileDiff{Path: p, Status: DiffAdded, New: after}
+		cands := gone[key{after.Type, after.Hash}]
+		pick := ""
+		for _, c := range cands {
+			if !used[c] && (pick == "" || path.Base(c) == path.Base(p) && path.Base(pick) != path.Base(p)) {
+				pick = c
+			}
+		}
+		if pick != "" {
+			used[pick] = true
+			fd.Status, fd.From, fd.Old = DiffRenamed, pick, entryAt(av, pick)
+		}
+		out = append(out, fd)
+	}
+	for _, p := range deleted {
+		if !used[p] {
+			out = append(out, FileDiff{Path: p, Status: DiffDeleted, Old: entryAt(av, p)})
+		}
+	}
+	slices.SortFunc(out, func(x, y FileDiff) int { return strings.Compare(x.Path, y.Path) })
+	for i := range out {
+		fd := &out[i]
+		if de, ok := owned[fd.Path]; ok {
+			fd.Conflict = de.Conflict
+		}
+		if fd.Status == DiffRenamed || fd.Status == DiffTypeChanged {
+			continue
+		}
+		var old, new []byte
+		var err error
+		if fd.Old != nil {
+			if old, err = e.s.GetBlob(fd.Old.Hash); err != nil {
+				return nil, err
+			}
+		}
+		if fd.New != nil {
+			if new, err = e.s.GetBlob(fd.New.Hash); err != nil {
+				return nil, err
+			}
+		}
+		if difftext.IsBinary(old) || difftext.IsBinary(new) {
+			fd.Binary = string(old) != string(new)
+			continue
+		}
+		fd.Hunks = difftext.Hunks(old, new, difftext.Context)
+	}
+	return out, nil
+}
+
+// entryMode is an entry's mode as Git writes it.
+func entryMode(ent *Entry) string {
+	if ent.Type == TypeSymlink {
+		return "120000"
+	}
+	return ent.Mode
+}
+
+// WriteText writes the diff as a unified diff, the way `git diff` does,
+// after a summary: what it compares and, for a merge preview, its base,
+// and the conflicts. The summary lines come before the first "diff
+// --git" line, where patch tools ignore them.
+func (d *WorktreeDiff) WriteText(w io.Writer, e *Engine) error {
+	var b strings.Builder
+	if m := d.Merge; m != nil {
+		fmt.Fprintf(&b, "merge of %s (seq %d) into %s", m.Src.Worktree, m.Src.Seq, d.From)
+		if m.UpToDate {
+			b.WriteString(": already merged\n")
+		} else {
+			fmt.Fprintf(&b, ", base %s\n", m.Base)
+		}
+	}
+	for _, c := range d.Conflicts {
+		fmt.Fprintf(&b, "conflict (%s): %s", c.Kind, quotePath(c.Path))
+		if c.Theirs != "" {
+			fmt.Fprintf(&b, " (the other side at %s)", quotePath(c.Theirs))
+		}
+		b.WriteString("\n")
+	}
+	for _, fd := range d.Files {
+		if fd.Status != DiffTypeChanged {
+			writeFileDiff(&b, fd)
+			continue
+		}
+		// A type change is a deletion and an addition.
+		del, err := e.diffOne(fd.Old, nil)
+		if err != nil {
+			return err
+		}
+		add, err := e.diffOne(nil, fd.New)
+		if err != nil {
+			return err
+		}
+		writeFileDiff(&b, FileDiff{Path: fd.Path, Status: DiffDeleted, Old: fd.Old, Hunks: del.Hunks, Binary: del.Binary})
+		writeFileDiff(&b, FileDiff{Path: fd.Path, Status: DiffAdded, New: fd.New, Hunks: add.Hunks, Binary: add.Binary})
+	}
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+func writeFileDiff(b *strings.Builder, fd FileDiff) {
+	from := fd.Path
+	if fd.From != "" {
+		from = fd.From
+	}
+	a, bb := quotePath("a/"+from), quotePath("b/"+fd.Path)
+	fmt.Fprintf(b, "diff --git %s %s\n", a, bb)
+	switch fd.Status {
+	case DiffAdded:
+		fmt.Fprintf(b, "new file mode %s\n", entryMode(fd.New))
+		a = "/dev/null"
+	case DiffDeleted:
+		fmt.Fprintf(b, "deleted file mode %s\n", entryMode(fd.Old))
+		bb = "/dev/null"
+	default:
+		if om, nm := entryMode(fd.Old), entryMode(fd.New); om != nm {
+			fmt.Fprintf(b, "old mode %s\nnew mode %s\n", om, nm)
+		}
+		if fd.Status == DiffRenamed {
+			fmt.Fprintf(b, "similarity index 100%%\nrename from %s\nrename to %s\n", quotePath(from), quotePath(fd.Path))
+		}
+	}
+	switch {
+	case fd.Binary:
+		fmt.Fprintf(b, "Binary files %s and %s differ\n", a, bb)
+	case len(fd.Hunks) > 0:
+		fmt.Fprintf(b, "--- %s\n+++ %s\n", fileHeaderName(a), fileHeaderName(bb))
+		difftext.WriteHunks(b, fd.Hunks)
+	}
+}
+
+// fileHeaderName returns a name for a "---" or "+++" line: followed by
+// a tab if it holds a space, as Git writes it, so the name's end is
+// clear.
+func fileHeaderName(name string) string {
+	if strings.Contains(name, " ") {
+		return name + "\t"
+	}
+	return name
+}
+
+// diffOne returns the line diff of two entries' contents.
+func (e *Engine) diffOne(old, new *Entry) (*FileDiff, error) {
+	var a, b []byte
+	var err error
+	if old != nil {
+		if a, err = e.s.GetBlob(old.Hash); err != nil {
+			return nil, err
+		}
+	}
+	if new != nil {
+		if b, err = e.s.GetBlob(new.Hash); err != nil {
+			return nil, err
+		}
+	}
+	fd := &FileDiff{}
+	if difftext.IsBinary(a) || difftext.IsBinary(b) {
+		fd.Binary = string(a) != string(b)
+		return fd, nil
+	}
+	fd.Hunks = difftext.Hunks(a, b, difftext.Context)
+	return fd, nil
+}
+
+// quotePath quotes a path as Git does when it holds a control
+// character, a double quote, a backslash or a byte outside ASCII.
+func quotePath(p string) string {
+	needs := false
+	for i := 0; i < len(p); i++ {
+		if c := p[i]; c < 0x20 || c == '"' || c == '\\' || c >= 0x7f {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return p
+	}
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := 0; i < len(p); i++ {
+		switch c := p[i]; c {
+		case '\a':
+			b.WriteString(`\a`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\v':
+			b.WriteString(`\v`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\\':
+			b.WriteString(`\\`)
+		default:
+			if c < 0x20 || c >= 0x7f {
+				fmt.Fprintf(&b, `\%03o`, c)
+			} else {
+				b.WriteByte(c)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}

@@ -45,7 +45,7 @@ func (a *app) threadFor(arg, hint string) (string, error) {
 func (a *app) threadCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "thread",
-		Short: "Create, show, append to, search and delete threads",
+		Short: "Create, show, append to, search, revert, fork and delete threads",
 		Long: `A thread is a conversation with an agent, recorded with the heads of the
 worktrees it owns at every message.
 
@@ -54,7 +54,7 @@ $PAIRTREE_THREAD, else to the owner thread of the checkout that contains
 the current folder.`,
 	}
 	cmd.AddCommand(a.threadCreateCommand(), a.threadListCommand(), a.threadShowCommand(),
-		a.threadAppendCommand(), a.threadSearchCommand(), a.threadRevertCommand(),
+		a.threadAppendCommand(), a.threadSearchCommand(), a.threadRevertCommand(), a.threadForkCommand(),
 		a.threadArchiveCommand(true), a.threadArchiveCommand(false), a.threadDeleteCommand())
 	return cmd
 }
