@@ -101,8 +101,9 @@ Without --existing-checkout, DIR (default
 taken) must be new or empty. It becomes a Git clone of the project folder
 with the project's remotes under their names, plus a remote named local
 for the project folder. HEAD is detached at the worktree's base commit and
-the files are exactly the worktree's. /.pairtree/ is added to
-.git/info/exclude in the project and the checkout. The ignored files
+the files are exactly the worktree's. Pairtree's generated folders
+(.pairtree/worktrees/, staging/, displaced/, rescued/ and conflicts/) are
+added to .git/info/exclude in the project and the checkout. The ignored files
 listed in the project's .pairtree/linked (else .agents/linked) are
 symlinked to the project's copies. Then the project's .pairtree/prepare
 (else .agents/prepare) runs in the checkout; if it fails, the checkout

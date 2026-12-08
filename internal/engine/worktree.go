@@ -51,8 +51,13 @@ type Worktree struct {
 	// checkouts exist: a checkout record that isn't listed here is a mount
 	// that never finished, and is ignored. See checkout.go.
 	Checkouts []CheckoutRef `json:"checkouts,omitempty"`
-	Tombstone bool          `json:"tombstone,omitempty"`
-	Created   time.Time     `json:"created"`
+	// Included lists paths (files, or folders for everything below them)
+	// that every sync records even though Git ignores them or, for
+	// untracked files, they are over the size limit: see
+	// Engine.Include. Sorted.
+	Included  []string  `json:"included,omitempty"`
+	Tombstone bool      `json:"tombstone,omitempty"`
+	Created   time.Time `json:"created"`
 }
 
 // Start is a worktree's starting state: start.json. It is self-contained,
@@ -211,6 +216,17 @@ func (e *Engine) setOwner(ctx context.Context, ref, thread string, attach bool) 
 // without the worktree's lock: a stale save is detected and rebuilt by the
 // next reader.
 func (e *Engine) Head(ref string) (*State, error) {
+	return e.head(ref, true)
+}
+
+// PeekHead returns the worktree's state at the end of its log, as Head
+// does, but never saves head.json: for readers that must write nothing,
+// such as Status.
+func (e *Engine) PeekHead(ref string) (*State, error) {
+	return e.head(ref, false)
+}
+
+func (e *Engine) head(ref string, save bool) (*State, error) {
 	headPath, err := e.worktreePath(ref, HeadFile)
 	if err != nil {
 		return nil, err
@@ -234,6 +250,9 @@ func (e *Engine) Head(ref string) (*State, error) {
 	st, err := e.Replay(ref)
 	if err != nil {
 		return nil, err
+	}
+	if !save {
+		return st, nil
 	}
 	if err := e.s.WriteJSON(headPath, st); err != nil {
 		return nil, err

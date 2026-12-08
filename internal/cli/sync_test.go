@@ -1,0 +1,224 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/fantashley/pair-tree/internal/engine"
+	"github.com/fantashley/pair-tree/internal/gittest"
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+// edits returns the paths of the worktree's recorded edits, in order.
+func edits(t *testing.T, wt string) []string {
+	t.Helper()
+	s, err := store.OpenDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := s.WorktreeLog(wt, engine.EditsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batches, err := log.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, b := range batches {
+		for _, raw := range b.Records {
+			var ed engine.Edit
+			if err := json.Unmarshal(raw, &ed); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, ed.Op+" "+ed.Path)
+		}
+	}
+	return out
+}
+
+// TestDogfoodSetup runs the commands AGENTS.md gives for recording this
+// repository's own development: adopt the repository folder as a
+// checkout of a worktree recorded from its working copy, then sync.
+func TestDogfoodSetup(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	// A colocated jj repository keeps its own folder, which it ignores.
+	r.Write(".jj/.gitignore", "/*\n", 0o644)
+	r.Write(".jj/repo/store", "jj data\n", 0o644)
+	r.Write("wip.txt", "uncommitted\n", 0o644)
+	r.Git("config", "user.name", "Dog Fooder")
+	t.Chdir(r.Dir)
+
+	wt, _ := mustRun(t, "worktree", "create", "--from-working-copy")
+	wt = strings.TrimSpace(wt)
+	out, _ := mustRun(t, "worktree", "mount", wt, ".", "--existing-checkout")
+	if strings.TrimSpace(out) != r.Dir {
+		t.Errorf("mount printed %q", out)
+	}
+	// Nothing differs yet: the first sync records nothing.
+	out, _ = mustRun(t, "sync")
+	if !strings.Contains(out, "0 edits recorded") {
+		t.Errorf("first sync: %q", out)
+	}
+	r.Write("main.go", "package main\n\nfunc main() {}\n", 0o644)
+	r.Write("sub/new.txt", "new\n", 0o644)
+	out, _ = mustRun(t, "status")
+	for _, want := range []string{"(adopted)", "detached", "M main.go", "A sub/new.txt"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status doesn't say %q:\n%s", want, out)
+		}
+	}
+	out, errs := mustRun(t, "sync")
+	if !strings.Contains(out, "2 edits recorded") || !strings.Contains(errs, "M main.go") || !strings.Contains(errs, "A sub/new.txt") {
+		t.Errorf("sync: %q %q", out, errs)
+	}
+	if got := edits(t, wt); strings.Join(got, ",") != "write main.go,write sub/new.txt" {
+		t.Errorf("edits: %q", got)
+	}
+	out, _ = mustRun(t, "status")
+	if !strings.Contains(out, "nothing to sync") {
+		t.Errorf("status: %s", out)
+	}
+	// Git still shows the project as it was, apart from the edits.
+	if st := r.Git("status", "--porcelain"); strings.Contains(st, ".pairtree") || strings.Contains(st, ".jj") {
+		t.Errorf("git status:\n%s", st)
+	}
+}
+
+func TestSyncCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	wt, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt = strings.TrimSpace(wt)
+	dir, _ := mustRun(t, "worktree", "mount", wt)
+	dir = strings.TrimSpace(dir)
+	os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main // edited\n"), 0o644)
+
+	out, _ := mustRun(t, "--json", "sync", dir, "--agent", "claude-code")
+	var res engine.SyncResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if len(res.Batches) != 1 || len(res.Batches[0].Edits) != 1 || res.Batches[0].Edits[0].Author != (engine.Author{Kind: engine.AuthorAgent, Name: "claude-code"}) {
+		t.Errorf("result: %+v", res)
+	}
+	mustFail(t, "if any flags in the group [author agent] are set none of the others can be", "sync", dir, "--agent", "x", "--author", "y")
+	mustFail(t, "not in a checkout", "sync", r.Dir)
+
+	out, _ = mustRun(t, "--json", "status", dir)
+	var st engine.CheckoutStatus
+	if err := json.Unmarshal([]byte(out), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st.Worktree != wt || st.SyncedSeq != 1 || len(st.Local) != 0 {
+		t.Errorf("status: %+v", st)
+	}
+
+	// add, from inside the checkout.
+	t.Chdir(filepath.Join(dir, "sub"))
+	os.WriteFile(filepath.Join(dir, "sub", "trace.log"), []byte("log\n"), 0o644)
+	mustFail(t, "pass --force", "add", "trace.log")
+	out, _ = mustRun(t, "add", "trace.log", "--force")
+	if strings.TrimSpace(out) != "included sub/trace.log" {
+		t.Errorf("add: %q", out)
+	}
+	mustFail(t, "not inside the checkout", "add", r.Path("main.go"))
+	out, _ = mustRun(t, "sync")
+	if !strings.Contains(out, "1 edit recorded") {
+		t.Errorf("sync: %q", out)
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe to read while a command writes it.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+func TestWatchCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	wt, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt = strings.TrimSpace(wt)
+	dir, _ := mustRun(t, "worktree", "mount", wt)
+	dir = strings.TrimSpace(dir)
+
+	// A checkout set up before .pairtree/ held project files ignores all
+	// of it.
+	excl := filepath.Join(dir, ".git", "info", "exclude")
+	if err := os.WriteFile(excl, []byte("/.pairtree/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out, errs syncBuffer
+	code := make(chan int)
+	go func() {
+		code <- Execute(ctx, []string{"watch", dir, "--interval", "20ms"}, &out, &errs)
+	}()
+	wait := func(what string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for !ok() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s; stderr:\n%s", what, errs.String())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	wait("watch to start", func() bool { return strings.Contains(errs.String(), "watching") })
+	// watch sets up the excludes before it polls: the old broad line is
+	// gone, so .pairtree/prepare is seen.
+	wait("the excludes", func() bool {
+		data, _ := os.ReadFile(filepath.Join(dir, ".git", "info", "exclude"))
+		return !strings.Contains(string(data), "/.pairtree/\n")
+	})
+	os.Mkdir(filepath.Join(dir, ".pairtree"), 0o755)
+	os.WriteFile(filepath.Join(dir, ".pairtree", "prepare"), []byte("#!/bin/sh\n"), 0o755)
+	wait("the prepare edit", func() bool { return len(edits(t, wt)) == 1 })
+	os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main // watched\n"), 0o644)
+	wait("the edit", func() bool { return len(edits(t, wt)) == 2 })
+	os.WriteFile(filepath.Join(dir, "new.txt"), []byte("new\n"), 0o644)
+	wait("the third edit", func() bool { return len(edits(t, wt)) == 3 })
+	// Idle: no empty batches pile up.
+	time.Sleep(200 * time.Millisecond)
+	s, _ := store.OpenDefault()
+	log, _ := s.WorktreeLog(wt, engine.EditsLog)
+	batches, _ := log.ReadAll()
+	if len(batches) != 3 {
+		t.Errorf("%d batches", len(batches))
+	}
+	cancel()
+	select {
+	case c := <-code:
+		if c != 0 {
+			t.Errorf("exit %d: %s", c, errs.String())
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("watch didn't stop")
+	}
+	if !strings.Contains(errs.String(), "stopped watching") || !strings.Contains(out.String(), "1 edit recorded") {
+		t.Errorf("stdout %q, stderr %q", out.String(), errs.String())
+	}
+}

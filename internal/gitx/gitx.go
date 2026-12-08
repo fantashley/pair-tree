@@ -657,3 +657,17 @@ func hideURL(err error, url string) error {
 	}
 	return &Error{Args: args, Stderr: strings.ReplaceAll(gerr.Stderr, url, "<url>"), Err: gerr.Err}
 }
+
+// Config returns the value of a Git configuration key as the repository
+// sees it (its own config, then the global and system ones), and whether
+// it is set.
+func (r *Repo) Config(ctx context.Context, key string) (string, bool, error) {
+	out, err := run(ctx, r.Dir, "config", "--get", key)
+	if err != nil {
+		if exitCode(err) == 1 {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return strings.TrimSuffix(string(out), "\n"), true, nil
+}

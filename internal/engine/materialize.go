@@ -259,7 +259,9 @@ func (e *Engine) materialize(ctx context.Context, top string, m Manifest) (files
 	}()
 	paths := make([]string, 0, len(m))
 	for p := range m {
-		paths = append(paths, p)
+		if !IsGenerated(p) { // never Pairtree's own folders
+			paths = append(paths, p)
+		}
 	}
 	slices.Sort(paths)
 	for _, p := range paths {

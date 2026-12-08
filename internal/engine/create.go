@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"unicode/utf8"
@@ -40,6 +41,7 @@ const (
 	SkipNested    = "repository" // an untracked nested repository
 	SkipSpecial   = "special file"
 	SkipUnderLink = "under a symbolic link"
+	SkipGenerated = "in Pairtree's generated folders"
 )
 
 // Created is the result of CreateWorktree.
@@ -240,6 +242,10 @@ func recordCommit(ctx context.Context, repo *gitx.Repo, commit string, blobs *st
 		if err := CheckPath(te.Path); err != nil {
 			return nil, fmt.Errorf("commit %s: %w", commit, err)
 		}
+		if IsGenerated(te.Path) {
+			out.Skipped = append(out.Skipped, Skipped{te.Path, SkipGenerated})
+			continue
+		}
 		if byOID[te.OID] == nil {
 			oids = append(oids, te.OID)
 		}
@@ -302,6 +308,10 @@ func recordWorkingCopy(ctx context.Context, repo *gitx.Repo, blobs *store.BlobBa
 			out.Skipped = append(out.Skipped, Skipped{p, SkipSubmodule})
 			continue
 		}
+		if IsGenerated(p) {
+			out.Skipped = append(out.Skipped, Skipped{p, SkipGenerated})
+			continue
+		}
 		ent, data, reason, err := w.read(p)
 		if err != nil {
 			return nil, err
@@ -330,6 +340,82 @@ func recordWorkingCopy(ctx context.Context, repo *gitx.Repo, blobs *store.BlobBa
 type walker struct {
 	roots map[string]*os.Root // by slash-separated folder path; "" is the top
 	bad   map[string]string   // folders that can't be entered, and why
+	// exact makes a name count only if its folder has an entry spelled
+	// exactly so, on a file system that ignores letter case.
+	exact bool
+	names map[string]map[string]bool // folder listings, for exact
+}
+
+// spelled reports whether the folder d has an entry spelled exactly name.
+// It is always true unless the walker is exact.
+func (w *walker) spelled(d, name string) (bool, error) {
+	if !w.exact {
+		return true, nil
+	}
+	names, err := w.entries(d)
+	return names[name], err
+}
+
+// entries returns the names in the folder d; none if it can't be
+// entered.
+func (w *walker) entries(d string) (map[string]bool, error) {
+	if names, ok := w.names[d]; ok {
+		return names, nil
+	}
+	r, _, err := w.dir(d)
+	if err != nil || r == nil {
+		return nil, err
+	}
+	f, err := r.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	list, err := f.Readdirnames(-1)
+	f.Close()
+	if err != nil {
+		return nil, err
+	}
+	names := map[string]bool{}
+	for _, n := range list {
+		names[n] = true
+	}
+	if w.names == nil {
+		w.names = map[string]map[string]bool{}
+	}
+	w.names[d] = names
+	return names, nil
+}
+
+// actual returns the path on disk that p names on a file system that
+// ignores letter case: each name as its folder spells it. ok is false if
+// nothing is there.
+func (w *walker) actual(p string) (string, bool, error) {
+	out := ""
+	for _, name := range strings.Split(p, "/") {
+		names, err := w.entries(out)
+		if err != nil || names == nil {
+			return "", false, err
+		}
+		found := names[name]
+		if !found {
+			var alike []string
+			for n := range names {
+				if strings.EqualFold(n, name) {
+					alike = append(alike, n)
+				}
+			}
+			if len(alike) == 0 {
+				return "", false, nil
+			}
+			slices.Sort(alike)
+			name = alike[0]
+		}
+		if out != "" {
+			out += "/"
+		}
+		out += name
+	}
+	return out, true, nil
 }
 
 func newWalker(top string) (*walker, error) {
@@ -337,7 +423,7 @@ func newWalker(top string) (*walker, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &walker{roots: map[string]*os.Root{"": r}, bad: map[string]string{}}, nil
+	return &walker{roots: map[string]*os.Root{"": r}, bad: map[string]string{}, exact: caseInsensitive(top)}, nil
 }
 
 func (w *walker) close() {
@@ -404,6 +490,11 @@ func (w *walker) dir(d string) (*os.Root, string, error) {
 			return fail(SkipUnderLink)
 		case !st.IsDir():
 			return fail("")
+		}
+		if ok, err := w.spelled(parentPath, name); err != nil {
+			return nil, "", err
+		} else if !ok {
+			return fail("") // another spelling's folder
 		}
 		r, err := parent.OpenRoot(name)
 		if err != nil {

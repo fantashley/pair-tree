@@ -59,7 +59,7 @@ func NewRootCommand(stdout, stderr io.Writer) *cobra.Command {
 	root.SetOut(stdout)
 	root.SetErr(stderr)
 	root.PersistentFlags().BoolVar(&a.json, "json", false, "print machine-readable JSON")
-	root.AddCommand(a.worktreeCommand())
+	root.AddCommand(a.worktreeCommand(), a.syncCommand(), a.watchCommand(), a.addCommand(), a.statusCommand())
 	return root
 }
 

@@ -609,3 +609,28 @@ func (l *Log) HasBatch(batch string) (bool, error) {
 }
 
 var errStop = errors.New("stop")
+
+// Sync makes what the log holds durable: it fsyncs the file and its
+// folder. A reader that finds a batch another process appended may see
+// it before that process fsynced it (if it died first); recovery calls
+// Sync, holding the log's lock, before acting on what it found.
+func (l *Log) Sync(held *Locks) error {
+	if !held.HoldsIn(l.s, l.lock) {
+		return fmt.Errorf("syncing %s: %w: %s", l.path, ErrLockNotHeld, l.lock)
+	}
+	f, err := os.OpenFile(l.path, os.O_RDWR, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	err = f.Sync()
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	return SyncDir(filepath.Dir(l.path))
+}

@@ -201,7 +201,7 @@ func excludeCount(t *testing.T, gitDir string) int {
 	}
 	n := 0
 	for _, line := range strings.Split(string(data), "\n") {
-		if line == ExcludeLine {
+		if line == ExcludeLines[0] {
 			n++
 		}
 	}
@@ -678,7 +678,7 @@ func TestLinkedRejectsUnsafeEntries(t *testing.T) {
 		t.Errorf("checkouts folder: %v", err)
 	}
 	data, _ := os.ReadFile(r.Path(".git/info/exclude"))
-	if strings.Contains(string(data), ExcludeLine) {
+	if strings.Contains(string(data), ExcludeLines[0]) {
 		t.Error("exclude written")
 	}
 	if w2, _ := e.Worktree(w.ID); len(w2.Checkouts) != 0 {
@@ -705,13 +705,17 @@ func TestEnsureExcluded(t *testing.T) {
 	r.Write(".git/info/exclude", "*.tmp", 0o644)
 	EnsureExcluded(ctx, repo)
 	EnsureExcluded(ctx, repo)
-	if data, _ := os.ReadFile(r.Path(".git/info/exclude")); string(data) != "*.tmp\n/.pairtree/\n" {
+	if data, _ := os.ReadFile(r.Path(".git/info/exclude")); string(data) != "*.tmp\n"+strings.Join(ExcludeLines, "\n")+"\n" {
 		t.Errorf("exclude: %q", data)
 	}
-	// A line without the trailing slash counts.
-	r.Write(".git/info/exclude", "/.pairtree\n", 0o644)
+	// Lines without the trailing slash count.
+	var bare []string
+	for _, l := range ExcludeLines {
+		bare = append(bare, strings.TrimSuffix(l, "/"))
+	}
+	r.Write(".git/info/exclude", strings.Join(bare, "\n")+"\n", 0o644)
 	if added, _ := EnsureExcluded(ctx, repo); added {
-		t.Error("added beside /.pairtree")
+		t.Error("added beside lines without slashes")
 	}
 
 	// A linked worktree, whose .git is a file: the line goes in the
@@ -732,10 +736,10 @@ func TestEnsureExcluded(t *testing.T) {
 	if n := excludeCount(t, r.Path(".git")); n != 1 {
 		t.Errorf("common exclude has the line %d times", n)
 	}
-	if err := os.MkdirAll(filepath.Join(linked, ".pairtree/x"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(linked, ".pairtree/worktrees/x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	os.WriteFile(filepath.Join(linked, ".pairtree/x/f"), []byte("x"), 0o644)
+	os.WriteFile(filepath.Join(linked, ".pairtree/worktrees/x/f"), []byte("x"), 0o644)
 	if st := git(t, linked, "status", "--porcelain"); st != "" {
 		t.Errorf("status in the linked worktree:\n%s", st)
 	}
@@ -970,7 +974,7 @@ func TestMountGitSettings(t *testing.T) {
 func TestMountRefusesUnignoredFolder(t *testing.T) {
 	e := newEngine(t)
 	r := checkoutRepo(t)
-	r.Write(".gitignore", "!/.pairtree/\n", 0o644)
+	r.Write(".gitignore", "!/.pairtree/worktrees/\n", 0o644)
 	r.Commit("unignore")
 	w := create(t, e, CreateOptions{Repo: r.Dir}).Worktree
 	if _, err := e.Mount(context.Background(), MountOptions{Worktree: w.ID}); err == nil || !strings.Contains(err.Error(), "un-ignores") {
@@ -1011,10 +1015,10 @@ func TestMountRefusesUnignoredFolder(t *testing.T) {
 	if added, _ := EnsureExcluded(context.Background(), repo); added {
 		t.Error("added twice")
 	}
-	if err := os.MkdirAll(r2.Path(".pairtree/x"), 0o755); err != nil {
+	if err := os.MkdirAll(r2.Path(".pairtree/worktrees/x"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	r2.Write(".pairtree/x/f", "x", 0o644)
+	r2.Write(".pairtree/worktrees/x/f", "x", 0o644)
 	if st := r2.Git("status", "--porcelain"); st != "" {
 		t.Errorf("status: %q", st)
 	}

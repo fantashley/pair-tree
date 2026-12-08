@@ -27,8 +27,8 @@ us record our own work, so they come before 5, 7, 8 and 9.
 | 1 | 1 | PairDB store: blobs, framed logs, atomic documents, locks | | done |
 | 2 | 2 | Projects and `worktree create` | 1 | done |
 | 3 | 3 | Checkouts: mount, adopt, prepare, linked files | 2 | done |
-| 4 | 4 | Sync engine: scan, transactions, displacement, recovery | 3 | **next** |
-| 5 | 6 | Threads: create, list, show, append, archive, delete, search | 1, 2 | can run in parallel with 3 and 4 |
+| 4 | 4 | Sync engine: scan, transactions, displacement, recovery | 3 | done |
+| 5 | 6 | Threads: create, list, show, append, archive, delete, search | 1, 2 | **next** |
 | 6 | 10 | Claude Code integration: hooks, tool windows, leases | 4, 6 | |
 | 7 | 5 | Merge policy and conflicts, `resolve` | 4 | |
 | 8 | 7 | Revert a thread | 4, 5, 6 | |
@@ -49,13 +49,23 @@ stage starts when the issues it needs have landed; the change that lands
 the last of them switches this section's status to "active" and says how
 to set it up.
 
-1. **Manual recording** (needs 2, 3, 4; status: not yet). Adopt the repo
-   folder as a checkout, so jj keeps working as usual:
-   `pair-tree worktree create --from-working-copy`, then
-   `pair-tree worktree mount REF . --existing-checkout`. Run
-   `pair-tree watch` while you work, or `pair-tree sync` before every
-   `jj describe` / `jj new`. Use the default `$PAIRTREE_HOME`, never a
-   test's.
+1. **Manual recording** (needs 2, 3, 4; status: ready). Adopt the repo
+   folder as a checkout, so jj keeps working as usual. Once, from the
+   repo's top folder, with the default `$PAIRTREE_HOME` (never a test's):
+
+   ```sh
+   go install ./cmd/pair-tree       # puts pair-tree in $(go env GOPATH)/bin
+   WT=$(pair-tree worktree create --from-working-copy)
+   pair-tree worktree mount "$WT" . --existing-checkout
+   pair-tree sync                   # records nothing: nothing differs yet
+   ```
+
+   Then run `pair-tree watch` while you work (Ctrl-C stops it), or
+   `pair-tree sync` before every `jj describe` / `jj new`; add
+   `--agent claude-code` when an agent made the changes, since edits are
+   otherwise attributed to Git's `user.name`. `pair-tree status` shows what
+   the next sync would record. `internal/cli/sync_test.go`
+   (`TestDogfoodSetup`) runs these commands on a jj-colocated repository.
 2. **Automatic recording** (needs 6 and 10; status: not yet). Install the
    plugin from `integrations/claude-code/` and set `"adopt": true` in
    `.pairtree/settings.json`, so every agent session is a thread with its
@@ -160,15 +170,18 @@ Checkouts (issue 3), `internal/engine/checkout.go`, `setup.go`,
   the result and an error wrapping `ErrSetup`. Steps for tests: `clone`,
   `materialize`, `link`, `place`, `record`, `register`, `prepare`.
 * Record `checkouts/<id>.json` = `Checkout{ID, Worktree, Path, Kind,
-  Synced{Seq, Manifest}, Pending}`; `Pending{Batch, Synced, Ops[]{Path,
-  From, To}}` is a placeholder for issue 4 to fill in and change as
-  needed. **`Worktree.Checkouts` (`[]CheckoutRef{ID, Path}`) is the
-  source of truth**: a record no worktree lists is ignored. Read with
+  Synced{Seq, Manifest}, Pending, Stat}` (see Sync below).
+  **`Worktree.Checkouts` (`[]CheckoutRef{ID, Path}`) is the source of
+  truth**: a record no worktree lists is ignored. Read with
   `Checkout(id)`, `Checkouts(w)`, `CheckoutAt(path)` (path absolute,
   symlinks resolved); lock sets with `WorktreeLocks(ids...)`.
-* `EnsureExcluded(ctx, repo)` adds `/.pairtree/` to info/exclude. Adopt
-  doesn't call it: sync must, before it creates `.pairtree/` in a
-  checkout.
+* `EnsureExcluded(ctx, repo)` puts a line per generated folder
+  (`ExcludeLines`: `/.pairtree/worktrees/`, `staging/`, `displaced/`,
+  `rescued/`, `conflicts/`) in info/exclude, replacing an old
+  `/.pairtree/` line in place; `IsGenerated(path)` says whether a path is
+  in one. The rest of `.pairtree/` (`prepare`, `linked`,
+  `settings.json`) is project files, recorded like any other. Adopt
+  doesn't call it; every sync does, first.
 * The `tree` writer in `materialize.go` creates entries without following
   links (`os.Root` per folder, checked against `Lstat`) and fsyncs them.
 * gitx: `Clone`, `AddRemote`, `RemoveRemote`, `RenameRemote`,
@@ -177,6 +190,63 @@ Checkouts (issue 3), `internal/engine/checkout.go`, `setup.go`,
   releases all but some held locks.
 * CLI: `worktree mount REF [DIR] [--existing-checkout]` prints the
   folder; `worktree list` shows checkouts.
+
+Sync (issue 4), `internal/engine/sync.go`, `scan.go`, `dirtree.go`,
+`status.go`:
+
+* `Sync(ctx, dir, SyncOptions{Author, Agent, IfChanged})` finds the
+  checkout at or above `dir` (`FindCheckout`), takes `SyncLocks(wt, co)`
+  (checkout, worktree, owner thread) with `WithLocks`, and calls
+  `SyncHeld(ctx, held, co, opts)`, which **issue 10's hooks call
+  directly** under their larger lock set (it checks the locks are held).
+  It recovers a `pending` sync, then runs transactions until no save was
+  rescued. Result: `SyncResult{Recovered, Batches[]{Batch, Edits,
+  Written, Kept, Rescued}, UpToDate, Seq, Warnings}`. `IfChanged` (watch)
+  skips a sync with nothing to do instead of appending an empty batch.
+  A `TODO(issue 10)` in `SyncHeld` marks where an open tool window stops
+  `sync`/`watch` from capturing.
+* Edits: `op` write/delete/rename (`From`), `Before`/`After`, `Thread` =
+  the worktree's owner (or none), `Author{human, --author or Git
+  user.name}` or `{agent, --agent}`, `Origin: sync`, one `Time` per
+  batch. Renames: a deleted and an added path with the same type and
+  hash (same basename preferred).
+* `Pending{Batch, Synced{Seq, Manifest}, Ops[]{N, Path, From, To},
+  Folders, Rescued}`: ops are removals deepest first, then creations
+  shallowest first; `Folders` are rmdir'd between them; `Rescued` are
+  rescue slots (`<batch>/<slot>` below `.pairtree/rescued/`) the sync
+  consumes. Rescue slots hold `meta.json` (`rescueMeta`: path, type,
+  mode, batch, op, time) and `data`.
+* Refusals until issue 5: `BothChangedError` (`ErrBothChanged`, lists the
+  paths), `ErrCantMerge` (folder → file with stray contents, a file in
+  the way of a folder, a file with paths below it), conflict entries in
+  the head. Nothing is written. Issue 5 replaces these in `plan`.
+* Stat cache: `Checkout.Stat` (`StatCache{Start, Files}`), saved at
+  finish, dropped by recovery; racy-Git rule with `RacyMargin` (2s).
+* `Checkout.Cleanup{Displaced, Rescued}`: set in the save that clears
+  `pending`; listed rescue slots are never read again; the next sync
+  deletes only what is listed (fsynced), then forgets it. Recovery
+  `Log.Sync(held)`s the log before acting on a found batch, and fsyncs
+  every folder the plan touches.
+* Writeback goes through `dirTree` (folder fds, `O_NOFOLLOW`, `*at`
+  calls), reset before each op so folders are reopened from the top; on a
+  case-insensitive file system names must match a directory entry
+  exactly. Displacement and rescue use plain `renameat` into fresh slots;
+  install uses `renameNoReplace` (`renameat2(RENAME_NOREPLACE)` on Linux,
+  `renameatx_np(RENAME_EXCL)` on macOS, else link + unlink of the temp).
+  Plans refuse a file or link at `.pairtree` and writes below nested
+  repositories/submodules (skipped from every scan source, found by a
+  `.git` above a path), and on a case-insensitive file system case
+  collisions (`checkCaseCollisions`, `checkOtherSpellings`). Recovery
+  treats a rescued save from an op as proof its displacement ran. Test steps
+  (`Engine.step`): `pending`, `append`, `head`, `rmdir`, `displace`,
+  `install`, `check`, `rescue`, `rescue-data`, `fsync`, `finish`,
+  `clean`, `drop`.
+* `Status(ctx, dir)` (no locks, writes nothing; uses `PeekHead`, which
+  replays without saving head.json): local and remote
+  `Change`s, pending, rescued. `Include(ctx, dir, paths, force)` adds to
+  `Worktree.Included` (`ErrIgnored` without force). `MaxUntrackedSize`.
+* gitx: `Config(ctx, key)`. CLI: `sync`, `watch` (polls, debounced,
+  `--interval`), `add [--force]`, `status`.
 
 Not written yet: `internal/difftext`, `internal/hooks`,
 `integrations/claude-code/`. The planned layout is in

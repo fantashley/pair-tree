@@ -49,23 +49,74 @@ type Synced struct {
 	Manifest Manifest `json:"manifest"`
 }
 
-// Pending is an unfinished sync transaction, saved in the checkout record
-// before its batch is appended. See docs/DESIGN.md, "Sync transactions".
-// The sync engine (issue 4) owns its contents.
+// Pending is an unfinished sync transaction's plan, saved in the checkout
+// record before its batch is appended. See docs/DESIGN.md, "Sync
+// transactions" and "Displacement".
 type Pending struct {
+	// Batch is the id of the batch the sync appends to edits.jsonl. It
+	// may hold no edits (only its batch_end), so recovery always has a
+	// batch to look for.
 	Batch string `json:"batch"`
-	// Synced is the last-synced state once the transaction finishes.
+	// Synced is the checkout's last-synced state once the transaction
+	// finishes: the worktree's state after the batch.
 	Synced Synced `json:"synced"`
-	// Ops are the writeback's operations, in order.
+	// Ops are the writeback's operations, in the order they run:
+	// removals deepest first, then creations shallowest first.
 	Ops []PendingOp `json:"ops"`
+	// Folders are the folders the operations empty, deepest first. They
+	// are removed with rmdir after the removals, before the creations,
+	// and stay if they still hold anything (an ignored file, say).
+	Folders []string `json:"folders,omitempty"`
+	// Rescued are the rescue slots whose saves this sync records, as
+	// "<batch>/<slot>" below .pairtree/rescued/. They are deleted only
+	// when it finishes.
+	Rescued []string `json:"rescued,omitempty"`
 }
 
-// PendingOp is one path a sync writes back: the entry on disk before
-// (From) and the entry expected after (To); nil is absent.
+// PendingOp is one file or symlink path the writeback changes: operation
+// N displaces whatever is at Path into its own slot,
+// .pairtree/displaced/<batch>/<N>, and installs To there. From is the
+// entry on disk the plan expects to displace; a displaced entry that
+// isn't From was saved during the sync and is rescued. nil is absent: a
+// removal has no To, and a creation no From.
 type PendingOp struct {
+	N    int    `json:"n"`
 	Path string `json:"path"`
 	From *Entry `json:"from"`
 	To   *Entry `json:"to"`
+}
+
+// Cleanup is what finished syncs left to delete in a checkout.
+type Cleanup struct {
+	// Displaced are batches whose folders in .pairtree/displaced/ go.
+	Displaced []string `json:"displaced,omitempty"`
+	// Rescued are rescue slots, "<batch>/<slot>" below
+	// .pairtree/rescued/, whose saves are recorded.
+	Rescued []string `json:"rescued,omitempty"`
+}
+
+// StatCache remembers, for the files a sync read, the lstat facts that
+// identify a file's contents without reading it again, and their hash. It
+// is kept in the checkout record, saved when a sync finishes, and dropped
+// by recovery. A file whose stat still matches is not read again unless it
+// may have changed within the timestamps' resolution (the racy-Git rule):
+// its modification or change time is not older than Start, the time the
+// sync that cached it started, less RacyMargin.
+type StatCache struct {
+	Start time.Time           `json:"start"`
+	Files map[string]FileStat `json:"files"`
+}
+
+// FileStat is a cached file: what lstat said, and the hash and mode of
+// the contents read.
+type FileStat struct {
+	Size  int64  `json:"size"`
+	Mtime int64  `json:"mtime"` // nanoseconds since the epoch
+	Ctime int64  `json:"ctime"`
+	Ino   uint64 `json:"ino"`
+	Dev   uint64 `json:"dev"`
+	Perm  uint32 `json:"perm"`
+	Hash  string `json:"hash"`
 }
 
 // Checkout is a worktree materialized as real files: checkouts/<id>.json.
@@ -84,7 +135,16 @@ type Checkout struct {
 	// Synced is the last-synced state.
 	Synced Synced `json:"synced"`
 	// Pending is an unfinished sync, or nil.
-	Pending *Pending  `json:"pending"`
+	Pending *Pending `json:"pending"`
+	// Stat caches what the last sync read; nil until a sync finishes.
+	Stat *StatCache `json:"stat,omitempty"`
+	// Cleanup lists what finished syncs left to delete: their
+	// displacement slots and the rescue slots they consumed. A listed
+	// rescue slot is never read again, and only listed slots are
+	// deleted. The next sync deletes them, durably, before it clears the
+	// list; the list may name slots already deleted (batch ids are never
+	// reused, so that is harmless).
+	Cleanup *Cleanup  `json:"cleanup,omitempty"`
 	Created time.Time `json:"created"`
 }
 
@@ -221,9 +281,9 @@ var ErrConflicted = errors.New("has unresolved conflicts")
 // remote named local that points at the project folder. Its HEAD is
 // detached at the worktree's base commit, with the base commit's tree as
 // its index (or unborn, for a worktree without one), and its files are
-// exactly the worktree head's manifest. /.pairtree/ is added to
-// .git/info/exclude in the project and the clone (the clone's starts as a
-// copy of the project's). The ignored files the project's
+// exactly the worktree head's manifest. Pairtree's generated folders
+// (ExcludeLines) are added to .git/info/exclude in the project and the
+// clone (the clone's starts as a copy of the project's). The ignored files the project's
 // .pairtree/linked (else .agents/linked) lists are symlinked to the
 // project's copies. All this happens in a staging folder that is renamed
 // into place, which fails if the folder isn't empty by then; a failure
@@ -420,7 +480,7 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 
 	// Excluded before a checkout's folder appears below the project.
 	if _, err := EnsureExcluded(ctx, proj); err != nil {
-		return nil, fmt.Errorf("excluding %s in %s: %w", ExcludeLine, proj.Dir, err)
+		return nil, fmt.Errorf("excluding Pairtree's generated folders in %s: %w", proj.Dir, err)
 	}
 	dir := opts.Dir
 	if dir == "" {
@@ -693,7 +753,7 @@ func checkExcludedIn(ctx context.Context, proj *gitx.Repo, path string) error {
 		return err
 	}
 	if !ignored[rel] {
-		return fmt.Errorf("Git doesn't ignore %s in %s, though %s is in its info/exclude: another ignore rule un-ignores it; fix that, or mount in another folder", rel, proj.Dir, ExcludeLine)
+		return fmt.Errorf("Git doesn't ignore %s in %s, so the project would show the checkout: mount in .pairtree/worktrees/ (unless another ignore rule un-ignores it there), in a folder Git ignores, or outside the project", rel, proj.Dir)
 	}
 	return nil
 }

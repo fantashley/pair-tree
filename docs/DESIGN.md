@@ -107,7 +107,7 @@ $PAIRTREE_HOME/
     head.json               cache of the manifest at the latest record, with
                             its sequence and log offset
   checkouts/<checkout-id>.json   path, worktree, kind, last-synced sequence and
-                                 manifest, pending sync
+                                 manifest, pending sync, stat cache
   sessions/claude-code/<session-id>.json   binding, epoch, lease
   locks/                    advisory lock files
 ```
@@ -227,15 +227,23 @@ checkout record:
 1. **Plan.** Under the locks, scan the disk, classify every path, run every
    merge and write every blob. Nothing is published yet.
 2. **Save the plan** as `pending` in the checkout record: the batch id, the
-   new last-synced manifest, and for each path to write back, the entry on
-   disk before (`from`) and the entry expected after (`to`, or `absent`).
+   new last-synced manifest (sequence and manifest), the numbered
+   operations of the writeback (below), each with the path, the entry on
+   disk before (`from`) and the entry expected after (`to`; `null` is
+   absent), the folders the operations empty, and the rescue slots the
+   sync consumes (see Rescued saves).
 3. **Append the batch** to `edits.jsonl`. A sync with nothing to record
    still appends an empty batch (only its `batch_end`), so recovery always
-   has a batch to look for.
+   has a batch to look for. (`pair-tree watch` runs a sync only when the
+   checkout or its worktree has changed, so an idle checkout adds nothing
+   to the log.) `head.json` is then saved for the new head, so the next
+   reader doesn't replay the log.
 4. **Write back** each path by [displacement](#displacement).
 5. **Make it durable**: fsync the written files and their folders.
 6. **Finish**: save the new last-synced manifest, clear `pending`, and
-   delete the batch's displacement slots.
+   delete the batch's displacement slots. Slots left by a sync interrupted
+   after its record was saved belong to a finished batch, and the next
+   sync deletes them.
 
 #### Displacement
 
@@ -246,14 +254,33 @@ path. It moves it aside, and keeps anything it didn't expect to find.
 The plan in `pending` lists the writeback as numbered **operations**, one per
 file or symlink path: removals deepest first, then creations shallowest first.
 Operation `n` displaces into its own slot, `.pairtree/displaced/<batch>/<n>`,
-so two operations never collide, whatever their paths.
+so two operations never collide, whatever their paths. Every step works
+through folder file descriptors, each folder opened relative to its parent
+without following a symbolic link (the `*at` system calls), and each
+operation opens its folders afresh from the checkout's top, so a link
+swapped in for a folder during the sync, even after an earlier operation
+used that folder, is never written or moved through. On a file system that
+ignores letter case, a name counts only if its folder has an entry spelled
+exactly so, so `foo` is never taken for `Foo`. There the scan also looks
+at a missing path's spelling on disk, so a rename that changes only case
+(which Git may not list) is recorded as a rename; and a plan whose result
+holds two paths spelled alike but for case, that creates a path where
+another spelling is on disk and stays, or that finds `.pairtree`,
+`displaced` or `rescued` spelled another way, is refused before anything
+is published. Should an install still find another spelling in the way (at
+the path or a folder above it; a link where a folder was doesn't count),
+the path is left out of the last-synced manifest, so the next sync installs it
+again rather than taking its absence for a deletion.
 
-1. **Displace**: rename the file or symlink at the path into the slot. A
-   rename is atomic, so a save that lands before it is moved aside intact,
-   and a save that lands after it lands on top of the new entry.
-2. **Install**: create the new entry under a temporary name in the same
-   folder and move it into place with a rename that **fails if the path
-   exists** (`renameat2` with `RENAME_NOREPLACE` on Linux, `renamex_np` with
+1. **Displace**: rename the file or symlink at the path into the slot,
+   which is new, with a plain `rename` (never a copy, or a link and
+   unlink, which a save between the two could lose). A rename is atomic,
+   so a save that lands before it is moved aside intact, and a save that
+   lands after it lands on top of the new entry.
+2. **Install**: create the new entry (fsynced) under a temporary name,
+   `<n>.new` in the batch's slot folder, so no temporary file ever appears
+   among the person's files, and move it into place with a rename that
+   **fails if the path exists** (`renameat2` with `RENAME_NOREPLACE` on Linux, `renamex_np` with
    `RENAME_EXCL` on macOS, else `link` then unlink the temporary name).
    Missing parent folders are created with `mkdir`, which also fails if
    something is there. If the install fails because a save recreated the path
@@ -262,10 +289,12 @@ so two operations never collide, whatever their paths.
    a removal there is nothing to install.
 3. **Check**: if the displaced entry is not `from`, someone saved during the
    sync. Their version is moved to its **rescue slot**, the folder
-   `.pairtree/rescued/<batch>/<n>/`: first `meta.json` (the path, entry
-   type and mode) is written and fsynced, then the entry is moved in as
-   `data`. It is never moved back over the path, because the path may now
-   hold a different type.
+   `.pairtree/rescued/<batch>/<n>/` (`<n>-<k>` if a save to that operation
+   was rescued before): first `meta.json` (the path, entry type and mode,
+   batch, operation and time) is written and fsynced with its folder, then
+   the entry is moved in as `data` and both folders are fsynced. It is
+   never moved back over the path, because the path may now hold a
+   different type.
 
    For a path that the last-synced manifest marks as part of a conflict's
    disk form, `from` is always the **recorded disk entry**, never what a
@@ -274,11 +303,20 @@ so two operations never collide, whatever their paths.
    on a conflicted path, saved before or during a sync or a revert, differs
    from the recorded disk entry and is rescued instead of discarded.
 
-Folders are never displaced whole. A folder that the plan empties is removed
-with `rmdir` after its operations, which fails harmlessly if it still holds
-files outside the manifest (ignored files, oversized files). If the plan
-needs that folder gone, to put a file or symlink at its path, Pairtree doesn't
-remove it: it records a `type` conflict for the path instead.
+Folders are never displaced whole: a displacement that finds a folder at the
+path leaves it. The folders the plan empties are listed in `pending` and
+removed with `rmdir`, deepest first, after the removals and before the
+creations; `rmdir` fails harmlessly on one that still holds files outside
+the manifest (ignored files, oversized files). If the plan needs a folder
+gone, to put a file or symlink at its path, and the folder holds anything
+the plan doesn't remove, Pairtree doesn't remove it: it records a `type`
+conflict for the path instead. (Until conflicts land, the sync refuses,
+writing nothing.) Likewise a file or symlink on disk where the plan needs
+a folder is never removed to make room. And since the slots are kept in
+`.pairtree/`, a sync that has anything to write back refuses, before it
+publishes anything, if `.pairtree`, `.pairtree/displaced` or
+`.pairtree/rescued` is something other than a folder; and a sync refuses
+any plan that would put a file or symlink at `.pairtree` itself.
 
 **Rescued saves.** Rescue slots are named by batch and operation and carry
 their own `meta.json`, so finding and placing them needs no other record:
@@ -286,9 +324,18 @@ Pairtree looks in `.pairtree/rescued/`, and a slot without `data` is
 incomplete and holds nothing yet. Before
 clearing `pending`, the rescue folder is fsynced. Right after the batch
 finishes, Pairtree runs another sync whose local changes include each rescued
-entry, as a write to its path in the current context. That sync's own plan
+entry, as a write to its path in the current context. Several saves to one
+path are recorded oldest first, and if the path on disk has changed again
+since, that is recorded after them, so nothing is written back over it. A
+rescued folder or special file can't be recorded: it stays in its slot,
+and every sync warns about it. That sync's own plan
 lists the rescue slots it consumes, and they are deleted only when it
-finishes. So a save that raced a writeback ends up recorded and written back
+finishes. Finishing lists them, with the batch's displacement slots, as
+`cleanup` in the checkout record, in the same save that clears `pending`:
+a listed rescue slot is never read again, and the next sync deletes what is
+listed, fsyncs the folders the deletions change (even when a retry finds
+them already gone), and only then forgets the list. Nothing else in
+`.pairtree/displaced/` or `.pairtree/rescued/` is ever deleted. So a save that raced a writeback ends up recorded and written back
 like any other local change, and the [merge policy](#merge-policy) handles it
 if the path's type changed.
 
@@ -296,19 +343,29 @@ if the path's type changed.
 batch's `batch_end`.
 
 * If the batch is missing, nothing was published and no file was written:
-  drop `pending` and start over.
-* If the batch is there, finish each operation in order:
+  drop `pending` and start over. (The slot folder is created only after
+  the append.)
+* If the batch is there, first make the log durable (fsync it and its
+  folder): the interrupted sync may have died before it did, and recovery
+  must not act on a batch a power loss could still take away. Then finish
+  each operation in order:
   1. If its displacement slot holds an entry, run the **check** on it
      first, so a racing save is rescued whether or not the crash came before
      the install. A rescue slot that already holds an entry was rescued
      before the crash and is left for the follow-up sync.
   2. Then look at the path. If it holds `to`, the operation is done. If it is
-     absent, or it holds `from` and the slot is empty, the operation hasn't
-     finished: displace (if needed) and install, with the same no-replace
+     absent, or it holds `from` and the slot is empty and holds no rescued
+     save from this operation (a rescued save shows the displacement ran, so
+     `from` there now is the person's), the operation hasn't finished: displace (if needed) and install, with the same no-replace
      rename. Anything else is the person's change: leave it, and it becomes
      a local change.
 
-  Then finish steps 5 and 6, and sync the rescued saves.
+  The folders the plan empties are removed between the removals and the
+  creations, as in a sync. Then finish steps 5 and 6, fsyncing every
+  folder the plan touches, its slot folders and their ancestors, since
+  the interrupted sync may have changed them without fsyncing and recovery
+  may find nothing left to do there. Then sync the rescued saves. Recovery drops the stat cache, so the next scan reads
+  every file.
 
 ### Locks
 
@@ -326,23 +383,50 @@ holds the checkout's lock, its worktree's lock and the owner thread's lock,
 because it may also close abandoned windows and release stale leases.
 
 1. **Scan.** The paths to look at are the union of
-   `git ls-files -co --exclude-standard`, the worktree's `included` paths,
-   and every path in the last-synced manifest. The last item means a path
+   `git ls-files -co --exclude-standard`, the worktree's `included` paths
+   (a folder includes everything below it), every path in the last-synced
+   manifest and in the worktree head, and the paths of rescued saves. The
+   last-synced paths mean a path
    already recorded stays recorded when a new `.gitignore` rule matches it,
    just as Git keeps tracking a tracked file. It is deleted only when it is
-   gone from disk. Paths are read with `lstat`, never following symlinks.
-2. **Hash only what may have changed.** Size, mtime, inode and mode from
-   `lstat` short-circuit rehashing, except for files whose mtime is not older
-   than the previous sync's start, which are always rehashed (the racy-Git
-   rule). Untracked files over 10 MiB are skipped with a warning unless
-   `included`.
+   gone from disk. The head's paths mean an ignored file where the
+   worktree has a change is seen, not overwritten. Paths are read with
+   `lstat`, never following symlinks. Submodules and nested repositories
+   are skipped from every source (an included folder, the last-synced and
+   head manifests, rescued saves, and files Git lists because the outer
+   repository tracks them): Pairtree looks for a `.git` in each folder
+   above a path, since Git doesn't list a repository inside an ignored
+   folder. A sync refuses to write a change below one;
+   `.git` and Pairtree's generated folders (`.pairtree/worktrees/`,
+   `staging/`, `displaced/`, `rescued/` and `conflicts/`) are skipped;
+   everything else in `.pairtree/` (`prepare`, `linked`, `settings.json`)
+   is a project file, recorded like any other. A commit's or working
+   copy's files in the generated folders are likewise never recorded or
+   written.
+2. **Hash only what may have changed.** Size, mtime, ctime, inode, device
+   and permissions from `lstat` short-circuit rehashing, except for files
+   whose mtime or ctime is not older than the previous sync's start, less
+   two seconds for file systems with coarse or lagging clocks, which are
+   always rehashed (the racy-Git rule). This **stat cache** is kept in the
+   checkout record, saved when a sync finishes. Untracked files (not in the
+   index, the last-synced manifest or the head) over 10 MiB are skipped
+   with a warning unless `included`.
 3. **Classify.** Local changes are disk ≠ last synced. Remote changes are
    worktree head ≠ last synced. Paths changed on both sides go through the
-   [merge policy](#merge-policy).
+   [merge policy](#merge-policy); the same change on both sides needs
+   nothing. Until the merge policy lands, a sync that finds a path changed
+   differently on both sides, or a change that needs a `type` conflict (a
+   folder becoming a file, a file with paths below it), refuses with an
+   error that names the paths, and records and writes nothing.
 4. **Commit** the result with a [sync transaction](#sync-transactions).
 
-`pair-tree add PATH --force` adds ignored paths to the worktree's `included`
-list. That list is copied to forks and merged as a union.
+`pair-tree add PATH` adds paths to the worktree's `included` list: an
+untracked file over the size limit, or, with `--force`, a path Git
+ignores. That list is copied to forks and merged as a union.
+
+`pair-tree watch` polls: it looks at the checkout (as `status` does, with
+the stat cache) and syncs once what it sees needing a sync has stayed the
+same for one polling interval, so a burst of saves becomes one batch.
 
 ### Attribution
 
@@ -426,7 +510,7 @@ form is a pure function of the conflict entry:
 * The other kinds: ours at the path (nothing, if ours is absent; every file
   of it, if ours is a subtree), and theirs at
   `.pairtree/conflicts/<path>~theirs`, a folder when theirs is a subtree.
-  `.pairtree/` is excluded from scanning, and every sync rewrites the
+  `.pairtree/conflicts/` is excluded from scanning, and every sync rewrites the
   conflicts folder from the manifest.
 
 **Round trip.** A checkout's last-synced manifest keeps the conflict and its
@@ -581,11 +665,16 @@ unborn `HEAD` (on a branch named after the worktree, if the project has
 commits by now) and an empty index. The checkout's last-synced manifest is
 that head.
 
-Pairtree adds `/.pairtree/` to `.git/info/exclude` (wherever
-`git rev-parse --git-path` puts it, so a `.git` file is followed) in the
-project, and in each managed checkout, whose exclude file starts as a copy
-of the project's so the same files are ignored in both. A line that
-already excludes `/.pairtree` is left alone. If the checkout's folder is
+Pairtree adds a line for each of its generated folders
+(`/.pairtree/worktrees/`, `/.pairtree/staging/`, `/.pairtree/displaced/`,
+`/.pairtree/rescued/` and `/.pairtree/conflicts/`) to `.git/info/exclude`
+(wherever `git rev-parse --git-path` puts it, so a `.git` file is
+followed) in the project, and in each managed checkout, whose exclude file
+starts as a copy of the project's so the same files are ignored in both.
+The rest of `.pairtree/` holds project files meant to be committed. A line
+that excludes the whole `/.pairtree/` folder, as earlier versions wrote,
+is replaced in place by these; a line already there is left alone unless a
+negation follows it. The file is replaced atomically. If the checkout's folder is
 inside the project and another ignore rule un-ignores it anyway (a later
 `!` pattern), the mount is refused.
 
@@ -627,8 +716,8 @@ A project folder can also be **adopted** as a checkout with
 same identity). Adopting never writes to `DIR`, not even its `.git`: the
 checkout's last-synced manifest starts as the worktree head, so anything in
 `DIR` that differs becomes a local change on the first sync, attributed to
-the person. A sync that is about to create `.pairtree/` in a checkout adds
-the exclude line first. With `"adopt": true` in
+the person. Every sync makes sure of the exclude lines before it creates
+anything in `.pairtree/`. With `"adopt": true` in
 `.pairtree/settings.json`, the Claude Code integration creates the worktree
 with `--from-working-copy`, so there is no difference to begin with.
 
@@ -758,7 +847,8 @@ pair-tree worktree merge SRC --into DEST
 pair-tree status [DIR]                  checkout, owner thread, turn, tool window,
                                         lease, conflicts, unfinished revert
 pair-tree sync [DIR] [--author NAME | --agent NAME]
-pair-tree watch [DIR]                   sync continuously until interrupted
+pair-tree watch [DIR] [--author NAME | --agent NAME]
+                                        sync continuously until interrupted
 pair-tree add PATH... [--force]         record ignored or untracked paths
 pair-tree resolve PATH... [--ours | --theirs]
 
@@ -780,6 +870,10 @@ pair-tree blame FILE [-L A,B] [--revision REV] [--json]
 
 pair-tree hook claude-code              Claude Code hook entry point (stdin JSON)
 ```
+
+`status`, `sync`, `watch` and `add` work on the checkout at `DIR`, or the
+nearest folder above it that is a checkout (`DIR` defaults to the current
+folder).
 
 Inside a checkout, commands that take a thread default to the checkout's
 owner thread; `$PAIRTREE_THREAD` overrides it. `thread append --role user`

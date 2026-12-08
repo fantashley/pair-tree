@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -15,17 +14,57 @@ import (
 	"syscall"
 
 	"github.com/fantashley/pair-tree/internal/gitx"
+	"github.com/fantashley/pair-tree/internal/store"
 )
 
-// ExcludeLine is the line Pairtree adds to .git/info/exclude in a project
-// and in its managed checkouts, so Git (and Pairtree's own scans) ignore
-// the checkouts below the project and Pairtree's working folders.
-const ExcludeLine = "/" + PairtreeDir + "/"
+// GeneratedDirs are the folders Pairtree generates inside a project's or
+// checkout's .pairtree/ folder: managed checkouts, a mount's staging
+// folder, a sync's displacement and rescue slots, and conflicts' other
+// sides. Git is told to ignore them (EnsureExcluded) and every scan skips
+// them. Everything else in .pairtree/ (prepare, linked, settings.json) is
+// a project file, recorded and committed like any other.
+var GeneratedDirs = []string{"worktrees", "staging", "displaced", "rescued", "conflicts"}
 
-// EnsureExcluded adds ExcludeLine to the repository's info/exclude, unless
-// a line there already excludes /.pairtree. It works through a .git file
+// ExcludeLines are the lines Pairtree keeps in .git/info/exclude in a
+// project and in its checkouts, one per generated folder:
+// /.pairtree/worktrees/ and so on.
+var ExcludeLines = func() []string {
+	out := make([]string, len(GeneratedDirs))
+	for i, d := range GeneratedDirs {
+		out[i] = "/" + PairtreeDir + "/" + d + "/"
+	}
+	return out
+}()
+
+// broadExcludeLine is the line earlier versions added, which hid the whole
+// .pairtree/ folder, project files included. EnsureExcluded replaces it.
+const broadExcludeLine = "/" + PairtreeDir + "/"
+
+// IsGenerated reports whether the slash-separated path p is one of
+// Pairtree's generated folders or inside one (see GeneratedDirs). Letter
+// case is ignored, as a case-insensitive file system would.
+func IsGenerated(p string) bool {
+	first, rest, ok := strings.Cut(p, "/")
+	if !ok || !strings.EqualFold(first, PairtreeDir) {
+		return false
+	}
+	second, _, _ := strings.Cut(rest, "/")
+	for _, g := range GeneratedDirs {
+		if strings.EqualFold(second, g) {
+			return true
+		}
+	}
+	return false
+}
+
+// EnsureExcluded makes the repository's info/exclude ignore Pairtree's
+// generated folders (ExcludeLines). A line /.pairtree/ (or /.pairtree),
+// which would also hide the project files in .pairtree/, is replaced in
+// place by them. A line counts only if no negation ("!") follows it, since
+// that may un-ignore the folder; a missing line is added at the end, where
+// it wins. The file is replaced atomically. It works through a .git file
 // (a gitdir pointer): the file is wherever `git rev-parse --git-path`
-// puts it. It reports whether it added the line.
+// puts it. It reports whether it changed the file.
 func EnsureExcluded(ctx context.Context, repo *gitx.Repo) (bool, error) {
 	path, err := repo.GitPath(ctx, "info/exclude")
 	if err != nil {
@@ -35,42 +74,94 @@ func EnsureExcluded(ctx context.Context, repo *gitx.Repo) (bool, error) {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false, err
 	}
-	// The line counts if no negation follows it, since a later "!"
-	// pattern may un-ignore the folder; then the line is added again, at
-	// the end, where it wins.
-	found := false
-	for _, line := range strings.Split(string(data), "\n") {
+	text := string(data)
+	if text != "" && !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	if text == "" {
+		lines = nil
+	}
+	changed := false
+	var out []string
+	for _, line := range lines {
 		// Git drops trailing spaces from a pattern, but not leading ones.
-		line = strings.TrimRight(line, " ")
-		switch {
-		case line == ExcludeLine || line == strings.TrimSuffix(ExcludeLine, "/"):
-			found = true
-		case strings.HasPrefix(line, "!"):
-			found = false
+		if t := strings.TrimRight(line, " "); t == broadExcludeLine || t == strings.TrimSuffix(broadExcludeLine, "/") {
+			out = append(out, ExcludeLines...)
+			changed = true
+			continue
+		}
+		out = append(out, line)
+	}
+	for _, want := range ExcludeLines {
+		found := false
+		for _, line := range out {
+			switch t := strings.TrimRight(line, " "); {
+			case t == want || t == strings.TrimSuffix(want, "/"):
+				found = true
+			case strings.HasPrefix(t, "!"):
+				found = false
+			}
+		}
+		if !found {
+			out = append(out, want)
+			changed = true
 		}
 	}
-	if found {
+	if !changed {
 		return false, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
+	if err := writeFileAtomic(path, []byte(strings.Join(out, "\n")+"\n")); err != nil {
 		return false, err
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o666)
+	return true, nil
+}
+
+// writeFileAtomic replaces the file at path, outside PairDB, with data: a
+// temporary file in the same folder, fsynced, renamed over it, and the
+// folder fsynced. The file keeps its permissions, or gets the umask's.
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return err
+	}
+	keep := fs.FileMode(0)
+	st, err := os.Stat(path)
+	if err == nil {
+		keep = st.Mode().Perm()
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	tmp := filepath.Join(dir, "."+filepath.Base(path)+".pairtree-"+store.NewID(store.PrefixOp))
+	// Created with the umask's permissions, then given the old file's.
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
 	if err != nil {
-		return false, err
+		return err
 	}
-	add := ExcludeLine + "\n"
-	if len(data) > 0 && !bytes.HasSuffix(data, []byte("\n")) {
-		add = "\n" + add
+	ok := false
+	defer func() {
+		if !ok {
+			os.Remove(tmp)
+		}
+	}()
+	_, err = f.Write(data)
+	if err == nil && keep != 0 {
+		err = f.Chmod(keep)
 	}
-	_, err = f.WriteString(add)
 	if err == nil {
 		err = f.Sync()
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
-	return err == nil, err
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	ok = true
+	return store.SyncDir(dir)
 }
 
 // Files in a project that set up its managed checkouts, in order of
