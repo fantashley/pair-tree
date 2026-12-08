@@ -26,11 +26,14 @@ together, in order, so the thread is the basic unit of work.
 
 ### Project: what you give the agent
 
-A **project** is a folder that is the top level of a Git repository with a
-configured remote. If there are several remotes, one must be named `origin`.
+A **project** is a folder that is the top level of a Git repository.
 Pairtree imports every file Git tracks, plus untracked files Git does not
 ignore. Ignored files (build output, `.env`) stay where they are. The
 repository stays a normal Git repository.
+
+A remote is optional. If the project has remotes, managed checkouts get them
+too, and if there are several, the one named `origin` identifies the project.
+Without a remote, the project is identified by its path.
 
 ### Pairtree worktree: where the work lives
 
@@ -50,6 +53,19 @@ thread (conversation with an agent)
                                └─ mounted as ─▶ checkout (real files on disk)
 ```
 
+### Ownership
+
+Every worktree has exactly **one owning thread** at a time, or none while
+detached. `worktree attach` refuses a worktree that another thread owns;
+detach it first. Because of this, a checkout always resolves to a single
+thread, and reverting or deleting a thread can only touch worktrees that
+thread owns. Sharing one worktree between threads is a roadmap item; it needs
+per-thread revert rules that the single-owner model avoids.
+
+Ownership is stored in one place, the `owner` field of `worktree.json`.
+The thread's list of worktrees is derived from it. Attach and detach events
+in the thread log are history only.
+
 ## PairDB layout
 
 PairDB lives in `$PAIRTREE_HOME`, by default `$XDG_DATA_HOME/pairtree`
@@ -58,74 +74,453 @@ append-only JSON Lines logs, and a content-addressed blob store.
 
 ```
 $PAIRTREE_HOME/
-  blobs/ab/cdef…            zlib-compressed file contents, named by SHA-256
-  projects/<project-id>.json
+  blobs/ab/cdef…            zlib-compressed contents, named by SHA-256 of the raw bytes
+  projects/<project-id>/
+    project.json            root path, remotes
+    commits.jsonl           commit SHA → worktree and record (blame index, rebuildable)
+    commits-index.json      per worktree, the last log sequence indexed
   threads/<thread-id>/
-    thread.json             title, parent, archived, attached worktrees
+    thread.json             title, parent, archived, revert epoch
     events.jsonl            messages, attaches, reverts (append-only)
+    turn.json               the open turn and tool window, if any
+    revert.json             an unfinished revert's plan, if any
   worktrees/<worktree-id>/
-    worktree.json           project, base commit, parent, checkouts
-    edits.jsonl             every file edit, in order (append-only)
-    head.json               cached manifest at the latest edit
-  checkouts/<checkout-id>.json   path, worktree, last-synced manifest
-  sessions/claude-code/<session-id>.json   session → thread mapping
-  locks/                    advisory locks
+    worktree.json           project, base commit, fork origin, owner,
+                            included paths, checkouts, tombstone
+    start.json              the starting manifest (self-contained)
+    edits.jsonl             edits, merge records, commit records (append-only)
+    head.json               cache of the manifest at the latest record
+  checkouts/<checkout-id>.json   path, worktree, last-synced manifest, pending sync
+  sessions/claude-code/<session-id>.json   binding, epoch, lease
+  locks/                    advisory lock files
 ```
+
+JSON documents are always replaced whole: written to a temporary file,
+fsynced, renamed over the old one, and the folder fsynced.
+
+### Manifest entries
+
+A worktree's state is a **manifest**: a map from path to entry.
+
+```json
+{"type":"file","mode":"100644","hash":"9c1d…"}
+{"type":"file","mode":"100755","hash":"77ab…"}
+{"type":"symlink","hash":"e3b0…"}
+{"type":"conflict","kind":"binary","base":{…},"ours":{…},"theirs":{…}}
+```
+
+* `file` entries hold the raw bytes, line endings included, exactly as on
+  disk. `mode` is `100644` or `100755`, as in Git.
+* `symlink` entries hold the link target as the blob. Pairtree never follows
+  symlinks when scanning, hashing or writing.
+* `conflict` entries record an unresolved conflict: the three sides, any of
+  which may be `null` (absent). See [Conflicts](#conflicts).
+* Submodules (gitlinks) and other special files are **not recorded**. The
+  submodule's folder is left alone in every checkout. A roadmap issue covers
+  submodules.
 
 ### Edits
 
-Every change to a worktree is an **edit**: one line in `edits.jsonl`.
+Every change to a worktree is a record in `edits.jsonl`.
 
 ```json
-{"seq":12,"time":"2026-12-08T10:00:00Z","path":"src/main.go",
- "before":"3f2a…","after":"9c1d…","mode":"100644",
+{"seq":12,"batch":"b_…","time":"2026-12-08T10:00:00Z","op":"write",
+ "path":"src/main.go","before":{…entry…},"after":{…entry…},
  "thread":"thread_…","author":{"kind":"agent","name":"claude-code"},
  "origin":"sync"}
 ```
 
-`before`/`after` are blob hashes; an empty `after` is a delete. `origin`
-records how the edit was captured: `import`, `sync`, `merge`, `revert` or
-`fork`. A worktree's state at sequence `n` is the base manifest with edits
-`1..n` applied. `head.json` caches the latest state.
+* `op` is `write` (create or modify, mode and type changes included),
+  `delete`, or `rename` (with `from`; the content may be unchanged).
+* A sync records a rename when a deleted path and an added path in the same
+  batch have the same content. Any other move is a delete plus a write, and
+  blame starts over for the new path.
+* `author.kind` is `human`, `agent` or `unknown` (see
+  [Attribution](#attribution)).
+* `origin` says how the edit was captured: `import`, `sync`, `merge`,
+  `revert`, `resolve` or `conflict`. A `merge` edit also names its source
+  state (`src`: worktree and sequence).
 
-Commits made in a checkout are recorded as `commit` entries holding the
-commit SHA and the edit sequence at that moment, so attribution can follow
-code into Git history.
+A worktree's state at sequence `n` is `start.json` with records `1..n`
+applied. `start.json` is a full copy of the manifest the worktree started
+from (an import, or the parent's state at a fork), so a worktree can be
+replayed without its parent. Two other record kinds share the log and the
+sequence:
+
+* `merge`: the source worktree and source sequence that a merge integrated.
+  Merge-base selection uses these.
+* `commit`: a commit made in a checkout, with, for each path the commit
+  changed, the sequence of the edit whose content matches the committed blob.
+  See [Agent blame](#agent-blame).
 
 ### Thread events
 
 `events.jsonl` holds messages (`role`: `user`, `agent`, `system`), worktree
-attach and detach, and reverts. Each message records the **heads** of the
-thread's worktrees at the moment it was recorded. That is what makes revert
-exact: the files at any point of the conversation are known.
+attach and detach, and reverts. Each message records the **heads** (latest
+sequence) of the thread's worktrees at the moment it was recorded. That makes
+revert exact: the files at any point in the conversation are known.
 
-Reverting appends a `revert` event naming the target event. Later messages are
-hidden from the default transcript but stay in the log. Worktrees are restored
-by appending `revert` edits, so file history is never rewritten.
+## Durability and locking
+
+The logs are the source of truth. Everything else is a cache or a record of
+work in progress, so any interrupted command can be retried.
+
+### Batches
+
+Records are written in **batches**: one sync, one merge, one revert, one
+thread event. A batch is a run of lines with the same `batch` id, closed by a
+`{"kind":"batch_end","batch":"b_…","count":N}` line. The batch is appended
+with one write and fsynced.
+
+* Readers apply only batches that have their `batch_end` line. Anything after
+  the last complete batch is ignored.
+* Before appending, a writer holding the log's lock truncates the file back to
+  the end of the last complete batch, so a torn write never merges into the
+  next record.
+* `head.json` stores the sequence it reflects and is rebuilt from the log when
+  it falls behind.
+
+`events.jsonl` uses the same framing.
+
+### Sync transactions
+
+A sync changes two things that can't be updated together: the worktree's log
+and the checkout's files and record. It uses a transaction recorded in the
+checkout record:
+
+1. **Plan.** Under the locks, scan the disk, classify every path, run every
+   merge and write every blob. Nothing is published yet.
+2. **Save the plan** as `pending` in the checkout record: the batch id, the
+   new last-synced manifest, and for each path to write back, the entry on
+   disk before (`from`) and the entry expected after (`to`, or `absent`).
+3. **Append the batch** to `edits.jsonl`. A sync with nothing to record
+   still appends an empty batch (only its `batch_end`), so recovery always
+   has a batch to look for.
+4. **Write back** each path by [displacement](#displacement).
+5. **Make it durable**: fsync the written files and their folders.
+6. **Finish**: save the new last-synced manifest, clear `pending`, and
+   delete the batch's displacement slots.
+
+#### Displacement
+
+Editors and agents don't take Pairtree's locks, so a file can change between
+the scan and the writeback. Writeback therefore never overwrites or unlinks a
+path. It moves it aside, and keeps anything it didn't expect to find.
+
+The plan in `pending` lists the writeback as numbered **operations**, one per
+file or symlink path: removals deepest first, then creations shallowest first.
+Operation `n` displaces into its own slot, `.pairtree/displaced/<batch>/<n>`,
+so two operations never collide, whatever their paths.
+
+1. **Displace**: rename the file or symlink at the path into the slot. A
+   rename is atomic, so a save that lands before it is moved aside intact,
+   and a save that lands after it lands on top of the new entry.
+2. **Install**: create the new entry under a temporary name in the same
+   folder and move it into place with a rename that **fails if the path
+   exists** (`renameat2` with `RENAME_NOREPLACE` on Linux, `renamex_np` with
+   `RENAME_EXCL` on macOS, else `link` then unlink the temporary name).
+   Missing parent folders are created with `mkdir`, which also fails if
+   something is there. If the install fails because a save recreated the path
+   after step 1, the saved file wins: it stays, the planned entry is not
+   installed, and the next sync records the saved file as a local change. For
+   a removal there is nothing to install.
+3. **Check**: if the displaced entry is not `from`, someone saved during the
+   sync. Their version is moved to its **rescue slot**, the folder
+   `.pairtree/rescued/<batch>/<n>/`: first `meta.json` (the path, entry
+   type and mode) is written and fsynced, then the entry is moved in as
+   `data`. It is never moved back over the path, because the path may now
+   hold a different type.
+
+   For a path that the last-synced manifest marks as part of a conflict's
+   disk form, `from` is always the **recorded disk entry**, never what a
+   scan saw. Edits to unresolved conflicts are not recorded (see
+   [Conflicts](#conflicts)), so this is what keeps them: any unrecorded work
+   on a conflicted path, saved before or during a sync or a revert, differs
+   from the recorded disk entry and is rescued instead of discarded.
+
+Folders are never displaced whole. A folder that the plan empties is removed
+with `rmdir` after its operations, which fails harmlessly if it still holds
+files outside the manifest (ignored files, oversized files). If the plan
+needs that folder gone, to put a file or symlink at its path, Pairtree doesn't
+remove it: it records a `type` conflict for the path instead.
+
+**Rescued saves.** Rescue slots are named by batch and operation and carry
+their own `meta.json`, so finding and placing them needs no other record:
+Pairtree looks in `.pairtree/rescued/`, and a slot without `data` is
+incomplete and holds nothing yet. Before
+clearing `pending`, the rescue folder is fsynced. Right after the batch
+finishes, Pairtree runs another sync whose local changes include each rescued
+entry, as a write to its path in the current context. That sync's own plan
+lists the rescue slots it consumes, and they are deleted only when it
+finishes. So a save that raced a writeback ends up recorded and written back
+like any other local change, and the [merge policy](#merge-policy) handles it
+if the path's type changed.
+
+**Recovery.** A sync that finds `pending` first checks the log for the
+batch's `batch_end`.
+
+* If the batch is missing, nothing was published and no file was written:
+  drop `pending` and start over.
+* If the batch is there, finish each operation in order:
+  1. If its displacement slot holds an entry, run the **check** on it
+     first, so a racing save is rescued whether or not the crash came before
+     the install. A rescue slot that already holds an entry was rescued
+     before the crash and is left for the follow-up sync.
+  2. Then look at the path. If it holds `to`, the operation is done. If it is
+     absent, or it holds `from` and the slot is empty, the operation hasn't
+     finished: displace (if needed) and install, with the same no-replace
+     rename. Anything else is the person's change: leave it, and it becomes
+     a local change.
+
+  Then finish steps 5 and 6, and sync the rescued saves.
+
+### Locks
+
+Locks are `flock` locks on files in `locks/`. One global order prevents
+deadlocks: all checkout locks, then all worktree locks, then all thread locks,
+then project locks, and within each class, ascending by id. A command that needs several locks
+computes the set, takes them in that order, then **re-reads** the state it
+depends on (owners, checkouts, `turn.json`). If the set it needs has
+changed, it releases everything and starts over.
 
 ## Sync
 
-A checkout remembers the manifest it last agreed on with its worktree. A sync:
+A checkout remembers the manifest it last agreed on with its worktree. A sync
+holds the checkout's lock, its worktree's lock and the owner thread's lock,
+because it may also close abandoned windows and release stale leases.
 
-1. Scans the checkout: `git ls-files -co --exclude-standard`, plus paths added
-   with `pair-tree add`. Size and mtime short-circuit rehashing.
-2. Local changes (disk ≠ last-synced) become edits in the worktree, attributed
-   to the current author and thread.
-3. Remote changes (worktree head ≠ last-synced) are written to disk.
-4. If both sides changed a path, a three-way merge runs (`git merge-file`).
-   Conflicts are written with markers and reported.
+1. **Scan.** The paths to look at are the union of
+   `git ls-files -co --exclude-standard`, the worktree's `included` paths,
+   and every path in the last-synced manifest. The last item means a path
+   already recorded stays recorded when a new `.gitignore` rule matches it,
+   just as Git keeps tracking a tracked file. It is deleted only when it is
+   gone from disk. Paths are read with `lstat`, never following symlinks.
+2. **Hash only what may have changed.** Size, mtime, inode and mode from
+   `lstat` short-circuit rehashing, except for files whose mtime is not older
+   than the previous sync's start, which are always rehashed (the racy-Git
+   rule). Untracked files over 10 MiB are skipped with a warning unless
+   `included`.
+3. **Classify.** Local changes are disk ≠ last synced. Remote changes are
+   worktree head ≠ last synced. Paths changed on both sides go through the
+   [merge policy](#merge-policy).
+4. **Commit** the result with a [sync transaction](#sync-transactions).
 
-`pair-tree watch` runs syncs continuously. Hooks such as the Claude Code
-integration call sync after each tool call, so every agent edit is recorded
-with the agent's name.
+`pair-tree add PATH --force` adds ignored paths to the worktree's `included`
+list. That list is copied to forks and merged as a union.
+
+### Attribution
+
+A snapshot can't see who wrote a byte, so attribution comes from the context
+of the sync. This is **best effort**, and the rules are explicit.
+
+An agent only changes files while one of its tools runs. Integrations mark
+each running tool with a **tool window**, keyed by the tool call's id and
+stored in `turn.json` with the session, the agent and the time it opened.
+Agents run tools in parallel, and subagents run their own, so a thread can
+have several windows open at once.
+
+* Just before a tool runs, the integration opens its window. If no other
+  window is open, it first syncs as the person.
+* When a tool finishes, whether it succeeded or failed, the integration
+  syncs as the agent and closes that tool's window only.
+* A sync while any window is open attributes changes to the agent. A person
+  who saves a file in the checkout while a tool runs is recorded as the
+  agent.
+* Any other sync attributes changes to the person (`--author`, else Git
+  `user.name`), or to an agent named by `--agent`. This includes edits the
+  person makes while the agent is thinking between tools.
+* `pair-tree watch` and `pair-tree sync` don't capture while a window is
+  open. `watch` waits for every window to close, so it can't take an
+  agent's write away from the agent.
+
+A window can be left open: the tool was cancelled (Claude Code runs no hook
+then), or the agent's process died. A window is **abandoned** when:
+
+* the turn ends: the session's `Stop` or next `UserPromptSubmit` finds it
+  still open,
+* its session's lease is stale (see [Session leases](#session-leases)), or
+* it has been open longer than the longest a tool can run (10 minutes for
+  Claude Code, configurable).
+
+The capture that closes abandoned windows records the changes it finds as
+`unknown` if no window remains open, and adds a `system` event.
+
+A **turn** (prompt to reply) is also tracked in `turn.json`, for the
+transcript and for revert, but it does not affect attribution.
+
+### Merge policy
+
+The same policy serves checkout sync (base = last synced, ours = disk,
+theirs = worktree head) and worktree merges. Content and mode are merged
+separately. For each path:
+
+| Situation | Result |
+|---|---|
+| Only one side changed | Take that side. |
+| Both sides made the same change | Take it. |
+| Both changed a text file, including add/add (base absent) | `git merge-file`; overlapping changes become a `text` conflict. |
+| Both changed a binary file | `binary` conflict. |
+| Modified on one side, deleted on the other | `modify-delete` conflict. |
+| Different types: file, symlink, or folder | `type` conflict. |
+| Both changed a symlink's target | `symlink` conflict. |
+| Both changed the mode, differently | Keep ours, warn. |
+| A file at `p` on one side, paths under `p/` on the other | `type` conflict on `p`, holding both subtrees. |
+
+A file is binary if its first 8000 bytes contain a NUL, as in Git.
+
+Per-path rules can't see the last case, so before a result is published,
+Pairtree checks it for **prefix collisions**: a path that is a file in the
+result while other paths sit under it. The colliding side is folded into one
+`type` conflict on `p`, whose `ours` or `theirs` is the complete subtree
+(a map of relative paths to entries). `resolve --ours` or `--theirs` restores
+either side whole.
+
+### Conflicts
+
+A conflict is stored in the worktree, not only in a checkout. The path's
+manifest entry becomes a `conflict` entry holding base, ours and theirs, and
+the edit has `origin: conflict`. So a conflict exists even when the worktree
+has no checkout.
+
+**On disk.** Every checkout shows a conflict the same way, because its disk
+form is a pure function of the conflict entry:
+
+* `text`: one file with conflict markers. The entry stores that file's blob
+  as `merged`.
+* The other kinds: ours at the path (nothing, if ours is absent; every file
+  of it, if ours is a subtree), and theirs at
+  `.pairtree/conflicts/<path>~theirs`, a folder when theirs is a subtree.
+  `.pairtree/` is excluded from scanning, and every sync rewrites the
+  conflicts folder from the manifest.
+
+**Round trip.** A checkout's last-synced manifest keeps the conflict and its
+disk form apart. For a conflicted path it holds the conflict entry, and for
+every path the disk form wrote (the marker file, ours, or each file of ours's
+subtree) the **disk entry** that was written, marked as belonging to that
+conflict. A scan compares the disk with the disk entries, so files under a
+conflicted subtree are never mistaken for new files.
+
+* `text` conflicts resolve themselves: a sync that finds the file changed
+  **and** free of conflict markers records it as an edit with
+  `origin: resolve`, which replaces the conflict entry in the worktree. A
+  file that still has markers stays conflicted, however often it is saved.
+* Every other kind is resolved only with `pair-tree resolve`. Until then,
+  changes to the conflict's files stay on disk and are not recorded;
+  `pair-tree status` lists them as changed while conflicted.
+* `pair-tree resolve PATH [--ours | --theirs]` records the chosen side, or,
+  without a flag, the path as it is on disk (a file, a subtree, or nothing),
+  with `origin: resolve`.
+
+Every other checkout then sees an ordinary change from a conflict entry to
+the resolved entries, and writes it.
+
+**Merging over a conflict.** `worktree merge` refuses while either worktree
+has a conflict entry, as Git refuses to merge with unmerged paths. So a
+`merge` record never marks a source as integrated over an open conflict.
+
+`pair-tree status` lists the conflict entries of the worktree head. A
+command that creates a conflict exits 1.
+
+## Revert
+
+`pair-tree thread revert T --to EVENT` restores the conversation and the
+thread's worktrees to the state recorded in `EVENT`.
+
+1. **Lock.** Take the locks of every checkout of every worktree the thread
+   owns, then those worktrees, then the thread, in the global order. Then
+   re-read ownership, checkouts and `turn.json`.
+2. **Check.** Refuse if a tool window is open and not abandoned: an agent may
+   be writing. Stop the agent (interrupt or exit it) and retry. An abandoned
+   window is closed as described in [Attribution](#attribution). Also refuse
+   if a conflicted path has changes on disk that are not recorded (see
+   [Conflicts](#conflicts)): those are the person's work in progress, and
+   revert would replace them. Resolve the conflict, then retry. There is no
+   `--force`.
+3. **Plan.** Write the operation record `threads/<id>/revert.json`: an
+   operation id, the target event, the target head of each worktree, the set
+   of worktrees to detach, and the new revert epoch. Then mark every one of
+   those worktrees `reserved_by` the operation id in its `worktree.json`. From
+   here on the thread is **reverting**, and a reserved worktree can't be
+   attached, bound or merged into by anyone else.
+4. **Revoke.** Write the new epoch to `thread.json` and close the turn.
+   Sessions bound at an older epoch are now revoked (see below).
+5. **Capture.** Sync every checkout, so unsynced edits become recorded
+   history and can be recovered. A conflict found here doesn't stop the
+   revert: the next step replaces the path anyway, and both sides stay in
+   history.
+6. **Restore.** For each worktree in the plan, append `revert` edits that
+   turn the current head into the manifest at the target head, then write the
+   checkouts back. Detach the worktrees the plan lists: set the owner to none
+   only if it is still this thread. The reservation stays.
+7. **Record.** Append a `revert` event with the operation id, naming the
+   target event, the resulting heads, and any worktree it left alone or
+   detached. Later messages are hidden from the default transcript but stay
+   in the log (`thread show --all`). Then clear the reservations and delete
+   `revert.json`. A resumed revert that finds an event with its operation id
+   already in the log skips straight to this cleanup.
+
+While `revert.json` exists, nothing else may change the thread: hooks record
+nothing, no session can bind, and `thread append`, `fork`, `attach`, `detach`
+and `delete` refuse. Any `pair-tree` command that finds the record says so,
+and `pair-tree thread revert T` with no `--to` resumes it. Resuming follows
+the saved plan, not current ownership. Each step is idempotent: a worktree
+already at its target produces no edits, and detaching a detached worktree
+does nothing. New sessions can bind only once the revert event is recorded.
+
+Ownership can change between `EVENT` and now:
+
+* A worktree attached **after** `EVENT` has no recorded head there. Revert
+  detaches it, so it returns to how it was before the attach, and leaves its
+  files alone.
+* A worktree the thread owned at `EVENT` but has **since detached** belongs to
+  no one or to another thread. Revert leaves it alone.
+
+### Revert and agent sessions
+
+Pairtree cannot rewrite an agent's own transcript, so a session that ran
+before a revert must not continue the rewound thread.
+
+* Session records are never deleted. Each records the thread and the revert
+  epoch it was bound at.
+* A session whose epoch is older than its thread's epoch is **revoked**: its
+  hooks record nothing, and resuming it never rebinds it, even if it ended
+  cleanly before the revert.
+* A revoked session **cannot write**: its `PreToolUse` hook denies every tool
+  with a message telling the user to start a new session. Processes it
+  started earlier in the background are not stopped; their writes are
+  captured by later syncs like any other unattributed change.
+* A new session started in the checkout binds at the current epoch, and the
+  SessionStart hook gives the agent the transcript as it stands after the
+  revert. This is the supported way to continue from a rewound point.
+
+## Session leases
+
+At most one live session is bound to a thread. The binding is a **lease** in
+the session record that names the agent's process: its PID and start time
+(from `/proc/<pid>/stat` on Linux, `ps -o lstart=` on macOS). The hook finds
+the process by walking up its parent processes to the agent's executable.
+
+* A lease is **live** while a process with that PID and start time exists.
+  This works for a session that sits idle for hours, and a reused PID doesn't
+  count.
+* A lease whose process is gone is **stale**. The next hook, sync or
+  `pair-tree status` that sees it releases it, and treats its tool window
+  as abandoned.
+* If the agent's process can't be found, the lease falls back to a time
+  limit: it is stale after 12 hours without a hook.
+* `pair-tree session list` shows bindings, and
+  `pair-tree session release SESSION` releases one by hand.
+* SessionStart for a session id that already holds the lease (on resume,
+  `/clear` or `/compact`) keeps it. A new session id from the **same
+  process** takes the lease over.
 
 ## Checkouts
 
 Managed checkouts live in `<project>/.pairtree/worktrees/<name>`. Pairtree adds
-`/.pairtree/` to `.git/info/exclude`. Each managed checkout is its own Git
-clone, not a `git worktree`:
+`/.pairtree/` to `.git/info/exclude` in the project and in each checkout. Each
+managed checkout is its own Git clone, not a `git worktree`:
 
-* the source remote keeps its original name (e.g. `origin`), and
+* the project's remotes keep their names (e.g. `origin`), and
 * a `local` remote points back at your project folder, so an agent can
   `git push local <branch>` to hand you a branch.
 
@@ -135,25 +530,215 @@ When a checkout is created Pairtree runs `.pairtree/prepare` (or
 
 A project folder can also be **adopted** as a checkout with
 `pair-tree worktree mount REF DIR --existing-checkout`. That is not isolated.
+Adopting never writes to `DIR`: the checkout's last-synced manifest starts as
+the worktree head, so anything in `DIR` that differs becomes a local change
+on the first sync, attributed to the person. With `"adopt": true` in
+`.pairtree/settings.json`, the Claude Code integration creates the worktree
+with `--from-working-copy`, so there is no difference to begin with.
 
 ## Merging worktrees
 
 `pair-tree worktree diff DEST --merge SRC` previews and
-`pair-tree worktree merge SRC --into DEST` applies. The merge base is the
-nearest common state in the worktrees' fork ancestry, or the shared base
-commit. Clean merges become `merge` edits in the destination. Conflicting text
-files get conflict markers; conflicts are listed and the command exits 1.
+`pair-tree worktree merge SRC --into DEST` applies, with the
+[merge policy](#merge-policy). A merge takes the locks of both worktrees' checkouts
+and both worktrees, in the global order, and syncs every one of those checkouts
+first. It merges recorded states only, and the writeback to `DEST`'s
+checkouts meets no local changes.
+
+### Merge base
+
+States form a DAG. A worktree at sequence `n` has its sequence `n-1` as a
+parent. Its first state has its fork origin as a parent (worktree and
+sequence). A `merge` record also has the integrated source state as a
+parent. The merge base is:
+
+1. the most recent common ancestor of the two heads, newest by time when
+   several qualify; otherwise
+2. for worktrees of the same project, the tree of `git merge-base` of their
+   base commits; otherwise
+3. empty, so every path both sides have is an add/add.
+
+### Recording a merge
+
+Applying a merge appends, in one batch, the merged paths as `merge` edits,
+the conflicts as `conflict` edits, and a `merge` record naming the source
+head. The record is written even when there are conflicts: their sides are
+kept in the conflict entries until resolved, so nothing from the source is
+lost. A later merge from the same source uses that state as its base.
+
+## Deleting
+
+`pair-tree thread delete T --force` deletes the thread and the worktrees it
+owns. A worktree that another surviving worktree names as its fork origin or
+as a merge source, directly or through other tombstoned worktrees, is
+**tombstoned** instead: hidden from lists, its log kept
+so that merge bases and blame still work. It is removed once no live worktree
+reaches it. Blobs are not deleted; `pair-tree gc` is a roadmap item.
 
 ## Agent blame
 
-`pair-tree blame FILE` attributes each line to the thread, person or agent, and
-time of the edit that last wrote it. It replays the file's edits with a line
-diff. Lines with no Pairtree record are reported as `git-only`, with the
-commit from `git blame`. `--revision REV` uses recorded `commit` entries to
-map a committed file back to the edit history.
+`pair-tree blame FILE` attributes each line to the thread, person or agent,
+and time of the edit that last wrote it, by replaying the file's history with
+a line diff.
+
+* **Renames** are followed back to the path's first write.
+* **Forks**: the replay starts from `start.json`; lines that were already
+  there at the fork are blamed by continuing in the parent worktree at the
+  fork sequence.
+* **Merges**: lines a `merge` edit took from the source are blamed by
+  continuing in the source worktree at the `src` sequence. Lines written by
+  conflict resolution are attributed to the resolving edit.
+* Lines from the import have no Pairtree record: they are reported as
+  `git-only`, with the commit from `git blame`.
+* Lines on disk that are not yet synced are reported as `unrecorded`.
+
+### Commits
+
+When a sync sees new commits in a checkout, it writes a `commit` record for
+each, and adds them to the project's `commits.jsonl` index. New commits are
+`git rev-list HEAD --not <base commit> <recorded commits>`, which stays
+bounded after a rebase or amend because the base commit is always excluded.
+The walk stops at 1000 commits with a warning.
+
+For every path a commit changed, the sync hashes the committed blob and looks
+for the newest edit to that path with the same content. This works for
+partial staging, several commits seen at once, and amended or rebased commits
+whose content was recorded before.
+
+`blame --revision REV` runs `git blame` on the revision. For lines from a
+commit with a recorded match, it **replays the file's history up to the
+matched edit** to get per-line attribution, then maps those lines onto the
+committed file. Where the committed file has no exact match, it diffs against
+the nearest recorded version and reports lines it can't match as `git-only`.
+
+The project index is how blame works outside the checkout that made the
+commits, such as in your project folder after `git push local`: any folder of
+the same project resolves commit SHAs through `commits.jsonl`.
+
+The index is a cache that can always be rebuilt from the worktree logs, so it
+never has to be written in step with them. `commits-index.json` records, for
+each worktree of the project, the last log sequence the index has covered.
+Under the project lock, a reader or writer first catches the index up: it
+scans each worktree's log past that sequence for `commit` records, appends
+them to `commits.jsonl`, and advances the mark. A crash between a `commit`
+record and its index entry is repaired by the next catch-up.
+
+## Command surface
+
+Results go to stdout and diagnostics to stderr. `--json` gives
+machine-readable output; commands that stream print JSON Lines. IDs look like
+`thread_7k2m9q4x1c0p` and `wt_3f8h2n5r0b6d`.
+
+```
+pair-tree worktree create [REPO] [REV] [--from-working-copy]
+                                        record a worktree from REV (default HEAD);
+                                        --from-working-copy records the folder as it
+                                        is (uncommitted and untracked, non-ignored
+                                        files) and cannot be combined with REV
+pair-tree worktree mount REF [DIR] [--existing-checkout]
+                                        materialize a checkout (default
+                                        <project>/.pairtree/worktrees/<name>), or adopt DIR
+pair-tree worktree list [--thread T]
+pair-tree worktree attach|detach REF --thread T
+pair-tree worktree diff REF [--merge SRC] [--since SEQ]
+pair-tree worktree merge SRC --into DEST
+
+pair-tree status [DIR]                  checkout, owner thread, turn, tool window,
+                                        lease, conflicts, unfinished revert
+pair-tree sync [DIR] [--author NAME | --agent NAME]
+pair-tree watch [DIR]                   sync continuously until interrupted
+pair-tree add PATH... [--force]         record ignored or untracked paths
+pair-tree resolve PATH... [--ours | --theirs]
+
+pair-tree thread create [--title T] [--prompt P] [--worktree REF]
+pair-tree thread list [--archived]
+pair-tree thread show T [--format transcript|messages|prose|json] [--messages A-B] [--all]
+pair-tree thread append T --role user|agent [--author NAME] [TEXT]   (stdin if TEXT omitted)
+pair-tree thread search QUERY            title:, repo:, body:, is:archived,
+                                         after:, before:, wrote:PATH#La-Lb
+pair-tree thread revert T [--to EVENT]     without --to, resume an interrupted revert
+pair-tree thread fork T [--name N] [--at EVENT]
+pair-tree thread archive|unarchive T
+pair-tree thread delete T [--force]      without --force, print what would go
+
+pair-tree session list
+pair-tree session release SESSION
+
+pair-tree blame FILE [-L A,B] [--revision REV] [--json]
+
+pair-tree hook claude-code              Claude Code hook entry point (stdin JSON)
+```
+
+Inside a checkout, commands that take a thread default to the checkout's
+owner thread; `$PAIRTREE_THREAD` overrides it. `thread append --role user`
+syncs every checkout of the thread's worktrees first, so the message's heads
+include the edits the person made before it.
+
+## Claude Code integration
+
+`integrations/claude-code/` is a Claude Code plugin whose hooks call
+`pair-tree hook claude-code`. Each hook takes the locks of every checkout of
+its thread's worktrees, in the global order, for its whole run, so hooks,
+`sync`, `watch` and revert never interleave.
+
+| Hook | Effect |
+|---|---|
+| `SessionStart` | In a checkout, bind the session to the checkout's owner thread, creating one if the worktree is detached. A revoked session is never rebound. If another session holds a live lease on the thread, warn and leave this one unbound (use `thread fork` for a parallel agent). See [Session leases](#session-leases) for resume, `/clear` and `/compact`. In a plain project folder, do nothing unless `.pairtree/settings.json` sets `"adopt": true`. After a revert, add the transcript as context. |
+| `UserPromptSubmit` | Close an abandoned tool window (changes become `unknown`), sync every checkout of the thread's worktrees as the person, append the prompt as a `user` message with heads taken after that sync, then open a turn. A turn still open from this session was interrupted; it is closed first. |
+| `PreToolUse` (matcher `*`) | A revoked session, or a thread being reverted: deny the tool. Otherwise open a window for this `tool_use_id`, syncing as the person first if no other window is open. |
+| `PostToolUse`, `PostToolUseFailure` (matcher `*`) | Sync as the agent and close this `tool_use_id`'s window. A failed tool can still have written files. |
+| `Stop` | Close any window still open as abandoned (changes become `unknown`), then sync as the person, append the reply as an `agent` message with heads taken after that sync, and close the turn. The reply is the hook input's `last_assistant_message`, or the last assistant text in `transcript_path` if that field is missing. |
+| `SessionEnd` | Release the lease. The session record stays, so a revert can still revoke it. |
+
+A hook never blocks the session, with one exception: `PreToolUse` denies
+tools to a revoked session or while the thread is being reverted. If a sync fails, the hook still records the
+message, adds a `system` event describing the failure, warns on stderr and
+exits 0. The message's heads are then the last good ones.
+
+Writes outside the checkout, and writes by background processes after a tool
+returns, are captured by the next sync in whatever context it runs. A
+cancelled tool runs no hook; its window is abandoned as described in
+[Attribution](#attribution).
+
+## Code layout
+
+Go, one module (`github.com/fantashley/pair-tree`), one binary.
+
+```
+cmd/pair-tree/        main
+internal/store/       PairDB: paths, blobs, framed logs, locks, IDs
+internal/gitx/        thin wrapper over the git CLI
+internal/difftext/    Myers line diff and unified diff output
+internal/engine/      worktrees, checkouts, sync, merge, revert, fork, blame
+internal/cli/         commands (cobra)
+internal/hooks/       Claude Code hook handling and session leases
+integrations/claude-code/   plugin manifest and hooks.json
+```
+
+Tests build temporary Git repositories and drive the engine and the CLI end
+to end. They include crash-recovery cases (a process killed between each step
+of a sync transaction or a revert, a torn batch, a lost index entry), a file
+saved during writeback, concurrent hooks and syncs, cancelled tools, stale
+leases, and a revoked session trying to run a tool.
+
+## Design choices
+
+* **Local-first.** PairDB is a single-machine store with no hosted service,
+  so sharing and cross-machine sync are roadmap items, and a Git remote is
+  optional.
+* **One owning thread per worktree.** Sharing a worktree between threads is a
+  roadmap item.
+* **Mount, then sync.** `worktree mount` materializes a checkout and exits;
+  `pair-tree watch` is the long-running sync, and hooks sync on each tool
+  call.
+* **No explicit tracking.** Untracked, non-ignored files are recorded without
+  an `add`, in new folders too.
+* **Revert from the CLI.** Revert is a command, and it does not rewrite an
+  agent's own transcript (see [Revert and agent
+  sessions](#revert-and-agent-sessions)).
 
 ## Out of scope for now
 
-Hosted sync between machines, sharing and organizations, cloud runners,
-review threads and LLM-backed commands (`thread ask`, summaries) are tracked as
-roadmap issues on GitHub.
+Hosted sync between machines, sharing and organizations, shared worktrees,
+submodules, garbage collection, cloud runners, review threads and LLM-backed
+commands (`thread ask`, summaries) are tracked as roadmap issues on GitHub.
