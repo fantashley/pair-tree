@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -53,6 +54,11 @@ type CheckoutStatus struct {
 	// Rescued are saves that raced a writeback, kept in rescue slots,
 	// which the next sync records.
 	Rescued []string `json:"rescued,omitempty"`
+	// Conflicts are the worktree head's unresolved conflicts, and
+	// Unrecorded the paths of the checkout's conflicts changed on disk,
+	// which no sync records until the conflict is resolved.
+	Conflicts  []ConflictStatus `json:"conflicts,omitempty"`
+	Unrecorded []string         `json:"unrecorded,omitempty"`
 	// Turn is the owner thread's open turn, Windows its tool windows
 	// (sync and watch don't capture while one that isn't abandoned is
 	// open), and Sessions the agent sessions bound to it, with their
@@ -140,18 +146,53 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 	if p := co.Pending; p != nil {
 		st.Pending = &PendingSummary{Batch: p.Batch, Ops: len(p.Ops)}
 	}
+	synced, heads := scanSources(co.Synced, head.Manifest)
 	sc, err := e.scan(ctx, scanInput{
-		repo: repo, dir: co.Path, synced: co.Synced.Manifest, head: head.Manifest,
+		repo: repo, dir: co.Path, synced: synced, head: heads,
 		included: w.Included, cache: co.Stat, consumed: consumedSlots(co),
 	})
 	if err != nil {
 		return nil, err
 	}
 	st.Warnings = sc.warnings
+	S := co.Synced.Manifest
+	sOwner, hOwner := conflictOwner(S), conflictOwner(head.Manifest)
 	for _, r := range sc.rescues {
+		if c := cmp.Or(sOwner(r.Path), hOwner(r.Path)); c != "" {
+			st.Warnings = append(st.Warnings, fmt.Sprintf("a save to %s, rescued in %s/%s, isn't recorded while %s is conflicted", r.Path, rescuedDir, r.Slot, c))
+			continue
+		}
 		st.Rescued = append(st.Rescued, r.Path)
 	}
-	st.Local = diffManifests(co.Synced.Manifest, sc.disk, sc.paths)
+	// Changes to an unresolved conflict's files aren't recorded, except
+	// a text conflict's file free of markers, which resolves it.
+	SV := co.Synced.View()
+	var paths []string
+	for _, p := range sc.paths {
+		c := sOwner(p)
+		if c == "" && hOwner(p) == "" {
+			paths = append(paths, p)
+			continue
+		}
+		d := entryAt(sc.disk, p)
+		if d.Equal(entryAt(SV, p)) {
+			continue
+		}
+		// Below a conflict the worktree made since the last sync, or
+		// one this checkout shows: the next sync can't record it.
+		sEnt := S[c]
+		if c != "" && p == c && sEnt.Kind == ConflictText && entryAt(head.Manifest, c).Equal(&sEnt) && co.Synced.Disk[c].Conflict == c {
+			if ok, err := resolvesOnDisk(co.Path, p, d); err != nil {
+				return nil, err
+			} else if ok {
+				paths = append(paths, p)
+				continue
+			}
+		}
+		st.Unrecorded = append(st.Unrecorded, p)
+	}
+	st.Local = diffManifests(SV, sc.disk, paths)
+	st.Conflicts = conflictStatuses(head.Manifest)
 	var all []string
 	for _, m := range []Manifest{co.Synced.Manifest, head.Manifest} {
 		for p := range m {
@@ -358,4 +399,27 @@ func (e *Engine) threadStatus(ctx context.Context, thread string, st *CheckoutSt
 	st.Turn, st.Closing = turn.Open, turn.Closing != nil
 	st.Windows, _, err = e.windowStatuses(thread, turn, "")
 	return err
+}
+
+// resolvesOnDisk reports whether the file at p in the checkout top, which
+// a scan saw as ent, is free of conflict markers, so it resolves the text
+// conflict there.
+func resolvesOnDisk(top, p string, ent *Entry) (bool, error) {
+	if ent == nil || ent.Type != TypeFile {
+		return false, nil
+	}
+	t, err := openDirTree(top)
+	if err != nil {
+		return false, err
+	}
+	defer t.close()
+	fd, name, ok, err := t.parent(p, false)
+	if err != nil || !ok {
+		return false, err
+	}
+	held, got, data, err := readAt(fd, name)
+	if err != nil || held != heldEntry || got.Hash != ent.Hash {
+		return false, err // changed since: the next look decides
+	}
+	return !HasConflictMarkers(data), nil
 }

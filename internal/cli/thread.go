@@ -447,10 +447,18 @@ A thread with an unfinished revert refuses new messages.`,
 				return err
 			}
 			if a.json {
-				return a.printJSON(res)
+				err = a.printJSON(res)
+			} else {
+				_, err = fmt.Fprintf(a.stdout, "appended #%d to %s\n", res.Event.Seq, id)
 			}
-			_, err = fmt.Fprintf(a.stdout, "appended #%d to %s\n", res.Event.Seq, id)
-			return err
+			if err != nil {
+				return err
+			}
+			var made []string
+			for i := range res.Syncs {
+				made = append(made, res.Syncs[i].NewConflicts()...)
+			}
+			return conflictsMade(made)
 		},
 	}
 	cmd.Flags().StringVar(&opts.Role, "role", "", "user or agent")

@@ -222,3 +222,66 @@ func TestWatchCLI(t *testing.T) {
 		t.Errorf("stdout %q, stderr %q", out.String(), errs.String())
 	}
 }
+
+// TestConflictCLI: a sync that makes a conflict exits 1; status lists
+// it; resolve resolves it.
+func TestConflictCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	wt, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt = strings.TrimSpace(wt)
+	a, _ := mustRun(t, "worktree", "mount", wt, filepath.Join(t.TempDir(), "a"))
+	b, _ := mustRun(t, "worktree", "mount", wt, filepath.Join(t.TempDir(), "b"))
+	a, b = strings.TrimSpace(a), strings.TrimSpace(b)
+	if err := os.WriteFile(filepath.Join(a, "main.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, "sync", a)
+	if err := os.WriteFile(filepath.Join(b, "main.go"), []byte("package b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	code, out, errs := run(t, "sync", b)
+	if code != 1 || !strings.Contains(out, "1 edit recorded") || !strings.Contains(errs, "C main.go (text conflict)") ||
+		!strings.Contains(errs, "1 conflict: main.go") {
+		t.Fatalf("sync: exit %d\n%s\n%s", code, out, errs)
+	}
+	t.Chdir(b)
+	out, _ = mustRun(t, "status")
+	if !strings.Contains(out, "unresolved conflicts") || !strings.Contains(out, "main.go (text)") {
+		t.Errorf("status:\n%s", out)
+	}
+	mustFail(t, "has no unresolved conflict", "resolve", "run.sh")
+	out, errs = mustRun(t, "resolve", "--theirs", "main.go")
+	if !strings.Contains(errs, "resolved main.go") || !strings.Contains(out, "1 edit recorded") {
+		t.Errorf("resolve:\n%s\n%s", out, errs)
+	}
+	if data, _ := os.ReadFile(filepath.Join(b, "main.go")); string(data) != "package a\n" {
+		t.Errorf("main.go: %q", data)
+	}
+	out, _ = mustRun(t, "status")
+	if strings.Contains(out, "conflict") {
+		t.Errorf("status:\n%s", out)
+	}
+}
+
+// TestCheckoutRelativeMissing: a path to resolve may not exist, nor its
+// folders (a deleted side of a conflict).
+func TestCheckoutRelativeMissing(t *testing.T) {
+	top, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(top)
+	for arg, want := range map[string]string{
+		"a/b/c":                      "a/b/c",
+		filepath.Join(top, "gone/x"): "gone/x",
+		"missing":                    "missing",
+	} {
+		if got, err := checkoutRelative(top, arg); err != nil || got != want {
+			t.Errorf("%s: %q, %v", arg, got, err)
+		}
+	}
+	if _, err := checkoutRelative(top, "../elsewhere/x"); err == nil {
+		t.Error("outside the checkout accepted")
+	}
+}

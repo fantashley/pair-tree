@@ -284,16 +284,16 @@ func TestAppendRecordsFailedSync(t *testing.T) {
 	if _, _, err := e.Attach(context.Background(), w.ID, thread); err != nil {
 		t.Fatal(err)
 	}
-	// The same path changed in both checkouts: the second sync refuses.
+	// B has a file where Pairtree keeps its folder: its sync refuses.
 	write(t, a, "mod.txt", "a\n", 0o644)
-	write(t, b, "mod.txt", "b\n", 0o644)
+	write(t, b, ".pairtree", "in the way\n", 0o644)
 	res := appendMsg(t, e, thread, MessageOptions{Role: RoleUser, Author: "Pat", Text: "hi", Sync: true})
 	if len(res.Syncs) != 1 || len(res.Failed) != 1 || !strings.Contains(res.Failed[0], b) || res.System == nil {
 		t.Fatalf("append: %+v", res)
 	}
 	evs := events(t, e, thread)
 	last := evs[len(evs)-1]
-	if last.Role != RoleSystem || !strings.Contains(last.Text, "mod.txt") || last.Seq != 3 ||
+	if last.Role != RoleSystem || !strings.Contains(last.Text, ".pairtree") || last.Seq != 3 ||
 		!reflect.DeepEqual(last.Heads, Heads{w.ID: 1}) {
 		t.Errorf("system event %+v", last)
 	}
@@ -901,6 +901,11 @@ func TestDeleteRefusesUnsettledCheckout(t *testing.T) {
 	}
 	if got, err := e.Worktree(w.ID); err != nil || got.Owner != thread || len(got.Checkouts) != 2 {
 		t.Fatalf("changed by a refused delete: %+v %v", got, err)
+	}
+	// Kept, it is never recorded: no reason to refuse.
+	write(t, slot, keptFile, "", 0o644)
+	if _, err := e.DeleteThread(ctx, thread, false); err != nil {
+		t.Errorf("with a kept slot: %v", err)
 	}
 	remove(t, a, rescuedDir)
 	// Stray files and empty slot folders hold no save.

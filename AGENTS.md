@@ -31,15 +31,10 @@ us record our own work, so they come before 5, 7, 8 and 9.
 | 5 | 6 | Threads: create, list, show, append, archive, delete, search | 1, 2 | done |
 | 6 | 10 | Claude Code integration: hooks, tool windows, leases | 4, 6 | done |
 | 6a | 26 | Don't store credentials embedded in remote URLs | 2 | done |
-| 7 | 5 | Merge policy and conflicts, `resolve` | 4 | **next** |
-| 8 | 7 | Revert a thread | 4, 5, 6 | |
+| 7 | 5 | Merge policy and conflicts, `resolve` | 4 | done |
+| 8 | 7 | Revert a thread | 4, 5, 6 | **next** |
 | 9 | 8 | Fork threads; diff and merge worktrees | 5, 6 | |
 | 10 | 9 | Agent blame and commit tracking | 4, 8 | |
-
-Until issue 5 lands, a sync that finds a path changed both on disk and in
-the worktree must refuse with a clear error rather than guess: with one
-checkout per worktree, as when dog-fooding, that case only comes from a
-bug.
 
 Issues labelled `roadmap` are out of scope until the MVP is done.
 
@@ -283,10 +278,9 @@ Sync (issue 4), `internal/engine/sync.go`, `scan.go`, `dirtree.go`,
   rescue slots (`<batch>/<slot>` below `.pairtree/rescued/`) the sync
   consumes. Rescue slots hold `meta.json` (`rescueMeta`: path, type,
   mode, batch, op, time) and `data`.
-* Refusals until issue 5: `BothChangedError` (`ErrBothChanged`, lists the
-  paths), `ErrCantMerge` (folder → file with stray contents, a file in
-  the way of a folder, a file with paths below it), conflict entries in
-  the head. Nothing is written. Issue 5 replaces these in `plan`.
+* Refusals left (`ErrCantSync`, nothing written): a file or link in the
+  way of a folder, writes below nested repositories, `.pairtree` not a
+  folder, case collisions. Both-sides changes merge (issue 5, below).
 * Stat cache: `Checkout.Stat` (`StatCache{Start, Files}`), saved at
   finish, dropped by recovery; racy-Git rule with `RacyMargin` (2s).
 * `Checkout.Cleanup{Displaced, Rescued}`: set in the save that clears
@@ -425,6 +419,61 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
 * `gitx.TopLevel(ctx, dir)`. CLI: `hook claude-code` (opens the store
   itself so it never fails), `session list|release`, `status` shows the
   turn, windows and sessions, `watch` waits while a window is open.
+
+Merge policy and conflicts (issue 5), `internal/engine/merge.go`,
+`conflict.go`, the plan in `sync.go`; CLI `resolve`:
+
+* **For issue 8's worktree merge:** `e.NewMerger(blobs, MergeLabels{Ours,
+  Base, Theirs})` (blobs may be nil: stored directly).
+  `Merger.MergeManifests(ctx, base, ours, theirs)` → `MergeResult{Manifest,
+  Conflicts, Warnings}`: every row of the policy table, then prefix
+  collisions folded. It refuses a side holding a conflict
+  (`ErrNestedConflict`), which matches "merge refuses while either
+  worktree has a conflict". Lower level: `Merger.MergeEntry(ctx, path,
+  base, ours, theirs)` (one path; nil is absent; content and mode
+  separately; `git merge-file` via `gitx.MergeFile` with labels
+  `<label>:<path>`), `FoldPrefixCollisions(result, base, ours, theirs,
+  also)`, `CollisionRoots`, `SideAt` (an entry, a `Tree` side, or nil),
+  `IsBinary`, `HasConflictMarkers`. Record merged results with
+  `origin: merge` and conflicts with `origin: conflict`.
+* Entries: `ConflictText|Binary|ModifyDelete|Type|Symlink`; `Entry.Merged`
+  (text only, required); `TypeTree` sides (`Tree(m)`, JSON
+  `{"type":"tree","tree":{…}}`), valid only as a conflict side
+  (`validateSide`). `Entry` holds a map now: compare with `Equal`, never
+  `==`.
+* Disk form: `DiskForm(path, conflict)` → `ConflictDisk{Files, Theirs}`;
+  `TheirsPath` (`.pairtree/conflicts/<path>`), `ConflictsDir`; `diskFiles(m)` = a manifest's files with
+  conflicts in disk form plus the `DiskEntry{Entry, Conflict}` map;
+  `e.writeConflicts(top, m)` rewrites `.pairtree/conflicts/` where it
+  differs (`conflictsWritten`), at the end of every sync and at mount.
+* `Synced.Disk` (`map[path]DiskEntry`, omitted when empty, so old records
+  read) and `Synced.View()` (what the last sync left on disk);
+  `newSynced(seq, m)`. `synced.manifest` is still the worktree's state at
+  `seq`. `Pending.Kept`: rescue slots to mark `kept` (saves to conflicted
+  paths, never recorded; `readRescues` skips them with a warning).
+* Sync: `plan` → `planOnce` (forced type conflicts for folders with stray
+  contents). Changes at or below a conflict of the last-synced manifest
+  aren't recorded (`planned.unrecorded`, `SyncResult.Unrecorded`,
+  `CheckoutStatus.Unrecorded`) except a text file without markers
+  (`origin: resolve`); for such "dropped" paths the op's `From` is the
+  recorded disk entry and `PendingOp.Keep` marks the rescue slot `kept`
+  (never recorded). Paths under a conflict the head gained since the last
+  sync are dropped the same way, and once their conflict is resolved
+  (even to the recorded entry) the work is set aside (`BatchResult.SetAside`).
+  Adopt leaves the conflicts out of `Synced.Manifest`, so the first sync
+  writes them. `ErrConflictNotShown`: resolve refuses a conflict the
+  checkout's last sync didn't write (or whose files it couldn't).
+  `SyncOptions.Resolve` (`map[path]ResolveDisk|ResolveOurs|ResolveTheirs`)
+  resolves in the same transaction; `e.Resolve(ctx, dir, resolve, opts)`;
+  `ErrNotConflicted`, `ErrConflictChanged`. `BatchResult.Conflicts` /
+  `Resolved`, `SyncResult.Conflicts` (`[]ConflictStatus{Path, Kind,
+  Theirs}`), `SyncResult.NewConflicts()`. CLI `sync`, `resolve` and
+  `thread append` exit 1 when they made a conflict (`conflictsMade`);
+  hooks warn. Status lists `Conflicts` and `Unrecorded`. **Issue 7's
+  revert must refuse while `CheckoutStatus.Unrecorded`-style changes
+  exist (DESIGN, Revert step 2).**
+* Mount materializes conflicts (`Mounted.Conflicts`); `ErrConflicted` is
+  gone.
 
 Not written yet: `internal/difftext`. The planned layout is in
 [DESIGN.md, Code layout](docs/DESIGN.md#code-layout).

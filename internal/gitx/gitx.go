@@ -747,3 +747,36 @@ func UserConfig(ctx context.Context, key string) (value string, ok bool, err err
 	}
 	return strings.TrimSuffix(string(out), "\n"), true, nil
 }
+
+// MergeFile merges the changes from base to ours and from base to theirs
+// with `git merge-file`, and returns the result and the number of
+// conflicting hunks, which the result marks with conflict markers
+// labelled with labels (ours, base, theirs). It works on bytes, outside
+// any repository, through temporary files. Binary contents are the
+// caller's to refuse: git would.
+func MergeFile(ctx context.Context, ours, base, theirs []byte, labels [3]string) (merged []byte, conflicts int, err error) {
+	dir, err := os.MkdirTemp("", "pair-tree-merge-")
+	if err != nil {
+		return nil, 0, err
+	}
+	defer os.RemoveAll(dir)
+	names := [3]string{"ours", "base", "theirs"}
+	for i, data := range [][]byte{ours, base, theirs} {
+		if err := os.WriteFile(filepath.Join(dir, names[i]), data, 0o600); err != nil {
+			return nil, 0, err
+		}
+	}
+	args := []string{"merge-file", "-p",
+		"-L", labels[0], "-L", labels[1], "-L", labels[2],
+		names[0], names[1], names[2]}
+	out, err := run(ctx, dir, args...)
+	if err == nil {
+		return out, 0, nil
+	}
+	// The exit code is the number of conflicts (at most 127); a
+	// negative one, an error, shows as 255.
+	if code := exitCode(err); code > 0 && code < 128 {
+		return out, code, nil
+	}
+	return nil, 0, err
+}

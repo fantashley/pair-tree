@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -160,6 +161,28 @@ func wantSynced(t *testing.T, e *Engine, wt, dir string) {
 		if ents, err := os.ReadDir(filepath.Join(dir, d)); err == nil && len(ents) > 0 {
 			t.Errorf("%s: %s holds %v", dir, d, ents)
 		}
+	}
+	wantConflictsFolder(t, e, dir, st.Manifest)
+}
+
+// wantConflictsFolder checks that the checkout's .pairtree/conflicts/
+// holds exactly the other sides of m's conflicts.
+func wantConflictsFolder(t *testing.T, e *Engine, dir string, m Manifest) {
+	t.Helper()
+	want := map[string]string{}
+	for p, ent := range m {
+		if ent.Type == TypeConflict {
+			for q, f := range DiskForm(p, ent).Theirs {
+				want[strings.TrimPrefix(q, ConflictsDir+"/")] = manifestDisk(t, e, Manifest{q: f})[q]
+			}
+		}
+	}
+	got := map[string]string{}
+	if _, err := os.Lstat(filepath.Join(dir, ConflictsDir)); err == nil {
+		got = diskManifest(t, filepath.Join(dir, ConflictsDir), false)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("%s: %s holds %v, want %v", dir, ConflictsDir, got, want)
 	}
 }
 
@@ -331,53 +354,6 @@ func TestSyncTwoCheckoutsConverge(t *testing.T) {
 	}
 }
 
-func TestSyncBothSidesRefused(t *testing.T) {
-	e := newEngine(t)
-	r := syncRepo(t)
-	w, a, b := twoCheckouts(t, e, r)
-	write(t, a, "mod.txt", "from a\n", 0o644)
-	write(t, a, "same.txt", "same\n", 0o644)
-	doSync(t, e, a, SyncOptions{})
-	write(t, b, "mod.txt", "from b\n", 0o644)
-	write(t, b, "same.txt", "same\n", 0o644) // the same change: fine
-	write(t, b, "other.txt", "b only\n", 0o644)
-	logBefore := allEdits(t, e, w.ID)
-	recBefore := checkoutAt(t, e, b)
-	diskBefore := fullListing(t, b)
-	_, err := e.Sync(context.Background(), b, SyncOptions{})
-	var both *BothChangedError
-	if !errors.As(err, &both) || !errors.Is(err, ErrBothChanged) || !slices.Equal(both.Paths, []string{"mod.txt"}) {
-		t.Fatalf("sync: %v", err)
-	}
-	if !strings.Contains(err.Error(), "mod.txt") || !strings.Contains(err.Error(), "nothing was recorded or written") {
-		t.Errorf("message: %v", err)
-	}
-	if got := allEdits(t, e, w.ID); !reflect.DeepEqual(got, logBefore) {
-		t.Errorf("log changed: %q", editSummary(got))
-	}
-	if rec := checkoutAt(t, e, b); !reflect.DeepEqual(rec, recBefore) {
-		t.Errorf("record changed")
-	}
-	if got := fullListing(t, b); !reflect.DeepEqual(got, diskBefore) {
-		t.Errorf("disk changed")
-	}
-	// Settle it by taking the worktree's side: then it syncs.
-	write(t, b, "mod.txt", "from a\n", 0o644)
-	res := doSync(t, e, b, SyncOptions{})
-	if got := editSummary(res.Batches[0].Edits); !slices.Equal(got, []string{"write other.txt"}) {
-		t.Errorf("edits: %q", got)
-	}
-	wantSynced(t, e, w.ID, b)
-
-	// A local change where the worktree deleted the path.
-	remove(t, a, "keep.txt")
-	doSync(t, e, a, SyncOptions{})
-	write(t, b, "keep.txt", "edited\n", 0o644)
-	if _, err := e.Sync(context.Background(), b, SyncOptions{}); !errors.Is(err, ErrBothChanged) {
-		t.Errorf("modify/delete: %v", err)
-	}
-}
-
 func TestSyncFolderBecomingFile(t *testing.T) {
 	e := newEngine(t)
 	r := syncRepo(t)
@@ -387,18 +363,26 @@ func TestSyncFolderBecomingFile(t *testing.T) {
 	write(t, a, "dir", "now a file\n", 0o644)
 	doSync(t, e, a, SyncOptions{})
 	// B's dir holds an ignored file, which the worktree doesn't have:
-	// the folder can't become a file without a type conflict.
+	// the folder can't become a file, so it is a type conflict, with
+	// B's folder as ours and A's file as theirs.
 	write(t, b, "dir/sub/x.log", "ignored\n", 0o644)
-	diskBefore := fullListing(t, b)
-	_, err := e.Sync(context.Background(), b, SyncOptions{})
-	if !errors.Is(err, ErrCantMerge) || !strings.Contains(err.Error(), "dir/sub/x.log") {
-		t.Fatalf("sync: %v", err)
+	res := doSync(t, e, b, SyncOptions{})
+	if got := res.NewConflicts(); !slices.Equal(got, []string{"dir"}) {
+		t.Fatalf("conflicts: %v", got)
 	}
-	if got := fullListing(t, b); !reflect.DeepEqual(got, diskBefore) {
-		t.Errorf("disk changed")
+	c := headOf(t, e, w.ID).Manifest["dir"]
+	if c.Type != TypeConflict || c.Kind != ConflictType || c.Ours.Type != TypeTree || c.Theirs.Type != TypeFile {
+		t.Fatalf("dir: %+v", c)
 	}
-	remove(t, b, "dir/sub/x.log")
-	doSync(t, e, b, SyncOptions{})
+	if data, err := os.ReadFile(filepath.Join(b, "dir/sub/x.log")); err != nil || string(data) != "ignored\n" {
+		t.Errorf("x.log: %q %v", data, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(b, ".pairtree/conflicts/dir")); err != nil || string(data) != "now a file\n" {
+		t.Errorf("theirs: %q %v", data, err)
+	}
+	remove(t, b, "dir")
+	write(t, b, "dir", "now a file\n", 0o644)
+	doResolve(t, e, b, map[string]string{"dir": ResolveDisk})
 	wantSynced(t, e, w.ID, b)
 
 	// A file on disk where the worktree needs a folder.
@@ -406,7 +390,7 @@ func TestSyncFolderBecomingFile(t *testing.T) {
 	doSync(t, e, a, SyncOptions{})
 	write(t, b, "blocked", "ignored file in the way\n", 0o644)
 	write(t, b, ".git/info/exclude", "blocked\n", 0o644)
-	if _, err := e.Sync(context.Background(), b, SyncOptions{}); !errors.Is(err, ErrCantMerge) || !strings.Contains(err.Error(), "blocked") {
+	if _, err := e.Sync(context.Background(), b, SyncOptions{}); !errors.Is(err, ErrCantSync) || !strings.Contains(err.Error(), "blocked") {
 		t.Fatalf("synced over a file in the way: %v", err)
 	}
 	if data, _ := os.ReadFile(filepath.Join(b, "blocked")); string(data) != "ignored file in the way\n" {
@@ -609,8 +593,9 @@ func TestSyncAdoptedCheckout(t *testing.T) {
 			t.Errorf("recorded %s", p)
 		}
 	}
-	// The generated folders are left alone.
-	if _, err := os.Stat(r.Path(".pairtree/conflicts/x~theirs")); err != nil {
+	// The conflicts folder is rewritten from the manifest, which has
+	// none.
+	if _, err := os.Stat(r.Path(".pairtree/conflicts/x~theirs")); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("conflicts folder: %v", err)
 	}
 }

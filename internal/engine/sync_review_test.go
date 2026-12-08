@@ -156,7 +156,7 @@ func TestSyncRefusesRemotePairtreeFile(t *testing.T) {
 	w, a, b := twoCheckouts(t, e, r)
 	before := headOf(t, e, w.ID).Seq
 	write(t, a, ".pairtree", "a file\n", 0o644)
-	if _, err := e.Sync(context.Background(), a, SyncOptions{}); !errors.Is(err, ErrCantMerge) {
+	if _, err := e.Sync(context.Background(), a, SyncOptions{}); !errors.Is(err, ErrCantSync) {
 		t.Fatalf("sync: %v", err)
 	}
 	if got := headOf(t, e, w.ID).Seq; got != before {
@@ -205,7 +205,7 @@ func TestSyncLeavesNestedRepositories(t *testing.T) {
 	}
 	write(t, a, "dir/sub/repo/f", "from a\n", 0o644)
 	doSync(t, e, a, SyncOptions{})
-	if _, err := e.Sync(context.Background(), b, SyncOptions{}); !errors.Is(err, ErrCantMerge) {
+	if _, err := e.Sync(context.Background(), b, SyncOptions{}); !errors.Is(err, ErrCantSync) {
 		t.Errorf("sync b: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(b, "dir", "sub", "repo", "f")); err == nil {
@@ -358,7 +358,7 @@ func TestSyncNestedRepositoryInIgnoredFolder(t *testing.T) {
 	}
 	write(t, a, "build/repo/f", "from a\n", 0o644)
 	doSync(t, e, a, SyncOptions{})
-	if _, err := e.Sync(context.Background(), b, SyncOptions{}); !errors.Is(err, ErrCantMerge) {
+	if _, err := e.Sync(context.Background(), b, SyncOptions{}); !errors.Is(err, ErrCantSync) {
 		t.Errorf("sync b: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(b, "build", "repo", "f")); err == nil {
@@ -386,14 +386,23 @@ func TestSyncRefusesRescuedFile(t *testing.T) {
 
 func TestCaseCollisions(t *testing.T) {
 	ent := Entry{Type: TypeFile, Mode: ModeFile, Hash: "x"}
-	if err := checkCaseCollisions(Manifest{"foo": ent, "Foo": ent}); !errors.Is(err, ErrCantMerge) {
+	if err := checkCaseCollisions(Manifest{"foo": ent, "Foo": ent}); !errors.Is(err, ErrCantSync) {
 		t.Errorf("foo, Foo: %v", err)
 	}
-	if err := checkCaseCollisions(Manifest{"dir/a": ent, "Dir/b": ent}); !errors.Is(err, ErrCantMerge) {
+	if err := checkCaseCollisions(Manifest{"dir/a": ent, "Dir/b": ent}); !errors.Is(err, ErrCantSync) {
 		t.Errorf("dir/a, Dir/b: %v", err)
 	}
 	if err := checkCaseCollisions(Manifest{"dir/a": ent, "dir/b": ent, "a": ent}); err != nil {
 		t.Errorf("no collision: %v", err)
+	}
+	// The other sides of conflicts on Foo and foo, both deleted on
+	// one side, would collide in the conflicts folder.
+	md := Entry{Type: TypeConflict, Kind: ConflictModifyDelete, Base: &ent, Theirs: &ent}
+	if err := checkTheirsCollisions(Manifest{}, Manifest{"Foo": md, "foo": md}); !errors.Is(err, ErrCantSync) {
+		t.Errorf("theirs: %v", err)
+	}
+	if err := checkTheirsCollisions(Manifest{}, Manifest{"Foo": md, "bar": md}); err != nil {
+		t.Errorf("theirs: %v", err)
 	}
 	// Another spelling on disk, seen as a file system that ignores case
 	// would.
@@ -408,13 +417,13 @@ func TestCaseCollisions(t *testing.T) {
 	defer w.close()
 	w.exact = true
 	add := func(p string) PendingOp { return PendingOp{Path: p, To: &ent} }
-	if err := checkOtherSpellings(w, []PendingOp{add("Foo")}, nil); !errors.Is(err, ErrCantMerge) {
+	if err := checkOtherSpellings(w, []PendingOp{add("Foo")}, nil); !errors.Is(err, ErrCantSync) {
 		t.Errorf("Foo over foo: %v", err)
 	}
 	if err := checkOtherSpellings(w, []PendingOp{add("Foo")}, map[string]bool{"foo": true}); err != nil {
 		t.Errorf("Foo with foo removed: %v", err)
 	}
-	if err := checkOtherSpellings(w, []PendingOp{add("Dir/a")}, map[string]bool{"dir/a": true}); !errors.Is(err, ErrCantMerge) {
+	if err := checkOtherSpellings(w, []PendingOp{add("Dir/a")}, map[string]bool{"dir/a": true}); !errors.Is(err, ErrCantSync) {
 		t.Errorf("Dir/a over a dir holding more: %v", err)
 	}
 	if err := checkOtherSpellings(w, []PendingOp{add("Dir/a")}, map[string]bool{"dir/a": true, "dir/ignored": true}); err != nil {
@@ -430,7 +439,7 @@ func TestCaseCollisions(t *testing.T) {
 	}
 	defer w2.close()
 	w2.exact = true
-	if err := checkOtherSpellings(w2, []PendingOp{add("Dir/a")}, map[string]bool{"dir/a": true, "dir/ignored": true}); !errors.Is(err, ErrCantMerge) {
+	if err := checkOtherSpellings(w2, []PendingOp{add("Dir/a")}, map[string]bool{"dir/a": true, "dir/ignored": true}); !errors.Is(err, ErrCantSync) {
 		t.Errorf("Dir/a over a dir with an empty folder: %v", err)
 	}
 }

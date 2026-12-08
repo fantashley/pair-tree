@@ -42,6 +42,10 @@ const (
 	rescuedDir   = PairtreeDir + "/rescued"
 )
 
+// keptFile marks a rescue slot whose save no sync records: it was made
+// to a conflicted path.
+const keptFile = "kept"
+
 // rescue is a save that raced a writeback, kept in a rescue slot.
 type rescue struct {
 	// Slot is the slot's folder below .pairtree/rescued/:
@@ -538,6 +542,10 @@ func (e *Engine) readRescues(dir string, blobs *store.BlobBatch, consumed map[st
 				continue // recorded; its deletion is unfinished
 			}
 			slot := rescuedDir + "/" + b + "/" + s
+			kept, err := lstatNoFollow(w, slot+"/"+keptFile)
+			if err != nil {
+				return nil, err
+			}
 			ent, data, reason, err := w.read(slot + "/data")
 			if err != nil {
 				return nil, err
@@ -553,6 +561,10 @@ func (e *Engine) readRescues(dir string, blobs *store.BlobBatch, consumed map[st
 			if metaEnt == nil || metaEnt.Type != TypeFile || json.Unmarshal(metaData, &meta) != nil ||
 				CheckPath(meta.Path) != nil || IsGenerated(meta.Path) {
 				*warnings = append(*warnings, fmt.Sprintf("%s holds a save Pairtree can't place (its meta.json is missing or unreadable); look at it and move it yourself", slot))
+				continue
+			}
+			if kept != heldAbsent {
+				*warnings = append(*warnings, fmt.Sprintf("a save to %s, made while it was conflicted, is kept at %s/data and isn't recorded: take what you need from it, then delete %s", meta.Path, slot, slot))
 				continue
 			}
 			if ent == nil {

@@ -41,12 +41,41 @@ type CheckoutRef struct {
 }
 
 // Synced is the state a checkout last agreed on with its worktree: the
-// worktree's manifest after record Seq. Paths where the files on disk
-// differ from Manifest are local changes; paths where the worktree's head
-// differs from it are remote changes.
+// worktree's manifest after record Seq, and the files its conflicts'
+// disk forms wrote. Paths where the files on disk differ from View()
+// are local changes; paths where the worktree's head differs from
+// Manifest are remote changes.
 type Synced struct {
 	Seq      int64    `json:"seq"`
 	Manifest Manifest `json:"manifest"`
+	// Disk holds, for each path the disk form of one of Manifest's
+	// conflicts wrote, the entry written and the conflict it belongs to.
+	// A scan compares the disk with these, so a conflict's files are
+	// never taken for new ones. Records written before conflicts
+	// existed have none.
+	Disk map[string]DiskEntry `json:"disk,omitempty"`
+}
+
+// View returns the files the checkout held after its last sync: the
+// manifest's entries that aren't conflicts, and the disk entries.
+func (s Synced) View() Manifest {
+	out := make(Manifest, len(s.Manifest)+len(s.Disk))
+	for p, ent := range s.Manifest {
+		if ent.Type != TypeConflict {
+			out[p] = ent
+		}
+	}
+	for p, d := range s.Disk {
+		out[p] = d.Entry
+	}
+	return out
+}
+
+// newSynced returns the last-synced state of a checkout that holds the
+// worktree's state m after record seq, conflicts in their disk form.
+func newSynced(seq int64, m Manifest) Synced {
+	_, owned := diskFiles(m)
+	return Synced{Seq: seq, Manifest: m, Disk: owned}
 }
 
 // Pending is an unfinished sync transaction's plan, saved in the checkout
@@ -71,6 +100,10 @@ type Pending struct {
 	// "<batch>/<slot>" below .pairtree/rescued/. They are deleted only
 	// when it finishes.
 	Rescued []string `json:"rescued,omitempty"`
+	// Kept are rescue slots holding saves to conflicted paths, which
+	// no sync records: the writeback marks each with a kept file, and
+	// they stay for the person to deal with.
+	Kept []string `json:"kept,omitempty"`
 }
 
 // PendingOp is one file or symlink path the writeback changes: operation
@@ -84,6 +117,9 @@ type PendingOp struct {
 	Path string `json:"path"`
 	From *Entry `json:"from"`
 	To   *Entry `json:"to"`
+	// Keep marks the rescue of anything else displaced kept: the path
+	// is conflicted, so what the person saved there is never recorded.
+	Keep bool `json:"keep,omitempty"`
 }
 
 // Cleanup is what finished syncs left to delete in a checkout.
@@ -253,6 +289,9 @@ type Mounted struct {
 	Symlinks int   `json:"symlinks"`
 	// Linked lists the paths symlinked to the project's copies.
 	Linked []string `json:"linked,omitempty"`
+	// Conflicts are the worktree's unresolved conflicts, written in
+	// their disk form.
+	Conflicts []string `json:"conflicts,omitempty"`
 	// Prepare is the prepare script that ran, relative to the project.
 	Prepare string `json:"prepare,omitempty"`
 	// Warnings are problems that didn't stop the mount.
@@ -267,10 +306,6 @@ var ErrSetup = errors.New("setting up the checkout failed")
 // ErrDirNotEmpty is returned for a managed checkout's folder that already
 // holds something.
 var ErrDirNotEmpty = errors.New("exists and is not empty; pass an empty or new folder, or --existing-checkout to adopt it as it is")
-
-// ErrConflicted is returned when mounting a worktree with unresolved
-// conflicts, which can't be materialized yet.
-var ErrConflicted = errors.New("has unresolved conflicts")
 
 // Mount makes a checkout of a worktree.
 //
@@ -334,11 +369,6 @@ func (e *Engine) lockedWorktree(id string) (*Worktree, *State, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	for path, ent := range st.Manifest {
-		if ent.Type == TypeConflict {
-			return nil, nil, fmt.Errorf("worktree %s %w (%s, for one); mounting one isn't supported yet", id, ErrConflicted, path)
-		}
-	}
 	return w, st, nil
 }
 
@@ -369,11 +399,20 @@ func (e *Engine) adopt(ctx context.Context, w *Worktree, dir string) (*Mounted, 
 	if err := e.checkPathFree(co.Path); err != nil {
 		return nil, err
 	}
-	co.Synced = Synced{Seq: st.Seq, Manifest: st.Manifest}
+	// Nothing is written, so no conflict's disk form is on disk yet: the
+	// record leaves the conflicts out, so the first sync sees them as the
+	// worktree's changes, writes them, and moves aside (keeps) whatever
+	// of the folder's own is in their way.
+	co.Synced = Synced{Seq: st.Seq, Manifest: Manifest{}}
+	for p, ent := range st.Manifest {
+		if ent.Type != TypeConflict {
+			co.Synced.Manifest[p] = ent
+		}
+	}
 	if err := e.register(ctx, w, &co); err != nil {
 		return nil, err
 	}
-	return &Mounted{ID: co.ID, Worktree: w.ID, Path: co.Path, Kind: co.Kind, Seq: st.Seq}, nil
+	return &Mounted{ID: co.ID, Worktree: w.ID, Path: co.Path, Kind: co.Kind, Seq: st.Seq, Conflicts: conflictPaths(st.Manifest)}, nil
 }
 
 // checkPathFree refuses a folder that is already a checkout.
@@ -546,10 +585,16 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 	if err := e.atStep("materialize"); err != nil {
 		return nil, err
 	}
-	res.Files, res.Symlinks, err = e.materialize(ctx, clone.Dir, st.Manifest)
+	// Conflicts in their disk form, every checkout alike.
+	files, _ := diskFiles(st.Manifest)
+	res.Files, res.Symlinks, err = e.materialize(ctx, clone.Dir, files)
 	if err != nil {
 		return nil, err
 	}
+	if err := e.writeConflicts(clone.Dir, st.Manifest); err != nil {
+		return nil, err
+	}
+	res.Conflicts = conflictPaths(st.Manifest)
 	// Links are made and checked before the checkout is published, so
 	// one Git doesn't ignore never survives in a checkout.
 	if err := e.atStep("link"); err != nil {
@@ -580,7 +625,7 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 	if err := store.SyncDir(filepath.Dir(co.Path)); err != nil {
 		return nil, fmt.Errorf("%w; the checkout's files were left at %s, unregistered: remove them before mounting there again", err, co.Path)
 	}
-	co.Synced = Synced{Seq: st.Seq, Manifest: st.Manifest}
+	co.Synced = newSynced(st.Seq, st.Manifest)
 	if err := e.register(ctx, w, &co); err != nil {
 		return nil, fmt.Errorf("%w; the checkout's files were left at %s, unregistered unless worktree %s lists %s: remove them before mounting there again",
 			err, co.Path, w.ID, co.ID)

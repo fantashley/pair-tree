@@ -168,8 +168,14 @@ A worktree's state is a **manifest**: a map from path to entry.
   disk. `mode` is `100644` or `100755`, as in Git.
 * `symlink` entries hold the link target as the blob. Pairtree never follows
   symlinks when scanning, hashing or writing.
-* `conflict` entries record an unresolved conflict: the three sides, any of
-  which may be `null` (absent). See [Conflicts](#conflicts).
+* `conflict` entries record an unresolved conflict: its `kind` (`text`,
+  `binary`, `modify-delete`, `type` or `symlink`) and the three sides, any
+  of which may be `null` (absent). A side is a file or symlink entry, or,
+  for a `type` conflict folded from a prefix collision, a whole subtree:
+  `{"type":"tree","tree":{"a":{…},"sub/b":{…}}}`, paths relative to the
+  conflict's path. A `text` conflict also has `merged`, the blob of its
+  file with conflict markers. A subtree is never a manifest entry itself,
+  and a side is never a conflict. See [Conflicts](#conflicts).
 * Submodules (gitlinks) and other special files are **not recorded**. The
   submodule's folder is left alone in every checkout. A roadmap issue covers
   submodules.
@@ -386,8 +392,8 @@ creations; `rmdir` fails harmlessly on one that still holds files outside
 the manifest (ignored files, oversized files). If the plan needs a folder
 gone, to put a file or symlink at its path, and the folder holds anything
 the plan doesn't remove, Pairtree doesn't remove it: it records a `type`
-conflict for the path instead. (Until conflicts land, the sync refuses,
-writing nothing.) Likewise a file or symlink on disk where the plan needs
+conflict for the path instead, whose ours is the folder's recorded
+files. Likewise a file or symlink on disk where the plan needs
 a folder is never removed to make room. And since the slots are kept in
 `.pairtree/`, a sync that has anything to write back refuses, before it
 publishes anything, if `.pairtree`, `.pairtree/displaced` or
@@ -492,10 +498,12 @@ abandoned windows syncs all of them (see [Attribution](#attribution)).
 3. **Classify.** Local changes are disk ≠ last synced. Remote changes are
    worktree head ≠ last synced. Paths changed on both sides go through the
    [merge policy](#merge-policy); the same change on both sides needs
-   nothing. Until the merge policy lands, a sync that finds a path changed
-   differently on both sides, or a change that needs a `type` conflict (a
-   folder becoming a file, a file with paths below it), refuses with an
-   error that names the paths, and records and writes nothing.
+   nothing. A local change merged with a remote one is recorded as one
+   edit from the head's entry to the result (`origin: sync`), or to the
+   conflict entry (`origin: conflict`). Local changes are compared with
+   what the last sync left on disk, a conflict's disk entries included;
+   changes at or below a conflicted path are classified as described in
+   [Conflicts](#conflicts).
 4. **Commit** the result with a [sync transaction](#sync-transactions).
 
 `pair-tree add PATH` adds paths to the worktree's `included` list: an
@@ -588,7 +596,16 @@ separately. For each path:
 | Both changed the mode, differently | Keep ours, warn. |
 | A file at `p` on one side, paths under `p/` on the other | `type` conflict on `p`, holding both subtrees. |
 
-A file is binary if its first 8000 bytes contain a NUL, as in Git.
+A file is binary if its first 8000 bytes contain a NUL, as in Git; a
+merge with any of the three binary is a `binary` conflict. A mode both
+sides changed differently (only possible when the base isn't a file,
+add/add say) keeps ours, and the sync warns. Text merges run
+`git merge-file` on the three versions (an absent base is empty), with
+labels naming each side and the path: in a checkout sync,
+`disk (co_…):PATH`, `last sync (seq N):PATH` and `worktree (seq M):PATH`.
+A local change made in several versions (saves rescued from a sync, then
+the disk) is merged one version at a time, each onto the result of the
+last; versions after one that conflicts are kept (see below).
 
 Per-path rules can't see the last case, so before a result is published,
 Pairtree checks it for **prefix collisions**: a path that is a file in the
@@ -608,30 +625,75 @@ has no checkout.
 form is a pure function of the conflict entry:
 
 * `text`: one file with conflict markers. The entry stores that file's blob
-  as `merged`.
+  as `merged`; its mode is the merged mode (ours, if the modes diverged).
 * The other kinds: ours at the path (nothing, if ours is absent; every file
   of it, if ours is a subtree), and theirs at
-  `.pairtree/conflicts/<path>~theirs`, a folder when theirs is a subtree.
+  `.pairtree/conflicts/<path>`, a folder when theirs is a subtree. No two
+  conflicts' places there overlap, since a conflict's path is an entry with
+  nothing below it, and no name is longer than the worktree's own. On a file
+  system that ignores letter case, a sync refuses a result whose other sides
+  would be spelled alike but for case, as it does for the worktree's own
+  paths.
   `.pairtree/conflicts/` is excluded from scanning, and every sync rewrites the
-  conflicts folder from the manifest.
+  conflicts folder from the manifest (where it differs, so a sync with
+  nothing else to do still repairs one an earlier sync left unfinished).
 
 **Round trip.** A checkout's last-synced manifest keeps the conflict and its
 disk form apart. For a conflicted path it holds the conflict entry, and for
 every path the disk form wrote (the marker file, ours, or each file of ours's
 subtree) the **disk entry** that was written, marked as belonging to that
 conflict. A scan compares the disk with the disk entries, so files under a
-conflicted subtree are never mistaken for new files.
+conflicted subtree are never mistaken for new files. In the checkout record
+the disk entries are `synced.disk`, a map from path to `{"entry":…,
+"conflict":PATH}`, beside `synced.manifest`, which stays the worktree's
+state at `synced.seq`; a record without `disk` (written before conflicts
+existed) has none.
+
+A path is conflicted if it is a conflict's path or below it. A sync never
+records a change on disk to a conflicted path, except as below:
 
 * `text` conflicts resolve themselves: a sync that finds the file changed
   **and** free of conflict markers records it as an edit with
   `origin: resolve`, which replaces the conflict entry in the worktree. A
   file that still has markers stays conflicted, however often it is saved.
+  A marker is a line starting `<<<<<<<` or `>>>>>>>` (then a space or the
+  line's end); a `=======` line alone isn't one, since Markdown underlines
+  headings with it. Deleting the file, or replacing it with a link, doesn't
+  resolve it: `pair-tree resolve` does.
 * Every other kind is resolved only with `pair-tree resolve`. Until then,
   changes to the conflict's files stay on disk and are not recorded;
   `pair-tree status` lists them as changed while conflicted.
-* `pair-tree resolve PATH [--ours | --theirs]` records the chosen side, or,
-  without a flag, the path as it is on disk (a file, a subtree, or nothing),
-  with `origin: resolve`.
+* `pair-tree resolve PATH... [--ours | --theirs]` records the chosen side,
+  or, without a flag, the path as it is on disk (a file, a subtree, or
+  nothing), with `origin: resolve`. It runs as a sync of the checkout,
+  recording its other changes in the same batch. It refuses, changing
+  nothing, a conflict the checkout's last sync didn't write as the
+  worktree has it, or whose files it couldn't write (sync first: what is
+  on disk there may be the person's own work); `--ours` and `--theirs` refuse if the conflict's files changed
+  on disk since they were written, since taking a side would replace that
+  work; and resolving as it is refuses if something a sync can't record (a
+  special file, an untracked file over the size limit, a file Git
+  ignores, a nested repository) is at or below the path.
+
+Unrecorded work on a conflicted path is never recorded later by accident,
+and never lost. When a sync must replace it (the worktree changed or
+resolved the conflict, say, or the path became a conflict since this
+checkout's last sync, or an unrecorded new file is in the way of a folder
+that must become a file), the writeback's operation expects the recorded
+disk entry (absent, for a new file), so displacement moves the work to a
+rescue slot (see [Displacement](#displacement)), which the operation
+marks **kept**: an empty `kept` file, written beside `meta.json` before
+`data` moves in. This holds for a path whose conflict is resolved to the
+very entry the checkout shows, too: the work is moved aside, not left to
+be recorded over the resolution. Recovery runs such an operation again
+whatever is at the path (but the operation's `to`), since a save since
+can't be told from the work. So is a save rescued from a writeback of a path that the
+batch made a conflict, and a version of a local change after one that
+conflicted (the plan lists those slots as `kept`, marked before the sync
+finishes). No sync records a kept slot, not even once the conflict is
+resolved, which it would undo: every sync and `status` warn about it until
+the person takes what they need and deletes the slot. Unrecorded work the
+writeback needn't replace stays on disk.
 
 Every other checkout then sees an ordinary change from a conflict entry to
 the resolved entries, and writes it.
@@ -857,7 +919,8 @@ with `--from-working-copy`, so there is no difference to begin with.
 
 **Records.** `checkouts/<id>.json` holds the checkout's path (absolute,
 symlinks resolved), worktree, kind (`managed` or `adopted`), last-synced
-state (`synced`: the worktree's sequence and manifest) and `pending`
+state (`synced`: the worktree's sequence and manifest, and its
+conflicts' disk entries) and `pending`
 (`null` outside a sync). `worktree.json`'s `checkouts` lists each checkout's
 ID and path, and is the record of which checkouts exist: a mount writes the
 checkout record first and publishes it by adding it to the list, under the
@@ -866,7 +929,11 @@ mount that never finished, and is ignored. So the locks for every checkout
 of a worktree are computed from `worktree.json`, and re-read under the
 worktree's lock; and finding the checkout at a folder reads only
 `worktree.json` files. A folder can be only one checkout. A worktree with
-unresolved conflicts can't be mounted yet.
+unresolved conflicts is mounted with them in their disk form. Adopting a
+folder writes nothing, so its record leaves the worktree's conflicts out:
+its first sync takes them for the worktree's changes and writes them,
+keeping (as above) any file of the folder's own in the way, which is never
+taken for a resolution.
 
 ## Merging worktrees
 
@@ -920,8 +987,9 @@ reaches it. Blobs are not deleted; `pair-tree gc` is a roadmap item.
   or merge holds its source worktree's lock, so no new edge to a worktree
   being deleted can appear.
 * It refuses while one of those checkouts has an interrupted sync
-  (`pending`) or rescued saves no sync has recorded: unregistering it would
-  lose the plan that puts its files right. Sync it first.
+  (`pending`) or rescued saves no sync has recorded (a kept slot, which no
+  sync records, doesn't count): unregistering it would lose the plan that
+  puts its files right. Sync it first.
 * An interrupted delete is finished by running it again; until then,
   every other command that would change the thread (append, attach,
   detach, archive) refuses. It first writes `delete.json`, listing the worktrees it removes; then for each worktree
@@ -1010,7 +1078,7 @@ pair-tree sync [DIR] [--author NAME | --agent NAME]
 pair-tree watch [DIR] [--author NAME | --agent NAME]
                                         sync continuously until interrupted
 pair-tree add PATH... [--force]         record ignored or untracked paths
-pair-tree resolve PATH... [--ours | --theirs]
+pair-tree resolve PATH... [--ours | --theirs] [--author NAME | --agent NAME]
 
 pair-tree thread create [--title T] [--prompt P] [--worktree REF]
 pair-tree thread list [--archived]       --archived lists only archived threads

@@ -408,9 +408,15 @@ func (h *handler) unbind(s *engine.Session, why string) {
 // never stops the hook.
 func (h *handler) syncThread(held *store.Locks, thread string, opts engine.SyncOptions) error {
 	opts.Hook, opts.IfChanged = true, true
-	_, failed, err := h.eng.SyncThreadHeld(h.ctx, held, thread, opts)
+	results, failed, err := h.eng.SyncThreadHeld(h.ctx, held, thread, opts)
 	if err != nil {
 		return err
+	}
+	for i := range results {
+		if made := results[i].NewConflicts(); len(made) > 0 {
+			h.warn("the sync of %s made conflicts on %s: they are written in the files (pair-tree status lists them), and pair-tree resolve resolves them",
+				results[i].Path, strings.Join(made, ", "))
+		}
 	}
 	return h.recordFailures(held, thread, failed)
 }

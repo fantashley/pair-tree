@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -15,9 +16,22 @@ const (
 	TypeFile     = "file"
 	TypeSymlink  = "symlink"
 	TypeConflict = "conflict"
+	// TypeTree is a conflict side that is a whole subtree: a type
+	// conflict folded from a prefix collision. It is never a manifest
+	// entry itself.
+	TypeTree = "tree"
 
 	ModeFile       = "100644"
 	ModeExecutable = "100755"
+)
+
+// Conflict kinds. See docs/DESIGN.md, "Merge policy".
+const (
+	ConflictText         = "text"
+	ConflictBinary       = "binary"
+	ConflictModifyDelete = "modify-delete"
+	ConflictType         = "type"
+	ConflictSymlink      = "symlink"
 )
 
 // Entry is one path's state in a manifest: a file with its mode, a symbolic
@@ -30,10 +44,19 @@ type Entry struct {
 	Mode string // files only
 	Hash string // files and symlinks
 
-	// Conflicts only. A nil side is absent.
+	// Conflicts only. A nil side is absent. Merged is a text conflict's
+	// file with conflict markers, its disk form.
 	Kind               string
 	Base, Ours, Theirs *Entry
+	Merged             string
+
+	// Tree is a TypeTree side's entries, by path relative to the
+	// conflict's path.
+	Tree Manifest
 }
+
+// Tree returns a conflict side holding the subtree m.
+func Tree(m Manifest) Entry { return Entry{Type: TypeTree, Tree: m} }
 
 // File returns a file entry.
 func File(mode, hash string) Entry { return Entry{Type: TypeFile, Mode: mode, Hash: hash} }
@@ -58,11 +81,21 @@ type conflictJSON struct {
 	Base   *Entry `json:"base"`
 	Ours   *Entry `json:"ours"`
 	Theirs *Entry `json:"theirs"`
+	Merged string `json:"merged,omitempty"`
+}
+
+type treeJSON struct {
+	Type string   `json:"type"`
+	Tree Manifest `json:"tree"`
 }
 
 // MarshalJSON writes only the fields of the entry's type.
 func (e Entry) MarshalJSON() ([]byte, error) {
-	if err := e.Validate(); err != nil {
+	validate := e.Validate
+	if e.Type == TypeTree {
+		validate = e.validateSide // only ever a conflict's side
+	}
+	if err := validate(); err != nil {
 		return nil, err
 	}
 	switch e.Type {
@@ -70,21 +103,25 @@ func (e Entry) MarshalJSON() ([]byte, error) {
 		return json.Marshal(fileJSON{e.Type, e.Mode, e.Hash})
 	case TypeSymlink:
 		return json.Marshal(symlinkJSON{e.Type, e.Hash})
+	case TypeTree:
+		return json.Marshal(treeJSON{e.Type, e.Tree})
 	default:
-		return json.Marshal(conflictJSON{e.Type, e.Kind, e.Base, e.Ours, e.Theirs})
+		return json.Marshal(conflictJSON{e.Type, e.Kind, e.Base, e.Ours, e.Theirs, e.Merged})
 	}
 }
 
 // UnmarshalJSON reads an entry and validates it.
 func (e *Entry) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		Type   string `json:"type"`
-		Mode   string `json:"mode"`
-		Hash   string `json:"hash"`
-		Kind   string `json:"kind"`
-		Base   *Entry `json:"base"`
-		Ours   *Entry `json:"ours"`
-		Theirs *Entry `json:"theirs"`
+		Type   string   `json:"type"`
+		Mode   string   `json:"mode"`
+		Hash   string   `json:"hash"`
+		Kind   string   `json:"kind"`
+		Base   *Entry   `json:"base"`
+		Ours   *Entry   `json:"ours"`
+		Theirs *Entry   `json:"theirs"`
+		Merged string   `json:"merged"`
+		Tree   Manifest `json:"tree"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
@@ -92,7 +129,15 @@ func (e *Entry) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("manifest entry: %w", err)
 	}
 	*e = Entry(raw)
+	if e.Type == TypeTree {
+		// Only a conflict's side, which validates it as one.
+		return e.validateSide()
+	}
 	return e.Validate()
+}
+
+func (e Entry) hasConflictFields() bool {
+	return e.Kind != "" || e.Base != nil || e.Ours != nil || e.Theirs != nil || e.Merged != ""
 }
 
 // Validate checks that the entry is well formed: a known type with exactly
@@ -106,31 +151,41 @@ func (e Entry) Validate() error {
 		if !validHash(e.Hash) {
 			return fmt.Errorf("file entry with hash %q", e.Hash)
 		}
-		if e.Kind != "" || e.Base != nil || e.Ours != nil || e.Theirs != nil {
+		if e.hasConflictFields() || e.Tree != nil {
 			return errors.New("file entry with conflict fields")
 		}
 	case TypeSymlink:
 		if !validHash(e.Hash) {
 			return fmt.Errorf("symlink entry with hash %q", e.Hash)
 		}
-		if e.Mode != "" || e.Kind != "" || e.Base != nil || e.Ours != nil || e.Theirs != nil {
+		if e.Mode != "" || e.hasConflictFields() || e.Tree != nil {
 			return errors.New("symlink entry with extra fields")
 		}
 	case TypeConflict:
-		if e.Kind == "" {
+		switch e.Kind {
+		case ConflictText, ConflictBinary, ConflictModifyDelete, ConflictType, ConflictSymlink:
+		case "":
 			return errors.New("conflict entry without a kind")
+		default:
+			return fmt.Errorf("conflict entry of unknown kind %q", e.Kind)
 		}
-		if e.Mode != "" || e.Hash != "" {
-			return errors.New("conflict entry with a mode or hash")
+		if e.Mode != "" || e.Hash != "" || e.Tree != nil {
+			return errors.New("conflict entry with a mode, hash or tree")
+		}
+		if (e.Kind == ConflictText) != (e.Merged != "") {
+			return errors.New("a text conflict, and only one, has a merged file")
+		}
+		if e.Merged != "" && !validHash(e.Merged) {
+			return fmt.Errorf("conflict entry with merged hash %q", e.Merged)
+		}
+		if e.Kind == ConflictText && (e.Ours == nil || e.Ours.Type != TypeFile || e.Theirs == nil || e.Theirs.Type != TypeFile) {
+			return errors.New("text conflict whose sides aren't both files")
 		}
 		for _, side := range []*Entry{e.Base, e.Ours, e.Theirs} {
 			if side == nil {
 				continue
 			}
-			if side.Type == TypeConflict {
-				return errors.New("conflict entry with a conflict as a side")
-			}
-			if err := side.Validate(); err != nil {
+			if err := side.validateSide(); err != nil {
 				return fmt.Errorf("conflict side: %w", err)
 			}
 		}
@@ -140,6 +195,43 @@ func (e Entry) Validate() error {
 	return nil
 }
 
+// validateSide checks a conflict's side: a file, a symbolic link, or a
+// subtree of them.
+func (e Entry) validateSide() error {
+	switch e.Type {
+	case TypeConflict:
+		return errors.New("a conflict as a side")
+	case TypeTree:
+		if e.Mode != "" || e.Hash != "" || e.hasConflictFields() {
+			return errors.New("tree side with extra fields")
+		}
+		if len(e.Tree) == 0 {
+			return errors.New("empty tree side")
+		}
+		for p, ent := range e.Tree {
+			if err := CheckPath(p); err != nil {
+				return err
+			}
+			if ent.Type != TypeFile && ent.Type != TypeSymlink {
+				return fmt.Errorf("tree side holding a %s at %s", ent.Type, p)
+			}
+			if err := ent.Validate(); err != nil {
+				return fmt.Errorf("%s: %w", p, err)
+			}
+		}
+		// A side can't hold a file with paths below it either.
+		for p := range e.Tree {
+			for a := parentPath(p); a != ""; a = parentPath(a) {
+				if _, ok := e.Tree[a]; ok {
+					return fmt.Errorf("tree side with a file at %s and %s below it", a, p)
+				}
+			}
+		}
+		return nil
+	}
+	return e.Validate()
+}
+
 // Equal reports whether two entries, either of which may be nil (absent),
 // are the same.
 func (e *Entry) Equal(o *Entry) bool {
@@ -147,7 +239,8 @@ func (e *Entry) Equal(o *Entry) bool {
 		return e == o
 	}
 	return e.Type == o.Type && e.Mode == o.Mode && e.Hash == o.Hash && e.Kind == o.Kind &&
-		e.Base.Equal(o.Base) && e.Ours.Equal(o.Ours) && e.Theirs.Equal(o.Theirs)
+		e.Merged == o.Merged && e.Base.Equal(o.Base) && e.Ours.Equal(o.Ours) && e.Theirs.Equal(o.Theirs) &&
+		maps.EqualFunc(e.Tree, o.Tree, func(a, b Entry) bool { return (&a).Equal(&b) })
 }
 
 func validHash(h string) bool {
@@ -173,9 +266,12 @@ func (m *Manifest) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	for p := range raw {
+	for p, ent := range raw {
 		if err := CheckPath(p); err != nil {
 			return err
+		}
+		if ent.Type == TypeTree {
+			return fmt.Errorf("manifest entry of type %s at %s: only a conflict's side can be one", ent.Type, p)
 		}
 	}
 	*m = raw

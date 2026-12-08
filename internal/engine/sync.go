@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -36,6 +37,10 @@ type SyncOptions struct {
 	// Unknown attributes the edits to no one (author kind unknown), as
 	// the capture that closes abandoned tool windows does.
 	Unknown bool
+	// Resolve resolves conflicts in the same transaction: for each
+	// conflicted path, the side to record (ResolveDisk, ResolveOurs or
+	// ResolveTheirs). See docs/DESIGN.md, "Conflicts".
+	Resolve map[string]string
 	// Hook says an agent integration's hook runs the sync and has dealt
 	// with the owner thread's tool windows itself: it closed the
 	// abandoned ones and chose the author. Any other sync of a worktree
@@ -66,8 +71,13 @@ type SyncResult struct {
 	// windows did first, if there were any.
 	Abandoned *Capture `json:"abandoned,omitempty"`
 	// Seq is the worktree record the checkout's last-synced state is at.
-	Seq      int64    `json:"seq"`
-	Warnings []string `json:"warnings,omitempty"`
+	Seq int64 `json:"seq"`
+	// Conflicts are the worktree's unresolved conflicts after the sync,
+	// and Unrecorded the paths of theirs changed on disk, which no sync
+	// records until the conflict is resolved.
+	Conflicts  []ConflictStatus `json:"conflicts,omitempty"`
+	Unrecorded []string         `json:"unrecorded,omitempty"`
+	Warnings   []string         `json:"warnings,omitempty"`
 }
 
 // Recovered describes an interrupted sync that a sync found in the
@@ -95,29 +105,65 @@ type BatchResult struct {
 	// Rescued are paths saved while the writeback ran, moved to rescue
 	// slots; the next transaction records them.
 	Rescued []string `json:"rescued,omitempty"`
+	// Set aside are paths whose unrecorded changes (they were
+	// conflicted) the writeback moved to rescue slots marked kept, which
+	// no sync records.
+	SetAside []string `json:"set_aside,omitempty"`
+	// Conflicts are the paths the batch made conflicts, and Resolved
+	// those whose conflicts it resolved.
+	Conflicts []string `json:"conflicts,omitempty"`
+	Resolved  []string `json:"resolved,omitempty"`
 }
 
-// ErrBothChanged is wrapped by the error a sync returns when paths
-// changed both on disk and in the worktree since the last sync. Merging
-// them isn't supported yet, so the sync writes nothing.
-var ErrBothChanged = errors.New("changed both on disk and in the worktree since the last sync")
-
-// ErrCantMerge is wrapped by the error a sync returns for changes that
-// would need a merge Pairtree can't make yet (a type conflict), such as
-// a folder that would have to become a file. The sync writes nothing.
-var ErrCantMerge = errors.New("can't be merged yet")
-
-// BothChangedError lists the paths that changed on both sides.
-type BothChangedError struct {
-	Paths []string
+// NewConflicts returns the paths the sync's batches made conflicts and
+// left unresolved.
+func (r *SyncResult) NewConflicts() []string {
+	var out []string
+	for _, b := range r.Batches {
+		out = append(out, b.Conflicts...)
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	return slices.DeleteFunc(out, func(p string) bool {
+		return !slices.ContainsFunc(r.Conflicts, func(c ConflictStatus) bool { return c.Path == p })
+	})
 }
 
-func (e *BothChangedError) Error() string {
-	return fmt.Sprintf("%s %v; Pairtree can't merge them yet, so nothing was recorded or written: make the files on disk match one side, then sync again",
-		strings.Join(e.Paths, ", "), ErrBothChanged)
+// scanSources returns the manifests whose paths a scan of a checkout
+// looks at besides the ones Git lists: what the last sync left on disk
+// (conflicted paths included), and the worktree's head (conflicts'
+// paths, and their disk forms).
+func scanSources(synced Synced, head Manifest) (Manifest, Manifest) {
+	s := synced.View()
+	for p, ent := range synced.Manifest {
+		s[p] = ent
+	}
+	h, _ := diskFiles(head)
+	for p, ent := range head {
+		h[p] = ent
+	}
+	return s, h
 }
 
-func (e *BothChangedError) Unwrap() error { return ErrBothChanged }
+// ErrCantSync is wrapped by the error a sync returns for a result it
+// can't write in the checkout: a path inside a nested repository, a
+// file in the way of a folder, names a file system that ignores case
+// can't tell apart. The sync records and writes nothing.
+var ErrCantSync = errors.New("can't be written in this checkout")
+
+// ErrNotConflicted is wrapped by the error resolve returns for a path
+// that has no conflict.
+var ErrNotConflicted = errors.New("has no unresolved conflict")
+
+// ErrConflictNotShown is wrapped by the error resolve returns for a
+// conflict the checkout's last sync didn't write: it changed in the
+// worktree since.
+var ErrConflictNotShown = errors.New("the checkout doesn't show this conflict as the worktree has it yet")
+
+// ErrConflictChanged is wrapped by the error resolve returns when asked
+// to take a side of a conflict whose files changed on disk: that would
+// replace unrecorded work.
+var ErrConflictChanged = errors.New("taking a side would replace the change")
 
 // maxRounds bounds how many transactions one sync runs: its own, then
 // one per round of saves rescued during the one before.
@@ -228,7 +274,7 @@ func (e *Engine) Sync(ctx context.Context, dir string, opts SyncOptions) (*SyncR
 // the writeback are rescued and recorded by another transaction right
 // after. A path changed on both sides fails the sync before anything is
 // written (ErrBothChanged), as does a change that would need a type
-// merge (ErrCantMerge).
+// merge (ErrCantSync).
 //
 // Unless opts.Hook, a sync of a worktree whose owner thread has tool
 // windows open first closes the abandoned ones (CloseAbandonedHeld,
@@ -296,17 +342,47 @@ func (e *Engine) SyncHeld(ctx context.Context, held *store.Locks, checkout strin
 		}
 	}
 	res.Seq = co.Synced.Seq
+	resolve := opts.Resolve
+	if len(resolve) > 0 {
+		head, err := e.Head(w.ID)
+		if err != nil {
+			return res, err
+		}
+		if err := checkResolvable(head.Manifest, resolve); err != nil {
+			return res, err
+		}
+		// A resolution applies to the conflict this checkout shows,
+		// which must be the worktree's: what is on disk there may be
+		// the person's work, not the conflict.
+		for _, c := range slices.Sorted(maps.Keys(resolve)) {
+			shown := entryAt(co.Synced.Manifest, c).Equal(entryAt(head.Manifest, c))
+			if shown {
+				for f, ent := range DiskForm(c, head.Manifest[c]).Files {
+					if d, ok := co.Synced.Disk[f]; !ok || d.Conflict != c || !d.Entry.Equal(&ent) {
+						shown = false // not written: in the way of something
+					}
+				}
+			}
+			if !shown {
+				return res, fmt.Errorf("%s: %w; sync first, look at what it writes there, then resolve", c, ErrConflictNotShown)
+			}
+		}
+	}
 	for round := 0; round < maxRounds; round++ {
 		if err := ctx.Err(); err != nil {
 			return res, err
 		}
-		br, err := e.transact(ctx, held, co, w, repo, author, opts.IfChanged || round > 0, res)
+		r := resolve
+		if round > 0 {
+			r = nil
+		}
+		br, err := e.transact(ctx, held, co, w, repo, author, opts.IfChanged && r == nil || round > 0, r, res)
 		if err != nil {
 			return res, err
 		}
 		res.Seq = co.Synced.Seq
 		if br == nil {
-			res.UpToDate = round == 0
+			res.UpToDate = round == 0 && len(res.Batches) == 0
 			break
 		}
 		res.Batches = append(res.Batches, *br)
@@ -314,7 +390,38 @@ func (e *Engine) SyncHeld(ctx context.Context, held *store.Locks, checkout strin
 			break
 		}
 	}
+	head, err := e.Head(w.ID)
+	if err != nil {
+		return res, err
+	}
+	res.Conflicts = conflictStatuses(head.Manifest)
+	// The other sides of conflicts, rewritten from the manifest where
+	// they differ, so every sync repairs an earlier one's failure.
+	if err := e.writeConflicts(co.Path, co.Synced.Manifest); err != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("writing the other sides of conflicts in %s: %v", ConflictsDir, err))
+	}
 	return res, nil
+}
+
+// checkResolvable checks that each path resolve names is a conflict in
+// the worktree's manifest m.
+func checkResolvable(m Manifest, resolve map[string]string) error {
+	owner := conflictOwner(m)
+	for _, c := range slices.Sorted(maps.Keys(resolve)) {
+		switch side := resolve[c]; side {
+		case ResolveDisk, ResolveOurs, ResolveTheirs:
+		default:
+			return fmt.Errorf("resolving %s: unknown side %q", c, side)
+		}
+		if ent, ok := m[c]; ok && ent.Type == TypeConflict {
+			continue
+		}
+		if o := owner(c); o != "" {
+			return fmt.Errorf("%s is part of the conflict on %s: resolve %s", c, o, o)
+		}
+		return fmt.Errorf("%s %w", c, ErrNotConflicted)
+	}
+	return nil
 }
 
 // checkWindowsHeld closes the thread's abandoned tool windows, and
@@ -384,7 +491,7 @@ func (e *Engine) saveCheckout(co *Checkout) error {
 // transact runs one sync transaction: scan, plan, save the plan, append
 // the batch, write back, make it durable, finish. With ifChanged, a sync
 // with nothing to record or write back returns nil and changes nothing.
-func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo, author Author, ifChanged bool, res *SyncResult) (*BatchResult, error) {
+func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo, author Author, ifChanged bool, resolve map[string]string, res *SyncResult) (*BatchResult, error) {
 	head, err := e.Head(w.ID)
 	if err != nil {
 		return nil, err
@@ -394,8 +501,9 @@ func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, 
 		res.Warnings = append(res.Warnings, err.Error())
 	}
 	blobs := e.s.NewBlobBatch()
+	synced, heads := scanSources(co.Synced, head.Manifest)
 	sc, err := e.scan(ctx, scanInput{
-		repo: repo, dir: co.Path, synced: co.Synced.Manifest, head: head.Manifest,
+		repo: repo, dir: co.Path, synced: synced, head: heads,
 		included: w.Included, cache: co.Stat, blobs: blobs, consumed: consumedSlots(co),
 	})
 	if err != nil {
@@ -403,12 +511,16 @@ func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, 
 	}
 	res.Warnings = append(res.Warnings, sc.warnings...)
 	batch := store.NewID(store.PrefixBatch)
-	pending, edits, err := e.plan(co, head, sc, batch, author, w.Owner)
+	pending, edits, info, err := e.plan(ctx, co, head, sc, blobs, batch, author, w.Owner, resolve)
 	if err != nil {
 		return nil, err
 	}
-	if ifChanged && len(edits) == 0 && len(pending.Ops) == 0 && len(pending.Rescued) == 0 &&
-		head.Seq == co.Synced.Seq {
+	res.Warnings = append(res.Warnings, info.warnings...)
+	res.Unrecorded = info.unrecorded
+	if ifChanged && len(edits) == 0 && len(pending.Ops) == 0 && len(pending.Rescued) == 0 && len(pending.Kept) == 0 &&
+		head.Seq == co.Synced.Seq && maps.EqualFunc(pending.Synced.Disk, co.Synced.Disk, func(a, b DiskEntry) bool {
+		return a.Conflict == b.Conflict && a.Entry.Equal(&b.Entry)
+	}) && maps.EqualFunc(pending.Synced.Manifest, co.Synced.Manifest, func(a, b Entry) bool { return a.Equal(&b) }) {
 		// Keep what this sync learnt: a stat cache, so polling needn't
 		// reread every file, and a cleanup done.
 		if co.Stat == nil || hadCleanup && co.Cleanup == nil {
@@ -459,7 +571,7 @@ func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, 
 	if headPath, err := e.worktreePath(w.ID, HeadFile); err == nil {
 		e.s.WriteJSON(headPath, State{Seq: pending.Synced.Seq, Offset: b.End, Manifest: pending.Synced.Manifest})
 	}
-	br := &BatchResult{Batch: batch, Edits: edits}
+	br := &BatchResult{Batch: batch, Edits: edits, Conflicts: info.conflicts, Resolved: info.resolved}
 	// 4–6. Write back, make it durable, finish.
 	if err := e.complete(co, sc.stat, false, br, res); err != nil {
 		return br, err
@@ -571,102 +683,415 @@ func consumedSlots(co *Checkout) map[string]bool {
 	return out
 }
 
+// Resolution sides for SyncOptions.Resolve.
+const (
+	// ResolveDisk records the conflicted path as it is on disk: a file,
+	// a subtree, or nothing.
+	ResolveDisk = "disk"
+	// ResolveOurs and ResolveTheirs record a side of the conflict.
+	ResolveOurs   = "ours"
+	ResolveTheirs = "theirs"
+)
+
+// planned is what a plan found besides the transaction itself.
+type planned struct {
+	// conflicts are the paths the batch makes conflicts, and resolved
+	// those whose conflicts it resolves.
+	conflicts, resolved []string
+	// unrecorded are the paths of unresolved conflicts changed on disk:
+	// left there, and not recorded.
+	unrecorded []string
+	warnings   []string
+}
+
+// planVersion is one version of a path a sync records: a save rescued
+// from an earlier sync (slot names its rescue slot) or what is on disk
+// (slot "").
+type planVersion struct {
+	ent  *Entry
+	slot string
+}
+
 // plan computes a transaction from the last-synced state, the worktree's
-// head and the scan: the edits that record the local changes, the new
-// last-synced state, and the writeback's operations. It writes nothing.
-func (e *Engine) plan(co *Checkout, head *State, sc *scanned, batch string, author Author, thread string) (*Pending, []Edit, error) {
-	S, H := co.Synced.Manifest, head.Manifest
-	for _, m := range []Manifest{S, H} {
-		for p, ent := range m {
-			if ent.Type == TypeConflict {
-				return nil, nil, fmt.Errorf("%s has an unresolved conflict; syncing a worktree with conflicts isn't supported yet", p)
+// head and the scan: the edits that record the local changes (merged
+// with the worktree's by the merge policy where both changed a path),
+// the new last-synced state, and the writeback's operations. It writes
+// nothing but blobs. A folder that must become a file but holds paths
+// the plan doesn't remove makes the path a type conflict.
+func (e *Engine) plan(ctx context.Context, co *Checkout, head *State, sc *scanned, blobs *store.BlobBatch, batch string, author Author, thread string, resolve map[string]string) (*Pending, []Edit, *planned, error) {
+	var forced []string
+	var first *strayError
+	for {
+		pending, edits, info, strays, err := e.planOnce(ctx, co, head, sc, blobs, batch, author, thread, resolve, forced)
+		switch {
+		case err != nil && first != nil && errors.Is(err, ErrNestedConflict):
+			// The folder can't be folded into a type conflict.
+			return nil, nil, nil, first
+		case err != nil || len(strays) == 0:
+			return pending, edits, info, err
+		}
+		if first == nil {
+			first = strays[0]
+		}
+		more := false
+		for _, s := range strays {
+			if !slices.Contains(forced, s.path) {
+				forced = append(forced, s.path)
+				more = true
 			}
 		}
-	}
-	get := func(m Manifest, p string) *Entry {
-		if ent, ok := m[p]; ok {
-			return &ent
+		if !more {
+			return nil, nil, nil, strays[0]
 		}
-		return nil
 	}
-	rescuesBy := map[string][]rescue{}
-	var slots []string
-	for _, r := range sc.rescues {
-		rescuesBy[r.Path] = append(rescuesBy[r.Path], r)
-		slots = append(slots, r.Slot)
+}
+
+// strayError is a folder that must become a file or a link but holds
+// paths the plan doesn't remove.
+type strayError struct {
+	path  string
+	stray []string
+}
+
+func (s *strayError) Error() string {
+	stray := s.stray
+	more := ""
+	if len(stray) > 5 {
+		more = fmt.Sprintf(" and %d more", len(stray)-5)
+		stray = stray[:5]
 	}
+	return fmt.Sprintf("the worktree has a file at %s, but on disk it is a folder that holds %s%s, which the worktree doesn't have: a folder becoming a file %v; move them, then sync again",
+		s.path, strings.Join(stray, ", "), more, ErrCantSync)
+}
+
+func (s *strayError) Unwrap() error { return ErrCantSync }
+
+// planOnce is one attempt at plan, with the paths in forced made type
+// conflicts. It returns the folders that must become a file but hold
+// paths the plan doesn't remove, if folding them into type conflicts
+// would help, instead of a plan.
+func (e *Engine) planOnce(ctx context.Context, co *Checkout, head *State, sc *scanned, blobs *store.BlobBatch, batch string, author Author, thread string, resolve map[string]string, forced []string) (*Pending, []Edit, *planned, []*strayError, error) {
+	S, H := co.Synced.Manifest, head.Manifest
+	SV := co.Synced.View()
+	sOwner, hOwner := conflictOwner(S), conflictOwner(H)
+	get := entryAt
+	info := &planned{}
+	merger := e.NewMerger(blobs, MergeLabels{
+		Ours:   "disk (" + co.ID + ")",
+		Base:   fmt.Sprintf("last sync (seq %d)", co.Synced.Seq),
+		Theirs: fmt.Sprintf("worktree (seq %d)", head.Seq),
+	})
 
 	// Local changes: for each path, the versions it went through since
-	// the last sync. Rescued saves come first, oldest first, then what
-	// is on disk if that changed.
-	local := map[string][]*Entry{}
+	// the last sync, against what the last sync left on disk (a
+	// conflict's disk entries included). Rescued saves come first,
+	// oldest first, then what is on disk if that changed.
+	rescuesBy := map[string][]rescue{}
+	for _, r := range sc.rescues {
+		rescuesBy[r.Path] = append(rescuesBy[r.Path], r)
+	}
+	local := map[string][]planVersion{}
 	for _, p := range sc.paths {
-		sp := get(S, p)
-		var vs []*Entry
+		var vs []planVersion
 		for _, r := range rescuesBy[p] {
-			vs = append(vs, &r.Entry)
+			vs = append(vs, planVersion{ent: &r.Entry, slot: r.Slot})
 		}
-		if d := get(sc.disk, p); !d.Equal(sp) {
-			vs = append(vs, d)
+		if d := get(sc.disk, p); !d.Equal(get(SV, p)) {
+			vs = append(vs, planVersion{ent: d})
 		}
-		var out []*Entry
-		prev := sp
+		if len(vs) > 0 {
+			local[p] = vs
+		}
+	}
+	diskChanged := func(p string) bool {
+		return !get(sc.disk, p).Equal(get(SV, p))
+	}
+
+	// held are rescue slots left for a later sync: their path is
+	// conflicted. dropped are paths whose local changes aren't recorded:
+	// the writeback expects the recorded disk entry there, so a change
+	// it would replace is rescued, never lost.
+	consumed := map[string]bool{}
+	held := map[string]bool{}
+	dropped := map[string]bool{}
+	hold := func(p string, vs []planVersion) {
 		for _, v := range vs {
-			if !v.Equal(prev) {
-				out = append(out, v)
-				prev = v
-			}
-		}
-		if len(out) > 0 {
-			local[p] = out
-		}
-	}
-
-	// Paths changed on both sides need the merge policy, which isn't
-	// supported yet; the same change on both sides needs nothing.
-	var both []string
-	for p, vs := range local {
-		hp := get(H, p)
-		if hp.Equal(get(S, p)) {
-			continue
-		}
-		if len(vs) == 1 && vs[0].Equal(hp) {
-			delete(local, p)
-			continue
-		}
-		both = append(both, p)
-	}
-	for p, why := range sc.occupied {
-		if hp := get(H, p); why != OccupiedFolder && hp != nil && !hp.Equal(get(S, p)) {
-			if _, ok := local[p]; !ok {
-				both = append(both, p)
+			if v.slot != "" {
+				held[v.slot] = true
+			} else {
+				dropped[p] = true
 			}
 		}
 	}
-	if len(both) > 0 {
-		slices.Sort(both)
-		return nil, nil, &BothChangedError{Paths: both}
+	var edits []Edit
+	now := e.now()
+	edit := func(op, p string, before, after *Entry, origin string) {
+		if op == "" {
+			op = OpWrite
+			if after == nil {
+				op = OpDelete
+			}
+		}
+		edits = append(edits, Edit{Batch: batch, Time: now, Op: op, Path: p, Before: before, After: after,
+			Thread: thread, Author: author, Origin: origin})
 	}
 
-	// Renames: a path deleted and a path added with the same content.
+	// Resolutions asked for: see docs/DESIGN.md, "Conflicts".
+	resolving := map[string]bool{}
+	for _, c := range slices.Sorted(maps.Keys(resolve)) {
+		side := resolve[c]
+		ent, ok := S[c]
+		if !ok || ent.Type != TypeConflict || !get(H, c).Equal(&ent) {
+			return nil, nil, nil, nil, fmt.Errorf("%s: %w", c, ErrNotConflicted)
+		}
+		var chosen *Entry
+		switch side {
+		case ResolveOurs, ResolveTheirs:
+			for _, p := range sc.paths {
+				if under(p, c) && diskChanged(p) {
+					return nil, nil, nil, nil, fmt.Errorf("%s changed on disk since the conflict was written: %w; resolve it as it is (without --%s), or undo the change", p, ErrConflictChanged, side)
+				}
+			}
+			chosen = ent.Ours
+			if side == ResolveTheirs {
+				chosen = ent.Theirs
+			}
+		case ResolveDisk:
+			// The disk must hold nothing at the path a sync can't
+			// record, or the resolution would leave it out.
+			for _, p := range slices.Sorted(maps.Keys(sc.occupied)) {
+				if why := sc.occupied[p]; why != OccupiedFolder && under(p, c) {
+					return nil, nil, nil, nil, fmt.Errorf("can't resolve %s as it is on disk: %s is a %s, which Pairtree doesn't record: %w; move it (or pair-tree add it), then resolve", c, p, why, ErrCantSync)
+				}
+			}
+			for r := range sc.excluded {
+				if under(r, c) || under(c, r) {
+					return nil, nil, nil, nil, fmt.Errorf("can't resolve %s as it is on disk: %s is a nested Git repository or submodule, which Pairtree doesn't record: %w", c, r, ErrCantSync)
+				}
+			}
+			// Nor anything the scan doesn't read (an ignored file, say).
+			if missed, err := unscannedBelow(co.Path, c, sc.disk); err != nil {
+				return nil, nil, nil, nil, err
+			} else if len(missed) > 0 {
+				return nil, nil, nil, nil, fmt.Errorf("can't resolve %s as it is on disk: %s isn't recorded (ignored by Git, or a special file): %w; pair-tree add it, or move it, then resolve", c, strings.Join(missed, ", "), ErrCantSync)
+			}
+			var err error
+			if chosen, err = SideAt(sc.disk, c); err != nil {
+				return nil, nil, nil, nil, err
+			}
+		default:
+			return nil, nil, nil, nil, fmt.Errorf("resolving %s: unknown side %q", c, side)
+		}
+		resolving[c] = true
+		info.resolved = append(info.resolved, c)
+		switch {
+		case chosen == nil:
+			edit(OpDelete, c, &ent, nil, OriginResolve)
+		case chosen.Type == TypeTree:
+			edit(OpDelete, c, &ent, nil, OriginResolve)
+			for _, q := range slices.Sorted(maps.Keys(chosen.Tree)) {
+				f := chosen.Tree[q]
+				edit(OpWrite, c+"/"+q, nil, &f, OriginResolve)
+			}
+		default:
+			edit(OpWrite, c, &ent, chosen, OriginResolve)
+		}
+	}
+
+	// Conflicted paths. Changes to an unresolved conflict's files stay on
+	// disk, unrecorded, except that a text conflict's file changed and
+	// free of markers resolves it.
+	recordable := map[string][]planVersion{}
+	for _, p := range slices.Sorted(maps.Keys(local)) {
+		vs := local[p]
+		if c := sOwner(p); c != "" {
+			sEnt := S[c]
+			switch {
+			case resolving[c]:
+				hold(p, vs)
+				delete(dropped, p) // the resolution takes the disk as it is, or it is unchanged
+			case !get(H, c).Equal(&sEnt):
+				// The worktree changed the conflict: its writeback
+				// rescues whatever it replaces.
+				hold(p, vs)
+			case sEnt.Kind == ConflictText && p == c && diskChanged(p) && co.Synced.Disk[c].Conflict == c:
+				// (Only a marker file this checkout wrote: an adopted
+				// folder's own file never resolves a conflict.)
+				ok, err := e.resolvesText(get(sc.disk, p))
+				if err != nil {
+					return nil, nil, nil, nil, err
+				}
+				if ok {
+					hold(p, vs[:len(vs)-1])
+					edit(OpWrite, c, &sEnt, get(sc.disk, p), OriginResolve)
+					info.resolved = append(info.resolved, c)
+					break
+				}
+				hold(p, vs)
+				info.unrecorded = append(info.unrecorded, p)
+			default:
+				hold(p, vs)
+				if diskChanged(p) {
+					info.unrecorded = append(info.unrecorded, p)
+				}
+			}
+			continue
+		}
+		if c := hOwner(p); c != "" {
+			// The worktree has a conflict here that this checkout
+			// hasn't written yet: a change here can't be merged into
+			// it, so the writeback rescues it.
+			hold(p, vs)
+			continue
+		}
+		recordable[p] = vs
+	}
+
+	// Local changes outside conflicts: taken as they are where the
+	// worktree has no change, else merged with the worktree's change.
+	onlyOurs := map[string]bool{}
+	ours := SV.Clone() // what the disk holds, for folding
+	for _, p := range slices.Sorted(maps.Keys(recordable)) {
+		vs := recordable[p]
+		sp, hp := get(S, p), get(H, p)
+		if hp.Equal(sp) {
+			onlyOurs[p] = true
+			prev := sp
+			for _, v := range vs {
+				if v.slot != "" {
+					consumed[v.slot] = true
+				}
+				if !v.ent.Equal(prev) {
+					edit("", p, prev, v.ent, OriginSync)
+					prev = v.ent
+				}
+			}
+			setEntry(ours, p, prev)
+			continue
+		}
+		prevOurs, cur := sp, hp
+		for i, v := range vs {
+			if v.slot != "" {
+				consumed[v.slot] = true
+			}
+			if v.ent.Equal(prevOurs) {
+				continue
+			}
+			r, warn, err := merger.MergeEntry(ctx, p, prevOurs, v.ent, cur)
+			if err != nil {
+				return nil, nil, nil, nil, err
+			}
+			info.warnings = append(info.warnings, warn...)
+			if !r.Equal(cur) {
+				origin := OriginSync
+				if r != nil && r.Type == TypeConflict {
+					origin = OriginConflict
+				}
+				edit("", p, cur, r, origin)
+			}
+			prevOurs, cur = v.ent, r
+			if r != nil && r.Type == TypeConflict {
+				info.conflicts = append(info.conflicts, p)
+				// Later versions can't be merged into a conflict.
+				hold(p, vs[i+1:])
+				break
+			}
+		}
+		setEntry(ours, p, prevOurs)
+	}
+
+	next := H.Clone()
+	for i := range edits {
+		if err := next.Apply(edits[i]); err != nil {
+			return nil, nil, nil, nil, fmt.Errorf("planning the sync: %w", err)
+		}
+	}
+
+	// Prefix collisions, and folders that can't become files, become
+	// type conflicts holding each side whole.
+	roots := CollisionRoots(next)
+	for _, f := range forced {
+		if !slices.Contains(roots, f) {
+			roots = append(roots, f)
+		}
+	}
+	if len(roots) > 0 {
+		folded := Manifest{}
+		for p, ent := range next {
+			folded[p] = ent
+		}
+		roots, err := FoldPrefixCollisions(folded, SV, ours, H, roots)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+		inRoot := func(p string) bool {
+			for _, r := range roots {
+				if under(p, r) {
+					return true
+				}
+			}
+			return false
+		}
+		kept := edits[:0]
+		for _, ed := range edits {
+			if !inRoot(ed.Path) {
+				kept = append(kept, ed)
+			}
+		}
+		edits = kept
+		info.conflicts = slices.DeleteFunc(info.conflicts, inRoot)
+		info.resolved = slices.DeleteFunc(info.resolved, inRoot)
+		for _, r := range roots {
+			c := folded[r]
+			for _, q := range slices.Sorted(maps.Keys(H)) {
+				if under(q, r) && q != r {
+					edit(OpDelete, q, get(H, q), nil, OriginConflict)
+				}
+			}
+			edit(OpWrite, r, get(H, r), &c, OriginConflict)
+			info.conflicts = append(info.conflicts, r)
+			for p, vs := range rescuesBy {
+				if under(p, r) {
+					for _, v := range vs {
+						delete(consumed, v.Slot)
+						held[v.Slot] = true
+					}
+				}
+			}
+			for p := range onlyOurs {
+				if under(p, r) {
+					delete(onlyOurs, p)
+				}
+			}
+		}
+		slices.Sort(info.conflicts)
+	}
+
+	// Renames: a path deleted and a path added with the same content,
+	// where the worktree changed neither.
 	var adds, dels []string
-	for p, vs := range local {
-		if len(vs) != 1 || len(rescuesBy[p]) > 0 {
+	count := map[string]int{}
+	for _, ed := range edits {
+		count[ed.Path]++
+	}
+	byPath := map[string]int{}
+	for i, ed := range edits {
+		if !onlyOurs[ed.Path] || count[ed.Path] != 1 || len(rescuesBy[ed.Path]) > 0 {
 			continue
 		}
-		switch sp := get(S, p); {
-		case sp == nil && vs[0] != nil:
-			adds = append(adds, p)
-		case sp != nil && vs[0] == nil:
-			dels = append(dels, p)
+		byPath[ed.Path] = i
+		switch {
+		case ed.Before == nil && ed.After != nil:
+			adds = append(adds, ed.Path)
+		case ed.Before != nil && ed.After == nil:
+			dels = append(dels, ed.Path)
 		}
 	}
 	slices.Sort(adds)
 	slices.Sort(dels)
-	renamedFrom := map[string]string{} // added path → deleted path
 	usedDel := map[string]bool{}
 	for _, a := range adds {
-		ae := local[a][0]
+		ae := edits[byPath[a]].After
 		best := ""
 		for _, d := range dels {
 			de := S[d]
@@ -678,70 +1103,81 @@ func (e *Engine) plan(co *Checkout, head *State, sc *scanned, batch string, auth
 			}
 		}
 		if best != "" {
-			renamedFrom[a] = best
+			ed := &edits[byPath[a]]
+			ed.Op, ed.From, ed.Before = OpRename, best, get(S, best)
 			usedDel[best] = true
 		}
 	}
+	if len(usedDel) > 0 {
+		edits = slices.DeleteFunc(edits, func(ed Edit) bool { return ed.Op == OpDelete && usedDel[ed.Path] })
+	}
+	// Per path, edits stay in order.
+	slices.SortStableFunc(edits, func(a, b Edit) int { return strings.Compare(a.Path, b.Path) })
 
-	var edits []Edit
-	now := e.now()
-	paths := make([]string, 0, len(local))
-	for p := range local {
-		paths = append(paths, p)
-	}
-	slices.Sort(paths)
-	for _, p := range paths {
-		if usedDel[p] {
-			continue
-		}
-		base := Edit{Batch: batch, Time: now, Path: p, Thread: thread, Author: author, Origin: OriginSync}
-		if from, ok := renamedFrom[p]; ok {
-			ed := base
-			ed.Op, ed.From, ed.Before, ed.After = OpRename, from, get(S, from), local[p][0]
-			edits = append(edits, ed)
-			continue
-		}
-		prev := get(S, p)
-		for _, v := range local[p] {
-			ed := base
-			ed.Op, ed.Before, ed.After = OpWrite, prev, v
-			if v == nil {
-				ed.Op = OpDelete
-			}
-			edits = append(edits, ed)
-			prev = v
-		}
-	}
-	next := H.Clone()
+	next = H.Clone()
 	for i := range edits {
 		edits[i].Seq = head.Seq + int64(i) + 1
 		if err := next.Apply(edits[i]); err != nil {
-			return nil, nil, fmt.Errorf("planning the sync: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("planning the sync: %w", err)
 		}
 	}
-	// A file where the result has paths below it is a type conflict.
-	for p := range next {
-		for a := parentPath(p); a != ""; a = parentPath(a) {
-			if _, ok := next[a]; ok {
-				return nil, nil, fmt.Errorf("%s would be a file with %s below it: %w; make the files on disk match one side, then sync again", a, p, ErrCantMerge)
-			}
+	if roots := CollisionRoots(next); len(roots) > 0 {
+		return nil, nil, nil, nil, fmt.Errorf("planning the sync: %s would be a file with paths below it", roots[0])
+	}
+	// Saves rescued to conflicted paths aren't merged into the
+	// conflict, or recorded over its resolution later: they are kept.
+	var slots, keep []string
+	for _, r := range sc.rescues {
+		switch {
+		case held[r.Slot]:
+			keep = append(keep, r.Slot)
+			slot := rescuedDir + "/" + r.Slot
+			info.warnings = append(info.warnings, fmt.Sprintf("a save to %s, made while it was conflicted, is kept at %s/data and isn't recorded: take what you need from it, then delete %s",
+				r.Path, slot, slot))
+		case consumed[r.Slot]:
+			slots = append(slots, r.Slot)
 		}
 	}
 
+	// The files the checkout gets: conflicts in their disk form.
+	want, owned := diskFiles(next)
+
 	// .pairtree at the top is Pairtree's folder: a file or link there
 	// would leave a sync nowhere to keep what it moves aside.
-	for p := range next {
+	for p := range want {
 		if strings.EqualFold(p, PairtreeDir) {
-			return nil, nil, fmt.Errorf("the worktree would have a %s at %s, where Pairtree keeps its folder: %w; rename it, then sync again", next[p].Type, p, ErrCantMerge)
+			return nil, nil, nil, nil, fmt.Errorf("the worktree would have a %s at %s, where Pairtree keeps its folder: %w; rename it, then sync again", want[p].Type, p, ErrCantSync)
 		}
 	}
+
+	// obstructs reports whether something at p would be in the way of
+	// the result: an entry above it, or paths below it.
+	wantDirs := map[string]bool{}
+	for p := range want {
+		for a := parentPath(p); a != "" && !wantDirs[a]; a = parentPath(a) {
+			wantDirs[a] = true
+		}
+	}
+	obstructs := func(p string) bool {
+		if wantDirs[p] {
+			return true
+		}
+		for _, a := range ancestors(p) {
+			if _, ok := want[a]; ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	nextOwner := conflictOwner(next)
 
 	// The writeback: every path whose entry on disk isn't the result's.
 	cand := map[string]bool{}
 	for _, p := range sc.paths {
 		cand[p] = true
 	}
-	for p := range next {
+	for p := range want {
 		if !IsGenerated(p) {
 			cand[p] = true
 		}
@@ -749,29 +1185,45 @@ func (e *Engine) plan(co *Checkout, head *State, sc *scanned, batch string, auth
 	var ops []PendingOp
 	var toFolder []string // folders on disk that must become a file or link
 	for p := range cand {
-		tgt := get(next, p)
+		tgt := get(want, p)
 		cur := get(sc.disk, p)
+		from := cur
+		keep := false
+		if dropped[p] {
+			// A change this sync doesn't record: the plan expects the
+			// recorded entry, so if the writeback must replace the
+			// change it moves it to a rescue slot marked kept, and
+			// otherwise leaves it on disk.
+			// While the path stays conflicted, the change stays on disk
+			// (unless it is in the way); once the conflict is resolved
+			// or gone, it is moved aside, since a later sync would
+			// otherwise record it over the resolution.
+			from, keep = get(SV, p), true
+			if tgt.Equal(from) && nextOwner(p) != "" && (from != nil || !obstructs(p)) {
+				continue
+			}
+		}
 		if sc.underExcluded(p) {
-			if tgt.Equal(get(S, p)) {
+			if tgt.Equal(get(SV, p)) {
 				continue // nothing changed there to write
 			}
 			// Another checkout recorded it; here it is inside a Git
 			// repository or submodule, which Pairtree leaves alone.
-			return nil, nil, fmt.Errorf("the worktree has %s, but in %s it is inside a nested Git repository or submodule, which Pairtree doesn't touch: %w", p, co.Path, ErrCantMerge)
+			return nil, nil, nil, nil, fmt.Errorf("the worktree has %s, but in %s it is inside a nested Git repository or submodule, which Pairtree doesn't touch: %w", p, co.Path, ErrCantSync)
 		}
 		if why := sc.occupied[p]; why != "" {
 			if tgt == nil {
 				continue
 			}
 			if why != OccupiedFolder {
-				return nil, nil, fmt.Errorf("%s on disk is a %s, which Pairtree doesn't record, and the worktree has an entry there: %w", p, why, ErrCantMerge)
+				return nil, nil, nil, nil, fmt.Errorf("%s on disk is a %s, which Pairtree doesn't record, and the worktree has an entry there: %w", p, why, ErrCantSync)
 			}
 			toFolder = append(toFolder, p)
 		}
 		if cur.Equal(tgt) {
 			continue
 		}
-		ops = append(ops, PendingOp{Path: p, From: cur, To: tgt})
+		ops = append(ops, PendingOp{Path: p, From: from, To: tgt, Keep: keep})
 	}
 	depth := func(p string) int { return strings.Count(p, "/") }
 	slices.SortFunc(ops, func(a, b PendingOp) int {
@@ -796,27 +1248,30 @@ func (e *Engine) plan(co *Checkout, head *State, sc *scanned, batch string, auth
 
 	w, err := newWalker(co.Path)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	defer w.close()
 	// On a file system that ignores letter case, two paths spelled alike
 	// can't both be there, and an entry spelled another way is in the way
 	// of a new one.
 	if w.exact {
-		if err := checkCaseCollisions(next); err != nil {
-			return nil, nil, err
+		if err := checkCaseCollisions(want); err != nil {
+			return nil, nil, nil, nil, err
+		}
+		if err := checkTheirsCollisions(want, next); err != nil {
+			return nil, nil, nil, nil, err
 		}
 		if err := checkOtherSpellings(w, ops, removed); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 	}
 
 	// Folders: the plan removes a folder only with rmdir, once its
 	// operations have emptied it. One that must go to make room for a
 	// file must hold nothing but what the plan removes; otherwise it is
-	// a type conflict, which isn't supported yet.
+	// a type conflict.
 	inNext := map[string]bool{} // folders the result has paths below
-	for p := range next {
+	for p := range want {
 		for a := parentPath(p); a != ""; a = parentPath(a) {
 			if inNext[a] {
 				break
@@ -831,10 +1286,11 @@ func (e *Engine) plan(co *Checkout, head *State, sc *scanned, batch string, auth
 		}
 	}
 	slices.Sort(toFolder)
+	var strays []*strayError
 	for _, p := range toFolder {
 		files, dirs, special, err := listBelow(w, p)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		var stray []string
 		for _, f := range files {
@@ -845,18 +1301,16 @@ func (e *Engine) plan(co *Checkout, head *State, sc *scanned, batch string, auth
 		stray = append(stray, special...)
 		if len(stray) > 0 {
 			slices.Sort(stray)
-			more := ""
-			if len(stray) > 5 {
-				more = fmt.Sprintf(" and %d more", len(stray)-5)
-				stray = stray[:5]
-			}
-			return nil, nil, fmt.Errorf("the worktree has a file at %s, but on disk it is a folder that holds %s%s, which the worktree doesn't have: a folder becoming a file %w; move them, then sync again",
-				p, strings.Join(stray, ", "), more, ErrCantMerge)
+			strays = append(strays, &strayError{path: p, stray: stray})
+			continue
 		}
 		folders[p] = true
 		for _, d := range dirs {
 			folders[d] = true
 		}
+	}
+	if len(strays) > 0 {
+		return nil, nil, nil, strays, nil
 	}
 	// Every folder above a new entry must be a folder on disk, or be
 	// made: something else there is in the way, unless the plan removes
@@ -873,14 +1327,14 @@ func (e *Engine) plan(co *Checkout, head *State, sc *scanned, batch string, auth
 			checked[a] = true
 			held, err := lstatNoFollow(w, a)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 			if held == heldAbsent || removed[a] {
 				break
 			}
 			if held != heldFolder {
-				return nil, nil, fmt.Errorf("the worktree has %s, but %s on disk is not a folder (a %s Pairtree doesn't record, or ignored): %w; move it, then sync again",
-					op.Path, a, describeHeld(held), ErrCantMerge)
+				return nil, nil, nil, nil, fmt.Errorf("the worktree has %s, but %s on disk is not a folder (a %s Pairtree doesn't record, or ignored): %w; move it, then sync again",
+					op.Path, a, describeHeld(held), ErrCantSync)
 			}
 		}
 	}
@@ -891,17 +1345,17 @@ func (e *Engine) plan(co *Checkout, head *State, sc *scanned, batch string, auth
 		for _, d := range []string{PairtreeDir, displacedDir, rescuedDir} {
 			held, err := lstatNoFollow(w, d)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 			if held != heldAbsent && held != heldFolder {
-				return nil, nil, fmt.Errorf("%s in %s is a %s, not a folder: Pairtree keeps the files a sync moves aside there; move it, then sync again",
+				return nil, nil, nil, nil, fmt.Errorf("%s in %s is a %s, not a folder: Pairtree keeps the files a sync moves aside there; move it, then sync again",
 					d, co.Path, describeHeld(held))
 			}
 			if held == heldAbsent && w.exact {
 				if q, ok, err := w.actual(d); err != nil {
-					return nil, nil, err
+					return nil, nil, nil, nil, err
 				} else if ok {
-					return nil, nil, fmt.Errorf("%s in %s is spelled %s: Pairtree keeps the files a sync moves aside in %s; rename it, then sync again",
+					return nil, nil, nil, nil, fmt.Errorf("%s in %s is spelled %s: Pairtree keeps the files a sync moves aside in %s; rename it, then sync again",
 						d, co.Path, q, d)
 				}
 			}
@@ -921,13 +1375,37 @@ func (e *Engine) plan(co *Checkout, head *State, sc *scanned, batch string, auth
 	if edits == nil {
 		edits = []Edit{}
 	}
+	slices.Sort(info.unrecorded)
 	return &Pending{
 		Batch:   batch,
-		Synced:  Synced{Seq: head.Seq + int64(len(edits)), Manifest: next},
+		Synced:  Synced{Seq: head.Seq + int64(len(edits)), Manifest: next, Disk: owned},
 		Ops:     ops,
 		Folders: folderList,
 		Rescued: slots,
-	}, edits, nil
+		Kept:    keep,
+	}, edits, info, nil, nil
+}
+
+// setEntry sets m's entry at p, or removes it if ent is nil.
+func setEntry(m Manifest, p string, ent *Entry) {
+	if ent == nil {
+		delete(m, p)
+	} else {
+		m[p] = *ent
+	}
+}
+
+// resolvesText reports whether ent, what is on disk at a text conflict's
+// path, resolves it: a file free of conflict markers.
+func (e *Engine) resolvesText(ent *Entry) (bool, error) {
+	if ent == nil || ent.Type != TypeFile {
+		return false, nil
+	}
+	data, err := e.s.GetBlob(ent.Hash)
+	if err != nil {
+		return false, err
+	}
+	return !HasConflictMarkers(data), nil
 }
 
 func describeHeld(held string) string {
@@ -1109,6 +1587,23 @@ func (e *Engine) complete(co *Checkout, cache *StatCache, recovering bool, br *B
 			return err
 		}
 	}
+	// Saves to conflicted paths: kept, never recorded.
+	for _, slot := range p.Kept {
+		t.reset()
+		fd, err := t.dir(rescuedDir+"/"+slot, false)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		kfd, err := unix.Openat(fd, keptFile, unix.O_WRONLY|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o666)
+		if err != nil {
+			return &os.PathError{Op: "create", Path: rescuedDir + "/" + slot + "/" + keptFile, Err: err}
+		}
+		unix.Close(kfd)
+		t.dirty[rescuedDir+"/"+slot] = true
+	}
 	// 5. Make it durable.
 	if err := e.atStep("fsync"); err != nil {
 		return err
@@ -1127,8 +1622,13 @@ func (e *Engine) complete(co *Checkout, cache *StatCache, recovering bool, br *B
 		// spelled: the checkout doesn't have it, so the next sync must
 		// not take its absence for a deletion.
 		co.Synced.Manifest = co.Synced.Manifest.Clone()
+		co.Synced.Disk = maps.Clone(co.Synced.Disk)
 		for _, p := range wb.unwritten {
-			delete(co.Synced.Manifest, p)
+			if _, ok := co.Synced.Disk[p]; ok {
+				delete(co.Synced.Disk, p) // a conflict's file
+			} else {
+				delete(co.Synced.Manifest, p)
+			}
 		}
 	}
 	co.Pending = nil
@@ -1250,8 +1750,33 @@ func (wb *writeback) recoverOp(op PendingOp) error {
 		return wb.install(op)
 	case held == heldEntry && ent.Equal(op.From) && slotEmpty:
 		return wb.runOp(op)
+	case held == heldEntry && op.Keep:
+		// Unrecorded work on a conflicted path, which the plan moves
+		// aside (kept) whenever it ran: a save since can't be told
+		// from it. The slot holds From, if anything (check rescued
+		// anything else), which the worktree has: make room.
+		if !slotEmpty {
+			if err := wb.clearSlot(op); err != nil {
+				return err
+			}
+		}
+		return wb.runOp(op)
 	}
 	wb.br.Kept = append(wb.br.Kept, op.Path)
+	return nil
+}
+
+// clearSlot removes the entry in operation op's displacement slot,
+// which check found to be op.From: recorded content, kept in the store.
+func (wb *writeback) clearSlot(op PendingOp) error {
+	sfd, err := wb.t.dir(wb.slots(), false)
+	if err != nil {
+		return err
+	}
+	if err := unix.Unlinkat(sfd, wb.slot(op.N), 0); err != nil && err != unix.ENOENT {
+		return &os.PathError{Op: "remove", Path: wb.slots() + "/" + wb.slot(op.N), Err: err}
+	}
+	wb.t.dirty[wb.slots()] = true
 	return nil
 }
 
@@ -1476,6 +2001,16 @@ func (wb *writeback) rescue(op PendingOp, held string, ent *Entry) error {
 	if err != nil {
 		return err
 	}
+	if op.Keep {
+		// Work on a conflicted path: kept for the person, never
+		// recorded. Marked before the data moves in, so a slot with
+		// data is always marked.
+		kfd, err := unix.Openat(rfd, keptFile, unix.O_WRONLY|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o666)
+		if err != nil {
+			return &os.PathError{Op: "create", Path: slot + "/" + keptFile, Err: err}
+		}
+		unix.Close(kfd)
+	}
 	if err := wb.t.syncDir(slot); err != nil {
 		return err
 	}
@@ -1497,7 +2032,11 @@ func (wb *writeback) rescue(op PendingOp, held string, ent *Entry) error {
 	if err := unix.Fsync(sfd); err != nil {
 		return err
 	}
-	wb.br.Rescued = append(wb.br.Rescued, op.Path)
+	if op.Keep {
+		wb.br.SetAside = append(wb.br.SetAside, op.Path)
+	} else {
+		wb.br.Rescued = append(wb.br.Rescued, op.Path)
+	}
 	return nil
 }
 
@@ -1511,7 +2050,7 @@ func checkCaseCollisions(next Manifest) error {
 			k := strings.ToLower(a)
 			if prev, ok := seen[k]; ok {
 				if prev != a {
-					return fmt.Errorf("the worktree has both %s and %s, which this checkout's file system can't tell apart: %w; rename one, then sync again", prev, a, ErrCantMerge)
+					return fmt.Errorf("the worktree has both %s and %s, which this checkout's file system can't tell apart: %w; rename one, then sync again", prev, a, ErrCantSync)
 				}
 				break
 			}
@@ -1519,6 +2058,49 @@ func checkCaseCollisions(next Manifest) error {
 		}
 	}
 	return nil
+}
+
+// checkTheirsCollisions refuses a result whose conflicts' other sides,
+// in the conflicts folder, can't all be there, spelled alike but for
+// letter case, on a file system that ignores it.
+func checkTheirsCollisions(want, next Manifest) error {
+	theirs := conflictTheirs(next)
+	if len(theirs) == 0 {
+		return nil
+	}
+	all := want.Clone()
+	maps.Copy(all, theirs)
+	if err := checkCaseCollisions(all); err != nil {
+		return fmt.Errorf("%w (%s holds the other sides of conflicts: resolve one of them in a checkout whose file system tells them apart)", err, ConflictsDir)
+	}
+	return nil
+}
+
+// unscannedBelow returns the files and special files on disk at or below
+// p, in the checkout top, that the scan didn't read into disk: ignored
+// by Git, or inside a nested repository, say.
+func unscannedBelow(top, p string, disk Manifest) ([]string, error) {
+	w, err := newWalker(top)
+	if err != nil {
+		return nil, err
+	}
+	defer w.close()
+	held, err := lstatNoFollow(w, p)
+	if err != nil || held != heldFolder {
+		return nil, err
+	}
+	files, _, special, err := listBelow(w, p)
+	if err != nil {
+		return nil, err
+	}
+	missed := special
+	for _, f := range files {
+		if _, ok := disk[f]; !ok {
+			missed = append(missed, f)
+		}
+	}
+	slices.Sort(missed)
+	return missed, nil
 }
 
 // checkOtherSpellings refuses a plan that creates a path where a file or
@@ -1578,7 +2160,7 @@ func checkOtherSpellings(w *walker, ops []PendingOp, removed map[string]bool) er
 						continue
 					}
 				}
-				return fmt.Errorf("the worktree has %s, but %s is on disk, which this checkout's file system can't tell apart from it: %w; move it, then sync again", a, other, ErrCantMerge)
+				return fmt.Errorf("the worktree has %s, but %s is on disk, which this checkout's file system can't tell apart from it: %w; move it, then sync again", a, other, ErrCantSync)
 			}
 		}
 	}

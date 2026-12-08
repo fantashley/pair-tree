@@ -206,6 +206,11 @@ func (e *Engine) checkSettled(ref CheckoutRef) error {
 			if !sl.IsDir() || consumed[b.Name()+"/"+sl.Name()] {
 				continue
 			}
+			// A kept slot is never recorded, and deleting leaves the
+			// folder (and the slot) as it is.
+			if _, err := os.Lstat(filepath.Join(root, b.Name(), sl.Name(), keptFile)); err == nil {
+				continue
+			}
 			if _, err := os.Lstat(filepath.Join(root, b.Name(), sl.Name(), "data")); err == nil {
 				return fmt.Errorf("checkout %s at %s %w: saves rescued from a sync aren't recorded yet; %s",
 					co.ID, co.Path, ErrUnsettled, hint)

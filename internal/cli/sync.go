@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"path/filepath"
 	"strings"
 	"time"
@@ -43,8 +44,14 @@ abandoned, and sync closes them, recording what changed as unknown. Changes the 
 it) are written to the checkout. Files saved while the sync writes are
 never overwritten: they are kept, and recorded by the sync that follows.
 
-A path changed both on disk and in the worktree is not merged yet: the
-sync records and writes nothing, and says which paths to settle.
+A path changed both on disk and in the worktree is merged: text files with
+git merge-file. What can't be merged becomes a conflict, recorded in the
+worktree and written the same way in every checkout: a text conflict as
+a file with conflict markers, anything else with this side at the path
+and the other side in .pairtree/conflicts/PATH. A sync that makes a
+conflict exits 1. Saving a text conflict's file without markers resolves
+it; pair-tree resolve resolves any conflict. Until then, changes to a
+conflict's files stay on disk and aren't recorded.
 
 An interrupted sync is finished (or dropped, if it published nothing)
 before anything else.`,
@@ -55,21 +62,95 @@ before anything else.`,
 				return err
 			}
 			res, err := a.eng.Sync(cmd.Context(), dir, opts)
-			if res != nil {
-				a.reportSync(res)
-			}
-			if err != nil {
-				return err
-			}
-			if a.json {
-				return a.printJSON(res)
-			}
-			_, err = fmt.Fprintln(a.stdout, syncSummary(res))
-			return err
+			return a.finishSync(res, err)
 		},
 	}
 	cmd.Flags().StringVar(&opts.Author, "author", "", "the person who made the changes (default: Git's user.name)")
 	cmd.Flags().StringVar(&opts.Agent, "agent", "", "the agent that made the changes, instead of a person")
+	cmd.MarkFlagsMutuallyExclusive("author", "agent")
+	return cmd
+}
+
+// finishSync reports a sync (or resolve) and prints its result. A sync
+// that made conflicts fails, so the command exits 1.
+func (a *app) finishSync(res *engine.SyncResult, err error) error {
+	if res != nil {
+		a.reportSync(res)
+	}
+	if err != nil {
+		return err
+	}
+	if a.json {
+		err = a.printJSON(res)
+	} else {
+		_, err = fmt.Fprintln(a.stdout, syncSummary(res))
+	}
+	if err != nil {
+		return err
+	}
+	return conflictsMade(res.NewConflicts())
+}
+
+// conflictsMade returns an error naming the conflicts a command made, if
+// any, so it exits 1.
+func conflictsMade(paths []string) error {
+	if len(paths) == 0 {
+		return nil
+	}
+	return fmt.Errorf("%d %s: %s; edit the files, then sync (a text conflict's file without markers resolves it), or run pair-tree resolve",
+		len(paths), plural(len(paths), "conflict", "conflicts"), strings.Join(paths, ", "))
+}
+
+func (a *app) resolveCommand() *cobra.Command {
+	var opts engine.SyncOptions
+	var ours, theirs bool
+	cmd := &cobra.Command{
+		Use:   "resolve PATH... [--ours | --theirs] [--author NAME | --agent NAME]",
+		Short: "Resolve conflicts",
+		Long: `Resolve the conflicts on PATH... in the checkout containing the current
+folder, recording the result in its worktree; every other checkout then
+writes it.
+
+Without a flag, each PATH is recorded as it is on disk: a file, a folder's
+files, or nothing. --ours records the side at the path when the conflict
+was made (what is at PATH, as the conflict wrote it), --theirs the other
+side (kept in .pairtree/conflicts/PATH, or for a text conflict the
+worktree's version); either refuses if the conflict's files changed on
+disk since, since that would replace the change.
+
+resolve syncs the checkout too, recording its other changes, attributed
+to the person --author names (default: Git's user.name) or the agent
+--agent names.`,
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			_, ref, err := a.eng.FindCheckout(".")
+			if err != nil {
+				return err
+			}
+			side := engine.ResolveDisk
+			switch {
+			case ours:
+				side = engine.ResolveOurs
+			case theirs:
+				side = engine.ResolveTheirs
+			}
+			resolve := map[string]string{}
+			for _, arg := range args {
+				p, err := checkoutRelative(ref.Path, arg)
+				if err != nil {
+					return err
+				}
+				resolve[strings.TrimSuffix(p, "/")] = side
+			}
+			res, err := a.eng.Resolve(cmd.Context(), ref.Path, resolve, opts)
+			return a.finishSync(res, err)
+		},
+	}
+	cmd.Flags().BoolVar(&ours, "ours", false, "record the side at the path")
+	cmd.Flags().BoolVar(&theirs, "theirs", false, "record the other side")
+	cmd.Flags().StringVar(&opts.Author, "author", "", "the person resolving (default: Git's user.name)")
+	cmd.Flags().StringVar(&opts.Agent, "agent", "", "the agent resolving, instead of a person")
+	cmd.MarkFlagsMutuallyExclusive("ours", "theirs")
 	cmd.MarkFlagsMutuallyExclusive("author", "agent")
 	return cmd
 }
@@ -102,6 +183,20 @@ func (a *app) reportSync(res *engine.SyncResult) {
 	}
 	for _, b := range res.Batches {
 		for _, ed := range b.Edits {
+			switch {
+			case ed.Origin == engine.OriginConflict:
+				// A conflict entry replaces what the worktree had
+				// there (and below it, for a folded subtree).
+				if ed.After != nil && ed.After.Type == engine.TypeConflict {
+					a.diag("C %s (%s conflict)", ed.Path, ed.After.Kind)
+				}
+				continue
+			case ed.Origin == engine.OriginResolve:
+				if ed.Before != nil && ed.Before.Type == engine.TypeConflict {
+					a.diag("resolved %s", ed.Path)
+				}
+				continue
+			}
 			switch ed.Op {
 			case engine.OpRename:
 				a.diag("R %s -> %s", ed.From, ed.Path)
@@ -124,6 +219,12 @@ func (a *app) reportSync(res *engine.SyncResult) {
 		for _, p := range b.Rescued {
 			a.diag("%s was saved during the sync; the save was kept and recorded", p)
 		}
+		for _, p := range b.SetAside {
+			a.diag("warning: %s changed while conflicted, and the sync had to replace it: the change was moved to %s, and isn't recorded", p, ".pairtree/rescued/")
+		}
+	}
+	for _, p := range res.Unrecorded {
+		a.diag("%s changed while conflicted: not recorded until the conflict is resolved", p)
 	}
 	for _, w := range res.Warnings {
 		a.diag("warning: %s", w)
@@ -344,11 +445,18 @@ func checkoutRelative(top, arg string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	// The path may not exist (a conflict whose ours side is absent),
+	// nor its folders: resolve the nearest folder that does.
+	dir, rest := filepath.Dir(abs), filepath.Base(abs)
+	parent, err := filepath.EvalSymlinks(dir)
+	for errors.Is(err, fs.ErrNotExist) && dir != filepath.Dir(dir) {
+		dir, rest = filepath.Dir(dir), filepath.Join(filepath.Base(dir), rest)
+		parent, err = filepath.EvalSymlinks(dir)
+	}
 	if err != nil {
 		return "", err
 	}
-	rel, err := filepath.Rel(top, filepath.Join(parent, filepath.Base(abs)))
+	rel, err := filepath.Rel(top, filepath.Join(parent, rest))
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("%s is not inside the checkout %s", arg, top)
 	}
@@ -362,7 +470,9 @@ func (a *app) statusCommand() *cobra.Command {
 		Long: `Show the checkout at DIR (default: the checkout containing the current
 folder): its worktree and owner thread, an interrupted sync, the changes
 on disk the next sync would record, and the worktree's changes it would
-write back; and the owner thread's open turn, tool windows and agent
+write back; the worktree's unresolved conflicts, and the conflicted files
+changed on disk, which no sync records until they are resolved; and the
+owner thread's open turn, tool windows and agent
 sessions. It changes nothing, except that it releases the leases of
 sessions whose process is gone.`,
 		Args: cobra.MaximumNArgs(1),
@@ -406,6 +516,22 @@ sessions whose process is gone.`,
 					fmt.Fprintf(&b, "  %s %s\n", map[string]string{
 						engine.ChangeAdded: "A", engine.ChangeModified: "M", engine.ChangeDeleted: "D",
 					}[c.Kind], c.Path)
+				}
+			}
+			if len(st.Conflicts) > 0 {
+				fmt.Fprintf(&b, "unresolved conflicts (pair-tree resolve PATH):\n")
+				for _, c := range st.Conflicts {
+					fmt.Fprintf(&b, "  %s (%s)", c.Path, c.Kind)
+					if c.Theirs != "" {
+						fmt.Fprintf(&b, ", the other side in %s", c.Theirs)
+					}
+					fmt.Fprintln(&b)
+				}
+			}
+			if len(st.Unrecorded) > 0 {
+				fmt.Fprintf(&b, "changed while conflicted (not recorded until the conflict is resolved):\n")
+				for _, p := range st.Unrecorded {
+					fmt.Fprintf(&b, "  %s\n", p)
 				}
 			}
 			list("changes on disk (the next sync records them)", st.Local)

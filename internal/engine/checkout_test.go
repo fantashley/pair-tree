@@ -128,7 +128,8 @@ func diskManifest(t *testing.T, top string, skipPairtree bool) map[string]string
 func manifestDisk(t *testing.T, e *Engine, m Manifest) map[string]string {
 	t.Helper()
 	out := map[string]string{}
-	for p, ent := range m {
+	files, _ := diskFiles(m) // conflicts in their disk form
+	for p, ent := range files {
 		switch ent.Type {
 		case TypeSymlink:
 			out[p] = "symlink:" + blob(t, e, ent)

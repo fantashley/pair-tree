@@ -141,6 +141,9 @@ Prints the checkout's folder.`,
 			for _, p := range res.Linked {
 				a.diag("linked %s", p)
 			}
+			if len(res.Conflicts) > 0 {
+				a.diag("the worktree has unresolved conflicts, written as conflicts are (pair-tree status lists them): %s", strings.Join(res.Conflicts, ", "))
+			}
 			if res.Prepare != "" && err == nil {
 				a.diag("ran %s", res.Prepare)
 			}

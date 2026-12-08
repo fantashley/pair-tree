@@ -620,7 +620,7 @@ func TestHeadRebuiltFromLog(t *testing.T) {
 		t.Fatalf("saved head: %+v %v", saved, err)
 	}
 	// start.json is untouched.
-	if got := readStart(t, e, w.ID); len(got) != 2 || got["a.txt"] != a {
+	if got := readStart(t, e, w.ID); len(got) != 2 || !entryAt(got, "a.txt").Equal(&a) {
 		t.Errorf("start changed: %v", got)
 	}
 
