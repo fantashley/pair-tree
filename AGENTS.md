@@ -25,8 +25,8 @@ us record our own work, so they come before 5, 7, 8 and 9.
 | Order | # | Issue | Needs | Status |
 |---|---|---|---|---|
 | 1 | 1 | PairDB store: blobs, framed logs, atomic documents, locks | | done |
-| 2 | 2 | Projects and `worktree create` | 1 | **next** |
-| 3 | 3 | Checkouts: mount, adopt, prepare, linked files | 2 | |
+| 2 | 2 | Projects and `worktree create` | 1 | done |
+| 3 | 3 | Checkouts: mount, adopt, prepare, linked files | 2 | **next** |
 | 4 | 4 | Sync engine: scan, transactions, displacement, recovery | 3 | |
 | 5 | 6 | Threads: create, list, show, append, archive, delete, search | 1, 2 | can run in parallel with 3 and 4 |
 | 6 | 10 | Claude Code integration: hooks, tool windows, leases | 4, 6 | |
@@ -93,18 +93,62 @@ happened, then carry on without Pairtree if it blocks you.
   `ProjectLog`. `Append(held, batchID, records)` requires the log's lock,
   taken in the same store, in `held`; it adds the `batch` field to each
   record, checks each line reads back, writes the `batch_end` line,
-  truncates a torn tail first and fsyncs. `ReadBatches` / `ReadAll` return
+  truncates a torn tail first and fsyncs. `End` reads only the tail and
+  returns the offset after the last complete batch (what `head.json`
+  records). `ReadBatches` / `ReadAll` return
   complete batches only, and report damage a torn append can't explain
   as `ErrLogCorrupt`. `Append` reads only the tail: it truncates nothing
   but a torn append, and refuses (changing nothing) when the tail itself
   is damaged. `HasBatch` is for sync and revert recovery.
-* Locks: `s.Lock(ctx, keys...)` takes a whole set in the global order
+* Locks: `s.Lock(ctx, keys...)` (none if `ctx` is done) takes a whole set in the global order
   (checkout → worktree → thread → project, ascending ID). Never call `Lock`
   while holding another set. `s.WithLocks(ctx, plan, fn)` implements
   compute, lock, re-read, retry.
 
-Not written yet: `cmd/pair-tree`, `internal/cli` (cobra), `internal/gitx`,
-`internal/difftext`, `internal/engine`, `internal/hooks`,
+`internal/gitx` (issue 2): every call takes a `ctx` and runs `git -C dir`,
+with `GIT_DIR` and friends removed from the environment. `gitx.Open`
+refuses anything but a working tree's top level (`ErrNotRepo`,
+`ErrNotTopLevel`); `Remotes` (local paths anchored at the top level, symlinks resolved if they exist), `Head`
+(`ErrNoCommits` on an unborn branch), `ResolveCommit`, `LsTree` (gitlinks
+have type `commit`), `LsFiles` (index entries with their mode, then
+untracked non-ignored paths with none; sorted), `ReadBlobs` (one
+`cat-file --batch`).
+
+`internal/engine` (issue 2), `engine.New(store)`:
+
+* `manifest.go`: `Entry` (`File`, `Symlink`, conflicts; strict JSON),
+  `Manifest`, `CheckPath`, `Edit` / `RecordHead` / `Author` / `StateRef`
+  and the op, origin and kind constants, `Manifest.Apply(edit)` (checks
+  `before`). Reuse these for sync, merge and blame.
+* `project.go`: `ProjectIdentity` (origin URL, else the only remote's,
+  else the path) and `ProjectID`, derived from the identity, so a create
+  finds its project without a search: hold `ProjectLock(id)`.
+* `CreateWorktree(ctx, CreateOptions{Repo, Rev, FromWorkingCopy})`: blobs
+  committed, then a new `project.json`, `start.json`, `head.json`, and
+  `worktree.json`, which publishes it (every reader, `Head` included,
+  treats a folder without it as missing); only then is an existing
+  project's root and remotes updated (a failure there is a `Warnings`
+  entry, not an error). No `edits.jsonl` until the first edit. A repository with no commits needs `FromWorkingCopy`; its
+  `BaseCommit` is then empty. The working copy is read through `os.Root`
+  folder by folder, checking each is the folder `Lstat` saw, so no link
+  is followed even if one is swapped in; a path that can't be read fails
+  the create. Tests stop it at each step with the unexported `Engine.step`
+  hook.
+* `Worktree(id)`, `ListWorktrees(thread)`, `Head(id)` (uses `head.json`
+  when its `offset` equals `Log.End`, else `Replay`s and saves it).
+* `Attach` / `Detach(ctx, wt, thread)`: `owner` in `worktree.json` is the
+  only ownership record; attach refuses another thread's worktree
+  (`ErrOwned`). They check only that the thread ID is well formed:
+  **issue 6 must add the check that the thread exists and the `attach` /
+  `detach` events in the thread log.**
+
+`internal/cli` (cobra) and `cmd/pair-tree`: `worktree create|list|attach|
+detach`, `--json` on every command; the root opens `store.OpenDefault()`.
+`--thread` defaults to `$PAIRTREE_THREAD`. `internal/gittest` builds
+temporary repositories and isolates git config and `$PAIRTREE_HOME`
+(`gittest.Setup`).
+
+Not written yet: `internal/difftext`, `internal/hooks`,
 `integrations/claude-code/`. The planned layout is in
 [DESIGN.md, Code layout](docs/DESIGN.md#code-layout).
 

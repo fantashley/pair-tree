@@ -520,3 +520,39 @@ func TestLogRecreatedAfterRemove(t *testing.T) {
 		t.Errorf("recreated log: start %d, batches %v", b.Start, got)
 	}
 }
+
+func TestLogEnd(t *testing.T) {
+	_, l, held := newLog(t)
+	if end, err := l.End(); err != nil || end != 0 {
+		t.Fatalf("missing log: %d, %v", end, err)
+	}
+	appendN(t, l, held, "b_1", 2, "x")
+	b2 := appendN(t, l, held, "b_2", 1, "y")
+	if end, err := l.End(); err != nil || end != b2.End {
+		t.Fatalf("End = %d, %v; want %d", end, err, b2.End)
+	}
+	// A torn tail doesn't move the end.
+	f, err := os.OpenFile(l.Path(), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"batch":"b_3","seq":1}` + "\n" + `{"kind":"batch_e`); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if end, err := l.End(); err != nil || end != b2.End {
+		t.Fatalf("torn tail: End = %d, %v; want %d", end, err, b2.End)
+	}
+	// Damage before the last batch is reported.
+	data, err := os.ReadFile(l.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[b2.Start-2] = 'x'
+	if err := os.WriteFile(l.Path(), data[:b2.End], 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := l.End(); !errors.Is(err, ErrLogCorrupt) {
+		t.Fatalf("damaged log: %v", err)
+	}
+}

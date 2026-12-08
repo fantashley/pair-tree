@@ -128,11 +128,14 @@ func (s *Store) lockPath(k LockKey) (string, error) {
 
 // Lock takes every lock in keys, in the global lock order, and returns them
 // as one set. Duplicates are ignored. It waits for locks held elsewhere
-// until ctx is done.
+// until ctx is done, and takes none if ctx is already done.
 //
 // A goroutine must not call Lock while it holds another set: that would
 // break the global order. Compute the whole set first, or use WithLocks.
 func (s *Store) Lock(ctx context.Context, keys ...LockKey) (*Locks, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	sorted := SortLockKeys(keys)
 	held := &Locks{root: s.root}
 	for _, k := range sorted {

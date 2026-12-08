@@ -276,3 +276,14 @@ func TestWithLocksReleasesOnPanic(t *testing.T) {
 	}
 	held.Release()
 }
+
+func TestLockCanceled(t *testing.T) {
+	s := newStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	held, err := s.Lock(ctx, WorktreeLock("wt_a"))
+	if !errors.Is(err, context.Canceled) {
+		held.Release()
+		t.Fatalf("Lock with a canceled context: %v", err)
+	}
+}

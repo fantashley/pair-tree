@@ -1,0 +1,135 @@
+package engine
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io/fs"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"github.com/fantashley/pair-tree/internal/gitx"
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+// Project identity kinds.
+const (
+	IdentityRemote = "remote" // a remote's URL
+	IdentityPath   = "path"   // the top-level folder's absolute path
+)
+
+// ProjectFile is the name of a project's document in its folder.
+const ProjectFile = "project.json"
+
+// Project is a Git repository folder that worktrees are recorded from:
+// projects/<id>/project.json.
+type Project struct {
+	ID string `json:"id"`
+	// IdentityKind and Identity identify the project: the URL of the
+	// remote named origin, or of the only remote if there is just one;
+	// otherwise the folder's absolute path. The ID is derived from them.
+	IdentityKind string `json:"identity_kind"`
+	Identity     string `json:"identity"`
+	// Root and Remotes describe the folder of the latest worktree create.
+	Root    string        `json:"root"`
+	Remotes []gitx.Remote `json:"remotes"`
+	Created time.Time     `json:"created"`
+}
+
+// ProjectIdentity returns the identity of the project at root with the
+// given remotes: the URL of the remote named origin; else the URL of the
+// only remote; else root.
+func ProjectIdentity(root string, remotes []gitx.Remote) (kind, identity string) {
+	for _, r := range remotes {
+		if r.Name == "origin" {
+			return IdentityRemote, r.URL
+		}
+	}
+	if len(remotes) == 1 {
+		return IdentityRemote, remotes[0].URL
+	}
+	return IdentityPath, root
+}
+
+// ProjectID returns the ID of the project with the given identity:
+// "proj_" and 12 characters derived from a SHA-256 of the identity. Every
+// worktree create for the same identity finds the same project, without a
+// search and without racing another create.
+func ProjectID(kind, identity string) string {
+	const alphabet = "0123456789abcdefghijklmnopqrstuvwxyz"
+	sum := sha256.Sum256([]byte(kind + "\x00" + identity))
+	b := []byte(store.PrefixProject + "_")
+	for _, c := range sum[:12] {
+		b = append(b, alphabet[int(c)%len(alphabet)])
+	}
+	return string(b)
+}
+
+// Project reads the project with the given ID.
+func (e *Engine) Project(id string) (*Project, error) {
+	dir, err := e.s.ProjectDir(id)
+	if err != nil {
+		return nil, err
+	}
+	var p Project
+	if err := store.ReadJSON(filepath.Join(dir, ProjectFile), &p); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("project %s: %w", id, ErrNotFound)
+		}
+		return nil, err
+	}
+	return &p, nil
+}
+
+// findProject returns the project with the given identity, creating it
+// with root and remotes if it doesn't exist. The caller holds the
+// project's lock in held.
+func (e *Engine) findProject(held *store.Locks, kind, ident, root string, remotes []gitx.Remote) (*Project, bool, error) {
+	id := ProjectID(kind, ident)
+	if !held.HoldsIn(e.s, store.ProjectLock(id)) {
+		return nil, false, fmt.Errorf("project %s: %w", id, store.ErrLockNotHeld)
+	}
+	p, err := e.Project(id)
+	switch {
+	case errors.Is(err, ErrNotFound):
+	case err != nil:
+		return nil, false, err
+	case p.IdentityKind != kind || p.Identity != ident:
+		return nil, false, fmt.Errorf("project %s belongs to %s %q, not %s %q", id, p.IdentityKind, p.Identity, kind, ident)
+	default:
+		return p, false, nil
+	}
+	if remotes == nil {
+		remotes = []gitx.Remote{}
+	}
+	p = &Project{ID: id, IdentityKind: kind, Identity: ident, Root: root, Remotes: remotes, Created: e.now()}
+	if err := e.writeProject(p); err != nil {
+		return nil, false, err
+	}
+	return p, true, nil
+}
+
+// updateProject sets p's root and remotes, if they differ, and saves it.
+// The caller holds the project's lock in held.
+func (e *Engine) updateProject(held *store.Locks, p *Project, root string, remotes []gitx.Remote) error {
+	if !held.HoldsIn(e.s, store.ProjectLock(p.ID)) {
+		return fmt.Errorf("project %s: %w", p.ID, store.ErrLockNotHeld)
+	}
+	if remotes == nil {
+		remotes = []gitx.Remote{}
+	}
+	if p.Root == root && slices.Equal(p.Remotes, remotes) {
+		return nil
+	}
+	p.Root, p.Remotes = root, remotes
+	return e.writeProject(p)
+}
+
+func (e *Engine) writeProject(p *Project) error {
+	dir, err := e.s.ProjectDir(p.ID)
+	if err != nil {
+		return err
+	}
+	return e.s.WriteJSON(filepath.Join(dir, ProjectFile), p)
+}

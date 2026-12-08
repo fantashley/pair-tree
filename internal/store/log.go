@@ -423,6 +423,26 @@ func (l *Log) ReadBatches(fn func(Batch) error) error {
 	return nil
 }
 
+// End returns the byte offset just past the log's last complete batch,
+// reading only the end of the file: a cache that records the End it
+// reflects is current while End returns the same offset. A missing log
+// ends at 0. Damage a torn append can't explain is ErrLogCorrupt.
+func (l *Log) End() (int64, error) {
+	f, err := os.Open(l.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	return validEnd(f, st.Size())
+}
+
 // ReadAll returns every complete batch in the log.
 func (l *Log) ReadAll() ([]Batch, error) {
 	var out []Batch

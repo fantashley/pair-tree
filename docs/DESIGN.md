@@ -32,8 +32,22 @@ ignore. Ignored files (build output, `.env`) stay where they are. The
 repository stays a normal Git repository.
 
 A remote is optional. If the project has remotes, managed checkouts get them
-too, and if there are several, the one named `origin` identifies the project.
-Without a remote, the project is identified by its path.
+too. The project is identified by the URL of the remote named `origin`, or
+of its only remote if it has just one; otherwise (no remote, or several and
+none named `origin`) by its absolute path. A remote that is a local path is
+made absolute against the project folder first, and resolved through any
+symlinks if it exists, so the same spelling in two folders doesn't join two
+projects. The project's ID is
+derived from that identity, so every `worktree create` from a clone of the
+same `origin`, or from the same folder, finds the same project.
+`project.json` keeps the folder and remotes of the latest completed create.
+
+`worktree create` records a commit (`HEAD` by default) from Git's objects,
+or with `--from-working-copy` the folder as it is on disk. Either way the
+worktree records its **base commit**: the commit recorded, or `HEAD` for
+the working copy. A repository with no commits yet has no `HEAD` to record:
+`worktree create` refuses it unless `--from-working-copy` is given, and then
+the worktree has no base commit.
 
 ### Pairtree worktree: where the work lives
 
@@ -85,11 +99,13 @@ $PAIRTREE_HOME/
     turn.json               the open turn and tool window, if any
     revert.json             an unfinished revert's plan, if any
   worktrees/<worktree-id>/
-    worktree.json           project, base commit, fork origin, owner,
+    worktree.json           project, source folder, source (commit or working
+                            copy), base commit, fork origin, owner,
                             included paths, checkouts, tombstone
     start.json              the starting manifest (self-contained)
     edits.jsonl             edits, merge records, commit records (append-only)
-    head.json               cache of the manifest at the latest record
+    head.json               cache of the manifest at the latest record, with
+                            its sequence and log offset
   checkouts/<checkout-id>.json   path, worktree, last-synced manifest, pending sync
   sessions/claude-code/<session-id>.json   binding, epoch, lease
   locks/                    advisory lock files
@@ -118,6 +134,14 @@ A worktree's state is a **manifest**: a map from path to entry.
 * Submodules (gitlinks) and other special files are **not recorded**. The
   submodule's folder is left alone in every checkout. A roadmap issue covers
   submodules.
+* Paths are valid UTF-8 (so JSON keeps them exactly), relative and
+  slash-separated, with no empty, `.` or `..`
+  component and no component that is `.git` in any letter case, so writing
+  one can never land outside a checkout or inside its repository.
+  `worktree create` fails on a commit or folder that holds any other path.
+* Recording the working copy never follows a symlink: a path under a
+  symlinked folder is not recorded (the link itself is). A path the index
+  holds as a gitlink is skipped whatever is on disk.
 
 ### Edits
 
@@ -153,6 +177,11 @@ sequence:
   changed, the sequence of the edit whose content matches the committed blob.
   See [Agent blame](#agent-blame).
 
+These records carry `"kind":"merge"` or `"kind":"commit"`; an edit has no
+`kind`. Sequences run 1, 2, 3… in log order. Replaying checks each edit's
+`before` against the state it applies to, so a log that doesn't fit its
+`start.json` is reported rather than replayed into a wrong state.
+
 ### Thread events
 
 `events.jsonl` holds messages (`role`: `user`, `agent`, `system`), worktree
@@ -182,8 +211,9 @@ with one write and fsynced.
   bytes before it were fsynced, and must end with a complete batch. Damage
   that a torn last append can't explain is reported as corruption, and
   nothing is truncated.
-* `head.json` stores the sequence it reflects and is rebuilt from the log when
-  it falls behind.
+* `head.json` stores the sequence it reflects and the log offset of the end
+  of its last batch. Reading the end of the log tells whether it is current;
+  if not, or if it is missing, it is rebuilt from `start.json` and the log.
 
 `events.jsonl` uses the same framing.
 
@@ -639,7 +669,8 @@ pair-tree worktree create [REPO] [REV] [--from-working-copy]
                                         record a worktree from REV (default HEAD);
                                         --from-working-copy records the folder as it
                                         is (uncommitted and untracked, non-ignored
-                                        files) and cannot be combined with REV
+                                        files) and cannot be combined with REV;
+                                        a repository with no commits needs it
 pair-tree worktree mount REF [DIR] [--existing-checkout]
                                         materialize a checkout (default
                                         <project>/.pairtree/worktrees/<name>), or adopt DIR
