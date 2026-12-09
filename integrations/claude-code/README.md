@@ -30,6 +30,16 @@ Its hooks call `pair-tree hook claude-code`; see
    To try it for one session without installing it, run
    `claude --plugin-dir ./integrations/claude-code`.
 
+   **With Nix**, the package (see the [README](../../README.md#install))
+   installs this folder as `share/pair-tree/claude-code`, and its hooks
+   run the package's own binary (unless `$PAIRTREE_BIN` names another),
+   so step 1 isn't needed. Add that folder as the marketplace instead: after
+   `nix profile install github:fantashley/pair-tree`, that is
+   `claude plugin marketplace add ~/.nix-profile/share/pair-tree/claude-code`
+   (a path that follows profile upgrades); in a Nix configuration that
+   writes Claude Code's settings, a directory marketplace whose path is
+   `"${pair-tree.packages.${system}.default}/share/pair-tree/claude-code"`.
+
 3. Make sure Claude Code starts where Pairtree records:
 
    * in a **checkout** (`pair-tree worktree mount`), or a folder adopted

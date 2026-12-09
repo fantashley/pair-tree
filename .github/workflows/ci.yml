@@ -19,3 +19,22 @@ jobs:
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -race -timeout 20m ./...
+
+  nix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+      # A Go dependency change without a new vendorHash fails here; the
+      # error says which hash to put in flake.nix.
+      - name: nix build
+        run: |
+          set -o pipefail
+          if ! nix build -L --no-link 2>&1 | tee build.log; then
+            got=$(sed -n 's/^ *got: *\(sha256-[^ ]*\).*/\1/p' build.log | head -n 1)
+            if [ -n "$got" ]; then
+              echo "::error file=flake.nix::vendorHash is stale (go.mod or go.sum changed): set it to $got"
+            fi
+            exit 1
+          fi
+      - run: nix flake check -L

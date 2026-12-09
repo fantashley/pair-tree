@@ -1,9 +1,17 @@
 #!/bin/sh
 # Runs `pair-tree hook claude-code`, which reads the hook's JSON on stdin.
-# pair-tree is $PAIRTREE_BIN, else the one on PATH, else where
-# `go install` puts it. A hook never fails the session: without the
-# binary, it warns and exits 0.
+# pair-tree is $PAIRTREE_BIN, else the packaged binary (in a package's
+# copy of the plugin), else the one on PATH, else where `go install` puts
+# it. A hook never fails the session: without the binary, it warns and
+# exits 0.
+#
+# The Nix package sets `packaged` to its own binary; in a clone it stays
+# empty.
+packaged=''
 pt="${PAIRTREE_BIN:-}"
+if [ -z "$pt" ] && [ -n "$packaged" ] && [ -x "$packaged" ]; then
+	pt=$packaged
+fi
 if [ -z "$pt" ]; then
 	pt=$(command -v pair-tree 2>/dev/null)
 fi

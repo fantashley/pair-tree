@@ -40,6 +40,7 @@ func NewRootCommand(stdout, stderr io.Writer) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "pair-tree",
 		Short:         "Record every edit to a Git project with the conversation that caused it",
+		Version:       buildVersion(),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		// Open PairDB ($PAIRTREE_HOME) for every command that runs.

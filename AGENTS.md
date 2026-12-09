@@ -679,6 +679,16 @@ Blame and commit tracking (issue 9), `internal/engine/blame.go`,
   temporary Git repositories and PairDB folders; never touch the real
   `$PAIRTREE_HOME`. Crash-recovery behaviour gets a test that interrupts
   each step.
+* **Nix:** `flake.nix` builds the package (`nix build`), the dev shell
+  (`nix develop`) and the checks (`nix flake check`: vet, gofmt and the
+  tests). **Whenever Go dependencies change (`go.mod` or `go.sum`),
+  update `vendorHash` in `flake.nix` in the same change:** set it to
+  `lib.fakeHash`, run `nix build`, and copy the `got:` hash (CI's `nix`
+  job fails with that hash otherwise, Renovate's bumps included). When
+  `go.mod`'s `go` line passes what the flake's nixpkgs has, the flake
+  says so: move the nixpkgs input or `go_1_xx` in `flake.nix` forward.
+  `nix build` leaves a `result` link, which `.gitignore` keeps out of
+  recordings.
 * **Version control:** the repo is colocated with jj; use `jj`, not `git`.
   New files are not auto-tracked: `jj file track` them.
 * **Landing changes:** one issue per change, reviewed through agent-bus

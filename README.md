@@ -15,3 +15,48 @@ your machine.
 > Status: early development. See [docs/DESIGN.md](docs/DESIGN.md) for the
 > model and the [issues](https://github.com/fantashley/pair-tree/issues) for
 > the roadmap.
+
+## Install
+
+With Go (the version in `go.mod`), from a clone:
+
+```sh
+go install ./cmd/pair-tree
+```
+
+With Nix (flakes enabled), run it without installing:
+
+```sh
+nix run github:fantashley/pair-tree -- --help
+```
+
+or install it into your profile:
+
+```sh
+nix profile install github:fantashley/pair-tree
+```
+
+or add the flake as an input of your own (a NixOS, nix-darwin or Home
+Manager configuration) and use its package:
+
+```nix
+{
+  inputs.pair-tree.url = "github:fantashley/pair-tree";
+  # Optional: build it with your own nixpkgs.
+  # inputs.pair-tree.inputs.nixpkgs.follows = "nixpkgs";
+
+  outputs = { pair-tree, ... }: {
+    # e.g. in a module:
+    # environment.systemPackages = [ pair-tree.packages.${system}.default ];
+    # home.packages = [ pair-tree.packages.${system}.default ];
+  };
+}
+```
+
+The package runs the `git` on your `PATH`, falling back to its own when
+there is none. It also installs the Claude Code plugin under
+`share/pair-tree/claude-code`, whose hooks run the packaged binary: see
+[integrations/claude-code](integrations/claude-code/README.md).
+
+`nix develop` gives a shell with Go, `git`, `gopls` and `jj`, and
+`nix flake check` runs `go vet` and the tests.
