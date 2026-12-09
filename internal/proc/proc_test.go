@@ -86,3 +86,25 @@ func TestIsClaudeCode(t *testing.T) {
 		}
 	}
 }
+
+func TestIsCodex(t *testing.T) {
+	for _, c := range []struct {
+		info Info
+		want bool
+	}{
+		{Info{Args: []string{"/nix/store/x-codex-0.174.0/lib/codex/bin/codex", "exec", "hi"}}, true},
+		{Info{Args: []string{"codex"}}, true},
+		{Info{Exe: "/usr/lib/node_modules/@openai/codex/vendor/x86_64-unknown-linux-musl/codex/codex"}, true},
+		{Info{Args: []string{"codex", "app-server"}, Exe: "/nix/store/x/bin/.codex-wrapped"}, true},
+		{Info{Args: []string{"node", "/usr/lib/node_modules/@openai/codex/bin/codex.js"}}, true},
+		{Info{Args: []string{"codex-linux-sandbox", "--sandbox-policy-cwd", "/w"}}, false},
+		{Info{Args: []string{"/x/codex-exec-server"}}, false},
+		{Info{Args: []string{"bash", "-c", "codex"}}, false},
+		{Info{Args: []string{"claude"}}, false},
+		{Info{}, false},
+	} {
+		if got := IsCodex(&c.info); got != c.want {
+			t.Errorf("IsCodex(%+v) = %v", c.info, got)
+		}
+	}
+}

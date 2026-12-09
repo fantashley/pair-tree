@@ -1,0 +1,20 @@
+{
+  "name": "pair-tree",
+  "interface": {
+    "displayName": "Pairtree"
+  },
+  "plugins": [
+    {
+      "name": "pair-tree",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

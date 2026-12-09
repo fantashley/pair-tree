@@ -1,0 +1,5 @@
+{"v":1,"event":"session.start","agent":"codex","session":"01a25b62-449e-7b01-a967-b919f00ec894","cwd":"@CWD@","model":"gpt-6.2-sol","source":"startup","transcript":"@CODEX_HOME@/sessions/2026/12/09/rollout-2026-12-09T15-18-16-01a25b62-449e-7b01-a967-b919f00ec894.jsonl"}
+{"v":1,"event":"prompt","agent":"codex","session":"01a25b62-449e-7b01-a967-b919f00ec894","cwd":"@CWD@","turn":"01a25b62-5acb-7612-b78c-0aaeb67ee2c0","model":"gpt-6.2-sol","text":"Run the shell command 'sleep 20 \u0026\u0026 echo late \u003e late.txt' and wait for it."}
+{"v":1,"event":"tool.start","agent":"codex","session":"01a25b62-449e-7b01-a967-b919f00ec894","cwd":"@CWD@","turn":"01a25b62-5acb-7612-b78c-0aaeb67ee2c0","model":"gpt-6.2-sol","call":"exec-d8223b3a-0f03-4959-8fc7-33ec8b75894a","tool":"Bash"}
+{"v":1,"event":"turn.aborted","agent":"codex","session":"01a25b62-449e-7b01-a967-b919f00ec894","cwd":"@CWD@","turn":"01a25b62-5acb-7612-b78c-0aaeb67ee2c0","model":"gpt-6.2-sol","reason":"interrupt","running":true}
+{"v":1,"event":"session.end","agent":"codex","session":"01a25b62-449e-7b01-a967-b919f00ec894","cwd":"@CWD@","reason":"other"}

@@ -4,7 +4,8 @@
 // with leases, records prompts and replies, and opens and closes tool
 // windows so that syncs attribute changes to the agent or the person.
 // `pair-tree hook event` reads contract events as they are (RunEvent);
-// `pair-tree hook claude-code` translates Claude Code's hooks (Run). See
+// `pair-tree hook claude-code` translates Claude Code's hooks (Run), and
+// `pair-tree hook codex` Codex's (RunCodex). See
 // docs/DESIGN.md, "Agent integrations", "Claude Code integration",
 // "Attribution" and "Session leases".
 //
@@ -37,9 +38,8 @@ type Options struct {
 	// $PAIRTREE_AGENT_PID, else the adapter's matcher.
 	FindAgent func() *proc.Process
 	// LockWait bounds how long a hook waits for its locks before giving
-	// up (recording nothing); 0 means the adapter's wait: a minute, and
-	// for Claude Code's SessionEnd, which Claude Code gives 1.5
-	// seconds, a second.
+	// up (recording nothing); 0 means the adapter's wait for the event
+	// (Adapter.Waits), else a minute.
 	LockWait time.Duration
 }
 
@@ -60,9 +60,25 @@ type Adapter struct {
 	// Otherwise only clear, compact and new replace a session, and only
 	// when the process was found. See docs/DESIGN.md, "Processes".
 	AnyReplacement bool
-	// SessionEndWait is how long a session.end waits for its locks; 0
-	// means a minute.
-	SessionEndWait time.Duration
+	// ReplacesAny says a new session from the process that ran another
+	// takes over that one's lease whatever its source, but only when the
+	// process was found and the other is idle: no turn open, no
+	// subagent running, no tool window but abandoned or interrupted ones (Codex, whose sessions
+	// share one server process that doesn't say which session replaces
+	// which).
+	ReplacesAny bool
+	// Waits is how long an event waits for its locks, by contract
+	// event, for events the agent gives a short deadline; others wait
+	// a minute.
+	Waits map[string]time.Duration
+	// SubagentOwnTurns says the agent gives each subagent a turn ID of
+	// its own, not its launching prompt's, and names no launching call:
+	// each tool.start of a tool that launches subagents is queued
+	// (Turn.Launches) until a subagent.start takes it, which is credited
+	// to the turn the session's pending launches name, or to none
+	// (Subagent.NoTurn) if they name several; without any, to the
+	// session's open turn.
+	SubagentOwnTurns bool
 	// LegacyLauncher reports whether a window recorded before windows
 	// said whether they launch subagents is such a tool.
 	LegacyLauncher func(engine.Window) bool
@@ -234,8 +250,8 @@ func (h *handler) lockWait() time.Duration {
 	switch {
 	case h.opts.LockWait > 0:
 		return h.opts.LockWait
-	case h.ev.Event == EventSessionEnd && h.ad.SessionEndWait > 0:
-		return h.ad.SessionEndWait
+	case h.ad.Waits[h.ev.Event] > 0:
+		return h.ad.Waits[h.ev.Event]
 	}
 	return time.Minute
 }
@@ -471,6 +487,19 @@ func (h *handler) unbind(s *engine.Session, why string) {
 // never stops the hook.
 func (h *handler) syncThread(held *store.Locks, thread string, opts engine.SyncOptions) error {
 	opts.Hook, opts.IfChanged, opts.InTurn = true, true, true
+	turn, err := h.eng.Turn(thread)
+	if err != nil {
+		return err
+	}
+	for _, w := range turn.Windows {
+		if w.Interrupted {
+			// A tool left running after the person interrupted its turn
+			// may have written anything found now: no one's, and no
+			// turn's.
+			opts = engine.SyncOptions{Hook: true, IfChanged: true, Unknown: true}
+			break
+		}
+	}
 	results, failed, err := h.eng.SyncThreadHeld(h.ctx, held, thread, opts)
 	if err != nil {
 		return err
@@ -645,7 +674,7 @@ func (h *handler) syncWhileBusy(held *store.Locks, s *engine.Session, thread str
 			continue
 		}
 		sa := turn.Subagent(w.Subagent, s)
-		if sa == nil || sa.Event <= 0 || credit != nil && *credit != sa.Event {
+		if sa == nil || sa.Event <= 0 && !sa.NoTurn || credit != nil && *credit != sa.Event {
 			credit = nil
 			break
 		}
@@ -733,6 +762,13 @@ func (h *handler) toolStart() error {
 		// launching turn, else the open turn.
 		w.Turn = h.launcherEvent(turn, s)
 		turn.Windows[h.windowKey()] = w
+		if h.ad.SubagentOwnTurns && w.LaunchesSubagents {
+			// Its subagents' starts may come after its turn has ended.
+			turn.Launches = append(h.liveLaunches(turn, s), engine.Launch{Session: s.ID, Agent: s.Agent, Lease: s.Lease.ID, Event: w.Turn, Time: h.now()})
+			if n := len(turn.Launches); n > maxLaunches {
+				turn.Launches = turn.Launches[n-maxLaunches:]
+			}
+		}
 		return h.eng.SaveTurnHeld(held, t.ID, turn)
 	})
 	switch {
@@ -853,7 +889,7 @@ func (h *handler) toolEnd(held *store.Locks, s *engine.Session, t *engine.Thread
 	case agentOpen:
 		opts = engine.SyncOptions{Agent: h.agentName(), Model: engine.CommonModel(models)}
 	}
-	if sa := turn.Subagent(h.ev.Subagent, s); sa != nil && sa.Event > 0 && opts.Agent != "" {
+	if sa := turn.Subagent(h.ev.Subagent, s); sa != nil && (sa.Event > 0 || sa.NoTurn) && opts.Agent != "" {
 		opts.Event = &sa.Event
 	}
 	if err := h.syncThread(held, t.ID, opts); err != nil {
@@ -896,7 +932,69 @@ func (h *handler) launcherEvent(turn *engine.Turn, s *engine.Session) int64 {
 			return w.Turn
 		}
 	}
+	if start && h.ad.SubagentOwnTurns {
+		if ev, ok := launchTurn(h.liveLaunches(turn, s)); ok {
+			return ev
+		}
+		if o := turn.Open; o != nil && o.Session == s.ID && o.Agent == s.Agent && o.Prompt > 0 {
+			return o.Prompt
+		}
+	}
 	return 0
+}
+
+// maxLaunches bounds Turn.Launches.
+const maxLaunches = 16
+
+// liveLaunches returns the session's launches still pending under its
+// lease, but those from before its tool window limit (a launch whose
+// subagent never started).
+func (h *handler) liveLaunches(turn *engine.Turn, s *engine.Session) []engine.Launch {
+	var out []engine.Launch
+	cutoff := h.now().Add(-h.windowLimit(s))
+	for _, l := range turn.Launches {
+		if l.Session == s.ID && l.Agent == s.Agent && l.Lease == s.Lease.ID && l.Time.After(cutoff) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// launchTurn returns the turn the session's pending launches name, if
+// there are any: their prompt event if they all name the same one,
+// else -1 (the subagent's turn can't be told).
+func launchTurn(launches []engine.Launch) (int64, bool) {
+	if len(launches) == 0 {
+		return 0, false
+	}
+	ev := launches[0].Event
+	for _, l := range launches[1:] {
+		if l.Event != ev {
+			return -1, true
+		}
+	}
+	return ev, true
+}
+
+// takeLaunch removes the launch a subagent that started was credited
+// to: the oldest naming its turn, else (it couldn't be told) the oldest.
+func takeLaunch(turn *engine.Turn, s *engine.Session, ev int64) {
+	first := -1
+	for i, l := range turn.Launches {
+		if l.Session != s.ID || l.Agent != s.Agent || l.Lease != s.Lease.ID {
+			continue
+		}
+		if first < 0 {
+			first = i
+		}
+		if l.Event == ev {
+			first = i
+			break
+		}
+	}
+	if first >= 0 {
+		turn.Launches = append(turn.Launches[:first:first], turn.Launches[first+1:]...)
+	}
 }
 
 // launched records the subagent a tool launched in the background, if it
@@ -1017,8 +1115,9 @@ func (h *handler) subagentStart(held *store.Locks, s *engine.Session, t *engine.
 		// A new run: an earlier run's report is no longer its latest,
 		// and the same text reported again is a new report.
 		sa.Stopped, sa.Report, sa.ReportBatch, sa.ReportSum = nil, "", "", ""
-		if sa.Event <= 0 {
+		if sa.Event <= 0 && !sa.NoTurn {
 			sa.Event = h.launcherEvent(turn, s)
+			h.startedLaunch(turn, s, sa)
 		}
 		if h.ev.Background {
 			sa.Background = true
@@ -1029,9 +1128,12 @@ func (h *handler) subagentStart(held *store.Locks, s *engine.Session, t *engine.
 		turn.Subagents[id] = *sa
 		return h.eng.SaveTurnHeld(held, t.ID, turn)
 	}
-	ev := h.launcherEvent(turn, s)
-	if ev <= 0 {
-		if pruned {
+	sa := &engine.Subagent{Session: s.ID, Agent: h.agentName(), Type: h.ev.Type,
+		PromptID: h.ev.Turn, Event: h.launcherEvent(turn, s), Background: h.ev.Background, Lease: s.Lease.ID, Started: h.now(), Model: h.ev.Model}
+	launches := len(turn.Launches)
+	h.startedLaunch(turn, s, sa)
+	if sa.Event <= 0 && !sa.NoTurn {
+		if pruned || len(turn.Launches) != launches {
 			return h.eng.SaveTurnHeld(held, t.ID, turn)
 		}
 		return nil
@@ -1039,9 +1141,41 @@ func (h *handler) subagentStart(held *store.Locks, s *engine.Session, t *engine.
 	if turn.Subagents == nil {
 		turn.Subagents = map[string]engine.Subagent{}
 	}
-	turn.Subagents[id] = engine.Subagent{Session: s.ID, Agent: h.agentName(), Type: h.ev.Type,
-		PromptID: h.ev.Turn, Event: ev, Background: h.ev.Background, Lease: s.Lease.ID, Started: h.now(), Model: h.ev.Model}
+	turn.Subagents[id] = *sa
 	return h.eng.SaveTurnHeld(held, t.ID, turn)
+}
+
+// startedLaunch takes, for an agent whose subagents name no launch
+// (Adapter.SubagentOwnTurns), the pending launch the subagent that
+// started came from out of the turn, and marks the subagent NoTurn if
+// its launching turn couldn't be told (launcherEvent returned -1).
+func (h *handler) startedLaunch(turn *engine.Turn, s *engine.Session, sa *engine.Subagent) {
+	if !h.ad.SubagentOwnTurns {
+		return
+	}
+	turn.Launches = append(h.liveLaunches(turn, s), otherLaunches(turn, s)...)
+	takeLaunch(turn, s, sa.Event)
+	if sa.Event < 0 {
+		sa.Event, sa.NoTurn = 0, true
+		// Which launch it took can't be told, so neither can the
+		// turns of those left.
+		for i, l := range turn.Launches {
+			if l.Session == s.ID && l.Agent == s.Agent {
+				turn.Launches[i].Event = -1
+			}
+		}
+	}
+}
+
+// otherLaunches returns the turn's launches that aren't s's.
+func otherLaunches(turn *engine.Turn, s *engine.Session) []engine.Launch {
+	var out []engine.Launch
+	for _, l := range turn.Launches {
+		if l.Session != s.ID || l.Agent != s.Agent {
+			out = append(out, l)
+		}
+	}
+	return out
 }
 
 // subagentStop records that the subagent stopped, and a background
@@ -1076,7 +1210,7 @@ func (h *handler) subagentStop(held *store.Locks, s *engine.Session, t *engine.T
 	if turn.Subagents == nil {
 		turn.Subagents = map[string]engine.Subagent{}
 	}
-	if sa.Background && sa.Event > 0 {
+	if sa.Background && (sa.Event > 0 || sa.NoTurn) {
 		if report == "" {
 			turn.Subagents[id] = *sa
 			return h.eng.SaveTurnHeld(held, t.ID, turn)
@@ -1247,10 +1381,14 @@ func (h *handler) stop(held *store.Locks, s *engine.Session, t *engine.Thread) e
 // aborted handles a turn the person interrupted. Once the agent says
 // its tools have stopped, it closes the turn's windows as abandoned (but
 // running background subagents'), forgets its foreground subagents, and
-// closes the turn without a reply. Otherwise, or for a late one, it
-// changes nothing: the next prompt, turn.end or a stale lease captures
-// them.
+// closes the turn without a reply. When it says they keep running, it
+// closes the turn and marks the session's open windows interrupted, so
+// they outlive it. Otherwise, or for a late one, it changes nothing: the
+// next prompt, turn.end or a stale lease captures them.
 func (h *handler) aborted(held *store.Locks, s *engine.Session, t *engine.Thread) error {
+	if h.ev.Running {
+		return h.abortedRunning(held, s, t)
+	}
 	if !h.ev.Stopped {
 		return nil
 	}
@@ -1272,6 +1410,37 @@ func (h *handler) aborted(held *store.Locks, s *engine.Session, t *engine.Thread
 		return err
 	}
 	turn.Open = nil
+	return h.eng.SaveTurnHeld(held, t.ID, turn)
+}
+
+// abortedRunning closes an interrupted turn whose tools run on: their
+// windows outlive it (Window.Interrupted).
+func (h *handler) abortedRunning(held *store.Locks, s *engine.Session, t *engine.Thread) error {
+	match, err := h.matchesTurn(s, t.ID)
+	if err != nil || !match {
+		return err
+	}
+	if err := h.endModel(s); err != nil {
+		return err
+	}
+	turn, err := h.eng.Turn(t.ID)
+	if err != nil {
+		return err
+	}
+	changed := false
+	for id, w := range turn.Windows {
+		// A running subagent's tools go on with it, as after any turn.
+		if w.Session == s.ID && w.Agent == s.Agent && !w.Interrupted && w.Subagent == "" {
+			w.Interrupted, changed = true, true
+			turn.Windows[id] = w
+		}
+	}
+	if turn.Open != nil && turn.Open.Session == s.ID {
+		turn.Open, changed = nil, true
+	}
+	if !changed {
+		return nil
+	}
 	return h.eng.SaveTurnHeld(held, t.ID, turn)
 }
 

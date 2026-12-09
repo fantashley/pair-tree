@@ -36,6 +36,24 @@ type Turn struct {
 	// Closing is a capture of abandoned windows in progress: see
 	// CloseAbandonedHeld. The next capture finishes it.
 	Closing *Closing `json:"closing,omitempty"`
+	// Launches are the calls of tools that launch subagents whose
+	// subagents may not have started yet, oldest first, kept for agents
+	// whose subagents name neither the call nor the turn that launched
+	// them (Codex): a subagent's start is credited to their turn if they
+	// all name one, else to none.
+	Launches []Launch `json:"launches,omitempty"`
+}
+
+// Launch is a tool call that launches subagents: the session and lease
+// that ran it, the prompt event of its turn (-1 once it can't be told:
+// an earlier subagent's start was ambiguous, so it may have taken this
+// launch), and when it started.
+type Launch struct {
+	Session string    `json:"session"`
+	Agent   string    `json:"agent"`
+	Lease   string    `json:"lease,omitempty"`
+	Event   int64     `json:"event"`
+	Time    time.Time `json:"time"`
 }
 
 // Closing records a capture of abandoned windows before it syncs, so an
@@ -50,6 +68,10 @@ type Closing struct {
 	// synced.
 	Heads Heads     `json:"heads"`
 	Time  time.Time `json:"time"`
+	// NoTurn says the capture credits its edits to no turn: a window it
+	// closes or leaves open was interrupted, so its tool may have written
+	// anything found.
+	NoTurn bool `json:"no_turn,omitempty"`
 }
 
 // OpenTurn is a turn that started with a prompt and hasn't ended yet.
@@ -83,7 +105,7 @@ type Subagent struct {
 	// Event is the prompt event of the turn that launched it.
 	Event int64 `json:"event"`
 	// Event 0: it stopped before the tool that launched it returned,
-	// which fills Event in.
+	// which fills Event in, or (NoTurn) its launching turn can't be told.
 	// Background says it runs in the background: its final report is
 	// recorded as an agent message when it stops.
 	Background bool      `json:"background,omitempty"`
@@ -102,6 +124,10 @@ type Subagent struct {
 	ReportSum   string `json:"report_sum,omitempty"`
 	// Model is the last model the subagent's own events reported.
 	Model string `json:"model,omitempty"`
+	// NoTurn says the turn that launched it can't be told (several
+	// launches it may come from name different turns): its edits and
+	// report are credited to no turn.
+	NoTurn bool `json:"no_turn,omitempty"`
 }
 
 // Running reports whether the subagent hasn't stopped since it started.
@@ -223,6 +249,12 @@ type Window struct {
 	// Turn is the prompt event of its session's turn open when it
 	// opened, if any.
 	Turn int64 `json:"turn,omitempty"`
+	// Interrupted marks a tool whose turn the person interrupted while
+	// it ran on (turn.aborted with running): it outlives its turn, and
+	// is closed only by its tool.end, its limit or its session's lease.
+	// While it is open, nothing a hook's sync finds can be told from its
+	// writes: such syncs attribute changes to no one and no turn.
+	Interrupted bool `json:"interrupted,omitempty"`
 }
 
 // ActorHuman is Window.Actor for the person's own tool.
@@ -335,7 +367,7 @@ func (e *Engine) SaveTurnHeld(held *store.Locks, thread string, t *Turn) error {
 	if err != nil {
 		return err
 	}
-	if t.Open == nil && len(t.Windows) == 0 && t.Closing == nil && len(t.Subagents) == 0 {
+	if t.Open == nil && len(t.Windows) == 0 && t.Closing == nil && len(t.Subagents) == 0 && len(t.Launches) == 0 {
 		return e.s.RemoveFile(p)
 	}
 	return e.s.WriteJSON(p, t)
@@ -441,7 +473,7 @@ func (e *Engine) windowStatuses(thread string, t *Turn, endTurn string) ([]Windo
 		w := t.Windows[id]
 		ws := WindowStatus{ToolUse: id, Window: w}
 		switch {
-		case endTurn != "" && w.Session == endTurn && !t.runsSubagent(w):
+		case endTurn != "" && w.Session == endTurn && !t.runsSubagent(w) && !w.Interrupted:
 			ws.Abandoned = "the turn ended while it was open"
 		case now.Sub(w.Opened) > w.LimitDuration():
 			ws.Abandoned = fmt.Sprintf("it was open longer than %s", w.LimitDuration())
@@ -580,13 +612,18 @@ func (e *Engine) closeAbandonedHeld(ctx context.Context, held *store.Locks, thre
 		if err != nil {
 			return nil, nil, false, err
 		}
-		// A human window never makes the capture the agent's; the model
-		// is named only if every agent window, closed or still open,
-		// names the same one.
+		// A human window never makes the capture the agent's, nor does
+		// any while an interrupted one stays open (its tool may write
+		// at any time); the model is named only if every agent window,
+		// closed or still open, names the same one.
 		author := Author{Kind: AuthorUnknown}
 		var models []string
+		interrupted := false
+		for _, ws := range append(append([]WindowStatus(nil), open...), abandoned...) {
+			interrupted = interrupted || ws.Interrupted
+		}
 		for _, ws := range open {
-			if ws.IsAgent() {
+			if ws.IsAgent() && !interrupted {
 				if author.Kind == AuthorUnknown {
 					author = Author{Kind: AuthorAgent, Name: ws.Agent}
 				}
@@ -601,7 +638,7 @@ func (e *Engine) closeAbandonedHeld(ctx context.Context, held *store.Locks, thre
 			}
 			author.Model = CommonModel(models)
 		}
-		t.Closing = &Closing{Batch: store.NewID(store.PrefixBatch), Windows: abandoned, Author: author, Heads: heads, Time: e.now()}
+		t.Closing = &Closing{Batch: store.NewID(store.PrefixBatch), Windows: abandoned, Author: author, Heads: heads, Time: e.now(), NoTurn: interrupted}
 		if err := e.SaveTurnHeld(held, thread, t); err != nil {
 			return nil, nil, false, err
 		}
@@ -627,9 +664,9 @@ func (e *Engine) closeAbandonedHeld(ctx context.Context, held *store.Locks, thre
 		if err := e.atStep("capture-sync"); err != nil {
 			return nil, nil, false, err
 		}
-		opts := SyncOptions{Hook: true, InTurn: true, Unknown: true, IfChanged: true}
+		opts := SyncOptions{Hook: true, InTurn: !cl.NoTurn, Unknown: true, IfChanged: true}
 		if cl.Author.Kind == AuthorAgent {
-			opts = SyncOptions{Hook: true, InTurn: true, Agent: cl.Author.Name, Model: cl.Author.Model, IfChanged: true}
+			opts = SyncOptions{Hook: true, InTurn: !cl.NoTurn, Agent: cl.Author.Name, Model: cl.Author.Model, IfChanged: true}
 		}
 		if c.Syncs, c.Failed, err = e.SyncThreadHeld(ctx, held, thread, opts); err != nil {
 			return nil, nil, false, err

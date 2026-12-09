@@ -85,8 +85,10 @@ type Event struct {
 	Launched          *Launched `json:"launched,omitempty"`
 	// turn.end.
 	Reply string `json:"reply,omitempty"`
-	// turn.aborted: the agent says the turn's tools have stopped.
+	// turn.aborted: the agent says the turn's tools have stopped, or
+	// (Running) that they keep running.
 	Stopped bool `json:"stopped,omitempty"`
+	Running bool `json:"running,omitempty"`
 	// subagent.start, subagent.end.
 	Type       string `json:"type,omitempty"`
 	Background bool   `json:"background,omitempty"`
@@ -153,6 +155,9 @@ func (ev *Event) Validate() error {
 	case "", ActorAgent, ActorHuman:
 	default:
 		return fmt.Errorf("actor %q: agent or human", ev.Actor)
+	}
+	if ev.Stopped && ev.Running {
+		return fmt.Errorf("turn.aborted: stopped and running both set")
 	}
 	switch ev.Event {
 	case EventToolEnd:

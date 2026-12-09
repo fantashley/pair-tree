@@ -113,3 +113,34 @@ func IsClaudeCode(info *Info) bool {
 	}
 	return false
 }
+
+// IsCodex reports whether a process is the Codex CLI executable: its
+// command name or executable is "codex" (the native binary, which the
+// npm and Nix packages run under their own wrappers), a wrapper's renamed
+// copy (".codex-wrapped", "codex-unwrapped"), or a JavaScript runtime
+// running the @openai/codex package. Codex's helpers
+// ("codex-linux-sandbox", "codex-exec-server") are not.
+func IsCodex(info *Info) bool {
+	var names []string
+	if len(info.Args) > 0 {
+		names = append(names, info.Args[0])
+	}
+	if info.Exe != "" {
+		names = append(names, info.Exe)
+	}
+	for _, n := range names {
+		base := strings.TrimPrefix(filepath.Base(n), ".")
+		if base == "codex" || strings.HasPrefix(base, "codex-") && strings.HasSuffix(base, "wrapped") {
+			return true
+		}
+	}
+	for i, a := range info.Args {
+		if i > 2 {
+			break
+		}
+		if strings.Contains(filepath.ToSlash(a), "@openai/codex/") {
+			return true
+		}
+	}
+	return false
+}

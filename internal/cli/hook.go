@@ -22,8 +22,8 @@ func (a *app) hookCommand() *cobra.Command {
 		Use:   "hook",
 		Short: "Agent integration hooks",
 		Long: `Entry points for agent integrations. They are run by the agent, not by
-hand: see integrations/claude-code, and docs/DESIGN.md, "Agent
-integrations", for the contract (hook event).`,
+hand: see integrations/claude-code and integrations/codex, and
+docs/DESIGN.md, "Agent integrations", for the contract (hook event).`,
 	}
 	cc := &cobra.Command{
 		Use:   "claude-code",
@@ -58,6 +58,28 @@ being reverted.`,
 			return nil
 		},
 	}
+	cx := &cobra.Command{
+		Use:   "codex",
+		Short: "Handle a Codex hook (reads the hook's JSON on stdin)",
+		Long: `Handle one Codex CLI hook: SessionStart, UserPromptSubmit, PreToolUse,
+PostToolUse, SubagentStart, SubagentStop, Stop, Interrupt or SessionEnd,
+read as JSON from stdin. It binds the session to the thread of the
+checkout it runs in, records prompts, replies and subagents' reports
+(with the model), and syncs around each tool call so that changes are
+attributed to Codex or the person.
+
+It always exits 0: problems are reported on stderr, and a failed sync is
+also recorded in the thread. Only PreToolUse can stop the session, by
+denying a tool to a session revoked by a revert, or while the thread is
+being reverted.`,
+		Args:              cobra.NoArgs,
+		PersistentPreRunE: cc.PersistentPreRunE,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			// Without PairDB it still answers what Codex expects.
+			hooks.RunCodex(cmd.Context(), a.eng, cmd.InOrStdin(), a.stdout, a.stderr, hooks.Options{})
+			return nil
+		},
+	}
 	var schema bool
 	ev := &cobra.Command{
 		Use:   "event",
@@ -88,7 +110,7 @@ JSON Schema of the event and the result instead.`,
 		},
 	}
 	ev.Flags().BoolVar(&schema, "schema", false, "print the JSON Schema of the event and the result")
-	cmd.AddCommand(cc, ev)
+	cmd.AddCommand(cc, cx, ev)
 	return cmd
 }
 
@@ -193,6 +215,10 @@ func writeThreadStatus(b *strings.Builder, st *engine.CheckoutStatus) {
 				tool = "tool"
 			}
 			state := "open: sync and watch wait for it"
+			if w.Interrupted {
+				state = "left running after its turn was interrupted: sync and watch wait for it until it ends or passes its limit, " +
+					"and the hooks record what changes meanwhile as unknown"
+			}
 			if w.Abandoned != "" {
 				state = "abandoned (" + w.Abandoned + "): the next sync closes it, recording what changed as unknown"
 			}

@@ -315,7 +315,8 @@ revert exact: the files at any point in the conversation are known.
 
 * A background subagent's final report is an `agent` message that also
   names the subagent (`subagent`) and the prompt event of the turn that
-  launched it (`turn`): see [Subagents](#subagents).
+  launched it (`turn`, left out when that turn can't be told): see
+  [Subagents](#subagents).
 * Each event is its own batch, except that a message whose syncs failed
   shares its batch with the `system` message that says so. Events are numbered 1, 2, 3… (`seq`) in log
   order; `EVENT` and `--messages A-B` use these numbers. A writer holds the
@@ -1568,7 +1569,7 @@ Every event is one JSON object with these fields:
 | `session` | The agent's session ID, opaque to Pairtree but usable as one file name (`store.CheckID`: letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 128 characters); an integration whose agent uses other IDs sends a stable encoding of them. |
 | `cwd` | The folder the agent works in (absolute); for `tool.start`, the folder the tool runs in when the agent says. |
 | `pid` | Optional: the agent's process (see [Processes](#processes)). |
-| `turn` | Optional: the agent's ID for the prompt the event's turn answers (Claude Code's `prompt_id`, Codex's `turn_id`). A subagent's events carry the prompt that launched it. |
+| `turn` | Optional: the agent's ID for the prompt the event's turn answers (Claude Code's `prompt_id`, Codex's `turn_id`). A subagent's events carry the prompt that launched it, where the agent gives it (Codex gives each subagent a turn of its own: see [Codex integration](#codex-integration)). |
 | `subagent` | Optional: the subagent the event comes from, or is about. |
 | `model` | Optional: the model behind the event (see [Models](#models)). |
 
@@ -1581,7 +1582,7 @@ Every event is one JSON object with these fields:
 | `tool.start` | `call`, `tool`; optional `parent_call` (kept on the window, shown by `status`); `actor`: `agent` (default) or `human`; `launches_subagents` | Deny the tool to a revoked session or while a thread is being reverted (see [Results](#results)); else open a window for `call`, recording its actor, model and whether it launches subagents, syncing as the person first if no other window is open (`PreToolUse`). |
 | `tool.end` | `call`, `tool`, `outcome`: `completed`, `failed`, `skipped` or `unknown`; `actor` as for `tool.start`; optional `launched` `{subagent, background}` | `completed` and `failed` sync as the agent, whether or not `call`'s window is still open (its `tool.start` may have found the locks busy, or the window been abandoned meanwhile), then close the window if it is; a failed tool can still have written files (`PostToolUse`, `PostToolUseFailure`). `skipped` (the tool never ran) closes the window without a sync (`PermissionDenied`); `unknown` leaves it to be abandoned. `launched` says which subagent a tool launched and whether in the background, when the agent says so at the tool's end: `background: true` marks it running in the background (recording it if `subagent.start` didn't); `background: false` means it ran in the foreground and has finished, its report being the tool's result, so it is forgotten. |
 | `turn.end` | optional `reply` | Close windows still open as abandoned (but running background subagents'), sync, append the reply as an `agent` message, close the turn (`Stop`). The adapter resolves the reply (a transcript fallback) before the core sees it. |
-| `turn.aborted` | optional `reason`; `stopped` | The person interrupted the turn. With `stopped` (the agent says its tools have stopped), close the turn's windows now as abandoned, keeping running background subagents' windows, forget its foreground subagents, and close the turn without a reply. Without it, nothing changes: the next prompt, `turn.end` or a stale lease captures them. |
+| `turn.aborted` | optional `reason`; `stopped` or `running` | The person interrupted the turn. With `stopped` (the agent says its tools have stopped), close the turn's windows now as abandoned, keeping running background subagents' windows, forget its foreground subagents, and close the turn without a reply. With `running` (the agent says its tools run on), close the turn without a reply and mark the session's open windows `interrupted`: they outlive the turn (a later prompt or `turn.end` doesn't capture them), and close only at their `tool.end`, their limit, or when the session's lease ends. A running subagent's windows are left as they are. While an interrupted window is open, a hook's sync can't tell its writes from anyone else's, so it records what it finds as `unknown`, credited to no turn, and so does the capture that closes it, or any capture while one is open. With neither, nothing changes: the next prompt, `turn.end` or a stale lease captures them. |
 | `subagent.start` | `type`; optional `background`, `launch_call` (the tool call that launched it) | Record the subagent (`subagent`), credited to `turn`'s turn, else to the turn of `launch_call`'s window (`SubagentStart`, see [Subagents](#subagents)); `background` marks it running in the background from the start. |
 | `subagent.end` | optional `type`, `report` | Mark it stopped; a background subagent's report becomes an `agent` message (`SubagentStop`). |
 
@@ -1641,8 +1642,8 @@ Codex's `hookSpecificOutput.permissionDecision: "deny"`,
 `PreToolUse` requires a decision) and a `systemMessage` step in
 `injectSteps`; pi's `{block: true, reason}`, a message returned from
 `before_agent_start`, and a UI notification. An adapter writes only output
-its agent accepts: Codex, for instance, needs JSON from a successful `Stop`
-or `SubagentStop`, so it gets `{}`.
+its agent accepts: Codex, for instance, needs JSON from a successful `Stop`,
+`SubagentStop` or `Interrupt`, so it gets `{}`.
 
 **When a tool is denied.** The core denies a `tool.start` when the
 session is revoked, when its thread is being reverted, or when the
@@ -1660,7 +1661,8 @@ force: native adapters always exit 0, and an integration whose agent
 treats a failing hook as a denial (a thrown pi `tool_call` handler blocks
 the tool) catches every failure itself. Lock waits stay inside the
 agent's hook deadline: the adapter sets them per event (a second for
-Claude Code's `SessionEnd`, a minute otherwise).
+Claude Code's `SessionEnd`, two seconds for Codex's `SessionEnd` and
+`Interrupt`, a minute otherwise).
 
 ### Processes
 
@@ -1671,8 +1673,8 @@ The hook finds it, in order:
    its own, pi's `process.pid`),
 2. `$PAIRTREE_AGENT_PID`,
 3. the adapter's matcher: the nearest ancestor process that is the agent,
-   seen through shell and package wrappers (`claude` as today; `codex`;
-   `agy`), or
+   seen through shell and package wrappers (`claude` as today; `codex`,
+   the native binary, which also runs Codex's app server; `agy`), or
 4. none: the lease falls back to the 12-hour limit, with the warnings it
    has today.
 
@@ -1682,9 +1684,12 @@ takes the lease over only when the adapter recognizes it as a replacement
 of the session of the same agent the process ran before (another agent's
 session is never taken over): for Claude Code, any new session ID,
 as today (including its `clear` and `compact` takeover when no process
-can be found); for the others, `clear`, `compact` and `new`, and only when
-the process was found, so two sessions without one can't take each
-other's lease.
+can be found); for Codex, any new session ID, but only when the process
+was found and the session before is idle (its TUI sends `startup` for `/new` and ends the session before
+only later, and its app server runs every client's sessions, see [Codex
+integration](#codex-integration)); for the others, `clear`, `compact` and
+`new`, and only when the process was found, so two sessions without one
+can't take each other's lease.
 
 ### Models
 
@@ -1741,7 +1746,7 @@ Claude Code's `/rewind` runs no hook and keeps its behaviour.
 | Agent | Hooks | Plan |
 |---|---|---|
 | Claude Code | Full; native adapter today | Phase 1 moves it onto the core, unchanged. |
-| Codex CLI (0.174.0) | `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse` and `PostToolUse` with `tool_use_id`, `SubagentStart`, `SubagentStop`, `Stop`, `Interrupt`; `model` and `turn_id` in payloads | Phase 2: native adapter and a Codex plugin in `integrations/codex/`. |
+| Codex CLI (0.174.0) | `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse` and `PostToolUse` with `tool_use_id`, `SubagentStart`, `SubagentStop`, `Stop`, `Interrupt`; `model` and `turn_id` in payloads | Phase 2, done: native adapter and a Codex plugin in `integrations/codex/` (see [Codex integration](#codex-integration)). |
 | pi | In-process TypeScript extension events: `session_start`, `before_agent_start`, `tool_call` / `tool_execution_end` with `toolCallId`, `agent_end`, `agent_settled` (`aborted`), `session_shutdown`, `model_select`, `session_before_fork`, `session_tree` | Phase 3: an extension in `integrations/pi/` sending contract events to `hook event`. |
 | Antigravity CLI (1.5.21) | `SessionStart`, `PreToolUse` / `PostToolUse` with `toolCall.id`, `PreInvocation`, `PostInvocation`, `Stop`; no session end or subagent events | Phase 4: native adapter, tool windows first. |
 | Copilot CLI | Hooks without a tool call ID; a failing `preToolUse` command denies the tool | Deferred until it has call IDs; `watch --agent` meanwhile. |
@@ -1749,21 +1754,8 @@ Claude Code's `/rewind` runs no hook and keeps its behaviour.
 Mappings, to be checked against payloads recorded from the installed
 versions before each adapter ships:
 
-* **Codex**: `SessionStart` → `session.start` (`source`); `SessionEnd` →
-  `session.end`; `UserPromptSubmit` → `prompt` (`turn` = `turn_id`);
-  `PreToolUse` → `tool.start` (`call` = `tool_use_id`); `PostToolUse` →
-  `tool.end` (`completed`, or `failed` when the response says so);
-  `SubagentStart` / `SubagentStop` → `subagent.start` / `subagent.end`
-  (`subagent` = `agent_id`, `report` = `last_assistant_message`); `Stop`
-  → `turn.end` (`reply` = `last_assistant_message`); `Interrupt` →
-  `turn.aborted`; `PermissionRequest` has no `tool_use_id` and maps to
-  nothing (a denied tool's window is abandoned at the turn's end). To
-  verify: that hooks run outside Codex's sandbox and can write
-  `$PAIRTREE_HOME`, the process tree under wrappers, whether `PostToolUse`
-  runs for failed tools other than shell commands, whether `Interrupt`
-  means the tools have stopped, how subagent hooks name their subagent,
-  and which `SessionStart` sources a new session in the same process
-  sends.
+* **Codex**: settled from recorded payloads; see [Codex
+  integration](#codex-integration).
 * **pi**: `session_start` → `session.start` (`reason` as `source`; the
   result's `context` is kept in the extension for `before_agent_start`);
   each user message when pi delivers it to the model (`message_end` of a
@@ -1908,6 +1900,138 @@ returns, are captured by the next sync in whatever context it runs. A
 cancelled tool runs no hook; its window is abandoned as described in
 [Attribution](#attribution).
 
+## Codex integration
+
+`integrations/codex/` is a Codex plugin (a local marketplace,
+`.codex-plugin/plugin.json` and `hooks/hooks.json`) whose hooks call
+`pair-tree hook codex`, the `codex` adapter of the [agent integration
+contract](#agent-integrations). Codex runs a plugin's hooks only once the
+person has trusted them (`/hooks`; Codex keeps the trust by hash in
+`config.toml`). What follows was settled from payloads recorded from
+Codex CLI 0.174.0 (`codex exec`, and the TUI running sessions itself
+and through its app server), kept as fixtures in
+`internal/hooks/testdata/codex/`.
+
+Every payload carries `session_id` (a UUID; a subagent's hooks carry
+its parent's), `cwd`, `hook_event_name` and, but for `SessionEnd`,
+`model`, which every event passes on as `model`; turn-scoped hooks carry
+`turn_id`, passed on as `turn`. The mapping:
+
+* `SessionStart` → `session.start` (`source`; `transcript` =
+  `transcript_path`, kept in the session record only: Codex's rollout
+  format isn't a stable interface, so no reply is read from it).
+* `UserPromptSubmit` → `prompt` (`text` = `prompt`).
+* `PreToolUse` → `tool.start` (`call` = `tool_use_id`, `tool` =
+  `tool_name`: `Bash`, `apply_patch`, MCP and other function tools;
+  `launches_subagents` for the spawn tool, which hooks name
+  `collaborationspawn_agent`).
+* `PostToolUse` → `tool.end` `completed`. Codex runs it after a shell
+  command that exits non-zero too, and has no failure hook: a tool that
+  fails before it runs (an `apply_patch` that doesn't apply) runs no
+  `PostToolUse`, nor does a tool denied at an approval prompt, so their
+  windows are abandoned at the turn's end, like Claude Code's cancelled
+  tools.
+* `SubagentStart` → `subagent.start` with `background` (`subagent` =
+  `agent_id`, `type` = `agent_type`); `SubagentStop` → `subagent.end`
+  (`report` = `last_assistant_message`). A subagent runs beside the
+  spawn tool, which returns at once (the parent waits with
+  `wait_agent`), so it is a background subagent: its report is recorded
+  as an `agent` message, and its windows outlive its turn's end. Its
+  hooks carry the parent's `session_id`, its own `agent_id`, and a
+  `turn_id` of its own, not the parent's, and no launching call. The
+  recordings show `SubagentStart` right after the spawn tool's
+  `PostToolUse`, but the parent's turn can end, and another prompt open,
+  before it arrives, and nothing in it names the spawn call. So the
+  adapter sets `SubagentOwnTurns`: each `tool.start` of a tool that
+  launches subagents queues a launch in `turn.json` (`launches`: the
+  session, lease, the prompt event of its turn, the time), and a
+  `subagent.start` that matches no turn otherwise takes one. If the
+  session's pending launches (those within the tool window limit) all
+  name one turn, the subagent is credited to it; if they name several,
+  which launch it came from can't be told, so it is credited to no turn
+  (`no_turn`: its edits name event 0, its report no `turn`), and the
+  launches left can't be told either (their event becomes -1); without
+  any, it is credited to the session's open turn. Its tools are then
+  credited through the subagent's record. Subagents run no
+  `SessionStart`, `Interrupt` or `SessionEnd` of their own.
+* `Stop` → `turn.end` with `turn` (`reply` = `last_assistant_message`).
+* `Interrupt` → `turn.aborted` with `turn` and `running`. Codex
+  interrupts the turn but not its tools: a running shell command (a
+  background terminal of unified exec) runs on, writes after the
+  interrupt, possibly after the next prompt, and runs no `PostToolUse`.
+  So the turn closes, and the command's window is `interrupted`: it
+  outlives the turn, a change found while it is open is `unknown` and
+  credited to no turn (it may be the command's, the person's or the
+  next turn's), and it is captured, as `unknown` and in no turn
+  (`Closing.no_turn`, so a resumed capture does the same), at its limit
+  or when the session's lease ends. While it is open the session counts
+  as busy, so no other session from the same server takes its lease
+  (a session that ends leaves it to the next capture, which can then
+  miss a later write).
+* `SessionEnd` → `session.end` (`reason`, always `other`).
+* `PermissionRequest`, `PreCompact`, `PostCompact`, `PreModelRequest`
+  and `PostModelRequest` map to nothing; the plugin doesn't register
+  them.
+
+**Output.** A denial is `hookSpecificOutput.permissionDecision: "deny"`
+on `PreToolUse`; context is `additionalContext` on the hooks that take
+it (`SessionStart` is the only one the core gives context to); a warning
+is `systemMessage`. `Stop`, `SubagentStop` and `Interrupt` always get
+JSON (`{}` at least), even when PairDB can't be opened; `SessionEnd`,
+whose output Codex ignores, gets none. The plugin gives `SessionEnd` and
+`Interrupt` three seconds (Codex's maximum; its default is one), and the
+adapter waits two for their locks.
+
+**Sandbox.** Codex runs hooks outside its sandbox (its trust prompt says
+"Hooks can run outside the sandbox after you trust them"): with
+`sandbox_mode = "workspace-write"`, a hook wrote a folder under `$HOME`
+outside the workspace while the agent's own shell command writing the
+same folder failed on a read-only file system. So hooks write
+`$PAIRTREE_HOME` wherever it is; nothing has to be added to the
+sandbox's writable roots.
+
+**Processes and leases.** Hooks are children of the Codex process that
+runs the session (Codex execs them directly; the Nix package's shell
+wrapper execs the native binary, the npm package's Node wrapper starts
+it): `codex exec`, the TUI when it runs the session itself, or else
+Codex's app server, `codex app-server`. By default the TUI starts a
+shared app-server daemon (`$CODEX_HOME/packages/app-server-daemon/…`,
+which Codex updates by itself, so it may be a newer version than the
+TUI) and leaves it running after it exits; editors and the desktop app
+run app servers too. The matcher (`proc.IsCodex`) takes the nearest
+ancestor whose executable is `codex`, so the lease names whichever runs
+the session. Consequences:
+
+* A new session in the same process: the TUI's `/new` sends `startup`,
+  `/clear` sends `clear`, `/resume` `resume`, and each new session's
+  `SessionStart` comes before the previous one's `SessionEnd` (which
+  arrives later, out of order, when Codex unloads it). An app server
+  runs every client's sessions and its hooks don't say which client a
+  session belongs to. So a new session from the found process takes
+  over the lease of the one it ran before whatever its source, if that
+  one is idle: no turn open, no subagent running, and no tool window
+  open but abandoned ones, an interrupted one included (`Adapter.ReplacesAny`). A session still working
+  (another client's, mid-turn) keeps the lease, and the new one is told
+  it isn't recorded, as for any second session. A late `SessionEnd` of
+  a session whose lease is gone changes nothing. Two Codex windows on
+  one checkout through one daemon: the newest records, unless the other
+  is busy when it starts.
+* Under the daemon, quitting the TUI runs no `SessionEnd`: Codex ends a
+  session when it is archived or deleted, when Codex closes normally, or
+  after the conversation has been idle and open in no client for 30
+  minutes; the daemon's restart (after an update) ends its sessions and
+  resumes them (`resume`), which binds them again. Until then the
+  session's lease stays live, since the daemon does; `session release`
+  frees it.
+* Hooks get the daemon's environment, not the TUI's, so
+  `PAIRTREE_HOME`, `PAIRTREE_BIN` and `PAIRTREE_AGENT_PID` must be set
+  where the daemon starts.
+
+**Models.** Every hook but `SessionEnd` names the model (`gpt-6.2-sol`
+in the recordings), a subagent's hooks the subagent's. Edits, replies
+and reports carry it as `author.model`; `blame` shows `codex
+(gpt-6.2-sol)`.
+
 ## Code layout
 
 Go, one module (`github.com/fantashley/pair-tree`), one binary.
@@ -1922,7 +2046,8 @@ internal/cli/         commands (cobra)
 internal/hooks/       the hook core (contract events, session binding) and native adapters
 internal/proc/        process start times and parents, for session leases
 integrations/claude-code/   plugin manifest and hooks.json
-integrations/codex/, pi/, antigravity/   later integrations (see Agent integrations)
+integrations/codex/   Codex plugin: marketplace, manifest and hooks.json
+integrations/pi/, antigravity/   later integrations (see Agent integrations)
 ```
 
 Tests build temporary Git repositories and drive the engine and the CLI end

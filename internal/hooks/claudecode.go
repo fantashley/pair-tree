@@ -44,7 +44,7 @@ var ClaudeCode = &Adapter{
 	Name:           "Claude Code",
 	Match:          proc.IsClaudeCode,
 	AnyReplacement: true,
-	SessionEndWait: time.Second,
+	Waits:          map[string]time.Duration{EventSessionEnd: time.Second},
 	// Windows opened before windows said whether they launch subagents.
 	LegacyLauncher: func(w engine.Window) bool { return AgentTools[w.Tool] },
 }

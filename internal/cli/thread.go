@@ -350,6 +350,9 @@ func subagentOf(ev engine.Event) string {
 	if ev.Subagent == "" {
 		return ""
 	}
+	if ev.Turn <= 0 {
+		return fmt.Sprintf(" (subagent %s, launched in an unknown turn)", ev.Subagent)
+	}
 	return fmt.Sprintf(" (subagent %s, launched in turn #%d)", ev.Subagent, ev.Turn)
 }
 

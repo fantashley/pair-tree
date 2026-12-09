@@ -106,6 +106,12 @@
               cp -r integrations/claude-code $out/share/pair-tree/claude-code
               substituteInPlace $out/share/pair-tree/claude-code/scripts/pair-tree-hook \
                 --replace-fail "packaged='''" "packaged='$out/bin/pair-tree'"
+
+              # The Codex plugin, likewise: a local marketplace whose hook
+              # runs this package's binary.
+              cp -r integrations/codex $out/share/pair-tree/codex
+              substituteInPlace $out/share/pair-tree/codex/scripts/pair-tree-hook \
+                --replace-fail "packaged='''" "packaged='$out/bin/pair-tree'"
             '';
             meta = {
               description = "Record every edit to a Git project with the conversation that caused it";

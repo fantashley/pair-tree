@@ -160,6 +160,10 @@
           "type": "boolean",
           "description": "turn.aborted: the agent says the turn's tools have stopped."
         },
+        "running": {
+          "type": "boolean",
+          "description": "turn.aborted: the agent says the turn's tools keep running; the turn closes and their windows outlive it."
+        },
         "type": {
           "type": "string",
           "description": "subagent.start, subagent.end: the subagent's type."

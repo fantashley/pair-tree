@@ -825,7 +825,8 @@ type MessageOptions struct {
 	InTurn bool
 	// Subagent and Turn mark an agent message as the final report of a
 	// background subagent, launched by the turn whose prompt event is
-	// Turn (Event.Subagent, Event.Turn).
+	// Turn (Event.Subagent, Event.Turn); Turn is 0 if that turn can't be
+	// told.
 	Subagent string
 	Turn     int64
 	// Batch, if set, is the batch ID the message is appended in, chosen
@@ -938,8 +939,8 @@ func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, threa
 	if err != nil {
 		return nil, err
 	}
-	if (opts.Subagent != "" || opts.Turn != 0) && (opts.Role != RoleAgent || opts.Subagent == "" || opts.Turn <= 0) {
-		return nil, errors.New("only an agent message is a subagent's report, naming both the subagent and the turn that launched it")
+	if (opts.Subagent != "" || opts.Turn != 0) && (opts.Role != RoleAgent || opts.Subagent == "" || opts.Turn < 0) {
+		return nil, errors.New("only an agent message is a subagent's report, naming the subagent and, if it can be told, the turn that launched it")
 	}
 	res.Event = Event{Kind: EventMessage, Role: opts.Role, Author: author, Text: opts.Text, Heads: heads,
 		Subagent: opts.Subagent, Turn: opts.Turn, Batch: opts.Batch, Model: opts.Model}

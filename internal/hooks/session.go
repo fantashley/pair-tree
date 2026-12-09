@@ -114,13 +114,15 @@ func (h *handler) resume(thread string) (done bool, err error) {
 
 // replaces reports whether this session.start may take over the lease
 // of a live session the same process ran before (found says whether the
-// process was found): see Adapter.AnyReplacement.
+// process was found): see Adapter.AnyReplacement and ReplacesAny.
 func (h *handler) replaces(found bool) bool {
 	switch {
 	case h.ad.AnyReplacement && found:
 		return true
 	case h.ad.AnyReplacement:
 		return h.ev.Source == "clear" || h.ev.Source == "compact"
+	case h.ad.ReplacesAny && found:
+		return true
 	}
 	return found && (h.ev.Source == "clear" || h.ev.Source == "compact" || h.ev.Source == "new")
 }
@@ -149,6 +151,15 @@ func (h *handler) liveHolder(held *store.Locks, t *engine.Thread, self string, p
 		// same agent is replaced.
 		sameProcess := allowTakeover && o.Agent == h.agentName() && h.replaces(p != nil) && (p != nil && o.Lease.PID == p.PID && o.Lease.Start == p.Start ||
 			p == nil && o.Lease.PID == 0)
+		if sameProcess && state == engine.LeaseLive && h.ad.ReplacesAny && !h.ad.AnyReplacement {
+			// The process runs other sessions too: only an idle one is
+			// replaced, not one still working for another client.
+			busy, err := h.sessionBusy(t.ID, &o)
+			if err != nil {
+				return nil, false, err
+			}
+			sameProcess = !busy
+		}
 		if state == engine.LeaseLive && !sameProcess {
 			if other == nil {
 				other = &o
@@ -172,6 +183,35 @@ func (h *handler) liveHolder(held *store.Locks, t *engine.Thread, self string, p
 		}
 	}
 	return other, takeover && other == nil, nil
+}
+
+// sessionBusy reports whether the session is working on the thread: it
+// has a turn open, a subagent running, or a tool window that isn't
+// abandoned (one left running after the person interrupted its turn
+// included: its tool may still write).
+func (h *handler) sessionBusy(thread string, o *engine.Session) (bool, error) {
+	turn, err := h.eng.Turn(thread)
+	if err != nil {
+		return false, err
+	}
+	if turn.Open != nil && turn.Open.Session == o.ID && turn.Open.Agent == o.Agent {
+		return true, nil
+	}
+	for id := range turn.Subagents {
+		if sa := turn.Subagent(id, o); sa != nil && sa.Running() {
+			return true, nil
+		}
+	}
+	ws, _, err := h.eng.Windows(thread, "")
+	if err != nil {
+		return false, err
+	}
+	for _, w := range ws {
+		if w.Session == o.ID && w.Agent == o.Agent && w.Abandoned == "" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // refuse leaves the session unbound because another live session holds

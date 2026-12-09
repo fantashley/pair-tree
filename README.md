@@ -29,6 +29,7 @@ the thread and turn of the conversation that asked for it
 * [Install](#install)
 * [Getting started](#getting-started)
 * [Recording Claude Code](#recording-claude-code)
+* [Recording Codex](#recording-codex)
 * [Threads](#threads)
 * [Conflicts](#conflicts)
 * [Using the history](#using-the-history): [blame](#blame),
@@ -108,8 +109,10 @@ Manager configuration) and use its package:
 
 The package runs the `git` on your `PATH`, falling back to its own when
 there is none. It also installs the Claude Code plugin under
-`share/pair-tree/claude-code`, whose hooks run the packaged binary: see
-[integrations/claude-code](integrations/claude-code/README.md).
+`share/pair-tree/claude-code` and the Codex plugin under
+`share/pair-tree/codex`, whose hooks run the packaged binary: see
+[integrations/claude-code](integrations/claude-code/README.md) and
+[integrations/codex](integrations/codex/README.md).
 
 `nix develop` gives a shell with Go, `git`, `gopls` and `jj`, and
 `nix flake check` runs `go vet` and the tests.
@@ -237,6 +240,24 @@ sess-1   claude-code  thread_qtbp5xngbksg  live   pid 176258  2026-12-09 07:18
 
 A lease whose process is gone is released by the next hook, sync or
 status; `pair-tree session release SESSION` frees a thread by hand.
+
+## Recording Codex
+
+The Codex plugin in [integrations/codex](integrations/codex/README.md)
+records Codex CLI sessions the same way, through `pair-tree hook codex`:
+prompts, replies, each tool call's changes credited to `codex` with its
+model (`codex (gpt-6.2-sol)` in `blame`), and each subagent's edits and
+final report, credited to the turn that spawned it.
+
+```sh
+codex plugin marketplace add ./integrations/codex
+codex plugin add pair-tree@pair-tree
+```
+
+Then trust its hooks once in `codex` ("Trust all and continue", or
+`/hooks`). With Nix, add `~/.nix-profile/share/pair-tree/codex` as the
+marketplace instead. Leases follow the Codex process that runs the
+session, often its shared app-server daemon: see the plugin's README.
 
 ## Threads
 
@@ -474,7 +495,8 @@ machines and garbage collection, is tracked in the issues labelled
 
 * [docs/DESIGN.md](docs/DESIGN.md): the model, the on-disk formats and
   every command's exact behaviour.
-* [integrations/claude-code](integrations/claude-code/README.md): the
-  Claude Code plugin.
+* [integrations/claude-code](integrations/claude-code/README.md) and
+  [integrations/codex](integrations/codex/README.md): the Claude Code and
+  Codex plugins.
 * [AGENTS.md](AGENTS.md): how to work on Pairtree, for contributors and
   their agents.

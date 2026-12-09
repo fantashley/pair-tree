@@ -51,8 +51,8 @@ each phase is one issue, and phases 2 to 4 need only phase 1:
 | Phase | # | Issue | Needs | Status |
 |---|---|---|---|---|
 | 1 | 52 | Hook core and contract; Claude Code moved onto it unchanged; `hook event`; models; fixture recording and replay | | done |
-| 2 | 53 | Codex CLI adapter and plugin (`integrations/codex/`) | 52 | next |
-| 3 | 54 | pi extension (`integrations/pi/`) | 52 | todo |
+| 2 | 53 | Codex CLI adapter and plugin (`integrations/codex/`) | 52 | done |
+| 3 | 54 | pi extension (`integrations/pi/`) | 52 | next |
 | 4 | 55 | Antigravity CLI adapter and plugin (`integrations/antigravity/`) | 52 | todo |
 
 Phase 1 must keep Claude Code's behaviour exactly: every existing
@@ -143,8 +143,30 @@ to set it up.
    (recording a new worktree from its working copy), replacing stage 1's
    setup steps there. `pair-tree status` shows the bound session and its
    lease; a second live session in the same checkout is told it isn't
-   recorded. Codex, Antigravity and other agents without the plugin keep
-   stage 1's manual sync.
+   recorded. Antigravity and other agents without a plugin keep stage 1's
+   manual sync, and so does Codex until the lead enables its plugin.
+
+   **Codex** (#53; status: **built, not enabled**: enabling it on the
+   lead's machine needs the lead's approval). Once approved, a Codex
+   agent working on Pairtree enables it once, after `go install
+   ./cmd/pair-tree` (the installed binary must have `hook codex`):
+
+   ```sh
+   codex plugin marketplace add /home/ashley/src/pair-tree/integrations/codex
+   codex plugin add pair-tree@pair-tree
+   ```
+
+   then trusts the nine `pair-tree` hooks in `codex` ("Hooks need
+   review" → "Trust all and continue", or `/hooks`). Both land in
+   `~/.codex/config.toml`, which Home Manager's `codex.nix` edits in
+   place (model and MCP servers only), so they last. Unlike Claude
+   Code's, Codex's plugin is a copy in `~/.codex/plugins/cache/`: after
+   changing `integrations/codex/`, run `codex plugin add pair-tree@pair-tree`
+   again and re-trust. Check with `pair-tree status` in a Codex
+   session: it shows the `codex` session and its lease (on the Codex
+   app-server daemon's process, which outlives the TUI: see
+   integrations/codex/README.md). Until then, Codex keeps stage 1's
+   manual sync with `--agent codex`.
 3. **Using the history** (needs 7, 8, 9; status: **active** since
    2026-12-09). Use Pairtree's history in real work instead of jj
    equivalents where they fit, and report what gets in the way as a
@@ -735,8 +757,9 @@ Hook core and contract (#52), `internal/hooks`: `contract.go`,
   `Schema` (embedded). An adapter's lazy fallback for a reply or report
   (Claude Code's transcript) is the unexported `Event.text`, resolved
   under the locks.
-* `Adapter{Agent, Name, Match, AnyReplacement, SessionEndWait,
-  LegacyLauncher}`: `ClaudeCode`, and `Contract` for `hook event`
+* `Adapter{Agent, Name, Match, AnyReplacement, ReplacesAny, Waits,
+  SubagentOwnTurns, LegacyLauncher}`: `ClaudeCode`, `Codex`, and
+  `Contract` for `hook event`
   (agent taken from the event, no matcher, takeover only on `clear`,
   `compact`, `new` with the process found). `ad.handle(ctx, eng, ev,
   opts, stderr)` runs the core. Process lookup: `Event.PID`, then
@@ -748,7 +771,7 @@ Hook core and contract (#52), `internal/hooks`: `contract.go`,
   acts only on the open turn that prompt opened; a late one only appends
   its reply. Claude Code's `Stop` is sent without `turn`. Windows are
   keyed by `call` only.
-* `Run` (claude-code) and `RunEvent` (contract) append each payload to
+* `Run` (claude-code), `RunCodex` and `RunEvent` (contract) append each payload to
   `$PAIRTREE_HOOK_RECORD` (`RecordEnv`). Contract fixtures:
   `testdata/event/*.jsonl` (`@write` lines), replayed by
   `env.replayEvents`; `env.event` runs one event.
@@ -759,6 +782,40 @@ Hook core and contract (#52), `internal/hooks`: `contract.go`,
   ID by their turn; `Window{Actor, Model, LaunchesSubagents, ParentCall,
   Turn}`, `ActorHuman`, `Window.IsAgent()`, `CommonModel`. A capture's
   author is the first open *agent* window's. Search: `model:TEXT`.
+
+Codex integration (#53), `internal/hooks/codex.go`; CLI `hook codex`;
+`integrations/codex/` (a local marketplace, `.codex-plugin/plugin.json`,
+`hooks/hooks.json`, `scripts/pair-tree-hook`), packaged by the flake as
+`share/pair-tree/codex`:
+
+* `CodexAgent` (`codex`), `Codex` (the adapter: `ReplacesAny`, so a new
+  session from the found process takes the lease from an idle one
+  (`sessionBusy`: no open turn, no running subagent, no live window,
+  interrupted ones included);
+  `Waits` of 2s for `session.end` and `turn.aborted`;
+  `SubagentOwnTurns`: launching tools' starts queue an `engine.Launch`
+  in `Turn.Launches` (`liveLaunches`, `launchTurn`, `takeLaunch`,
+  `startedLaunch`), and a `subagent.start` matching no turn takes one,
+  credited to the turn the pending launches share, else to none
+  (`engine.Subagent.NoTurn`; a report may then name no turn), else to
+  the open turn),
+  `CodexInput`, `CodexEvent(in)` (the mapping in DESIGN.md, "Codex
+  integration"; `PermissionRequest` → nil), `RunCodex` (records
+  `$PAIRTREE_HOOK_RECORD`; `{}` for `Stop`, `SubagentStop` and
+  `Interrupt` even without PairDB, nothing for `SessionEnd`),
+  `codexOutput`. Interrupt is `turn.aborted` with the contract's new
+  `running`: the turn closes and the session's windows become
+  `engine.Window.Interrupted` (not a running subagent's), which a
+  turn's end doesn't abandon; while one is open, hook syncs
+  (`syncThread`) and captures (`engine.Closing.NoTurn`) record as
+  `unknown`, in no turn.
+  `proc.IsCodex` (the native `codex`, not its
+  `codex-*` helpers). The Claude Code adapter's `SessionEndWait` became
+  `Waits` (same one second).
+* Fixtures (Codex 0.174.0, redacted: `@CWD@`, `@CODEX_HOME@`,
+  `@REDACTED@`): `testdata/codex/{exec,subagent,interrupt,new-session,
+  failed-patch}.jsonl` with `@write` lines, replayed by
+  `env.replayCodex`; goldens in `testdata/golden/codex/`.
 
 ## How to work
 

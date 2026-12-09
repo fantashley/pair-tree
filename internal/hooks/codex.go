@@ -1,0 +1,209 @@
+package hooks
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"github.com/fantashley/pair-tree/internal/engine"
+	"github.com/fantashley/pair-tree/internal/proc"
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+// CodexAgent is the agent name Codex's sessions, edits and messages are
+// recorded under.
+const CodexAgent = "codex"
+
+// Codex's hook event names that Claude Code's don't cover.
+const (
+	Interrupt         = "Interrupt"
+	PermissionRequest = "PermissionRequest"
+)
+
+// Codex is the codex adapter. Codex runs its hooks outside its sandbox,
+// as children of the process that runs the session: `codex exec`, the
+// TUI when it runs the session itself, or else the app server (a daemon
+// the TUI starts and leaves running, an editor's, the desktop app's),
+// which runs every session of its clients. A TUI starts a new session
+// (/new, /clear, /resume) before it ends the one before, and the server
+// doesn't say which client a session belongs to, so a new session from
+// the process takes over the lease of the one it ran before whatever
+// its source, if that one is idle (no turn open, no subagent or tool
+// running). Codex gives SessionEnd and Interrupt at most three seconds,
+// and each subagent a turn ID of its own: a subagent is credited to the
+// turn of the pending spawn calls, or to none if they name several. See
+// docs/DESIGN.md, "Codex integration".
+var Codex = &Adapter{
+	Agent:            CodexAgent,
+	Name:             "Codex",
+	Match:            proc.IsCodex,
+	ReplacesAny:      true,
+	Waits:            map[string]time.Duration{EventSessionEnd: 2 * time.Second, EventTurnAborted: 2 * time.Second},
+	SubagentOwnTurns: true,
+}
+
+// CodexInput is the JSON a Codex hook reads on stdin. Fields an event
+// doesn't have are empty; unknown fields are ignored. See
+// https://developers.openai.com/codex/hooks.
+type CodexInput struct {
+	// SessionID is the session's ID; a subagent's hooks carry its
+	// parent's.
+	SessionID string `json:"session_id"`
+	// TranscriptPath is the session's rollout file, kept in its record.
+	TranscriptPath string `json:"transcript_path"`
+	Cwd            string `json:"cwd"`
+	HookEventName  string `json:"hook_event_name"`
+	Model          string `json:"model"`
+	// TurnID is the turn the hook runs in: the prompt's (a subagent's
+	// hooks carry the subagent's own turn).
+	TurnID string `json:"turn_id"`
+	// SessionStart: startup, resume, clear, compact or fork.
+	Source string `json:"source"`
+	// SessionEnd: always "other" so far.
+	Reason string `json:"reason"`
+	// UserPromptSubmit.
+	Prompt string `json:"prompt"`
+	// PreToolUse, PostToolUse.
+	ToolName  string `json:"tool_name"`
+	ToolUseID string `json:"tool_use_id"`
+	// Set when the hook runs inside a subagent, and for SubagentStart
+	// and SubagentStop: the subagent's ID and type.
+	AgentID   string `json:"agent_id"`
+	AgentType string `json:"agent_type"`
+	// Stop, SubagentStop: the last assistant message, if any.
+	LastAssistantMessage *string `json:"last_assistant_message"`
+}
+
+// codexLaunches reports whether a Codex tool launches subagents: its
+// spawn_agent tool, which hooks name with its namespace
+// ("collaborationspawn_agent").
+func codexLaunches(tool string) bool { return strings.HasSuffix(tool, "spawn_agent") }
+
+// CodexEvent translates a Codex hook's input into a contract event, or
+// returns nil for a hook Pairtree doesn't handle (PermissionRequest,
+// which names no tool call). See docs/DESIGN.md, "Codex integration".
+func CodexEvent(in *CodexInput) *Event {
+	ev := &Event{V: ContractVersion, Agent: CodexAgent, Session: in.SessionID, Cwd: in.Cwd, Turn: in.TurnID,
+		Subagent: in.AgentID, Model: in.Model}
+	switch in.HookEventName {
+	case SessionStart:
+		ev.Event, ev.Source, ev.Transcript = EventSessionStart, in.Source, in.TranscriptPath
+	case UserPromptSubmit:
+		ev.Event, ev.Text = EventPrompt, in.Prompt
+	case PreToolUse:
+		ev.Event, ev.Call, ev.Tool, ev.LaunchesSubagents = EventToolStart, in.ToolUseID, in.ToolName, codexLaunches(in.ToolName)
+	case PostToolUse:
+		// Codex runs PostToolUse after a shell command that exits non-zero
+		// too, and none after a tool that fails before it runs (an
+		// apply_patch that doesn't apply): a failure syncs as a success
+		// does, so every PostToolUse is completed.
+		ev.Event, ev.Call, ev.Tool, ev.Outcome = EventToolEnd, in.ToolUseID, in.ToolName, OutcomeCompleted
+	case SubagentStart:
+		// Codex's subagents run on beside the tool that spawned them,
+		// which returns at once: they are background subagents, whose
+		// reports are recorded.
+		ev.Event, ev.Type, ev.Background = EventSubagentStart, in.AgentType, true
+	case SubagentStop:
+		ev.Event, ev.Type = EventSubagentEnd, in.AgentType
+		if in.LastAssistantMessage != nil {
+			ev.Report = *in.LastAssistantMessage
+		}
+	case Stop:
+		ev.Event = EventTurnEnd
+		if in.LastAssistantMessage != nil {
+			ev.Reply = *in.LastAssistantMessage
+		}
+	case Interrupt:
+		// The turn stops, but its tools don't: a shell command runs on
+		// (and no PostToolUse follows), so the turn closes and its
+		// windows outlive it, until their limit or the lease ends.
+		ev.Event, ev.Reason, ev.Running = EventTurnAborted, "interrupt", true
+	case SessionEnd:
+		ev.Event, ev.Reason, ev.Turn, ev.Model = EventSessionEnd, in.Reason, "", ""
+	default:
+		return nil
+	}
+	return ev
+}
+
+// RunCodex handles one Codex hook: it reads the hook's JSON from stdin,
+// translates it (CodexEvent), runs the hook core on it, and prints what
+// Codex accepts for the hook on stdout. It returns the exit code, which
+// is always 0: problems are reported on stderr.
+func RunCodex(ctx context.Context, eng *engine.Engine, stdin io.Reader, stdout, stderr io.Writer, opts Options) int {
+	warn := func(format string, args ...any) {
+		fmt.Fprintf(stderr, "pair-tree: warning: "+format+"\n", args...)
+	}
+	var hook string
+	var res Result
+	defer func() {
+		if r := recover(); r != nil {
+			warn("internal error: %v", r)
+		}
+		if out := codexOutput(hook, res); out != nil {
+			if err := json.NewEncoder(stdout).Encode(out); err != nil {
+				warn("writing the hook output: %v", err)
+			}
+		}
+	}()
+	data, err := io.ReadAll(stdin)
+	if err != nil {
+		warn("reading the hook input: %v", err)
+		return 0
+	}
+	record(data, warn)
+	var in CodexInput
+	if err := json.Unmarshal(data, &in); err != nil {
+		warn("reading the hook input: %v", err)
+		return 0
+	}
+	hook = in.HookEventName
+	if err := store.CheckID(in.SessionID); err != nil {
+		warn("%s: session_id: %v", hook, err)
+		return 0
+	}
+	ev := CodexEvent(&in)
+	if ev == nil || eng == nil {
+		return 0
+	}
+	res, err = Codex.handle(ctx, eng, ev, opts, stderr)
+	if err != nil {
+		warn("%s: %v", hook, err)
+	}
+	return 0
+}
+
+// codexOutput writes a result in Codex's channels, or returns nil for no
+// output: a denial as PreToolUse's permission decision, context as
+// additionalContext for the hooks that take it, a warning as
+// systemMessage. Stop, SubagentStop and Interrupt need JSON whenever
+// they exit 0, so they get {} at least; SessionEnd's output is ignored,
+// so it gets none.
+func codexOutput(hook string, res Result) *Output {
+	if hook == SessionEnd {
+		return nil
+	}
+	out := &Output{SystemMessage: res.Warning}
+	switch {
+	case res.Deny != "" && hook == PreToolUse:
+		out.HookSpecificOutput = &Specific{HookEventName: PreToolUse, PermissionDecision: "deny", PermissionDecisionReason: res.Deny}
+	case res.Context != "" && codexContext[hook]:
+		out.HookSpecificOutput = &Specific{HookEventName: hook, AdditionalContext: res.Context}
+	}
+	if out.SystemMessage == "" && out.HookSpecificOutput == nil {
+		switch hook {
+		case Stop, SubagentStop, Interrupt:
+			return out
+		}
+		return nil
+	}
+	return out
+}
+
+// codexContext are the Codex hooks whose output can add context.
+var codexContext = map[string]bool{
+	SessionStart: true, UserPromptSubmit: true, PreToolUse: true, PostToolUse: true, SubagentStart: true,
+}
