@@ -237,6 +237,12 @@ func (e *Engine) mergeHeld(ctx context.Context, held *store.Locks, src, dest str
 			mergeEdits = append(mergeEdits, ed)
 		}
 	}
+	if err := e.setTurnEvent(dw.Owner, false, mergeEdits); err != nil {
+		return res, err
+	}
+	if err := e.setTurnEvent(dw.Owner, false, conflictEdits); err != nil {
+		return res, err
+	}
 	seq := dh.Seq
 	records := []any{}
 	for _, ed := range slices.Concat(mergeEdits, conflictEdits) {

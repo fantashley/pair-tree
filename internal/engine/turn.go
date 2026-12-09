@@ -103,6 +103,50 @@ func (e *Engine) Turn(thread string) (*Turn, error) {
 	return &t, nil
 }
 
+// turnEvent returns the Event of an edit recorded now in a worktree the
+// thread owns: with inTurn (the caller captures the open turn's work,
+// see SyncOptions.InTurn), the prompt event of the thread's open turn;
+// else, or with no turn open, 0. It returns nil for no thread, and for
+// an open turn that doesn't name its prompt (from before turns did), so
+// blame derives it. The caller holds the thread's lock.
+func (e *Engine) turnEvent(thread string, inTurn bool) (*int64, error) {
+	if thread == "" || CheckThreadID(thread) != nil {
+		return nil, nil
+	}
+	if !inTurn {
+		var none int64
+		return &none, nil
+	}
+	t, err := e.Turn(thread)
+	if err != nil {
+		return nil, err
+	}
+	var ev int64
+	if t.Open != nil {
+		if t.Open.Prompt <= 0 {
+			return nil, nil
+		}
+		ev = t.Open.Prompt
+	}
+	return &ev, nil
+}
+
+// setTurnEvent sets the Event of edits made in worktrees thread owns
+// (see turnEvent).
+func (e *Engine) setTurnEvent(thread string, inTurn bool, edits []Edit) error {
+	ev, err := e.turnEvent(thread, inTurn)
+	if err != nil || ev == nil {
+		return err
+	}
+	for i := range edits {
+		if edits[i].Thread == thread {
+			n := *ev
+			edits[i].Event = &n
+		}
+	}
+	return nil
+}
+
 // SaveTurnHeld replaces the thread's turn.json, or removes it when the
 // turn is empty. The caller holds the thread's lock.
 func (e *Engine) SaveTurnHeld(held *store.Locks, thread string, t *Turn) error {
@@ -385,9 +429,9 @@ func (e *Engine) closeAbandonedHeld(ctx context.Context, held *store.Locks, thre
 		if err := e.atStep("capture-sync"); err != nil {
 			return nil, nil, false, err
 		}
-		opts := SyncOptions{Hook: true, Unknown: true, IfChanged: true}
+		opts := SyncOptions{Hook: true, InTurn: true, Unknown: true, IfChanged: true}
 		if cl.Author.Kind == AuthorAgent {
-			opts = SyncOptions{Hook: true, Agent: cl.Author.Name, IfChanged: true}
+			opts = SyncOptions{Hook: true, InTurn: true, Agent: cl.Author.Name, IfChanged: true}
 		}
 		if c.Syncs, c.Failed, err = e.SyncThreadHeld(ctx, held, thread, opts); err != nil {
 			return nil, nil, false, err

@@ -162,6 +162,8 @@ $PAIRTREE_HOME/
     turn.json               the open turn and tool windows, if any
     revert.json             an unfinished revert's plan, if any
     delete.json             the worktrees an unfinished delete removes, if any
+    rename.json             an unfinished rename (its event's batch and text,
+                            the new title), if any
   worktrees/<worktree-id>/
     worktree.json           project, source folder, source (commit or working
                             copy), base commit, fork origin, owner,
@@ -240,7 +242,7 @@ Every change to a worktree is a record in `edits.jsonl`.
 ```json
 {"seq":12,"batch":"b_…","time":"2026-12-08T10:00:00Z","op":"write",
  "path":"src/main.go","before":{…entry…},"after":{…entry…},
- "thread":"thread_…","author":{"kind":"agent","name":"claude-code"},
+ "thread":"thread_…","event":7,"author":{"kind":"agent","name":"claude-code"},
  "origin":"sync"}
 ```
 
@@ -255,6 +257,14 @@ Every change to a worktree is a record in `edits.jsonl`.
   `revert`, `resolve` or `conflict`. A `merge` edit also names its source
   state (`src`: worktree and sequence), and a `revert` edit that writes a
   path names the state it restores (`src`, in its own worktree), for blame.
+* `event` is the turn the edit was made in: the event of the user message
+  that opened `thread`'s turn (`turn.json`'s open turn). Only the syncs
+  that capture a turn's work name it: a hook's sync, the capture of
+  abandoned tool windows, and the sync before the turn's reply (`Stop`).
+  Every other edit has `0`: a manual or `watch` sync (even while a turn
+  is open, since a session that is gone may have left it open), the sync
+  before a new prompt, a merge, a revert. Edits recorded before the field
+  existed have none: blame derives it (see [Agent blame](#agent-blame)).
 
 A worktree's state at sequence `n` is `start.json` with records `1..n`
 applied. `start.json` is a full copy of the manifest the worktree started
@@ -403,6 +413,10 @@ is published. Should an install still find another spelling in the way (at
 the path or a folder above it; a link where a folder was doesn't count),
 the path is left out of the last-synced manifest, so the next sync installs it
 again rather than taking its absence for a deletion.
+"Spelled alike but for case" means equal under Unicode's canonical
+caseless match (full case folding between canonical decompositions), so
+names such a file system may take for one are refused: `Σ` and `ς`, `ß`
+and `ss`, and a name's composed and decomposed forms.
 
 1. **Displace**: rename the file or symlink at the path into the slot,
    which is new, with a plain `rename` (never a copy, or a link and
@@ -1056,7 +1070,8 @@ file), fsyncs the folders the registration renamed into and then removes
 it. The same happens when an explicit mount made the folder a checkout
 of another worktree after an adopt was interrupted: then the intent's
 worktree, if it was never published, has its folder removed, and if it
-was, it is left detached with a warning.
+was, it is left as it is (settling neither checks nor changes it:
+something may have attached or mounted it since) with a warning.
 
 **Records.** `checkouts/<id>.json` holds the checkout's path (absolute,
 symlinks resolved), worktree, kind (`managed` or `adopted`), last-synced
@@ -1237,9 +1252,16 @@ a line diff (`internal/difftext`).
   have no commit).
 * Each recorded line names its edit: worktree and sequence, the path and
   line number in the file that edit wrote, op, origin, author, thread,
-  time, and the **event**: the thread's last message recorded before the
-  edit (the last whose `heads` for the worktree are below the edit's
-  sequence), the turn of the conversation it belongs to.
+  time, and the **event**: the user message whose turn the edit was made
+  in, so `thread show T --messages E-E` shows what it was written for.
+  An edit made outside any turn has no event, and blame shows its
+  worktree and sequence instead of thread and event. The edit's `event`
+  says which; for an edit recorded before edits had it, the event is the
+  thread's last user message recorded before the edit (the last whose
+  `heads` for the worktree are below the edit's sequence), unless an
+  agent message or a revert (either of which ends a turn), or the
+  worktree's detach or attach, came between them; a revert's own edits
+  have none.
 * `-L A,B` shows lines `A` to `B`; `--json` gives the lines with their
   status (`recorded`, `git-only` or `unrecorded`), edit and commit. Binary
   files are refused.
@@ -1351,6 +1373,7 @@ pair-tree thread search QUERY            title:, repo:, body:, is:archived,
                                          after:, before:, wrote:PATH#La-Lb
 pair-tree thread revert T [--to EVENT]     without --to, resume an interrupted revert
 pair-tree thread fork T [--name N] [--at EVENT] [--author NAME]
+pair-tree thread rename T TITLE
 pair-tree thread archive|unarchive T
 pair-tree thread delete T [--force]      without --force, print what would go
 
@@ -1391,6 +1414,15 @@ and hunks.
 
 `thread create --prompt P` appends `P` as the first `user` message (syncing
 first, as `append` does); without `--title`, its first line is the title.
+A thread takes a title from a prompt only while it has none (the Claude
+Code hooks title a thread by its first prompt), so the first one sticks;
+`thread rename` replaces it, under the thread's locks, recording a
+`system` message that names the old and new titles. Like `archive`, it
+refuses while a revert or delete of the thread is unfinished. It writes
+`rename.json` (the message's batch ID, its text and the new title), appends
+the message in that batch unless the log has it, fsyncs the log, saves
+`thread.json`, and removes `rename.json`; the next rename of the thread
+finishes an interrupted one first, so its message is never repeated.
 
 `thread search` matches every part of the query. Words match the title or
 any message; `"double quotes"` group words; text matches ignore case.

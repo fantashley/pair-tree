@@ -103,14 +103,18 @@ func TestBlameAuthors(t *testing.T) {
 	base := r.Commit("first")
 	thread, wt, dir := threadWith(t, e, r.Dir)
 	ap := appendMsg(t, e, thread, MessageOptions{Role: RoleUser, Author: "Ann", Text: "add lines", Sync: true})
+	// A turn opens on the prompt, as the hooks open one.
+	setTurn(t, e, thread, &OpenTurn{Session: "s1", Agent: "claude-code", Prompt: ap.Event.Seq})
 
 	write(t, dir, "f.txt", "one\nTWO\nthree\nfour\n", 0o644)
-	doSync(t, e, dir, SyncOptions{Agent: "claude-code"})
+	doSync(t, e, dir, SyncOptions{Agent: "claude-code", InTurn: true})
 	s1 := lastSeq(t, e, wt)
 	write(t, dir, "f.txt", "one\nTWO\nthree\nfour\nfive\n", 0o644)
-	doSync(t, e, dir, SyncOptions{Agent: "codex"})
+	doSync(t, e, dir, SyncOptions{Agent: "codex", InTurn: true})
 	s2 := lastSeq(t, e, wt)
-	reply := appendMsg(t, e, thread, MessageOptions{Role: RoleAgent, Author: "codex", Text: "done"})
+	appendMsg(t, e, thread, MessageOptions{Role: RoleAgent, Author: "codex", Text: "done"})
+	// The turn is left open, as a session that died without ending it
+	// leaves it: a manual sync still makes its edits outside any turn.
 	write(t, dir, "f.txt", "zero\none\nTWO\nthree\nfour\nfive\n", 0o644)
 	doSync(t, e, dir, SyncOptions{Author: "Bob"})
 	s3 := lastSeq(t, e, wt)
@@ -126,12 +130,22 @@ func TestBlameAuthors(t *testing.T) {
 	if texts(res) != "zero\none\nTWO\nthree\nfour\nfive\nsix\n" {
 		t.Errorf("text %q", texts(res))
 	}
-	// The lines' events: the last message before each edit.
+	// The lines' events: the prompt of the turn each edit was made in;
+	// none for Bob's, a manual sync.
 	l := res.Lines
 	if l[2].Edit.Thread != thread || l[2].Edit.Event == nil || *l[2].Edit.Event != ap.Event.Seq ||
 		l[5].Edit.Event == nil || *l[5].Edit.Event != ap.Event.Seq ||
-		l[0].Edit.Event == nil || *l[0].Edit.Event != reply.Event.Seq {
+		l[0].Edit.Thread != thread || l[0].Edit.Event != nil {
 		t.Errorf("events %+v %+v %+v", l[0].Edit, l[2].Edit, l[5].Edit)
+	}
+	for _, ed := range allEdits(t, e, wt) {
+		want := int64(0)
+		if ed.Seq == s1 || ed.Seq == s2 {
+			want = ap.Event.Seq
+		}
+		if ed.Seq > ap.Event.Heads[wt] && (ed.Event == nil || *ed.Event != want) {
+			t.Errorf("edit %d records event %v, want %d", ed.Seq, ed.Event, want)
+		}
 	}
 	if l[2].Edit.Author != (Author{Kind: AuthorAgent, Name: "claude-code"}) || l[2].Edit.Line != 2 || l[2].Edit.Origin != OriginSync {
 		t.Errorf("edit %+v", l[2].Edit)
@@ -942,3 +956,73 @@ func TestBlameResolveTakesSideByType(t *testing.T) {
 	}
 	wantWho(t, blameFile(t, e, filepath.Join(sc.mainDir, "b"), BlameOptions{}), side)
 }
+
+// setTurn opens (or, with nil, closes) the thread's turn, as the hooks do.
+func setTurn(t *testing.T, e *Engine, thread string, open *OpenTurn) {
+	t.Helper()
+	held, err := e.s.Lock(context.Background(), store.ThreadLock(thread))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	turn, err := e.Turn(thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	turn.Open = open
+	if err := e.SaveTurnHeld(held, thread, turn); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Edits recorded before edits named their turn take the event from the
+// thread's events: the last user message before them, unless an agent
+// message or a revert ended its turn first.
+func TestBlameEventOfOldEdits(t *testing.T) {
+	e := newEngine(t)
+	const th, wt = "thread_aaaaaaaaaaaa", "wt_aaaaaaaaaaaa"
+	b := e.newBlamer(context.Background())
+	msg := func(seq int64, role string, head int64) Event {
+		return Event{Seq: seq, Kind: EventMessage, Role: role, Heads: Heads{wt: head}}
+	}
+	b.events[th] = []Event{
+		msg(1, RoleUser, 0),
+		msg(2, RoleSystem, 3),
+		msg(3, RoleAgent, 5),
+		msg(4, RoleUser, 7),
+		{Seq: 5, Kind: EventRevert, Heads: Heads{wt: 9}},
+		msg(6, RoleUser, 10),
+		{Seq: 7, Kind: EventMessage, Role: RoleUser, Heads: Heads{"wt_other": 1}},
+		// Detached, the reply recorded without wt, then attached again.
+		{Seq: 8, Kind: EventDetach, Worktree: wt, Head: ptr(int64(12))},
+		{Seq: 9, Kind: EventMessage, Role: RoleAgent, Heads: Heads{}},
+		{Seq: 10, Kind: EventAttach, Worktree: wt, Head: ptr(int64(14))},
+	}
+	zero, four := int64(0), int64(4)
+	for _, tc := range []struct {
+		ed   Edit
+		want int64 // 0: none
+	}{
+		{Edit{Seq: 1, Thread: th}, 1},
+		{Edit{Seq: 4, Thread: th}, 1}, // a system message doesn't end the turn
+		{Edit{Seq: 5, Thread: th}, 1}, // synced before the reply
+		{Edit{Seq: 6, Thread: th}, 0}, // after the reply: no turn
+		{Edit{Seq: 8, Thread: th}, 4},
+		{Edit{Seq: 8, Thread: th, Origin: OriginRevert}, 0},
+		{Edit{Seq: 10, Thread: th}, 0}, // after the revert
+		{Edit{Seq: 11, Thread: th}, 6},
+		{Edit{Seq: 11}, 0},
+		{Edit{Seq: 15, Thread: th}, 0}, // after the detach
+
+		// An edit that records its turn says.
+		{Edit{Seq: 6, Thread: th, Event: &four}, 4},
+		{Edit{Seq: 8, Thread: th, Event: &zero}, 0},
+	} {
+		got := b.event(&tc.ed, wt)
+		if tc.want == 0 && got != nil || tc.want != 0 && (got == nil || *got != tc.want) {
+			t.Errorf("edit %+v: event %v, want %d", tc.ed, got, tc.want)
+		}
+	}
+}
+
+func ptr[T any](v T) *T { return &v }

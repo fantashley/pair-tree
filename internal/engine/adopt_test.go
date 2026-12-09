@@ -337,7 +337,7 @@ func TestAdoptFolderRemovesUnpublished(t *testing.T) {
 func TestExplicitMountThenSettle(t *testing.T) {
 	for _, tc := range []struct{ stop, mount, warn string }{
 		{"adopt-mount", "same", ""},
-		{"adopt-mount", "other", "left detached"},
+		{"adopt-mount", "other", "left as it is"},
 		{"head", "other", ""},
 	} {
 		t.Run(tc.stop+"-"+tc.mount, func(t *testing.T) {

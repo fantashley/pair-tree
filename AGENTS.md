@@ -300,7 +300,11 @@ Sync (issue 4), `internal/engine/sync.go`, `scan.go`, `dirtree.go`,
 * Edits: `op` write/delete/rename (`From`), `Before`/`After`, `Thread` =
   the worktree's owner (or none), `Author{human, --author or Git
   user.name}` or `{agent, --agent}`, `Origin: sync`, one `Time` per
-  batch. Renames: a deleted and an added path with the same type and
+  batch. `Event` (`*int64`): the prompt event of the owner's open turn
+  for syncs with `SyncOptions.InTurn` (hooks' syncs, abandoned-window
+  captures, `MessageOptions.InTurn` for Stop's reply), else 0; set by
+  `setTurnEvent` in sync, merge and revert; nil in edits recorded before
+  it existed. Renames: a deleted and an added path with the same type and
   hash (same basename preferred).
 * `Pending{Batch, Synced{Seq, Manifest}, Ops[]{N, Path, From, To},
   Folders, Rescued}`: ops are removals deepest first, then creations
@@ -327,7 +331,11 @@ Sync (issue 4), `internal/engine/sync.go`, `scan.go`, `dirtree.go`,
   Plans refuse a file or link at `.pairtree` and writes below nested
   repositories/submodules (skipped from every scan source, found by a
   `.git` above a path), and on a case-insensitive file system case
-  collisions (`checkCaseCollisions`, `checkOtherSpellings`). Recovery
+  collisions (`checkCaseCollisions`, `checkOtherSpellings`,
+  `walker.actual` when exact; names are compared by `foldName` /
+  `sameFolded`: full Unicode case folding between canonical
+  decompositions, never `strings.ToLower`; checks that a path is
+  Pairtree's own keep `strings.EqualFold`). Recovery
   treats a rescued save from an op as proof its displacement ran. Test steps
   (`Engine.step`): `pending`, `append`, `head`, `rmdir`, `displace`,
   `install`, `check`, `rescue`, `rescue-data`, `fsync`, `finish`,
@@ -384,7 +392,12 @@ Threads (issue 6), `internal/engine/thread.go`, `thread_delete.go`,
 * `ParseQuery` / `SearchThreads(*Query)`: see DESIGN, Command surface, for
   the qualifiers and how `wrote:PATH#La-Lb` approximates changed lines
   (`changedSpan`).
-* CLI: `thread create|list|show|append|search|archive|unarchive|delete`.
+* CLI: `thread create|list|show|append|search|rename|archive|unarchive|delete`.
+  `RenameThread(ctx, id, title)` → `ThreadRenamed{Thread, Changed,
+  Event}` (ThreadLocks; `rename.json` intent (`RenameFile`), the `system`
+  event in its batch, log fsync, `thread.json`, intent removed; the next
+  rename finishes an interrupted one; steps `rename-intent`,
+  `rename-event`, `rename-title`).
   `threadFor` resolves a thread: the argument, else `$PAIRTREE_THREAD`,
   else the owner of the checkout around the current folder; `worktree
   attach|detach` use it for `--thread`. `gitx.UserConfig` reads Git
@@ -632,7 +645,10 @@ Blame and commit tracking (issue 9), `internal/engine/blame.go`,
   the resolution took whole, matched by its entry through
   `blamer.entryAt`, comes first); disk blame
   starts from `Synced.View()` (`conflictFile` for a side's subtree). Git-only lines get their commit from `git blame --contents`
-  of the worktree's base commit.
+  of the worktree's base commit. `blamer.event(ed, wt)`: the edit's
+  `Event` (0 is none), else derived from the thread's events (the last
+  user message before it, unless an agent message, a revert, or the
+  worktree's attach or detach came between).
 * `CommitRecord{Seq, Batch, Kind: "commit", Time, Commit, Checkout,
   Paths map[path]editSeq}`; `SyncHeld` calls `recordCommits` after its
   transactions (not for a revert's syncs; steps `commits-append`,

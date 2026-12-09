@@ -791,6 +791,9 @@ func (e *Engine) restoreWorktree(ctx context.Context, held *store.Locks, p *Reve
 		}
 		edits = append(edits, ed)
 	}
+	if err := e.setTurnEvent(p.Thread, false, edits); err != nil {
+		return 0, err
+	}
 	log, err := e.s.WorktreeLog(id, EditsLog)
 	if err != nil {
 		return 0, err

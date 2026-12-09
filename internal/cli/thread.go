@@ -55,7 +55,7 @@ the current folder.`,
 	}
 	cmd.AddCommand(a.threadCreateCommand(), a.threadListCommand(), a.threadShowCommand(),
 		a.threadAppendCommand(), a.threadSearchCommand(), a.threadRevertCommand(), a.threadForkCommand(),
-		a.threadArchiveCommand(true), a.threadArchiveCommand(false), a.threadDeleteCommand())
+		a.threadRenameCommand(), a.threadArchiveCommand(true), a.threadArchiveCommand(false), a.threadDeleteCommand())
 	return cmd
 }
 
@@ -607,6 +607,41 @@ between them; deleting the file matches any lines.`,
 				return err
 			}
 			return a.printThreads(ts)
+		},
+	}
+}
+
+func (a *app) threadRenameCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "rename [T] TITLE",
+		Short: "Give a thread a new title",
+		Long: `Give thread T the title TITLE (one line), recording the rename as a
+system message in the thread. A thread takes its first prompt's title
+only while it has none, so a renamed thread keeps its title. A thread
+with an unfinished revert or delete can't be renamed.`,
+		Args: cobra.RangeArgs(1, 2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			arg, title := "", args[len(args)-1]
+			if len(args) == 2 {
+				arg = args[0]
+			}
+			id, err := a.threadFor(arg, "give a thread T")
+			if err != nil {
+				return err
+			}
+			r, err := a.eng.RenameThread(cmd.Context(), id, title)
+			if err != nil {
+				return err
+			}
+			if a.json {
+				return a.printJSON(r)
+			}
+			if !r.Changed {
+				_, err = fmt.Fprintf(a.stdout, "%s is already titled %q\n", id, r.Thread.Title)
+				return err
+			}
+			_, err = fmt.Fprintf(a.stdout, "renamed %s to %q\n", id, r.Thread.Title)
+			return err
 		},
 	}
 }

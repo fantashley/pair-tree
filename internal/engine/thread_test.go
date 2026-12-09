@@ -1114,3 +1114,126 @@ func TestDetachOwnerWithoutThread(t *testing.T) {
 		t.Errorf("detach for another missing thread: %v", err)
 	}
 }
+
+func TestThreadRename(t *testing.T) {
+	e := newEngine(t)
+	ctx := context.Background()
+	res, err := e.CreateThread(ctx, ThreadOptions{Prompt: "Reply with exactly: smoke test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := res.Thread.ID
+	if res.Thread.Title != "Reply with exactly: smoke test" {
+		t.Fatalf("title %q", res.Thread.Title)
+	}
+	for _, bad := range []string{"", "  ", "two\nlines", "tab\there"} {
+		if _, err := e.RenameThread(ctx, id, bad); err == nil {
+			t.Errorf("rename to %q: no error", bad)
+		}
+	}
+
+	// Interrupted after the event: running it again finishes it, without
+	// a second event.
+	e.step = func(name string) error {
+		if name == "rename-event" {
+			return errors.New("stop")
+		}
+		return nil
+	}
+	if _, err := e.RenameThread(ctx, id, "Pairtree development"); err == nil {
+		t.Fatal("not stopped")
+	}
+	e.step = nil
+	if th, _ := e.Thread(id); th.Title != res.Thread.Title {
+		t.Fatalf("title saved early: %q", th.Title)
+	}
+	r, err := e.RenameThread(ctx, id, "  Pairtree development ")
+	if err != nil || !r.Changed || r.Thread.Title != "Pairtree development" || r.Event != nil {
+		t.Fatalf("rename: %+v %v", r, err)
+	}
+	evs := events(t, e, id)
+	last := evs[len(evs)-1]
+	if len(evs) != 2 || last.Kind != EventMessage || last.Role != RoleSystem ||
+		last.Text != `Renamed the thread from "Reply with exactly: smoke test" to "Pairtree development".` {
+		t.Fatalf("events: %+v", evs)
+	}
+	if th, _ := e.Thread(id); th.Title != "Pairtree development" {
+		t.Fatalf("saved title %q", th.Title)
+	}
+
+	// Again: nothing changes.
+	r, err = e.RenameThread(ctx, id, "Pairtree development")
+	if err != nil || r.Changed || r.Event != nil || len(events(t, e, id)) != 2 {
+		t.Fatalf("rename again: %+v %v", r, err)
+	}
+
+	// A later prompt doesn't replace it.
+	held, err := e.s.Lock(ctx, store.ThreadLock(id))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = e.TitleFromPromptHeld(held, id, "another prompt")
+	held.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th, _ := e.Thread(id); th.Title != "Pairtree development" {
+		t.Errorf("prompt retitled it: %q", th.Title)
+	}
+
+	// A rename with a new title records the event.
+	r, err = e.RenameThread(ctx, id, "Pairtree")
+	if err != nil || !r.Changed || r.Event == nil || r.Event.Seq != 3 {
+		t.Fatalf("second rename: %+v %v", r, err)
+	}
+
+	// Interrupted before its event, then another message, then a
+	// rename to another title: the first finishes, then the second.
+	for _, stop := range []string{"rename-intent", "rename-title"} {
+		before := len(events(t, e, id))
+		e.step = func(name string) error {
+			if name == stop {
+				return errors.New("stop")
+			}
+			return nil
+		}
+		if _, err := e.RenameThread(ctx, id, "First "+stop); err == nil {
+			t.Fatalf("%s: not stopped", stop)
+		}
+		e.step = nil
+		appendMsg(t, e, id, MessageOptions{Role: RoleAgent, Author: "claude-code", Text: "meanwhile"})
+		r, err = e.RenameThread(ctx, id, "Second "+stop)
+		if err != nil || !r.Changed || r.Thread.Title != "Second "+stop || r.Event == nil {
+			t.Fatalf("%s: rename after an interrupted one: %+v %v", stop, r, err)
+		}
+		var renames []string
+		for _, ev := range events(t, e, id)[before:] {
+			if ev.Role == RoleSystem {
+				renames = append(renames, ev.Text)
+			}
+		}
+		if len(renames) != 2 || !strings.Contains(renames[0], `to "First `+stop) || !strings.Contains(renames[1], `from "First `+stop) {
+			t.Errorf("%s: renames %q", stop, renames)
+		}
+		if ip, _ := e.threadPath(id, RenameFile); fileExists(ip) {
+			t.Errorf("%s: rename.json left", stop)
+		}
+	}
+
+	// Refused while a revert is unfinished.
+	p := startReverting(t, e, id)
+	if _, err := e.RenameThread(ctx, id, "Other"); !errors.Is(err, ErrReverting) {
+		t.Errorf("rename while reverting: %v", err)
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.RenameThread(ctx, store.NewID(store.PrefixThread), "x"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("missing thread: %v", err)
+	}
+}
+
+func fileExists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil
+}

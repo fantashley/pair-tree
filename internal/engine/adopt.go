@@ -210,7 +210,7 @@ func (e *Engine) readAdoptIntent(intentPath, top string) (intent adoptIntent, ok
 // as far as registering it, or by an explicit mount. Then it settles the
 // intent, if any: if the checkout isn't of the intent's worktree, a
 // never-published worktree's folder is removed, and a published one is
-// left detached, with a warning; then, once the registration is durable
+// left as it is, unchecked, with a warning; then, once the registration is durable
 // (an interrupted adopt may not have synced its folders), the intent is
 // removed. The caller holds the folder's lock.
 func (e *Engine) adoptedAlready(ctx context.Context, top, intentPath string, intent *adoptIntent, out *Adopted) (bool, error) {
@@ -234,7 +234,7 @@ func (e *Engine) adoptedAlready(ctx context.Context, top, intentPath string, int
 		case err != nil:
 			return true, err
 		default:
-			out.Warnings = append(out.Warnings, fmt.Sprintf("worktree %s, from an interrupted adopt of %s, is left detached: the folder is checkout %s of worktree %s now",
+			out.Warnings = append(out.Warnings, fmt.Sprintf("worktree %s, from an interrupted adopt of %s, is left as it is: the folder is checkout %s of worktree %s now",
 				intent.Worktree, top, ref.ID, w.ID))
 		}
 	}

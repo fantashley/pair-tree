@@ -158,6 +158,7 @@ func TestThreadCLI(t *testing.T) {
 	mustFail(t, "unfinished revert", "thread", "append", "--role", "agent", "x")
 	mustFail(t, "unfinished revert", "worktree", "detach", wt)
 	mustFail(t, "unfinished revert", "thread", "delete", "--force")
+	mustFail(t, "unfinished revert", "thread", "rename", "Renamed")
 	out, _ = mustRun(t, "status")
 	if !strings.Contains(out, "unfinished revert") {
 		t.Errorf("status:\n%s", out)
@@ -182,6 +183,21 @@ func TestThreadCLI(t *testing.T) {
 		t.Errorf("search --json: %s %v", out, err)
 	}
 	mustFail(t, "is:open", "thread", "search", "is:open")
+	out, _ = mustRun(t, "thread", "rename", other, "Other work")
+	if out != "renamed "+other+" to \"Other work\"\n" {
+		t.Errorf("rename: %q", out)
+	}
+	out, _ = mustRun(t, "thread", "rename", "--json", other, "Other work")
+	var renamed engine.ThreadRenamed
+	if err := json.Unmarshal([]byte(out), &renamed); err != nil || renamed.Changed || renamed.Thread.Title != "Other work" {
+		t.Errorf("rename --json again: %s %v", out, err)
+	}
+	if out, _ = mustRun(t, "thread", "list"); !strings.Contains(out, "Other work") {
+		t.Errorf("list after rename:\n%s", out)
+	}
+	if out, _ = mustRun(t, "thread", "show", other); !strings.Contains(out, `Renamed the thread`) {
+		t.Errorf("show after rename:\n%s", out)
+	}
 	out, _ = mustRun(t, "thread", "archive", other)
 	if out != "archived "+other+"\n" {
 		t.Errorf("archive: %q", out)

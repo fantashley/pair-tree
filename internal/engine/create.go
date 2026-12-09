@@ -419,7 +419,9 @@ func (w *walker) actual(p string) (string, bool, error) {
 		if !found {
 			var alike []string
 			for n := range names {
-				if strings.EqualFold(n, name) {
+				// Full folding only where the file system is known to
+				// ignore case.
+				if w.exact && sameFolded(n, name) || !w.exact && strings.EqualFold(n, name) {
 					alike = append(alike, n)
 				}
 			}

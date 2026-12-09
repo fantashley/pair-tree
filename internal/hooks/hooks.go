@@ -407,7 +407,7 @@ func (h *handler) unbind(s *engine.Session, why string) {
 // does, and records a failure as a system event and a warning: it
 // never stops the hook.
 func (h *handler) syncThread(held *store.Locks, thread string, opts engine.SyncOptions) error {
-	opts.Hook, opts.IfChanged = true, true
+	opts.Hook, opts.IfChanged, opts.InTurn = true, true, true
 	results, failed, err := h.eng.SyncThreadHeld(h.ctx, held, thread, opts)
 	if err != nil {
 		return err
@@ -700,7 +700,7 @@ func (h *handler) stop(held *store.Locks, s *engine.Session, t *engine.Thread) e
 		}
 	} else {
 		ap, err := h.eng.AppendMessageHeld(h.ctx, held, t.ID, engine.MessageOptions{
-			Role: engine.RoleAgent, Author: Agent, Text: reply, Sync: true,
+			Role: engine.RoleAgent, Author: Agent, Text: reply, Sync: true, InTurn: true,
 		})
 		if err != nil {
 			return err

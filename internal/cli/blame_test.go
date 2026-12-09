@@ -38,7 +38,9 @@ func TestBlameCLI(t *testing.T) {
 		t.Fatalf("blame:\n%s", out)
 	}
 	for i, want := range []string{
-		"Test Author  git " + base[:12], "claude-code  " + thread, "claude-code  " + thread, "unrecorded   -",
+		// A manual sync makes its edits outside any turn: they name the
+		// record, not the thread's event.
+		"Test Author  git " + base[:12], "claude-code  " + wt + "@", "claude-code  " + wt + "@", "unrecorded   -",
 	} {
 		if !strings.HasPrefix(lines[i], want) {
 			t.Errorf("line %d: %q, want it to start with %q", i+1, lines[i], want)

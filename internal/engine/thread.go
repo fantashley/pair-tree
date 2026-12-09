@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/fantashley/pair-tree/internal/gitx"
 	"github.com/fantashley/pair-tree/internal/store"
@@ -622,6 +623,161 @@ func (e *Engine) SetArchived(ctx context.Context, id string, archived bool) (t *
 	return t, true, nil
 }
 
+// ThreadRenamed is the result of RenameThread.
+type ThreadRenamed struct {
+	Thread *Thread `json:"thread"`
+	// Changed is false when the thread had the title already.
+	Changed bool `json:"changed"`
+	// Event is the system event recording the rename, if this call
+	// appended it.
+	Event *Event `json:"event,omitempty"`
+}
+
+// RenameFile is a thread's rename intent: written before the rename's
+// event is appended, removed once thread.json has the new title.
+const RenameFile = "rename.json"
+
+// renameIntent is rename.json: the batch the rename's event is appended
+// in, the event's text, and the new title.
+type renameIntent struct {
+	Batch string `json:"batch"`
+	Text  string `json:"text"`
+	Title string `json:"title"`
+}
+
+// RenameThread gives the thread a new title, holding ThreadLocks (the
+// system event that records it holds the heads). It refuses an empty or
+// multi-line title, and a thread with an unfinished revert or delete.
+// It writes an intent (rename.json), appends the event in the intent's
+// batch, makes it durable, saves thread.json and removes the intent; the
+// next rename of the thread finishes an interrupted one first, without
+// repeating its event. A thread renamed keeps its title: only a thread
+// without one takes it from a prompt.
+func (e *Engine) RenameThread(ctx context.Context, id, title string) (*ThreadRenamed, error) {
+	if err := CheckThreadID(id); err != nil {
+		return nil, err
+	}
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return nil, errors.New("a thread's title can't be empty")
+	}
+	if strings.ContainsFunc(title, unicode.IsControl) {
+		return nil, errors.New("a thread's title is one line, without control characters")
+	}
+	if _, err := e.Thread(id); err != nil {
+		return nil, err
+	}
+	var res *ThreadRenamed
+	err := e.s.WithLocks(ctx, func() ([]store.LockKey, error) {
+		return e.ThreadLocks(id)
+	}, func(held *store.Locks) error {
+		if _, err := e.Thread(id); err != nil {
+			return err
+		}
+		if err := e.CheckThreadSettled(id); err != nil {
+			return err
+		}
+		ip, err := e.threadPath(id, RenameFile)
+		if err != nil {
+			return err
+		}
+		res = &ThreadRenamed{}
+		// An interrupted rename first.
+		var pending renameIntent
+		switch err := store.ReadJSON(ip, &pending); {
+		case err == nil:
+			ev, err := e.finishRenameHeld(held, id, ip, &pending)
+			if err != nil {
+				return err
+			}
+			if pending.Title == title {
+				res.Changed, res.Event = true, ev
+			}
+		case !errors.Is(err, fs.ErrNotExist):
+			return err
+		}
+		t, err := e.Thread(id)
+		if err != nil {
+			return err
+		}
+		res.Thread = t
+		if t.Title == title {
+			return nil
+		}
+		in := &renameIntent{Batch: store.NewID(store.PrefixBatch), Title: title,
+			Text: fmt.Sprintf("Renamed the thread to %q.", title)}
+		if t.Title != "" {
+			in.Text = fmt.Sprintf("Renamed the thread from %q to %q.", t.Title, title)
+		}
+		if err := e.s.WriteJSON(ip, in); err != nil {
+			return err
+		}
+		if res.Event, err = e.finishRenameHeld(held, id, ip, in); err != nil {
+			return err
+		}
+		res.Changed = true
+		res.Thread, err = e.Thread(id)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res, nil
+}
+
+// finishRenameHeld carries out the rename intent at ip: it appends the
+// event unless its batch is in the log, makes the log durable, saves the
+// title, then removes the intent. It returns the event if it appended
+// it. The caller holds ThreadLocks(thread).
+func (e *Engine) finishRenameHeld(held *store.Locks, thread, ip string, in *renameIntent) (*Event, error) {
+	log, err := e.eventsLog(thread)
+	if err != nil {
+		return nil, err
+	}
+	found, err := log.HasBatch(in.Batch)
+	if err != nil {
+		return nil, err
+	}
+	var ev *Event
+	if !found {
+		if err := e.atStep("rename-intent"); err != nil {
+			return nil, err
+		}
+		owned, err := e.ListWorktrees(thread)
+		if err != nil {
+			return nil, err
+		}
+		heads, err := e.headsHeld(held, owned)
+		if err != nil {
+			return nil, err
+		}
+		ev = &Event{Batch: in.Batch, Kind: EventMessage, Role: RoleSystem, Author: "pair-tree", Text: in.Text, Heads: heads}
+		if err := e.AppendEventHeld(held, thread, ev); err != nil {
+			return nil, err
+		}
+	} else if err := log.Sync(held); err != nil {
+		// Found, perhaps not yet durable: before the title says so.
+		return nil, err
+	}
+	if err := e.atStep("rename-event"); err != nil {
+		return nil, err
+	}
+	t, err := e.Thread(thread)
+	if err != nil {
+		return nil, err
+	}
+	if t.Title != in.Title {
+		t.Title = in.Title
+		if err := e.saveThread(t); err != nil {
+			return nil, err
+		}
+	}
+	if err := e.atStep("rename-title"); err != nil {
+		return nil, err
+	}
+	return ev, e.s.RemoveFile(ip)
+}
+
 // MessageOptions say what AppendMessage records.
 type MessageOptions struct {
 	Role string
@@ -638,6 +794,9 @@ type MessageOptions struct {
 	// SyncAuthor names the person the syncs attribute changes to: ""
 	// means Author for a user message, else Git's user.name.
 	SyncAuthor string
+	// InTurn says the syncs capture the open turn's work (the turn's
+	// reply, as Stop records it): see SyncOptions.InTurn.
+	InTurn bool
 }
 
 // Appended is the result of AppendMessage.
@@ -724,7 +883,7 @@ func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, threa
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				sr, err := e.SyncHeld(ctx, held, ref.ID, SyncOptions{Author: syncAuthor, IfChanged: true})
+				sr, err := e.SyncHeld(ctx, held, ref.ID, SyncOptions{Author: syncAuthor, IfChanged: true, InTurn: opts.InTurn})
 				if err != nil {
 					if ctx.Err() != nil {
 						return nil, err

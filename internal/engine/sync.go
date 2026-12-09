@@ -53,6 +53,13 @@ type SyncOptions struct {
 	// ThreadLocks), then refuses with ErrToolRunning while any is still
 	// open, since an agent may be writing.
 	Hook bool
+	// InTurn says the sync captures the work of the owner thread's open
+	// turn (a hook's sync, a capture of abandoned windows, the sync
+	// before the turn's reply): its edits name the turn's prompt event
+	// (Edit.Event). Any other sync's edits name none (0), even while a
+	// turn is open, since that turn may have been left open by a session
+	// that is gone.
+	InTurn bool
 }
 
 // SyncResult is what a sync did.
@@ -399,7 +406,7 @@ func (e *Engine) SyncHeld(ctx context.Context, held *store.Locks, checkout strin
 		if round > 0 {
 			r = nil
 		}
-		br, err := e.transact(ctx, held, co, w, repo, author, opts.IfChanged && r == nil || round > 0, r, res)
+		br, err := e.transact(ctx, held, co, w, repo, author, opts.IfChanged && r == nil || round > 0, opts.InTurn, r, res)
 		if err != nil {
 			return res, err
 		}
@@ -546,7 +553,7 @@ func (e *Engine) saveCheckout(co *Checkout) error {
 // transact runs one sync transaction: scan, plan, save the plan, append
 // the batch, write back, make it durable, finish. With ifChanged, a sync
 // with nothing to record or write back returns nil and changes nothing.
-func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo, author Author, ifChanged bool, resolve map[string]string, res *SyncResult) (*BatchResult, error) {
+func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo, author Author, ifChanged, inTurn bool, resolve map[string]string, res *SyncResult) (*BatchResult, error) {
 	head, err := e.Head(w.ID)
 	if err != nil {
 		return nil, err
@@ -568,6 +575,9 @@ func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, 
 	batch := store.NewID(store.PrefixBatch)
 	pending, edits, info, err := e.plan(ctx, co, head, sc, blobs, batch, author, w.Owner, resolve)
 	if err != nil {
+		return nil, err
+	}
+	if err := e.setTurnEvent(w.Owner, inTurn, edits); err != nil {
 		return nil, err
 	}
 	res.Warnings = append(res.Warnings, info.warnings...)
@@ -2104,13 +2114,14 @@ const (
 )
 
 // checkCaseCollisions refuses a result with two paths, or folders above
-// them, spelled alike but for letter case, which a file system that
-// ignores case can't hold. again says how to fix it.
+// them, spelled alike but for letter case (compared as foldName does),
+// which a file system that ignores case can't hold. again says how to
+// fix it.
 func checkCaseCollisions(next Manifest, again string) error {
 	seen := map[string]string{}
 	for p := range next {
 		for a := p; a != ""; a = parentPath(a) {
-			k := strings.ToLower(a)
+			k := foldName(a)
 			if prev, ok := seen[k]; ok {
 				if prev != a {
 					return fmt.Errorf("the worktree has both %s and %s, which this checkout's file system can't tell apart: %w; %s", prev, a, ErrCantSync, again)
@@ -2187,7 +2198,7 @@ func checkOtherSpellings(w *walker, ops []PendingOp, removed map[string]bool) er
 				return err
 			}
 			for n := range names {
-				if n == name || !strings.EqualFold(n, name) {
+				if n == name || !sameFolded(n, name) {
 					continue
 				}
 				other := n

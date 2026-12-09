@@ -97,11 +97,10 @@ func writeBlame(a *app, res *engine.BlameResult) error {
 				r.who += " (" + ed.Origin + ")"
 			}
 			r.where = fmt.Sprintf("%s@%d", ed.Worktree, ed.Seq)
-			if ed.Thread != "" {
-				r.where = ed.Thread
-				if ed.Event != nil {
-					r.where += fmt.Sprintf("#%d", *ed.Event)
-				}
+			// An edit made in a turn names the thread and the turn's
+			// prompt; any other, the record.
+			if ed.Thread != "" && ed.Event != nil {
+				r.where = fmt.Sprintf("%s#%d", ed.Thread, *ed.Event)
 			}
 			r.when = ed.Time.Local().Format("2006-01-02 15:04")
 		case l.Status == engine.BlameUnrecorded:

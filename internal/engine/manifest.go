@@ -373,6 +373,10 @@ type Edit struct {
 	Before *Entry    `json:"before"`
 	After  *Entry    `json:"after"`
 	Thread string    `json:"thread,omitempty"`
+	// Event is the turn the edit was made in: the event (a user
+	// message) that opened Thread's turn, or 0 when no turn was open.
+	// Edits recorded before it existed have none; see Edit.TurnEvent.
+	Event  *int64    `json:"event,omitempty"`
 	Author Author    `json:"author"`
 	Origin string    `json:"origin"`
 	Src    *StateRef `json:"src,omitempty"`

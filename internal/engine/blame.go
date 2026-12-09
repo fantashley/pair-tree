@@ -80,8 +80,8 @@ type BlameEdit struct {
 	Origin string `json:"origin"`
 	Author Author `json:"author"`
 	Thread string `json:"thread,omitempty"`
-	// Event is the thread's last message before the edit: the turn of
-	// the conversation it belongs to.
+	// Event is the user message whose turn the edit was made in; none
+	// for an edit made outside any turn.
 	Event *int64    `json:"event,omitempty"`
 	Time  time.Time `json:"time"`
 }
@@ -594,10 +594,28 @@ func (b *blamer) conflictFile(wt string, seq int64, c string, conflict *Entry, p
 	return carry(hash, lines, &lineOrigin{status: BlameRecorded, wt: cwt, edit: creator}, blames...), nil
 }
 
-// event returns the number of thread's last message recorded before
-// record seq of worktree wt, if any.
-func (b *blamer) event(thread, wt string, seq int64) *int64 {
+// event returns the user message whose turn edit ed, record ed.Seq of
+// worktree wt, was made in, if any. An edit that records its turn
+// (Edit.Event) says; for an older one, it is derived from the thread's
+// events: the last user message recorded before the edit (its heads for
+// wt below ed.Seq), unless an agent message or a revert, which end a
+// turn, or the worktree's detach or attach came after it and before the
+// edit. A revert's own edits are made
+// outside any turn.
+func (b *blamer) event(ed *Edit, wt string) *int64 {
+	thread, seq := ed.Thread, ed.Seq
 	if thread == "" {
+		return nil
+	}
+	if ed.Event != nil {
+		if *ed.Event <= 0 {
+			return nil
+		}
+		n := *ed.Event
+		return &n
+	}
+	if ed.Origin == OriginRevert {
+		// A revert closes the turn before it writes.
 		return nil
 	}
 	evs, ok := b.events[thread]
@@ -611,18 +629,33 @@ func (b *blamer) event(thread, wt string, seq int64) *int64 {
 	var at *int64
 	for i := range evs {
 		ev := &evs[i]
-		if ev.Kind != EventMessage {
-			continue
-		}
-		h, ok := ev.Heads[wt]
-		if !ok {
+		var h int64
+		switch ev.Kind {
+		case EventMessage, EventRevert:
+			var ok bool
+			if h, ok = ev.Heads[wt]; !ok {
+				continue
+			}
+		case EventAttach, EventDetach:
+			if ev.Worktree != wt || ev.Head == nil {
+				continue
+			}
+			h = *ev.Head
+		default:
 			continue
 		}
 		if h >= seq {
 			break
 		}
-		n := ev.Seq
-		at = &n
+		switch {
+		case ev.Kind != EventMessage, ev.Role == RoleAgent:
+			// A turn doesn't carry across a reply, a revert, or the
+			// thread losing or gaining the worktree.
+			at = nil
+		case ev.Role == RoleUser:
+			n := ev.Seq
+			at = &n
+		}
 	}
 	return at
 }
@@ -1029,7 +1062,7 @@ func (b *blamer) finish(res *BlameResult, attrs []lineAttr, repo *gitx.Repo) err
 		case o.edit != nil:
 			ed := o.edit
 			l.Edit = &BlameEdit{Worktree: o.wt, Seq: ed.Seq, Path: ed.Path, Line: a.line + 1, Op: ed.Op, Origin: ed.Origin,
-				Author: ed.Author, Thread: ed.Thread, Event: b.event(ed.Thread, o.wt, ed.Seq), Time: ed.Time}
+				Author: ed.Author, Thread: ed.Thread, Event: b.event(ed, o.wt), Time: ed.Time}
 		case o.commit != nil:
 			if l.Commit == nil || l.Commit.Commit != o.commit.Commit {
 				l.Commit = o.commit

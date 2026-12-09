@@ -395,6 +395,16 @@ func TestCaseCollisions(t *testing.T) {
 	if err := checkCaseCollisions(Manifest{"dir/a": ent, "dir/b": ent, "a": ent}, againSync); err != nil {
 		t.Errorf("no collision: %v", err)
 	}
+	// Full case folding, not strings.ToLower: Σ and ς fold alike, as do
+	// ß and ss, and a name's composed and decomposed spellings.
+	for _, pair := range [][2]string{{"Σ/a", "ς/b"}, {"straße", "STRASSE"}, {"caf\u00e9", "CAFE\u0301"}} {
+		if err := checkCaseCollisions(Manifest{pair[0]: ent, pair[1]: ent}, againSync); !errors.Is(err, ErrCantSync) {
+			t.Errorf("%q, %q: %v", pair[0], pair[1], err)
+		}
+	}
+	if err := checkCaseCollisions(Manifest{"σ": ent, "τ": ent}, againSync); err != nil {
+		t.Errorf("σ, τ: %v", err)
+	}
 	// The other sides of conflicts on Foo and foo, both deleted on
 	// one side, would collide in the conflicts folder.
 	md := Entry{Type: TypeConflict, Kind: ConflictModifyDelete, Base: &ent, Theirs: &ent}

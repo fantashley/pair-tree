@@ -301,6 +301,15 @@ func TestParallelToolCalls(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(e.eng.Store().Root(), "threads", thread, engine.TurnFile)); !os.IsNotExist(err) {
 		t.Fatalf("turn.json after the turn: %v", err)
 	}
+	// Edits name the turn they were made in: the prompt's event for the
+	// turn's, none (0) for before.txt, synced before the turn opened.
+	prompt := turn.Open.Prompt
+	for path, want := range map[string]int64{"before.txt": 0, "x.txt": prompt, "y.txt": prompt, "after.txt": prompt} {
+		eds := e.edits()[path]
+		if ev := eds[len(eds)-1].Event; ev == nil || *ev != want || prompt == 0 {
+			t.Errorf("%s: event %v, want %d", path, ev, want)
+		}
+	}
 	if res, err := e.eng.Sync(context.Background(), e.repo.Dir, engine.SyncOptions{IfChanged: true}); err != nil || !res.UpToDate {
 		t.Fatalf("sync after the turn: %+v %v", res, err)
 	}
@@ -1293,5 +1302,35 @@ func TestSessionStartSettlesAdopt(t *testing.T) {
 	}
 	if s := e.session("s1"); s.Lease == nil {
 		t.Fatalf("session %+v", s)
+	}
+}
+
+// A turn left open (no Stop) doesn't claim what is synced outside its
+// tools: the next prompt's sync of the person's edits names no turn.
+func TestInterruptedTurnEvents(t *testing.T) {
+	e := newEnv(t)
+	e.repo.Git("config", "user.name", "Test Author")
+	e.start("s1")
+	thread := e.owner()
+	e.prompt("s1", "first")
+	first := e.turn(thread).Open.Prompt
+	if out, errs := e.pre("s1", "toolu_a", "Write"); out != nil || errs != "" {
+		t.Fatalf("pre: %+v %q", out, errs)
+	}
+	e.repo.Write("tool.txt", "a\n", 0o644)
+	if out, errs := e.post("s1", "toolu_a", "Write"); out != nil || errs != "" {
+		t.Fatalf("post: %+v %q", out, errs)
+	}
+	// No Stop: the turn stays open. The person edits, then prompts.
+	e.repo.Write("p.txt", "p\n", 0o644)
+	e.prompt("s1", "second")
+	for path, want := range map[string]int64{"tool.txt": first, "p.txt": 0} {
+		eds := e.edits()[path]
+		if len(eds) == 0 {
+			t.Fatalf("no edit of %s", path)
+		}
+		if ev := eds[len(eds)-1].Event; ev == nil || *ev != want || first == 0 {
+			t.Errorf("%s: event %v, want %d", path, ev, want)
+		}
 	}
 }
