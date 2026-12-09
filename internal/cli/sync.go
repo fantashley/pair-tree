@@ -290,9 +290,16 @@ func (a *app) watch(ctx context.Context, dir string, opts engine.SyncOptions, in
 	}
 	a.diag("watching %s (checkout %s); interrupt to stop", ref.Path, ref.ID)
 	var last, lastErr string
+	// failed is the HEAD whose new commits the last sync failed to
+	// record (it warned): a moved HEAD alone doesn't sync again for it,
+	// so a lasting failure doesn't repeat every interval.
+	var failed string
 	waiting := false
 	sync := func() {
 		res, err := a.eng.Sync(ctx, ref.Path, opts)
+		if err == nil {
+			failed = res.CommitsFailed
+		}
 		if res != nil {
 			a.reportSync(res)
 			switch {
@@ -352,7 +359,7 @@ func (a *app) watch(ctx context.Context, dir string, opts engine.SyncOptions, in
 			if st.Abandoning() {
 				sync()
 			}
-		case needsSync(st):
+		case needsSync(st) || st.HeadMoved && st.Commit != failed:
 			waiting = false
 			// Sync once the changes have settled for an interval.
 			fp := fingerprint(st)
@@ -385,7 +392,7 @@ func needsSync(st *engine.CheckoutStatus) bool {
 // fingerprint identifies what a status says needs syncing, to tell
 // whether it changed between two looks.
 func fingerprint(st *engine.CheckoutStatus) string {
-	data, _ := json.Marshal([]any{st.Local, st.Remote, st.Rescued, st.Pending, st.SyncedSeq, st.HeadSeq})
+	data, _ := json.Marshal([]any{st.Local, st.Remote, st.Rescued, st.Pending, st.SyncedSeq, st.HeadSeq, st.Commit})
 	sum := sha256.Sum256(data)
 	return string(sum[:])
 }
@@ -558,7 +565,10 @@ sessions whose process is gone.`,
 					fmt.Fprintf(&b, "  %s\n", p)
 				}
 			}
-			if len(st.Local) == 0 && len(st.Remote) == 0 && len(st.Rescued) == 0 && st.Pending == nil {
+			if st.HeadMoved {
+				fmt.Fprintf(&b, "HEAD moved to %s: the next sync records the new commits\n", short(st.Commit))
+			}
+			if len(st.Local) == 0 && len(st.Remote) == 0 && len(st.Rescued) == 0 && st.Pending == nil && !st.HeadMoved {
 				fmt.Fprintf(&b, "nothing to sync\n")
 			}
 			_, err = fmt.Fprint(a.stdout, b.String())

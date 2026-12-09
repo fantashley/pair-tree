@@ -50,6 +50,12 @@ type CheckoutStatus struct {
 	// Pending is an interrupted sync, which the next sync finishes or
 	// drops.
 	Pending *PendingSummary `json:"pending,omitempty"`
+	// Commit is the commit the checkout's HEAD points at ("" before the
+	// first commit), and HeadMoved says it isn't the one the last sync
+	// looked at (Checkout.Commit, or, before a sync looked, the
+	// worktree's base commit): the next sync records the new commits.
+	Commit    string `json:"commit,omitempty"`
+	HeadMoved bool   `json:"head_moved,omitempty"`
 	// Local are the changes on disk since the last sync, which the next
 	// sync records; Remote are the worktree's, which it writes back.
 	Local  []Change `json:"local"`
@@ -150,6 +156,16 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 	if p := co.Pending; p != nil {
 		st.Pending = &PendingSummary{Batch: p.Batch, Ops: len(p.Ops)}
 	}
+	var headWarning string
+	switch commit, err := repo.Head(ctx); {
+	case err == nil:
+		// A checkout no sync has looked at yet (Commit is empty) has
+		// nothing to record while HEAD is the base commit, which every
+		// walk excludes.
+		st.Commit, st.HeadMoved = commit, commit != cmp.Or(co.Commit, w.BaseCommit)
+	case !errors.Is(err, gitx.ErrNoCommits):
+		headWarning = fmt.Sprintf("reading HEAD in %s: %v", co.Path, err)
+	}
 	synced, heads := scanSources(co.Synced, head.Manifest)
 	sc, err := e.scan(ctx, scanInput{
 		repo: repo, dir: co.Path, synced: synced, head: heads,
@@ -159,6 +175,9 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 		return nil, err
 	}
 	st.Warnings = sc.warnings
+	if headWarning != "" {
+		st.Warnings = append(st.Warnings, headWarning)
+	}
 	sOwner, hOwner := conflictOwner(co.Synced.Manifest), conflictOwner(head.Manifest)
 	for _, r := range sc.rescues {
 		if c := cmp.Or(sOwner(r.Path), hOwner(r.Path)); c != "" {

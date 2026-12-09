@@ -559,6 +559,10 @@ ignores. That list is copied to forks and merged as a union.
 `pair-tree watch` polls: it looks at the checkout (as `status` does, with
 the stat cache) and syncs once what it sees needing a sync has stayed the
 same for one polling interval, so a burst of saves becomes one batch.
+`HEAD` moving needs a sync too (`status` compares it with the checkout's
+`commit`, see [Commits](#commits)), so committing what was already synced
+is recorded without waiting for a file change; such a sync appends only
+the commit records.
 
 ### Attribution
 
@@ -1186,7 +1190,9 @@ When a sync sees new commits in a checkout, it writes a `commit` record for
 each, after its transactions, as one batch, and adds them to the project's
 `commits.jsonl` index. The checkout record keeps `commit`, the commit `HEAD`
 pointed at when a sync last looked: while `HEAD` hasn't moved, there is
-nothing to do, and a sync costs one `git rev-parse`. New commits are
+nothing to do, and a sync costs one `git rev-parse`. `status` makes the
+same comparison and reports a moved `HEAD` as something the next sync
+records, so `watch` syncs for it. New commits are
 `git rev-list HEAD --not <base commit> <recorded commits>` (the worktree's
 commit records, and the checkout's `commit`, those the repository holds),
 which stays bounded after a rebase or amend because the base commit is

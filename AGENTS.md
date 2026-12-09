@@ -327,7 +327,8 @@ Sync (issue 4), `internal/engine/sync.go`, `scan.go`, `dirtree.go`,
   `clean`, `drop`.
 * `Status(ctx, dir)` (no locks, writes nothing; uses `PeekHead`, which
   replays without saving head.json): local and remote
-  `Change`s, pending, rescued. `Include(ctx, dir, paths, force)` adds to
+  `Change`s, pending, rescued; `Commit` (HEAD) and `HeadMoved` (not
+  `Checkout.Commit`, else the base commit), which `watch` syncs for so commits are recorded. `Include(ctx, dir, paths, force)` adds to
   `Worktree.Included` (`ErrIgnored` without force). `MaxUntrackedSize`.
 * gitx: `Config(ctx, key)`. CLI: `sync`, `watch` (polls, debounced,
   `--interval`), `add [--force]`, `status`.
@@ -609,7 +610,8 @@ Blame and commit tracking (issue 9), `internal/engine/blame.go`,
   Paths map[path]editSeq}`; `SyncHeld` calls `recordCommits` after its
   transactions (not for a revert's syncs; steps `commits-append`,
   `commits-save`); `Checkout.Commit` (omitted when empty) is the HEAD
-  last looked at; `SyncResult.Commits`; `maxNewCommits` (1000, a var
+  last looked at; `SyncResult.Commits`, `CommitsFailed` (the HEAD
+  whose recording failed, so `watch` doesn't retry it alone); `maxNewCommits` (1000, a var
   for tests).
 * `e.CommitIndex(ctx, project)` → `CommitIndex{Project, Commits
   map[sha][]CommitEntry{Commit, Worktree, Seq, Paths}, Added, Rebuilt,

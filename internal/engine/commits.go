@@ -134,17 +134,25 @@ func (e *Engine) readWorktreeLog(id string) (*worktreeLog, error) {
 // maxNewCommits. It does nothing while HEAD is the commit the checkout's
 // last look saw (Checkout.Commit). It returns the records it appended;
 // warnings are for what it couldn't do, which doesn't fail the sync.
-func (e *Engine) recordCommits(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo) (recs []CommitRecord, warnings []string, err error) {
-	head, err := repo.Head(ctx)
+// head is the commit HEAD pointed at ("" if it couldn't be read).
+func (e *Engine) recordCommits(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo) (head string, recs []CommitRecord, warnings []string, err error) {
+	head, err = repo.Head(ctx)
 	if errors.Is(err, gitx.ErrNoCommits) {
-		return nil, nil, nil
+		return "", nil, nil, nil
 	}
 	if err != nil {
-		return nil, nil, err
+		return "", nil, nil, err
 	}
 	if head == co.Commit {
-		return nil, nil, nil
+		return head, nil, nil, nil
 	}
+	recs, warnings, err = e.recordNewCommits(ctx, held, co, w, repo, head)
+	return head, recs, warnings, err
+}
+
+// recordNewCommits is recordCommits once HEAD (head) is known to have
+// moved.
+func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo, head string) (recs []CommitRecord, warnings []string, err error) {
 	lg, err := e.readWorktreeLog(w.ID)
 	if err != nil {
 		return nil, nil, err

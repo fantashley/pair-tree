@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -16,7 +18,8 @@ import (
 	"github.com/fantashley/pair-tree/internal/store"
 )
 
-// edits returns the paths of the worktree's recorded edits, in order.
+// edits returns the ops and paths of the worktree's recorded edits, in
+// order.
 func edits(t *testing.T, wt string) []string {
 	t.Helper()
 	s, err := store.OpenDefault()
@@ -38,7 +41,41 @@ func edits(t *testing.T, wt string) []string {
 			if err := json.Unmarshal(raw, &ed); err != nil {
 				t.Fatal(err)
 			}
+			if ed.Op == "" {
+				continue // a merge or commit record
+			}
 			out = append(out, ed.Op+" "+ed.Path)
+		}
+	}
+	return out
+}
+
+// commits returns the commits the worktree's commit records name, in
+// order.
+func commits(t *testing.T, wt string) []string {
+	t.Helper()
+	s, err := store.OpenDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := s.WorktreeLog(wt, engine.EditsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batches, err := log.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, b := range batches {
+		for _, raw := range b.Records {
+			var rec engine.CommitRecord
+			if err := json.Unmarshal(raw, &rec); err != nil {
+				t.Fatal(err)
+			}
+			if rec.Kind == engine.KindCommit {
+				out = append(out, rec.Commit)
+			}
 		}
 	}
 	return out
@@ -208,6 +245,25 @@ func TestWatchCLI(t *testing.T) {
 	batches, _ := log.ReadAll()
 	if len(batches) != 3 {
 		t.Errorf("%d batches", len(batches))
+	}
+	// Committing what was recorded changes no file: watch sees HEAD move
+	// and records the commit.
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("add", "-A")
+	git("commit", "-qm", "watched")
+	commit := git("rev-parse", "HEAD")
+	wait("the commit record", func() bool { return slices.Equal(commits(t, wt), []string{commit}) })
+	// Then idle again: no more batches.
+	time.Sleep(200 * time.Millisecond)
+	if batches, _ = log.ReadAll(); len(batches) != 4 || len(edits(t, wt)) != 3 {
+		t.Errorf("%d batches, edits %q", len(batches), edits(t, wt))
 	}
 	cancel()
 	select {

@@ -413,6 +413,50 @@ func TestCommitRecordsBounded(t *testing.T) {
 	}
 }
 
+// TestStatusHeadMoved: a commit of what was synced changes no file;
+// status says HEAD moved, and an IfChanged sync records the commit, after
+// which both are back to nothing to do.
+func TestStatusHeadMoved(t *testing.T) {
+	e := newEngine(t)
+	r := gittest.Init(t)
+	r.Write("f.txt", "one\n", 0o644)
+	r.Commit("first")
+	_, _, dir := threadWith(t, e, r.Dir)
+	status := func() *CheckoutStatus {
+		t.Helper()
+		st, err := e.Status(context.Background(), dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+	head := git(t, dir, "rev-parse", "HEAD")
+	// Freshly mounted at the base commit: nothing to record.
+	if st := status(); st.HeadMoved || st.Commit != head {
+		t.Fatalf("after the mount: %+v", st)
+	}
+	write(t, dir, "f.txt", "two\n", 0o644)
+	doSync(t, e, dir, SyncOptions{Author: "Bob"})
+	if st := status(); st.HeadMoved || st.Commit != head || len(st.Local) != 0 {
+		t.Fatalf("before the commit: %+v", st)
+	}
+	git(t, dir, "commit", "-qam", "two")
+	head = git(t, dir, "rev-parse", "HEAD")
+	if st := status(); !st.HeadMoved || st.Commit != head || len(st.Local) != 0 {
+		t.Fatalf("after the commit: %+v", st)
+	}
+	res := doSync(t, e, dir, SyncOptions{Author: "Bob", IfChanged: true})
+	if res.UpToDate || len(res.Commits) != 1 || res.Commits[0].Commit != head || len(res.Batches) != 0 {
+		t.Fatalf("sync: %+v", res)
+	}
+	if st := status(); st.HeadMoved || st.SyncedSeq != st.HeadSeq {
+		t.Errorf("after the sync: %+v", st)
+	}
+	if again := doSync(t, e, dir, SyncOptions{Author: "Bob", IfChanged: true}); !again.UpToDate || len(again.Commits) != 0 {
+		t.Errorf("again: %+v", again)
+	}
+}
+
 func readIndex(t *testing.T, e *Engine, project string) map[string][]CommitEntry {
 	t.Helper()
 	idx, err := e.CommitIndex(context.Background(), project)

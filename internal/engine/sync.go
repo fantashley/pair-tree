@@ -83,8 +83,12 @@ type SyncResult struct {
 	Unrecorded []string         `json:"unrecorded,omitempty"`
 	// Commits are the commit records appended for new commits in the
 	// checkout.
-	Commits  []CommitRecord `json:"commits,omitempty"`
-	Warnings []string       `json:"warnings,omitempty"`
+	Commits []CommitRecord `json:"commits,omitempty"`
+	// CommitsFailed is the commit HEAD pointed at when recording the
+	// new commits failed (a warning says why); "" if it didn't fail or
+	// HEAD couldn't be read.
+	CommitsFailed string   `json:"commits_failed,omitempty"`
+	Warnings      []string `json:"warnings,omitempty"`
 }
 
 // Recovered describes an interrupted sync that a sync found in the
@@ -412,13 +416,14 @@ func (e *Engine) SyncHeld(ctx context.Context, held *store.Locks, checkout strin
 	// Commits made in the checkout: see docs/DESIGN.md, "Commits". A
 	// revert's syncs leave them to the next sync.
 	if opts.Revert == "" {
-		recs, warns, err := e.recordCommits(ctx, held, co, w, repo)
+		head, recs, warns, err := e.recordCommits(ctx, held, co, w, repo)
 		res.Warnings = append(res.Warnings, warns...)
 		if isStopped(err) {
 			return res, err
 		}
 		if err != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("recording the commits made in %s: %v", co.Path, err))
+			res.CommitsFailed = head
 		}
 		res.Commits = recs
 		res.Seq = co.Synced.Seq
