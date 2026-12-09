@@ -226,6 +226,13 @@ func (a *app) reportSync(res *engine.SyncResult) {
 	for _, p := range res.Unrecorded {
 		a.diag("%s changed while conflicted: not recorded until the conflict is resolved", p)
 	}
+	if n := len(res.Commits); n > 0 {
+		matched := 0
+		for _, c := range res.Commits {
+			matched += len(c.Paths)
+		}
+		a.diag("recorded %d new %s, matching %d committed %s to edits", n, plural(n, "commit", "commits"), matched, plural(matched, "file", "files"))
+	}
 	for _, w := range res.Warnings {
 		a.diag("warning: %s", w)
 	}

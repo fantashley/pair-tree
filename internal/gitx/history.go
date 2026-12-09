@@ -1,0 +1,301 @@
+package gitx
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// runInput runs git in dir with stdin as its standard input and returns
+// its standard output.
+func runInput(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, error) {
+	cmd := command(ctx, dir, args...)
+	cmd.Stdin = bytes.NewReader(stdin)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		return stdout.Bytes(), &Error{Args: args, Stderr: stderr.String(), Err: err}
+	}
+	return stdout.Bytes(), nil
+}
+
+// isOID reports whether s looks like a full object name: 40 (SHA-1) or 64
+// (SHA-256) lowercase hex digits.
+func isOID(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for _, c := range s {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// isZeroOID reports whether s is the all-zero object name git uses for
+// "no object" (a line not committed yet, say).
+func isZeroOID(s string) bool { return strings.Trim(s, "0") == "" }
+
+// HasCommits reports, for each of oids, whether the repository holds it
+// as a commit, with one `git cat-file --batch-check`. Names that aren't
+// full object names are reported as missing.
+func (r *Repo) HasCommits(ctx context.Context, oids []string) (map[string]bool, error) {
+	out := map[string]bool{}
+	var in bytes.Buffer
+	var asked []string
+	for _, o := range oids {
+		if isOID(o) && !slices.Contains(asked, o) {
+			asked = append(asked, o)
+			in.WriteString(o + "\n")
+		}
+	}
+	if len(asked) == 0 {
+		return out, nil
+	}
+	res, err := runInput(ctx, r.Dir, in.Bytes(), "cat-file", "--batch-check=%(objectname) %(objecttype)")
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimSuffix(string(res), "\n"), "\n")
+	if len(lines) != len(asked) {
+		return nil, fmt.Errorf("git cat-file --batch-check: %d answers for %d names", len(lines), len(asked))
+	}
+	for i, l := range lines {
+		f := strings.Fields(l)
+		out[asked[i]] = len(f) == 2 && f[0] == asked[i] && f[1] == "commit"
+	}
+	return out, nil
+}
+
+// Commit is a commit and its parents, first parent first.
+type Commit struct {
+	ID      string
+	Parents []string
+}
+
+// RevList lists the commits reachable from tip but from none of exclude,
+// oldest first (parents before children), stopping after max commits:
+// more reports that the walk stopped there, and the list then holds the
+// max newest ones. Every name in exclude must be a commit the repository
+// holds (see HasCommits).
+func (r *Repo) RevList(ctx context.Context, tip string, exclude []string, max int) (commits []Commit, more bool, err error) {
+	var in bytes.Buffer
+	in.WriteString(tip + "\n")
+	for _, x := range exclude {
+		if strings.ContainsAny(x, " \n") || strings.HasPrefix(x, "-") {
+			return nil, false, fmt.Errorf("bad commit name %q", x)
+		}
+		in.WriteString("^" + x + "\n")
+	}
+	out, err := runInput(ctx, r.Dir, in.Bytes(), "rev-list", "--topo-order", "--parents",
+		"--max-count="+strconv.Itoa(max+1), "--stdin")
+	if err != nil {
+		return nil, false, err
+	}
+	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		f := strings.Fields(l)
+		if len(f) == 0 {
+			continue
+		}
+		commits = append(commits, Commit{ID: f[0], Parents: f[1:]})
+	}
+	if len(commits) > max {
+		commits, more = commits[:max], true
+	}
+	slices.Reverse(commits)
+	return commits, more, nil
+}
+
+// TreeChange is a path a commit changed, as `git diff-tree --raw` shows
+// it: the old and new modes and objects (all zeros when absent), and the
+// status (A, D, M, T).
+type TreeChange struct {
+	OldMode, NewMode string
+	OldOID, NewOID   string
+	Status           string
+	Path             string
+}
+
+// Absent reports whether the change's new side is absent (a deletion).
+func (c TreeChange) Absent() bool { return isZeroOID(c.NewOID) }
+
+// CommitChanges returns, for each commit, the paths it changed against
+// its first parent (everything it holds, for a root commit), with one
+// `git diff-tree --stdin`. Renames are shown as a deletion and an
+// addition.
+func (r *Repo) CommitChanges(ctx context.Context, commits []Commit) (map[string][]TreeChange, error) {
+	out := map[string][]TreeChange{}
+	if len(commits) == 0 {
+		return out, nil
+	}
+	var in bytes.Buffer
+	for _, c := range commits {
+		in.WriteString(c.ID)
+		if len(c.Parents) > 0 {
+			in.WriteString(" " + c.Parents[0])
+		}
+		in.WriteString("\n")
+	}
+	res, err := runInput(ctx, r.Dir, in.Bytes(), "diff-tree", "--stdin", "-r", "-z", "--no-renames", "--root", "--always")
+	if err != nil {
+		return nil, err
+	}
+	// Each commit's section starts with its name and a NUL, then raw
+	// entries: ":old new oldoid newoid status\0path\0".
+	var cur string
+	s := string(res)
+	for len(s) > 0 {
+		if s[0] == '\n' || s[0] == 0 {
+			s = s[1:]
+			continue
+		}
+		if s[0] != ':' {
+			end := strings.IndexAny(s, "\n\x00")
+			if end < 0 {
+				end = len(s)
+			}
+			cur = s[:end]
+			if !isOID(cur) {
+				return nil, fmt.Errorf("git diff-tree: unexpected line %q", cur)
+			}
+			if _, ok := out[cur]; !ok {
+				out[cur] = nil
+			}
+			s = s[end:]
+			continue
+		}
+		meta, rest, ok := strings.Cut(s, "\x00")
+		if !ok {
+			return nil, fmt.Errorf("git diff-tree: unterminated entry %q", s)
+		}
+		path, rest, ok := strings.Cut(rest, "\x00")
+		f := strings.Fields(meta[1:])
+		if !ok || len(f) != 5 || cur == "" {
+			return nil, fmt.Errorf("git diff-tree: unexpected entry %q", meta)
+		}
+		out[cur] = append(out[cur], TreeChange{OldMode: f[0], NewMode: f[1], OldOID: f[2], NewOID: f[3], Status: f[4], Path: path})
+		s = rest
+	}
+	return out, nil
+}
+
+// FileAt returns the entry at path in commit's tree, or nil if it holds
+// none (or holds a folder there).
+func (r *Repo) FileAt(ctx context.Context, commit, path string) (*TreeEntry, error) {
+	out, err := run(ctx, r.Dir, "--literal-pathspecs", "ls-tree", "-z", "--full-tree", "--end-of-options", commit, "--", path)
+	if err != nil {
+		return nil, err
+	}
+	for _, rec := range splitZ(out) {
+		meta, p, ok := strings.Cut(rec, "\t")
+		f := strings.Fields(meta)
+		if !ok || len(f) != 3 {
+			return nil, fmt.Errorf("git ls-tree: unexpected line %q", rec)
+		}
+		if p == path && f[1] == "blob" {
+			return &TreeEntry{Mode: f[0], Type: f[1], OID: f[2], Path: p}, nil
+		}
+	}
+	return nil, nil
+}
+
+// BlameLine is one line of `git blame`: the commit that introduced it
+// ("" for a line not committed yet), its line number (from 1) and path
+// in that commit, and the commit's author.
+type BlameLine struct {
+	Commit     string
+	OrigLine   int
+	Path       string
+	Author     string
+	AuthorTime time.Time
+	Summary    string
+}
+
+// Blame runs `git blame` on path at rev. With contents, it blames those
+// contents instead of rev's file, starting from rev, as if they were a
+// change on top of it (lines it can't find there are not committed).
+func (r *Repo) Blame(ctx context.Context, rev, path string, contents []byte) ([]BlameLine, error) {
+	// Raw bytes: a textconv driver would change the lines.
+	args := []string{"blame", "--line-porcelain", "--no-textconv"}
+	if contents != nil {
+		args = append(args, "--contents", "-")
+	}
+	args = append(args, rev, "--", path)
+	var out []byte
+	var err error
+	if contents != nil {
+		out, err = runInput(ctx, r.Dir, contents, args...)
+	} else {
+		out, err = run(ctx, r.Dir, args...)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return parseBlame(out)
+}
+
+// parseBlame reads `git blame --line-porcelain` output.
+func parseBlame(out []byte) ([]BlameLine, error) {
+	var lines []BlameLine
+	var cur *BlameLine
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	sc.Buffer(make([]byte, 64<<10), 1<<30)
+	for sc.Scan() {
+		l := sc.Text()
+		if cur == nil {
+			f := strings.Fields(l)
+			if len(f) < 3 || !isOID(f[0]) {
+				return nil, fmt.Errorf("git blame: unexpected line %q", l)
+			}
+			n, err := strconv.Atoi(f[1])
+			if err != nil {
+				return nil, fmt.Errorf("git blame: unexpected line %q", l)
+			}
+			cur = &BlameLine{OrigLine: n}
+			if !isZeroOID(f[0]) {
+				cur.Commit = f[0]
+			}
+			continue
+		}
+		if strings.HasPrefix(l, "\t") {
+			lines = append(lines, *cur)
+			cur = nil
+			continue
+		}
+		key, val, _ := strings.Cut(l, " ")
+		switch key {
+		case "author":
+			cur.Author = val
+		case "author-time":
+			if s, err := strconv.ParseInt(val, 10, 64); err == nil {
+				cur.AuthorTime = time.Unix(s, 0).UTC()
+			}
+		case "summary":
+			cur.Summary = val
+		case "filename":
+			cur.Path = val
+			if strings.HasPrefix(val, `"`) {
+				if u, err := strconv.Unquote(val); err == nil {
+					cur.Path = u
+				}
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if cur != nil {
+		return nil, fmt.Errorf("git blame: output ends inside a line's header")
+	}
+	return lines, nil
+}

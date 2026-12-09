@@ -15,8 +15,12 @@ own worktrees (recorded file histories), which are materialized as checkouts
 
 ## Status and what to do next
 
-GitHub issues are the source of truth (`gh issue list --label mvp`); this
-table is the map. Each issue links the design sections it implements: read
+**The MVP issues are all done** (the table below is their record). What's
+next: the follow-ups the MVP left open (`gh issue list --state open`
+without the `roadmap` label: #24, #27, #28, #29, #30, #31, and anything
+labelled `dogfood` or `mvp` since), then the roadmap (`gh issue list
+--label roadmap`), in an order the lead picks. GitHub issues are the
+source of truth; each links the design sections it implements: read
 those, not the whole design.
 
 The order puts dog-fooding first (see below): issues 2, 3, 4, 6 and 10 let
@@ -34,9 +38,9 @@ us record our own work, so they come before 5, 7, 8 and 9.
 | 7 | 5 | Merge policy and conflicts, `resolve` | 4 | done |
 | 8 | 7 | Revert a thread | 4, 5, 6 | done |
 | 9 | 8 | Fork threads; diff and merge worktrees | 5, 6 | done |
-| 10 | 9 | Agent blame and commit tracking | 4, 8 | **next** |
+| 10 | 9 | Agent blame and commit tracking | 4, 8 | done |
 
-Issues labelled `roadmap` are out of scope until the MVP is done.
+With the MVP done, issues labelled `roadmap` are in scope.
 
 ## Dog-fooding
 
@@ -121,8 +125,27 @@ to set it up.
    lease; a second live session in the same checkout is told it isn't
    recorded. Codex, Antigravity and other agents without the plugin keep
    stage 1's manual sync.
-3. **Using the history** (needs 7, 8, 9): use `thread revert`, `thread
-   fork` and `blame` in real work instead of jj equivalents where they fit.
+3. **Using the history** (needs 7, 8, 9; status: **active** since
+   2026-12-09). Use Pairtree's history in real work instead of jj
+   equivalents where they fit, and report what gets in the way as a
+   `dogfood` issue:
+   * `"$PT" blame FILE [-L A,B]` before changing code you didn't write:
+     it says which agent or person wrote each line, in which thread and
+     turn (`thread show T --messages E-E` shows the message), so you can
+     read why. `--revision REV` blames a commit (`main`, a jj commit id)
+     from any folder of the project; commits are matched to edits by the
+     sync that first sees them, so sync after `jj describe` / `jj new`
+     as stage 1 says.
+   * `"$PT" thread revert T --to EVENT` to undo an agent's turn (find
+     EVENT with `thread show T`) instead of `jj restore` or `jj undo`:
+     it restores the files and hides the turn, and blame credits restored
+     lines to their first authors. It refuses while a tool runs.
+   * `"$PT" thread fork T [--at EVENT]` to try an alternative in parallel
+     (mount its worktree with `worktree mount`), then `"$PT" worktree
+     diff DEST --merge SRC` to preview and `worktree merge SRC --into
+     DEST` to bring it back; `worktree diff REF [--since SEQ]` shows what
+     a worktree changed.
+   * jj stays the tool for commits, bookmarks and pushing.
 
 Anything that breaks, loses an edit or gets in the way while dog-fooding
 is a bug: open an issue labelled `dogfood` with what you ran and what
@@ -561,6 +584,46 @@ Fork, diff and merge (issue 8), `internal/difftext`,
   Status, Old, New, Binary, Hunks, Conflict}, Conflicts, Merge}`;
   `WorktreeDiff.WriteText` writes Git's format (renames, modes, type
   changes as delete + add, quoted paths).
+
+Blame and commit tracking (issue 9), `internal/engine/blame.go`,
+`commits.go`; `internal/gitx/history.go`; CLI `internal/cli/blame.go`:
+
+* `e.Blame(ctx, file, BlameOptions{Revision, Start, End})` →
+  `BlameResult{Path, Dir, Checkout, Worktree, Seq, Revision, Lines,
+  Warnings}`; `BlameLine{Line, Text, Status, Edit, Commit}` with
+  `Status` `BlameRecorded` / `BlameGitOnly` / `BlameUnrecorded`,
+  `BlameEdit{Worktree, Seq, Path, Line, Op, Origin, Author, Thread,
+  Event, Time}`, `BlameCommit{Commit, Path, Line, Author, Time,
+  Summary}`; `ErrBinary`. Internals: a `blamer` reads each worktree's
+  log once (`e.readWorktreeLog` → `worktreeLog{w, start, recs[]{edit,
+  merge, commit}, end, mergeSrc}`, reusable for anything that walks a
+  log) and memoizes `at(wt, seq, path)` → `fileBlame{hash, lines,
+  attrs}`; `carry(hash, lines, origin, sources...)` keeps a source's
+  attribution for the lines a line diff matches; `source` gives a
+  merge's `Src`, a merge conflict's record `Src`, a revert's `Src` (the
+  state it restores: revert writes now carry it), or a resolution's
+  conflict sides (`worktreeLog.resolved`, `creator`, `sides`); disk blame
+  starts from `Synced.View()` (`conflictFile` for a side's subtree). Git-only lines get their commit from `git blame --contents`
+  of the worktree's base commit.
+* `CommitRecord{Seq, Batch, Kind: "commit", Time, Commit, Checkout,
+  Paths map[path]editSeq}`; `SyncHeld` calls `recordCommits` after its
+  transactions (not for a revert's syncs; steps `commits-append`,
+  `commits-save`); `Checkout.Commit` (omitted when empty) is the HEAD
+  last looked at; `SyncResult.Commits`; `maxNewCommits` (1000, a var
+  for tests).
+* `e.CommitIndex(ctx, project)` → `CommitIndex{Project, Commits
+  map[sha][]CommitEntry{Commit, Worktree, Seq, Paths}, Added, Rebuilt,
+  Warnings}` catches `projects/<id>/commits.jsonl` and
+  `commits-index.json` (`commitsMarks{End, Worktrees{Seq, Offset}}`) up
+  under the project lock, rebuilding them when they're missing, damaged
+  or out of step (steps `commits-index-remove`, `-append`, `-marks`);
+  `Sync` calls it after releasing its locks.
+* store: `Log.ReadBatchesFrom(offset, fn)`. gitx: `HasCommits`,
+  `RevList(tip, exclude, max)` → `[]Commit{ID, Parents}` oldest first,
+  `CommitChanges(commits)` → `map[sha][]TreeChange` (one `diff-tree
+  --stdin`), `FileAt(commit, path)`, `Blame(rev, path, contents)` →
+  `[]BlameLine` (`--line-porcelain`). gittest's `Setup` and `Init`, and
+  the engine tests' `newEngine`, take a `testing.TB` (benchmarks).
 
 ## How to work
 

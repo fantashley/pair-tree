@@ -169,7 +169,8 @@ $PAIRTREE_HOME/
     head.json               cache of the manifest at the latest record, with
                             its sequence and log offset
   checkouts/<checkout-id>.json   path, worktree, kind, last-synced sequence and
-                                 manifest, pending sync, stat cache
+                                 manifest, pending sync, stat cache, the
+                                 commit HEAD was at when a sync last looked
   sessions/claude-code/<session-id>.json   binding, epoch, lease
   locks/                    advisory lock files
 ```
@@ -248,7 +249,8 @@ Every change to a worktree is a record in `edits.jsonl`.
   [Attribution](#attribution)).
 * `origin` says how the edit was captured: `import`, `sync`, `merge`,
   `revert`, `resolve` or `conflict`. A `merge` edit also names its source
-  state (`src`: worktree and sequence).
+  state (`src`: worktree and sequence), and a `revert` edit that writes a
+  path names the state it restores (`src`, in its own worktree), for blame.
 
 A worktree's state at sequence `n` is `start.json` with records `1..n`
 applied. `start.json` is a full copy of the manifest the worktree started
@@ -261,9 +263,10 @@ sequence:
   `{"kind":"commit","commit":"…"}` or `{"kind":"empty"}`), the thread,
   author and time. It closes the merge's batch. Merge-base selection uses
   these: see [Merging worktrees](#merging-worktrees).
-* `commit`: a commit made in a checkout, with, for each path the commit
-  changed, the sequence of the edit whose content matches the committed blob.
-  See [Agent blame](#agent-blame).
+* `commit`: a commit made in a checkout (`commit`, and the `checkout` that
+  saw it), with `paths`: for each path the commit added or changed whose
+  committed content the worktree has recorded, the sequence of the newest
+  edit that wrote that content there. See [Commits](#commits).
 
 These records carry `"kind":"merge"` or `"kind":"commit"`; an edit has no
 `kind`. Sequences run 1, 2, 3… in log order. Replaying checks each edit's
@@ -1124,49 +1127,117 @@ reaches it. Blobs are not deleted; `pair-tree gc` is a roadmap item.
 
 `pair-tree blame FILE` attributes each line to the thread, person or agent,
 and time of the edit that last wrote it, by replaying the file's history with
-a line diff.
+a line diff (`internal/difftext`).
 
+* The file is the one on disk in a checkout. Its recorded history is the
+  checkout's worktree at the checkout's last sync (`synced.seq`), and the
+  version that sync left on disk (its view: conflicts in their disk form)
+  is diffed against the disk: lines on disk that the last sync didn't
+  record are reported as `unrecorded`, and so is a file the last sync
+  didn't write there. A file a conflict's disk form shows below the
+  conflict (one side's subtree) is blamed through the conflict's sides.
+* The replay walks the worktree's log back from that sequence to the
+  path's first write, then forward: at each edit, lines the edit's file
+  shares with the version before it (by the line diff) keep their
+  attribution, and the others are the edit's. A conflict entry is replayed
+  in its disk form (the file with conflict markers, or ours at the path).
 * **Renames** are followed back to the path's first write.
 * **Forks**: the replay starts from `start.json`; lines that were already
   there at the fork are blamed by continuing in the parent worktree at the
   fork sequence.
 * **Merges**: lines a `merge` edit took from the source are blamed by
-  continuing in the source worktree at the `src` sequence. Lines written by
-  conflict resolution are attributed to the resolving edit.
+  continuing in the source worktree at the `src` sequence. A `conflict`
+  edit a merge made takes its theirs lines from the merge record's source
+  the same way, its ours lines from the version it replaced, and its
+  markers are its own. Lines written by conflict resolution are attributed
+  to the resolving edit; the lines it kept keep theirs, and so do lines of
+  a side it took that the disk form didn't show (the state before the
+  batch that made the conflict, and the merge's source, are searched
+  too; a conflict a revert restored or a fork copied into its start is
+  followed to where it was made). When the resolution took one side's
+  file whole (`--ours`, `--theirs`, or the same bytes), that side's
+  attribution comes first, ahead of the disk form's.
+* **Reverts**: a `revert` edit restores the state its `src` names. The
+  lines it brings back are blamed as they were there, so they stay
+  credited to the edits that first wrote them; only lines found nowhere
+  there are the revert's. (A revert undoes; it doesn't author.) Revert
+  edits recorded before `src` existed fall back to the last earlier
+  version with the same entry.
 * Lines from the import have no Pairtree record: they are reported as
-  `git-only`, with the commit from `git blame`.
-* Lines on disk that are not yet synced are reported as `unrecorded`.
+  `git-only`, with the commit from `git blame` of the worktree's base commit
+  (run with the start's contents, so lines a working copy had uncommitted
+  have no commit).
+* Each recorded line names its edit: worktree and sequence, the path and
+  line number in the file that edit wrote, op, origin, author, thread,
+  time, and the **event**: the thread's last message recorded before the
+  edit (the last whose `heads` for the worktree are below the edit's
+  sequence), the turn of the conversation it belongs to.
+* `-L A,B` shows lines `A` to `B`; `--json` gives the lines with their
+  status (`recorded`, `git-only` or `unrecorded`), edit and commit. Binary
+  files are refused.
+
+Blame reads each worktree's log once per run and memoizes the blame of
+each version it computes, so a file with hundreds of edits takes tens of
+milliseconds.
 
 ### Commits
 
 When a sync sees new commits in a checkout, it writes a `commit` record for
-each, and adds them to the project's `commits.jsonl` index. New commits are
-`git rev-list HEAD --not <base commit> <recorded commits>`, which stays
-bounded after a rebase or amend because the base commit is always excluded.
-The walk stops at 1000 commits with a warning.
+each, after its transactions, as one batch, and adds them to the project's
+`commits.jsonl` index. The checkout record keeps `commit`, the commit `HEAD`
+pointed at when a sync last looked: while `HEAD` hasn't moved, there is
+nothing to do, and a sync costs one `git rev-parse`. New commits are
+`git rev-list HEAD --not <base commit> <recorded commits>` (the worktree's
+commit records, and the checkout's `commit`, those the repository holds),
+which stays bounded after a rebase or amend because the base commit is
+always excluded. The walk stops at 1000 commits with a warning, recording
+the newest 1000; the older ones are their ancestors, so they are never
+walked again. Commit records change no path: a checkout that was in step
+with the head moves its `synced.seq` past them. A revert's syncs leave
+commits to the next sync.
 
-For every path a commit changed, the sync hashes the committed blob and looks
-for the newest edit to that path with the same content. This works for
-partial staging, several commits seen at once, and amended or rebased commits
-whose content was recorded before.
+For every path a commit added or changed (against its first parent),
+where the worktree has written that path, the sync hashes the committed
+blob and looks for the newest edit to that path with the same content
+(type and bytes). This works for partial staging, several commits seen at
+once, and amended or rebased commits whose content was recorded before.
+Commits that bring nothing the worktree wrote (an upstream pull) are
+recorded too, with no paths, so they aren't walked again.
 
-`blame --revision REV` runs `git blame` on the revision. For lines from a
+`blame --revision REV` runs `git blame` on the revision (without textconv
+drivers: lines are mapped onto the blob's raw bytes). The path is taken
+lexically, in the repository of the current folder when it is below it
+(else of the deepest folder reached from the root without following a
+symbolic link below a folder holding `.git`), so it may be gone from
+disk, or be a symlink or a nested repository now. For lines from a
 commit with a recorded match, it **replays the file's history up to the
 matched edit** to get per-line attribution, then maps those lines onto the
-committed file. Where the committed file has no exact match, it diffs against
-the nearest recorded version and reports lines it can't match as `git-only`.
+committed file. Where the committed file has no exact match, it diffs
+against the nearest recorded version (the file in the worktree's state at
+the commit record) and reports lines it can't match as `git-only`, with the
+commit. Lines from commits no sync recorded are `git-only` with their commit.
 
 The project index is how blame works outside the checkout that made the
 commits, such as in your project folder after `git push local`: any folder of
-the same project resolves commit SHAs through `commits.jsonl`.
+the same project resolves commit SHAs through `commits.jsonl`. A folder
+that isn't a checkout finds its project from its identity, as `worktree
+create` does.
 
 The index is a cache that can always be rebuilt from the worktree logs, so it
-never has to be written in step with them. `commits-index.json` records, for
-each worktree of the project, the last log sequence the index has covered.
+never has to be written in step with them. Each line of `commits.jsonl` is a
+commit record of one of the project's worktrees (`commit`, `worktree`, `seq`,
+`paths`). `commits-index.json` records the offset of the end of
+`commits.jsonl` it describes (`end`) and, for each worktree of the project,
+the last log sequence the index has covered and the log offset after it.
 Under the project lock, a reader or writer first catches the index up: it
-scans each worktree's log past that sequence for `commit` records, appends
-them to `commits.jsonl`, and advances the mark. A crash between a `commit`
-record and its index entry is repaired by the next catch-up.
+scans each worktree's log past that offset for `commit` records, appends
+them to `commits.jsonl` in one batch, and advances the marks. A crash between a `commit`
+record and its index entry is repaired by the next catch-up. An index whose
+marks are missing or unreadable, whose `end` isn't the log's, whose log is
+damaged, or that names a worktree that is gone, or whose mark for a worktree
+doesn't fall on a batch of a log that reads from its start, is deleted
+(marks first) and rebuilt from every log. `sync` catches the index up after releasing its
+locks (a failure is a warning); hooks leave it to the next reader.
 
 ## Command surface
 

@@ -360,7 +360,9 @@ type RecordHead struct {
 // For a write, Before is the entry it replaced (nil if the path was absent)
 // and After the new one. For a delete, Before is the entry removed. For a
 // rename, From is the old path, Before its entry, and After the entry
-// written at Path, which was absent.
+// written at Path, which was absent. Src is, for a merge edit, the source
+// state it merged, and for a revert's write, the state it restores (in
+// its own worktree).
 type Edit struct {
 	Seq    int64     `json:"seq"`
 	Batch  string    `json:"batch,omitempty"`

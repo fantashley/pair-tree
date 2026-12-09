@@ -81,7 +81,10 @@ type SyncResult struct {
 	// records until the conflict is resolved.
 	Conflicts  []ConflictStatus `json:"conflicts,omitempty"`
 	Unrecorded []string         `json:"unrecorded,omitempty"`
-	Warnings   []string         `json:"warnings,omitempty"`
+	// Commits are the commit records appended for new commits in the
+	// checkout.
+	Commits  []CommitRecord `json:"commits,omitempty"`
+	Warnings []string       `json:"warnings,omitempty"`
 }
 
 // Recovered describes an interrupted sync that a sync found in the
@@ -263,6 +266,15 @@ func (e *Engine) Sync(ctx context.Context, dir string, opts SyncOptions) (*SyncR
 		res, err = e.SyncHeld(ctx, held, ref.ID, opts)
 		return err
 	})
+	if err == nil && len(res.Commits) > 0 {
+		// The index is a cache, caught up by any reader: a failure here
+		// costs nothing.
+		if idx, ierr := e.CommitIndex(ctx, w.Project); ierr != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("indexing commits: %v", ierr))
+		} else {
+			res.Warnings = append(res.Warnings, idx.Warnings...)
+		}
+	}
 	return res, err
 }
 
@@ -395,6 +407,23 @@ func (e *Engine) SyncHeld(ctx context.Context, held *store.Locks, checkout strin
 		res.Batches = append(res.Batches, *br)
 		if len(br.Rescued) == 0 {
 			break
+		}
+	}
+	// Commits made in the checkout: see docs/DESIGN.md, "Commits". A
+	// revert's syncs leave them to the next sync.
+	if opts.Revert == "" {
+		recs, warns, err := e.recordCommits(ctx, held, co, w, repo)
+		res.Warnings = append(res.Warnings, warns...)
+		if isStopped(err) {
+			return res, err
+		}
+		if err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("recording the commits made in %s: %v", co.Path, err))
+		}
+		res.Commits = recs
+		res.Seq = co.Synced.Seq
+		if len(recs) > 0 {
+			res.UpToDate = false
 		}
 	}
 	head, err := e.Head(w.ID)

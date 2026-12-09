@@ -13,7 +13,7 @@ import (
 // it points GIT_CONFIG_GLOBAL at /dev/null, ignores the system config, sets
 // an author and committer, and sets PAIRTREE_HOME to a new temporary
 // folder, which it returns. Tests that call it can't run in parallel.
-func Setup(t *testing.T) string {
+func Setup(t testing.TB) string {
 	t.Helper()
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
@@ -29,13 +29,13 @@ func Setup(t *testing.T) string {
 
 // Repo is a temporary Git repository.
 type Repo struct {
-	t   *testing.T
+	t   testing.TB
 	Dir string
 }
 
 // Init creates an empty repository in a new temporary folder. Call Setup
 // first.
-func Init(t *testing.T) *Repo {
+func Init(t testing.TB) *Repo {
 	t.Helper()
 	dir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

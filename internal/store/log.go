@@ -368,9 +368,24 @@ func validEnd(f *os.File, size int64) (int64, error) {
 // missing log has no batches. A torn tail is ignored; any other damage is
 // reported as ErrLogCorrupt.
 func (l *Log) ReadBatches(fn func(Batch) error) error {
+	return l.ReadBatchesFrom(0, fn)
+}
+
+// ReadBatchesFrom calls fn with each complete batch that starts at or
+// after offset from, which must be the start of a batch or the end of
+// the log (an End a reader saved earlier), in order. An offset past the
+// end of the log, or one that isn't where a batch starts, is reported as
+// ErrLogCorrupt.
+func (l *Log) ReadBatchesFrom(from int64, fn func(Batch) error) error {
+	if from < 0 {
+		return fmt.Errorf("%w: %s: negative offset %d", ErrLogCorrupt, l.path, from)
+	}
 	f, err := os.Open(l.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			if from > 0 {
+				return fmt.Errorf("%w: %s is missing, but offset %d was asked for", ErrLogCorrupt, l.path, from)
+			}
 			return nil
 		}
 		return err
@@ -384,9 +399,19 @@ func (l *Log) ReadBatches(fn func(Batch) error) error {
 	if err != nil {
 		return err
 	}
-	r := bufio.NewReaderSize(io.NewSectionReader(f, 0, end), 64<<10)
+	if from > end {
+		return fmt.Errorf("%w: %s ends at %d, before offset %d", ErrLogCorrupt, l.path, end, from)
+	}
+	if from > 0 {
+		// The line before from must end there.
+		var b [1]byte
+		if _, err := f.ReadAt(b[:], from-1); err != nil || b[0] != '\n' {
+			return fmt.Errorf("%w: %s: offset %d is not at a line's start", ErrLogCorrupt, l.path, from)
+		}
+	}
+	r := bufio.NewReaderSize(io.NewSectionReader(f, from, end-from), 64<<10)
 	var cur Batch
-	var off int64
+	off := from
 	for off < end {
 		line, err := r.ReadBytes('\n')
 		if err != nil {

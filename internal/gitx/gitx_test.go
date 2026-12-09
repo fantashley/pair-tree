@@ -207,3 +207,80 @@ func TestStripUserinfo(t *testing.T) {
 		}
 	}
 }
+
+func TestHistory(t *testing.T) {
+	gittest.Setup(t)
+	r := gittest.Init(t)
+	repo, err := gitx.Open(ctx, r.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Write("a", "one\ntwo\n", 0o644)
+	r.Write("sp ace\"q", "q\n", 0o644)
+	c1 := r.Commit("one")
+	r.Write("a", "one\nTWO\n", 0o644)
+	r.Write("b", "b\n", 0o755)
+	c2 := r.Commit("two")
+	r.Git("rm", "-q", "b")
+	r.Symlink("a", "l")
+	c3 := r.Commit("three")
+
+	commits, more, err := repo.RevList(ctx, "HEAD", []string{c1}, 10)
+	if err != nil || more || len(commits) != 2 || commits[0].ID != c2 || commits[1].ID != c3 ||
+		len(commits[1].Parents) != 1 || commits[1].Parents[0] != c2 {
+		t.Fatalf("RevList = %+v, %v, %v", commits, more, err)
+	}
+	if commits, more, err := repo.RevList(ctx, "HEAD", nil, 2); err != nil || !more || len(commits) != 2 || commits[1].ID != c3 {
+		t.Errorf("bounded RevList = %+v, %v, %v", commits, more, err)
+	}
+	have, err := repo.HasCommits(ctx, []string{c1, strings.Repeat("ab", 20), "HEAD"})
+	if err != nil || !have[c1] || have[strings.Repeat("ab", 20)] || have["HEAD"] {
+		t.Errorf("HasCommits = %v, %v", have, err)
+	}
+
+	all, _, err := repo.RevList(ctx, "HEAD", nil, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := repo.CommitChanges(ctx, all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	desc := func(c string) string {
+		var parts []string
+		for _, x := range ch[c] {
+			parts = append(parts, x.Status+" "+x.Path+" "+x.NewMode)
+		}
+		return strings.Join(parts, ", ")
+	}
+	if got := desc(c1); got != "A a 100644, A sp ace\"q 100644" {
+		t.Errorf("c1: %s", got)
+	}
+	if got := desc(c2); got != "M a 100644, A b 100755" {
+		t.Errorf("c2: %s", got)
+	}
+	if got := desc(c3); got != "D b 000000, A l 120000" || !ch[c3][0].Absent() {
+		t.Errorf("c3: %s", got)
+	}
+
+	if ent, err := repo.FileAt(ctx, c2, "b"); err != nil || ent == nil || ent.Mode != "100755" {
+		t.Errorf("FileAt(c2, b) = %+v, %v", ent, err)
+	}
+	if ent, err := repo.FileAt(ctx, c3, "b"); err != nil || ent != nil {
+		t.Errorf("FileAt(c3, b) = %+v, %v", ent, err)
+	}
+
+	bl, err := repo.Blame(ctx, c2, "a", nil)
+	if err != nil || len(bl) != 2 || bl[0].Commit != c1 || bl[1].Commit != c2 || bl[1].OrigLine != 2 ||
+		bl[0].Author != "Test Author" || bl[1].Summary != "two" || bl[0].Path != "a" || bl[0].AuthorTime.IsZero() {
+		t.Errorf("Blame = %+v, %v", bl, err)
+	}
+	bl, err = repo.Blame(ctx, c1, "a", []byte("new\none\n"))
+	if err != nil || len(bl) != 2 || bl[0].Commit != "" || bl[1].Commit != c1 || bl[1].OrigLine != 1 {
+		t.Errorf("Blame of contents = %+v, %v", bl, err)
+	}
+	bl, err = repo.Blame(ctx, c1, "sp ace\"q", nil)
+	if err != nil || len(bl) != 1 || bl[0].Path != "sp ace\"q" {
+		t.Errorf("Blame of a quoted path = %+v, %v", bl, err)
+	}
+}

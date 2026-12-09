@@ -16,7 +16,7 @@ import (
 	"github.com/fantashley/pair-tree/internal/store"
 )
 
-func newEngine(t *testing.T) *Engine {
+func newEngine(t testing.TB) *Engine {
 	t.Helper()
 	gittest.Setup(t)
 	s, err := store.OpenDefault()

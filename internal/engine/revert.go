@@ -782,6 +782,9 @@ func (e *Engine) restoreWorktree(ctx context.Context, held *store.Locks, p *Reve
 			Thread: p.Thread, Author: author, Origin: OriginRevert}
 		if after == nil {
 			ed.Op = OpDelete
+		} else {
+			// The state it restores, for blame.
+			ed.Src = &StateRef{Worktree: id, Seq: target.Seq}
 		}
 		if err := next.Apply(ed); err != nil {
 			return 0, err

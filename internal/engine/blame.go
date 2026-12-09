@@ -1,0 +1,1058 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/fantashley/pair-tree/internal/difftext"
+	"github.com/fantashley/pair-tree/internal/gitx"
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+// Blame line statuses.
+const (
+	// BlameRecorded is a line an edit in PairDB wrote.
+	BlameRecorded = "recorded"
+	// BlameGitOnly is a line from before Pairtree's history: the commit
+	// or working copy a worktree was recorded from, or a commit no sync
+	// has matched to an edit.
+	BlameGitOnly = "git-only"
+	// BlameUnrecorded is a line on disk that no sync has recorded.
+	BlameUnrecorded = "unrecorded"
+)
+
+// BlameOptions are blame's options.
+type BlameOptions struct {
+	// Revision blames the file as it is in this Git commit instead of on
+	// disk.
+	Revision string
+	// Start and End limit the lines reported (from 1, inclusive); 0
+	// means the first or the last line.
+	Start, End int
+}
+
+// BlameResult is a file's lines and where each came from.
+type BlameResult struct {
+	// Path is the file's path in the checkout or repository.
+	Path string `json:"path"`
+	// Dir is the checkout or repository folder.
+	Dir      string `json:"dir"`
+	Checkout string `json:"checkout,omitempty"`
+	// Worktree and Seq are the recorded state the file on disk was
+	// compared with: the checkout's last sync.
+	Worktree string `json:"worktree,omitempty"`
+	Seq      int64  `json:"seq,omitempty"`
+	// Revision is the commit blamed, with --revision.
+	Revision string      `json:"revision,omitempty"`
+	Lines    []BlameLine `json:"lines"`
+	Warnings []string    `json:"warnings,omitempty"`
+}
+
+// BlameLine is one line of a blamed file.
+type BlameLine struct {
+	Line   int    `json:"line"`
+	Text   string `json:"text"`
+	Status string `json:"status"`
+	// Edit is the edit that wrote the line, for a recorded line.
+	Edit *BlameEdit `json:"edit,omitempty"`
+	// Commit is the Git commit git blame gives the line: for a git-only
+	// line, where it comes from (none for a line of a working copy that
+	// wasn't committed); with --revision, the commit that brought it.
+	Commit *BlameCommit `json:"commit,omitempty"`
+}
+
+// BlameEdit is the edit a line comes from.
+type BlameEdit struct {
+	Worktree string `json:"worktree"`
+	Seq      int64  `json:"seq"`
+	// Path is the file the edit wrote, and Line the line's number
+	// there.
+	Path   string `json:"path"`
+	Line   int    `json:"line"`
+	Op     string `json:"op"`
+	Origin string `json:"origin"`
+	Author Author `json:"author"`
+	Thread string `json:"thread,omitempty"`
+	// Event is the thread's last message before the edit: the turn of
+	// the conversation it belongs to.
+	Event *int64    `json:"event,omitempty"`
+	Time  time.Time `json:"time"`
+}
+
+// BlameCommit is the Git commit of a line, as git blame gives it.
+type BlameCommit struct {
+	Commit  string    `json:"commit"`
+	Path    string    `json:"path,omitempty"`
+	Line    int       `json:"line,omitempty"`
+	Author  string    `json:"author,omitempty"`
+	Time    time.Time `json:"time,omitzero"`
+	Summary string    `json:"summary,omitempty"`
+}
+
+// ErrBinary is returned for blame of a binary file.
+var ErrBinary = errors.New("is a binary file")
+
+// lineOrigin is where lines come from: an edit, the start of a worktree
+// whose history goes no further (git-only), a Git commit with no
+// recorded match, or the disk (unrecorded). Lines share it.
+type lineOrigin struct {
+	status string
+	// An edit, in worktree wt.
+	wt   string
+	edit *Edit
+	// git-only from a worktree's start: wt, path and its content's hash.
+	path, hash string
+	// git-only from a commit with no recorded match (--revision).
+	commit *BlameCommit
+}
+
+// lineAttr says where a line comes from: its origin, and its number
+// (from 0) in the content that origin wrote.
+type lineAttr struct {
+	o    *lineOrigin
+	line int
+}
+
+// fileBlame is a version of a file, line by line, with its attribution.
+type fileBlame struct {
+	hash  string
+	lines []string
+	attrs []lineAttr
+}
+
+type blameKey struct {
+	wt   string
+	seq  int64
+	path string
+}
+
+// blamer replays files' histories. It reads each worktree's log once.
+type blamer struct {
+	e        *Engine
+	ctx      context.Context
+	logs     map[string]*worktreeLog
+	missing  map[string]bool
+	memo     map[blameKey]*fileBlame
+	busy     map[blameKey]bool
+	lines    map[string][]string
+	starts   map[[3]string]*lineOrigin
+	events   map[string][]Event
+	warnings []string
+}
+
+func (e *Engine) newBlamer(ctx context.Context) *blamer {
+	return &blamer{
+		e: e, ctx: ctx,
+		logs: map[string]*worktreeLog{}, missing: map[string]bool{},
+		memo: map[blameKey]*fileBlame{}, busy: map[blameKey]bool{},
+		lines: map[string][]string{}, starts: map[[3]string]*lineOrigin{},
+		events: map[string][]Event{},
+	}
+}
+
+func (b *blamer) warn(format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	if !slices.Contains(b.warnings, msg) {
+		b.warnings = append(b.warnings, msg)
+	}
+}
+
+// log returns a worktree's log, or nil for one that is gone.
+func (b *blamer) log(wt string) (*worktreeLog, error) {
+	if lg, ok := b.logs[wt]; ok {
+		return lg, nil
+	}
+	if b.missing[wt] {
+		return nil, nil
+	}
+	lg, err := b.e.readWorktreeLog(wt)
+	if errors.Is(err, ErrNotFound) {
+		b.missing[wt] = true
+		b.warn("worktree %s is gone: lines from it are credited to the edits that took them", wt)
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	b.logs[wt] = lg
+	return lg, nil
+}
+
+// content returns the lines of a file as a checkout shows the entry at
+// path: a conflict in its disk form.
+func (b *blamer) content(path string, ent *Entry) (string, []string, error) {
+	if ent == nil {
+		return "", nil, nil
+	}
+	if ent.Type == TypeConflict {
+		f, ok := DiskForm(path, *ent).Files[path]
+		if !ok {
+			return "", nil, nil
+		}
+		ent = &f
+	}
+	if ent.Type != TypeFile && ent.Type != TypeSymlink {
+		return "", nil, nil
+	}
+	if l, ok := b.lines[ent.Hash]; ok {
+		return ent.Hash, l, nil
+	}
+	data, err := b.e.s.GetBlob(ent.Hash)
+	if err != nil {
+		return "", nil, err
+	}
+	l := difftext.Lines(data)
+	b.lines[ent.Hash] = l
+	return ent.Hash, l, nil
+}
+
+// carry attributes the lines of a new version: a line that a source
+// version has too (by a line diff, in order of preference) keeps its
+// attribution there; the others come from o.
+func carry(hash string, lines []string, o *lineOrigin, sources ...*fileBlame) *fileBlame {
+	fb := &fileBlame{hash: hash, lines: lines, attrs: make([]lineAttr, len(lines))}
+	done := make([]bool, len(lines))
+	left := len(lines)
+	for _, src := range sources {
+		if src == nil || left == 0 {
+			continue
+		}
+		if hash != "" && src.hash == hash && len(src.lines) == len(lines) {
+			for i := range lines {
+				if !done[i] {
+					fb.attrs[i], done[i] = src.attrs[i], true
+				}
+			}
+			left = 0
+			break
+		}
+		ai, bi := 0, 0
+		match := func(to int) {
+			for ; bi < to; ai, bi = ai+1, bi+1 {
+				if !done[bi] {
+					fb.attrs[bi], done[bi] = src.attrs[ai], true
+					left--
+				}
+			}
+		}
+		for _, c := range difftext.Diff(src.lines, lines) {
+			match(c.I2)
+			ai, bi = c.I1+c.Del, c.I2+c.Ins
+		}
+		match(len(lines))
+	}
+	for i := range lines {
+		if !done[i] {
+			fb.attrs[i] = lineAttr{o, i}
+		}
+	}
+	return fb
+}
+
+// at returns the blame of path in worktree wt's state after record seq,
+// or nil if the state has no file there.
+func (b *blamer) at(wt string, seq int64, path string) (*fileBlame, error) {
+	key := blameKey{wt, seq, path}
+	if fb, ok := b.memo[key]; ok {
+		return fb, nil
+	}
+	if err := b.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if b.busy[key] {
+		return nil, fmt.Errorf("worktree %s: the history of %s at %d leads back to itself", wt, path, seq)
+	}
+	b.busy[key] = true
+	defer delete(b.busy, key)
+	lg, err := b.log(wt)
+	if err != nil || lg == nil {
+		return nil, err
+	}
+	if seq < 0 || seq > int64(len(lg.recs)) {
+		return nil, fmt.Errorf("worktree %s has no record %d", wt, seq)
+	}
+	// Walk back to where the file's history in this worktree starts,
+	// following renames.
+	cur := path
+	var chain []int64
+	var known *fileBlame // a version blamed before, where the walk stops
+	created := false
+	for i := seq; i >= 1; i-- {
+		ed := lg.recs[i-1].edit
+		if ed == nil {
+			continue
+		}
+		if ed.Path == cur {
+			if fb, ok := b.memo[blameKey{wt, i, cur}]; ok && ed.Op != OpDelete {
+				known, created = fb, true
+				break
+			}
+			if ed.Op == OpDelete {
+				if len(chain) == 0 {
+					return nil, nil
+				}
+				created = true
+				break
+			}
+			chain = append(chain, i)
+			if ed.Op == OpRename {
+				cur = ed.From
+				continue
+			}
+			if ed.Before == nil {
+				created = true
+				break
+			}
+			continue
+		}
+		if ed.Op == OpRename && ed.From == cur {
+			if len(chain) == 0 {
+				return nil, nil
+			}
+			created = true
+			break
+		}
+	}
+	var fb *fileBlame
+	if !created {
+		ent, ok := lg.start[cur]
+		if !ok && len(chain) == 0 {
+			return nil, nil
+		}
+		if ok {
+			if fb, err = b.startOf(lg, cur, &ent); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if known != nil {
+		fb = known
+	}
+	if fb == nil {
+		fb = &fileBlame{}
+	}
+	for j := len(chain) - 1; j >= 0; j-- {
+		if fb, err = b.apply(lg, chain[j], fb); err != nil {
+			return nil, err
+		}
+		ed := lg.recs[chain[j]-1].edit
+		b.memo[blameKey{wt, chain[j], ed.Path}] = fb
+	}
+	b.memo[key] = fb
+	return fb, nil
+}
+
+// startOf returns the blame of the file at path in a worktree's start:
+// its parent's at the fork, or, for a worktree recorded from Git, lines
+// git-only.
+func (b *blamer) startOf(lg *worktreeLog, path string, ent *Entry) (*fileBlame, error) {
+	hash, lines, err := b.content(path, ent)
+	if err != nil {
+		return nil, err
+	}
+	var parent *fileBlame
+	if f := lg.w.ForkOrigin; f != nil {
+		if parent, err = b.at(f.Worktree, f.Seq, path); err != nil {
+			return nil, err
+		}
+	}
+	key := [3]string{lg.w.ID, path, hash}
+	o := b.starts[key]
+	if o == nil {
+		o = &lineOrigin{status: BlameGitOnly, wt: lg.w.ID, path: path, hash: hash}
+		b.starts[key] = o
+	}
+	return carry(hash, lines, o, parent), nil
+}
+
+// apply returns the blame of the file record seq wrote, from prev, the
+// blame of the file it replaced.
+func (b *blamer) apply(lg *worktreeLog, seq int64, prev *fileBlame) (*fileBlame, error) {
+	ed := lg.recs[seq-1].edit
+	hash, lines, err := b.content(ed.Path, ed.After)
+	if err != nil {
+		return nil, err
+	}
+	o := &lineOrigin{status: BlameRecorded, wt: lg.w.ID, edit: ed}
+	srcs, prefer := b.sources(lg, seq, ed)
+	blames := make([]*fileBlame, 0, len(srcs)+1)
+	if !prefer {
+		blames = append(blames, prev)
+	}
+	for _, src := range srcs {
+		sfb, err := b.at(src.Worktree, src.Seq, ed.Path)
+		if err != nil {
+			return nil, err
+		}
+		blames = append(blames, sfb)
+	}
+	if prefer {
+		blames = append(blames, prev)
+	}
+	return carry(hash, lines, o, blames...), nil
+}
+
+// sources returns the states (at the edit's path) an edit took lines
+// from, besides the version it replaced, and whether their lines take
+// precedence over the ones the edit kept:
+//
+//   - a merge edit: the merge's source;
+//   - a conflict a merge made: the merge's source;
+//   - a revert's write: the state it restores (its src; for revert edits
+//     recorded without one, the last earlier version of the file with
+//     the same entry), so the lines it brings back are credited to the
+//     edits that first wrote them;
+//   - an edit that resolves a conflict (at its path or a folder above
+//     it): the conflict's sides, that is the version before the
+//     conflict and, for a merge's conflict, the merge's source, so a
+//     side the resolution keeps keeps its attribution; a side whose
+//     file it took whole comes first, ahead of the conflict's disk form.
+func (b *blamer) sources(lg *worktreeLog, seq int64, ed *Edit) ([]StateRef, bool) {
+	switch ed.Origin {
+	case OriginMerge:
+		if ed.Src != nil {
+			return []StateRef{*ed.Src}, false
+		}
+	case OriginConflict:
+		if src, ok := lg.mergeSrc[ed.Batch]; ok {
+			return []StateRef{src}, false
+		}
+	case OriginRevert:
+		if ed.After == nil {
+			return nil, false
+		}
+		if ed.Src != nil {
+			return []StateRef{*ed.Src}, true
+		}
+		for i := seq - 1; i >= 1; i-- {
+			if e := lg.recs[i-1].edit; e != nil && e.Path == ed.Path && e.After.Equal(ed.After) {
+				return []StateRef{{Worktree: lg.w.ID, Seq: i}}, true
+			}
+		}
+		if ent, ok := lg.start[ed.Path]; ok && (&ent).Equal(ed.After) {
+			return []StateRef{{Worktree: lg.w.ID, Seq: 0}}, true
+		}
+	case OriginResolve:
+		c, conflict := lg.resolved(seq, ed)
+		if conflict == nil {
+			return nil, false
+		}
+		sides, _, _, err := b.conflictSides(lg.w.ID, seq-1, c, conflict, 0)
+		if err != nil {
+			b.warn("finding the sides of the conflict at %s: %v", c, err)
+		}
+		// A resolution that took one side whole (--ours, --theirs, or
+		// the same bytes) keeps that side's attribution first.
+		hash, _, err := b.content(ed.Path, ed.After)
+		if err != nil || hash == "" {
+			return sides, false
+		}
+		for i, side := range sides {
+			fb, err := b.at(side.Worktree, side.Seq, ed.Path)
+			if err == nil && fb != nil && fb.hash == hash {
+				taken := append([]StateRef{side}, sides[:i]...)
+				return append(taken, sides[i+1:]...), true
+			}
+		}
+		return sides, false
+	}
+	return nil, false
+}
+
+// resolved returns the conflict a resolving edit resolves: the conflict
+// entry an edit of its batch replaced at its path or a folder above it.
+func (lg *worktreeLog) resolved(seq int64, ed *Edit) (string, *Entry) {
+	under := func(c string) bool { return c == ed.Path || strings.HasPrefix(ed.Path, c+"/") }
+	for _, dir := range []int64{-1, 1} {
+		for i := seq; i >= 1 && i <= int64(len(lg.recs)); i += dir {
+			e := lg.recs[i-1].edit
+			if e == nil || e.Batch != ed.Batch {
+				break
+			}
+			if e.Before != nil && e.Before.Type == TypeConflict && under(e.Path) {
+				return e.Path, e.Before
+			}
+		}
+	}
+	return "", nil
+}
+
+// maxConflictHops bounds how far conflictSides follows a conflict
+// through forks and reverts.
+const maxConflictHops = 64
+
+// conflictSides returns the states holding the sides of the conflict ent
+// at path c in worktree wt's state after record seq, and the edit that
+// made it (in worktree creatorWt): the state before that edit's batch
+// (a sync that folds a prefix collision deletes the subtree first), and,
+// for a merge's conflict, the merge's source. A conflict a revert
+// restored is followed to the state the revert restored, and one a fork
+// copied into its start to the parent.
+func (b *blamer) conflictSides(wt string, seq int64, c string, ent *Entry, hops int) (sides []StateRef, creatorWt string, creator *Edit, err error) {
+	if hops > maxConflictHops {
+		return nil, "", nil, fmt.Errorf("the conflict at %s leads through more than %d forks and reverts", c, maxConflictHops)
+	}
+	lg, err := b.log(wt)
+	if err != nil || lg == nil {
+		return nil, "", nil, err
+	}
+	for i := min(seq, int64(len(lg.recs))); i >= 1; i-- {
+		e := lg.recs[i-1].edit
+		if e == nil || e.Path != c || !e.After.Equal(ent) {
+			continue
+		}
+		if e.Origin == OriginRevert && e.Src != nil {
+			return b.conflictSides(e.Src.Worktree, e.Src.Seq, c, ent, hops+1)
+		}
+		first := i
+		for first > 1 && lg.recs[first-2].edit != nil && lg.recs[first-2].edit.Batch == e.Batch {
+			first--
+		}
+		sides = []StateRef{{Worktree: wt, Seq: first - 1}}
+		if src, ok := lg.mergeSrc[e.Batch]; ok {
+			sides = append(sides, src)
+		}
+		return sides, wt, e, nil
+	}
+	if st, ok := lg.start[c]; ok && (&st).Equal(ent) && lg.w.ForkOrigin != nil {
+		return b.conflictSides(lg.w.ForkOrigin.Worktree, lg.w.ForkOrigin.Seq, c, ent, hops+1)
+	}
+	return nil, "", nil, nil
+}
+
+// conflictFile blames a file a conflict's disk form wrote below the
+// conflict (a side's subtree): its lines come from the conflict's sides,
+// else from the conflict edit.
+func (b *blamer) conflictFile(wt string, seq int64, c string, conflict *Entry, path string, ent *Entry) (*fileBlame, error) {
+	hash, lines, err := b.content(path, ent)
+	if err != nil {
+		return nil, err
+	}
+	sides, cwt, creator, err := b.conflictSides(wt, seq, c, conflict, 0)
+	if err != nil || creator == nil {
+		return nil, err
+	}
+	var blames []*fileBlame
+	for _, src := range sides {
+		sfb, err := b.at(src.Worktree, src.Seq, path)
+		if err != nil {
+			return nil, err
+		}
+		blames = append(blames, sfb)
+	}
+	return carry(hash, lines, &lineOrigin{status: BlameRecorded, wt: cwt, edit: creator}, blames...), nil
+}
+
+// event returns the number of thread's last message recorded before
+// record seq of worktree wt, if any.
+func (b *blamer) event(thread, wt string, seq int64) *int64 {
+	if thread == "" {
+		return nil
+	}
+	evs, ok := b.events[thread]
+	if !ok {
+		var err error
+		if evs, err = b.e.Events(thread); err != nil && !errors.Is(err, ErrNotFound) {
+			b.warn("reading the events of %s: %v", thread, err)
+		}
+		b.events[thread] = evs
+	}
+	var at *int64
+	for i := range evs {
+		ev := &evs[i]
+		if ev.Kind != EventMessage {
+			continue
+		}
+		h, ok := ev.Heads[wt]
+		if !ok {
+			continue
+		}
+		if h >= seq {
+			break
+		}
+		n := ev.Seq
+		at = &n
+	}
+	return at
+}
+
+// Blame attributes each line of file (a path, absolute or relative to
+// the current folder) to the edit that last wrote it. See
+// docs/DESIGN.md, "Agent blame".
+func (e *Engine) Blame(ctx context.Context, file string, opts BlameOptions) (*BlameResult, error) {
+	if opts.Start < 0 || opts.End < 0 || opts.End > 0 && opts.End < opts.Start {
+		return nil, fmt.Errorf("bad line range %d,%d", opts.Start, opts.End)
+	}
+	b := e.newBlamer(ctx)
+	var res *BlameResult
+	var attrs []lineAttr
+	var repo *gitx.Repo
+	var err error
+	if opts.Revision != "" {
+		res, attrs, repo, err = b.revision(file, opts.Revision)
+	} else {
+		var full string
+		if full, err = resolvePath(file); err == nil {
+			res, attrs, repo, err = b.disk(full)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	n := len(res.Lines)
+	first, last := 1, n
+	if opts.Start > 0 {
+		first = opts.Start
+	}
+	if opts.End > 0 && opts.End < last {
+		last = opts.End
+	}
+	if first > max(n, 1) || n == 0 && opts.Start > 0 {
+		return nil, fmt.Errorf("%s has only %d lines", res.Path, n)
+	}
+	res.Lines = res.Lines[first-1 : max(last, first-1)]
+	attrs = attrs[first-1 : max(last, first-1)]
+	if err := b.finish(res, attrs, repo); err != nil {
+		return nil, err
+	}
+	res.Warnings = append(res.Warnings, b.warnings...)
+	return res, nil
+}
+
+// resolvePath returns file as an absolute path whose nearest existing
+// folder has its symbolic links resolved.
+func resolvePath(file string) (string, error) {
+	abs, err := filepath.Abs(file)
+	if err != nil {
+		return "", err
+	}
+	dir := filepath.Dir(abs)
+	for {
+		if fi, err := os.Stat(dir); err == nil && fi.IsDir() {
+			break
+		}
+		up := filepath.Dir(dir)
+		if up == dir {
+			return "", fmt.Errorf("%s: no folder of it exists", file)
+		}
+		dir = up
+	}
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	rest, err := filepath.Rel(dir, abs)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(real, rest), nil
+}
+
+// revisionTarget finds the repository and the path in it that a
+// --revision blame names. The path may be gone from disk, or be a
+// symlink or a nested repository now, so it is taken lexically: in the
+// repository of the current folder when it is below that, else in the
+// repository of the folder lexicalDir finds.
+func revisionTarget(ctx context.Context, file string) (top, rel string, err error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", "", err
+	}
+	real, err := filepath.EvalSymlinks(cwd)
+	if err != nil {
+		return "", "", err
+	}
+	full := filepath.Clean(file)
+	if !filepath.IsAbs(full) {
+		full = filepath.Join(real, full)
+	} else if r, err := filepath.Rel(cwd, full); err == nil && r != ".." && !strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		full = filepath.Join(real, r)
+	}
+	if t, err := gitx.TopLevel(ctx, real); err == nil {
+		if r, err := relPath(t, full); err == nil {
+			return t, r, nil
+		}
+	}
+	dir := lexicalDir(full)
+	if top, err = gitx.TopLevel(ctx, dir); err != nil {
+		return "", "", err
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", "", err
+	}
+	rest, err := filepath.Rel(dir, full)
+	if err != nil {
+		return "", "", err
+	}
+	rel, err = relPath(top, filepath.Join(realDir, rest))
+	return top, rel, err
+}
+
+// lexicalDir returns the deepest folder above full reached from the
+// root through folders only: a symbolic link is followed only outside a
+// repository (a link to the project from elsewhere), never below a
+// folder holding .git, so the rest of the path stays lexical.
+func lexicalDir(full string) string {
+	vol := filepath.VolumeName(full)
+	dir := vol + string(filepath.Separator)
+	inRepo := false
+	parts := strings.Split(strings.TrimPrefix(filepath.Dir(full)[len(vol):], string(filepath.Separator)), string(filepath.Separator))
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(dir, ".git")); err == nil {
+			inRepo = true
+		}
+		next := filepath.Join(dir, part)
+		fi, err := os.Lstat(next)
+		if err != nil {
+			break
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			if inRepo {
+				break
+			}
+			if fi, err = os.Stat(next); err != nil {
+				break
+			}
+		}
+		if !fi.IsDir() {
+			break
+		}
+		dir = next
+	}
+	return dir
+}
+
+// relPath returns full's path below top, slash-separated, if it is a
+// path a worktree can record.
+func relPath(top, full string) (string, error) {
+	rel, err := filepath.Rel(top, full)
+	if err != nil {
+		return "", err
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%s is not a file in %s", full, top)
+	}
+	rel = filepath.ToSlash(rel)
+	if err := CheckPath(rel); err != nil {
+		return "", err
+	}
+	if IsGenerated(rel) {
+		return "", fmt.Errorf("%s is in a folder Pairtree generates, which it doesn't record", rel)
+	}
+	return rel, nil
+}
+
+// readDisk reads a file as a sync records it: a symlink's target, or a
+// regular file's bytes.
+func readDisk(full string) ([]byte, error) {
+	fi, err := os.Lstat(full)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case fi.Mode()&fs.ModeSymlink != 0:
+		t, err := os.Readlink(full)
+		return []byte(t), err
+	case fi.Mode().IsRegular():
+		return os.ReadFile(full)
+	}
+	return nil, fmt.Errorf("%s is not a file", full)
+}
+
+// disk blames the file on disk in a checkout: its last sync's state,
+// replayed, then the lines no sync has recorded.
+func (b *blamer) disk(full string) (*BlameResult, []lineAttr, *gitx.Repo, error) {
+	w, ref, err := b.e.FindCheckout(filepath.Dir(full))
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("%w; --revision blames a commit in any folder of a project", err)
+	}
+	co, err := b.e.Checkout(ref.ID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	rel, err := relPath(co.Path, full)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	data, err := readDisk(full)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if difftext.IsBinary(data) {
+		return nil, nil, nil, fmt.Errorf("%s %w", rel, ErrBinary)
+	}
+	res := &BlameResult{Path: rel, Dir: co.Path, Checkout: co.ID, Worktree: w.ID, Seq: co.Synced.Seq}
+	if co.Pending != nil {
+		b.warn("checkout %s has an unfinished sync: `pair-tree sync` finishes it", co.ID)
+	}
+	// What the last sync left on disk: a file it didn't write there is
+	// unrecorded, whatever the worktree has.
+	var rec *fileBlame
+	if ent, ok := co.Synced.View()[rel]; ok {
+		if d, ok := co.Synced.Disk[rel]; ok && d.Conflict != rel {
+			c := co.Synced.Manifest[d.Conflict]
+			rec, err = b.conflictFile(w.ID, co.Synced.Seq, d.Conflict, &c, rel, &ent)
+		} else {
+			rec, err = b.at(w.ID, co.Synced.Seq, rel)
+		}
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	lines := difftext.Lines(data)
+	fb := carry(store.HashBytes(data), lines, &lineOrigin{status: BlameUnrecorded}, rec)
+	res.Lines = make([]BlameLine, len(lines))
+	for i, l := range lines {
+		res.Lines[i] = BlameLine{Line: i + 1, Text: strings.TrimSuffix(l, "\n")}
+	}
+	repo, err := gitx.Open(b.ctx, co.Path)
+	if err != nil {
+		b.warn("%v", err)
+		repo = nil
+	}
+	return res, fb.attrs, repo, nil
+}
+
+// revision blames the file as it is in a commit: git blame says which
+// commit each line comes from; a commit a sync recorded, with an edit
+// that wrote the file's content there, gives the line's edit.
+func (b *blamer) revision(file, rev string) (*BlameResult, []lineAttr, *gitx.Repo, error) {
+	ctx := b.ctx
+	top, rel, err := revisionTarget(ctx, file)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	repo, err := gitx.Open(ctx, top)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	commit, err := repo.ResolveCommit(ctx, rev)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	res := &BlameResult{Path: rel, Dir: top, Revision: commit}
+	project := ""
+	if w, ref, err := b.e.FindCheckout(top); err == nil && ref.Path == top {
+		project, res.Checkout, res.Worktree = w.Project, ref.ID, w.ID
+	} else {
+		remotes, err := repo.Remotes(ctx)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		kind, ident := ProjectIdentity(top, remotes)
+		project = ProjectID(kind, ident)
+	}
+	ent, err := repo.FileAt(ctx, commit, rel)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if ent == nil {
+		return nil, nil, nil, fmt.Errorf("%s is not a file in %s", rel, shortCommit(commit))
+	}
+	var data []byte
+	if err := repo.ReadBlobs(ctx, []string{ent.OID}, func(_ string, d []byte) error {
+		data = d
+		return nil
+	}); err != nil {
+		return nil, nil, nil, err
+	}
+	if difftext.IsBinary(data) {
+		return nil, nil, nil, fmt.Errorf("%s %w", rel, ErrBinary)
+	}
+	gb, err := repo.Blame(ctx, commit, rel, nil)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	lines := difftext.Lines(data)
+	if len(gb) != len(lines) {
+		return nil, nil, nil, fmt.Errorf("git blame gave %d lines for %s, which has %d", len(gb), rel, len(lines))
+	}
+	var idx *CommitIndex
+	if _, err := b.e.Project(project); err == nil {
+		if idx, err = b.e.CommitIndex(ctx, project); err != nil {
+			return nil, nil, nil, err
+		}
+		b.warnings = append(b.warnings, idx.Warnings...)
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, nil, nil, err
+	}
+	// Each commit's version of its file, blamed once.
+	type version struct{ commit, path string }
+	blamed := map[version]*fileBlame{}
+	res.Lines = make([]BlameLine, len(lines))
+	attrs := make([]lineAttr, len(lines))
+	for i, g := range gb {
+		bc := &BlameCommit{Commit: g.Commit, Path: g.Path, Line: g.OrigLine, Author: g.Author, Time: g.AuthorTime, Summary: g.Summary}
+		res.Lines[i] = BlameLine{Line: i + 1, Text: strings.TrimSuffix(lines[i], "\n")}
+		if g.Commit != "" {
+			res.Lines[i].Commit = bc
+		}
+		v := version{g.Commit, g.Path}
+		fb, ok := blamed[v]
+		if !ok {
+			if fb, err = b.commitVersion(repo, idx, g.Commit, g.Path); err != nil {
+				return nil, nil, nil, err
+			}
+			blamed[v] = fb
+		}
+		if fb != nil && g.OrigLine >= 1 && g.OrigLine <= len(fb.attrs) && fb.attrs[g.OrigLine-1].o.status != BlameGitOnly {
+			attrs[i] = fb.attrs[g.OrigLine-1]
+			continue
+		}
+		if fb != nil && g.OrigLine >= 1 && g.OrigLine <= len(fb.attrs) && fb.attrs[g.OrigLine-1].o.commit == nil {
+			// From before Pairtree's history: git blame's commit
+			// says where it comes from.
+			attrs[i] = fb.attrs[g.OrigLine-1]
+			attrs[i].o = &lineOrigin{status: BlameGitOnly, commit: bc}
+			continue
+		}
+		attrs[i] = lineAttr{&lineOrigin{status: BlameGitOnly, commit: bc}, i}
+	}
+	return res, attrs, repo, nil
+}
+
+// commitVersion blames path as commit has it, through the commit index:
+// replayed up to the edit a commit record matched with it; else the
+// version the worktree had recorded when its sync saw the commit,
+// diffed against the committed file. Lines it can't place are git-only
+// with the commit. It returns nil for a commit no sync recorded.
+func (b *blamer) commitVersion(repo *gitx.Repo, idx *CommitIndex, commit, path string) (*fileBlame, error) {
+	if idx == nil || commit == "" || len(idx.Commits[commit]) == 0 {
+		return nil, nil
+	}
+	ents := idx.Commits[commit]
+	var rec *fileBlame
+	for _, exact := range []bool{true, false} {
+		for _, ent := range ents {
+			seq, ok := ent.Paths[path]
+			if !exact {
+				seq, ok = ent.Seq, true
+			}
+			if !ok {
+				continue
+			}
+			fb, err := b.at(ent.Worktree, seq, path)
+			if err != nil {
+				return nil, err
+			}
+			if fb != nil {
+				rec = fb
+				break
+			}
+		}
+		if rec != nil {
+			break
+		}
+	}
+	if rec == nil {
+		return nil, nil
+	}
+	te, err := repo.FileAt(b.ctx, commit, path)
+	if err != nil || te == nil {
+		return nil, err
+	}
+	var data []byte
+	if err := repo.ReadBlobs(b.ctx, []string{te.OID}, func(_ string, d []byte) error {
+		data = d
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	o := &lineOrigin{status: BlameGitOnly, commit: &BlameCommit{Commit: commit, Path: path}}
+	return carry(store.HashBytes(data), difftext.Lines(data), o, rec), nil
+}
+
+// finish fills in the lines' statuses, edits and the commits of git-only
+// lines.
+func (b *blamer) finish(res *BlameResult, attrs []lineAttr, repo *gitx.Repo) error {
+	gitBlames := map[*lineOrigin][]gitx.BlameLine{}
+	for i, a := range attrs {
+		l := &res.Lines[i]
+		o := a.o
+		l.Status = o.status
+		switch {
+		case o.edit != nil:
+			ed := o.edit
+			l.Edit = &BlameEdit{Worktree: o.wt, Seq: ed.Seq, Path: ed.Path, Line: a.line + 1, Op: ed.Op, Origin: ed.Origin,
+				Author: ed.Author, Thread: ed.Thread, Event: b.event(ed.Thread, o.wt, ed.Seq), Time: ed.Time}
+		case o.commit != nil:
+			if l.Commit == nil || l.Commit.Commit != o.commit.Commit {
+				l.Commit = o.commit
+			}
+		case o.status == BlameGitOnly:
+			gl, ok := gitBlames[o]
+			if !ok {
+				var err error
+				if gl, err = b.gitBlame(o, repo); err != nil {
+					return err
+				}
+				gitBlames[o] = gl
+			}
+			if a.line < len(gl) && gl[a.line].Commit != "" {
+				g := gl[a.line]
+				l.Commit = &BlameCommit{Commit: g.Commit, Path: g.Path, Line: g.OrigLine, Author: g.Author, Time: g.AuthorTime, Summary: g.Summary}
+			} else {
+				l.Commit = nil
+			}
+		}
+	}
+	return nil
+}
+
+// gitBlame runs git blame on a worktree's start content at path, from its
+// base commit, for the commits of git-only lines. A failure is a
+// warning: the lines stay git-only without a commit.
+func (b *blamer) gitBlame(o *lineOrigin, repo *gitx.Repo) ([]gitx.BlameLine, error) {
+	lg, err := b.log(o.wt)
+	if err != nil || lg == nil {
+		return nil, err
+	}
+	base := lg.w.BaseCommit
+	if base == "" {
+		return nil, nil
+	}
+	data, err := b.e.s.GetBlob(o.hash)
+	if err != nil {
+		return nil, err
+	}
+	if repo != nil {
+		if has, err := repo.HasCommit(b.ctx, base); err != nil || !has {
+			repo = nil
+		}
+	}
+	if repo == nil {
+		if repo, err = b.e.repoWith(b.ctx, []string{base}, lg.w); err != nil {
+			return nil, err
+		}
+	}
+	if repo == nil {
+		b.warn("no repository holds %s, the base commit of %s: git-only lines are shown without their commits", shortCommit(base), o.wt)
+		return nil, nil
+	}
+	gl, err := repo.Blame(b.ctx, base, o.path, data)
+	if err != nil {
+		if b.ctx.Err() != nil {
+			return nil, b.ctx.Err()
+		}
+		var ge *gitx.Error
+		if errors.As(err, &ge) {
+			// A file the base commit doesn't have, say: no commits to
+			// give.
+			return nil, nil
+		}
+		b.warn("git blame %s: %v", o.path, err)
+		return nil, nil
+	}
+	return gl, nil
+}

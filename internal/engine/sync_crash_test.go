@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/fantashley/pair-tree/internal/store"
@@ -112,7 +113,10 @@ func TestSyncInterrupted(t *testing.T) {
 			if co := checkoutAt(t, e, b); co.Pending != nil {
 				t.Fatal("still pending")
 			}
-			if *at != "pending" && *at != "append" && *at != "clean" && (res.Recovered == nil || !res.Recovered.Finished) {
+			// Stopped before the transaction, or after it finished
+			// (cleaning up, recording commits): nothing to recover.
+			after := *at == "clean" || strings.HasPrefix(*at, "commits-")
+			if *at != "pending" && *at != "append" && !after && (res.Recovered == nil || !res.Recovered.Finished) {
 				t.Errorf("stopped before %s: recovered %+v", *at, res.Recovered)
 			}
 			wantRecovered(t, e, wt, a, b)

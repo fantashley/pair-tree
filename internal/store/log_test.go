@@ -602,3 +602,40 @@ func TestLogLast(t *testing.T) {
 	l = l2
 	check("first batch")
 }
+
+func TestLogReadBatchesFrom(t *testing.T) {
+	_, l, held := newLog(t)
+	if err := l.ReadBatchesFrom(0, func(Batch) error { return nil }); err != nil {
+		t.Errorf("missing log from 0: %v", err)
+	}
+	if err := l.ReadBatchesFrom(5, func(Batch) error { return nil }); !errors.Is(err, ErrLogCorrupt) {
+		t.Errorf("missing log from 5: %v", err)
+	}
+	b1 := appendN(t, l, held, "b_1", 2, "x")
+	b2 := appendN(t, l, held, "b_2", 1, "y")
+	ids := func(from int64) ([]string, error) {
+		var out []string
+		err := l.ReadBatchesFrom(from, func(b Batch) error {
+			out = append(out, b.ID)
+			return nil
+		})
+		return out, err
+	}
+	for _, c := range []struct {
+		from int64
+		want string
+	}{{0, "b_1 b_2"}, {b1.End, "b_2"}, {b2.End, ""}} {
+		got, err := ids(c.from)
+		if err != nil || strings.Join(got, " ") != c.want {
+			t.Errorf("from %d: %v, %v; want %s", c.from, got, err, c.want)
+		}
+	}
+	// Inside a line, inside a batch, or past the end: corrupt.
+	data, _ := os.ReadFile(l.Path())
+	second := int64(strings.IndexByte(string(data), '\n') + 1)
+	for _, from := range []int64{3, second, b2.End + 1, -1} {
+		if _, err := ids(from); !errors.Is(err, ErrLogCorrupt) {
+			t.Errorf("from %d: %v", from, err)
+		}
+	}
+}

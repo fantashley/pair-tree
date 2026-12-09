@@ -180,7 +180,10 @@ type Checkout struct {
 	// deleted. The next sync deletes them, durably, before it clears the
 	// list; the list may name slots already deleted (batch ids are never
 	// reused, so that is harmless).
-	Cleanup *Cleanup  `json:"cleanup,omitempty"`
+	Cleanup *Cleanup `json:"cleanup,omitempty"`
+	// Commit is the commit HEAD pointed at when a sync last looked for
+	// new commits: until HEAD moves, there are none. See recordCommits.
+	Commit  string    `json:"commit,omitempty"`
 	Created time.Time `json:"created"`
 }
 
