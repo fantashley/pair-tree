@@ -31,6 +31,7 @@ the thread and turn of the conversation that asked for it
 * [Recording Claude Code](#recording-claude-code)
 * [Recording Codex](#recording-codex)
 * [Recording pi](#recording-pi)
+* [Recording the Antigravity CLI](#recording-the-antigravity-cli)
 * [Threads](#threads)
 * [Conflicts](#conflicts)
 * [Using the history](#using-the-history): [blame](#blame),
@@ -111,11 +112,13 @@ Manager configuration) and use its package:
 The package runs the `git` on your `PATH`, falling back to its own when
 there is none. It also installs the Claude Code plugin under
 `share/pair-tree/claude-code`, the Codex plugin under
-`share/pair-tree/codex` and the pi extension under `share/pair-tree/pi`,
-which run the packaged binary: see
+`share/pair-tree/codex`, the pi extension under `share/pair-tree/pi` and
+the Antigravity CLI plugin under `share/pair-tree/antigravity`, which
+run the packaged binary: see
 [integrations/claude-code](integrations/claude-code/README.md),
-[integrations/codex](integrations/codex/README.md) and
-[integrations/pi](integrations/pi/README.md).
+[integrations/codex](integrations/codex/README.md),
+[integrations/pi](integrations/pi/README.md) and
+[integrations/antigravity](integrations/antigravity/README.md).
 
 `nix develop` gives a shell with Go, `git`, `gopls`, `jj`, Node.js,
 TypeScript and pi, and `nix flake check` runs `go vet` and the tests,
@@ -280,6 +283,24 @@ Pairtree never rewinds files when the conversation moves, `/tree` asks
 you to confirm that it rewinds only the conversation, and `/fork` and
 `/clone` are turned off in a recorded session: use `pair-tree thread
 fork` instead.
+
+## Recording the Antigravity CLI
+
+The plugin in [integrations/antigravity](integrations/antigravity/README.md)
+records Antigravity CLI (`agy`) sessions through `pair-tree hook
+antigravity`: prompts, replies (read from the conversation's
+transcript), and each tool call's changes credited to `antigravity` with
+its model (`antigravity (gemini-4-neon-high)` in `blame`). Install it as
+`~/.gemini/config/plugins/pair-tree`:
+
+```sh
+agy plugin install ./integrations/antigravity
+```
+
+With Nix, link `~/.nix-profile/share/pair-tree/antigravity` there
+instead. Subagents' edits are credited to the turn that launched them,
+but subagents aren't recorded as such: their hooks don't say which
+conversation launched them.
 
 ## Threads
 
@@ -518,8 +539,9 @@ machines and garbage collection, is tracked in the issues labelled
 * [docs/DESIGN.md](docs/DESIGN.md): the model, the on-disk formats and
   every command's exact behaviour.
 * [integrations/claude-code](integrations/claude-code/README.md),
-  [integrations/codex](integrations/codex/README.md) and
-  [integrations/pi](integrations/pi/README.md): the Claude Code and Codex
-  plugins and the pi extension.
+  [integrations/codex](integrations/codex/README.md),
+  [integrations/pi](integrations/pi/README.md) and
+  [integrations/antigravity](integrations/antigravity/README.md): the
+  Claude Code, Codex and Antigravity CLI plugins and the pi extension.
 * [AGENTS.md](AGENTS.md): how to work on Pairtree, for contributors and
   their agents.

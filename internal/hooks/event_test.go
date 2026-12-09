@@ -695,3 +695,155 @@ func TestEventNestedForegroundOutlivesTurn(t *testing.T) {
 		}
 	}
 }
+
+// TestEventBackground: a tool a turn.end with running leaves in the
+// background is credited to its own turn: what the next prompt finds,
+// and what a turn.end finds; a tool.end of another turn's tool while it
+// runs credits no turn; a late turn.end without running naming its
+// turn, already closed, settles it.
+func TestEventBackground(t *testing.T) {
+	e := newEnv(t)
+	e.replayEvents("background", func(i int, line map[string]any) {
+		if line["event"] == EventTurnEnd && line["running"] == true {
+			turn := e.turn(e.owner())
+			if w, ok := turn.Windows["ca"]; turn.Open != nil || !ok || !w.Background || len(turn.Windows) != 1 {
+				t.Fatalf("line %d: turn %+v", i+1, turn)
+			}
+		}
+	})
+	thread := e.owner()
+	pa, pb := promptSeq(t, e, thread, "First"), promptSeq(t, e, thread, "Second")
+	for p, want := range map[string]int64{"bg1.out": pa, "mixed.out": 0, "bg2.out": pa, "bg3.out": pa} {
+		if a := e.author(p); a != piAuthor("") {
+			t.Errorf("%s: %+v", p, a)
+		}
+		if got := lastEvent(t, e, p); got != want {
+			t.Errorf("%s credited to #%d, want #%d (pa #%d, pb #%d)", p, got, want, pa, pb)
+		}
+	}
+	if turn := e.turn(thread); turn.Open != nil || len(turn.Windows) != 0 {
+		t.Fatalf("turn %+v", turn)
+	}
+}
+
+// TestEventBackgroundLeaseEnded: a background window of a lease that
+// ended isn't credited to its turn by the resumed session's idle
+// turn.end: it is captured as abandoned, what it finds unknown.
+func TestEventBackgroundLeaseEnded(t *testing.T) {
+	e := newEnv(t)
+	e.bindContract("s-bg")
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s-bg", "turn": "pa", "text": "First"})
+	e.mustEvent(map[string]any{"event": EventToolStart, "session": "s-bg", "turn": "pa", "call": "ca", "tool": "bash"})
+	e.mustEvent(map[string]any{"event": EventTurnEnd, "session": "s-bg", "turn": "pa", "reply": "Started.", "running": true})
+	e.repo.Write("late.out", "late\n", 0o644)
+	// The process exits; the conversation resumes in another one, whose
+	// first hook is an idle turn.end.
+	e.setAlive(proc1, false)
+	p := proc2
+	e.agent = &p
+	e.event(map[string]any{"event": EventTurnEnd, "session": "s-bg"})
+	if a := e.author("late.out"); a != unknownAuthor {
+		t.Fatalf("late.out: %+v", e.edits()["late.out"])
+	}
+	if turn := e.turn(e.owner()); len(turn.Windows) != 0 {
+		t.Fatalf("turn %+v", turn)
+	}
+}
+
+// TestEventBackgroundMixed: what windows of different turns may have
+// written is credited to no turn: a background tool's end while the
+// next turn's tool is open, and background tools of two turns closed
+// together at the idle turn.end of the second.
+func TestEventBackgroundMixed(t *testing.T) {
+	e := newEnv(t)
+	thread := e.bindContract("s-mix")
+	ev := func(fields map[string]any) {
+		t.Helper()
+		fields["session"] = "s-mix"
+		e.mustEvent(fields)
+	}
+	ev(map[string]any{"event": EventPrompt, "turn": "pa", "text": "First"})
+	ev(map[string]any{"event": EventToolStart, "turn": "pa", "call": "ca", "tool": "bash"})
+	ev(map[string]any{"event": EventTurnEnd, "turn": "pa", "reply": "A runs.", "running": true})
+	ev(map[string]any{"event": EventPrompt, "turn": "pb", "text": "Second"})
+	ev(map[string]any{"event": EventToolStart, "turn": "pb", "call": "cb", "tool": "write"})
+	e.repo.Write("x.out", "x\n", 0o644)
+	ev(map[string]any{"event": EventToolEnd, "turn": "pb", "call": "ca", "tool": "bash", "outcome": "completed"})
+	ev(map[string]any{"event": EventToolEnd, "turn": "pb", "call": "cb", "tool": "write", "outcome": "completed"})
+	ev(map[string]any{"event": EventToolStart, "turn": "pb", "call": "cc", "tool": "bash"})
+	ev(map[string]any{"event": EventTurnEnd, "turn": "pb", "reply": "B runs.", "running": true})
+	ev(map[string]any{"event": EventPrompt, "turn": "pc", "text": "Third"})
+	ev(map[string]any{"event": EventToolStart, "turn": "pc", "call": "cd", "tool": "bash"})
+	ev(map[string]any{"event": EventToolEnd, "turn": "pc", "call": "cd", "tool": "bash", "outcome": "completed", "running": true})
+	e.repo.Write("y.out", "y\n", 0o644)
+	ev(map[string]any{"event": EventTurnEnd, "turn": "pc", "reply": "All done."})
+	// pc's end settles pc's tool only; pb's late end settles pb's.
+	if turn := e.turn(thread); len(turn.Windows) != 1 || !turn.Windows["cc"].Background {
+		t.Fatalf("turn %+v", turn)
+	}
+	ev(map[string]any{"event": EventTurnEnd, "turn": "pb"})
+	for _, p := range []string{"x.out", "y.out"} {
+		if a := e.author(p); a != piAuthor("") {
+			t.Errorf("%s: %+v", p, a)
+		}
+		if got := lastEvent(t, e, p); got != 0 {
+			t.Errorf("%s credited to #%d, want none", p, got)
+		}
+	}
+	if turn := e.turn(thread); turn.Open != nil || len(turn.Windows) != 0 {
+		t.Fatalf("turn %+v", turn)
+	}
+}
+
+// TestEventBackgroundOnlyAgent: only the agent's own tool runs on in
+// the background: the person's tool.end with running closes its window,
+// and an interrupt that leaves tools running doesn't mark a background
+// window interrupted.
+func TestEventBackgroundOnlyAgent(t *testing.T) {
+	e := newEnv(t)
+	thread := e.bindContract("s-only")
+	ev := func(fields map[string]any) {
+		t.Helper()
+		fields["session"] = "s-only"
+		e.mustEvent(fields)
+	}
+	ev(map[string]any{"event": EventPrompt, "turn": "pa", "text": "First"})
+	ev(map[string]any{"event": EventToolStart, "turn": "pa", "call": "h1", "tool": "bash", "actor": "human"})
+	ev(map[string]any{"event": EventToolEnd, "turn": "pa", "call": "h1", "tool": "bash", "actor": "human", "outcome": "completed", "running": true})
+	if turn := e.turn(thread); len(turn.Windows) != 0 {
+		t.Fatalf("the person's tool stayed open: %+v", turn.Windows)
+	}
+	ev(map[string]any{"event": EventToolStart, "turn": "pa", "call": "ca", "tool": "bash"})
+	ev(map[string]any{"event": EventTurnEnd, "turn": "pa", "reply": "A runs.", "running": true})
+	ev(map[string]any{"event": EventPrompt, "turn": "pb", "text": "Second"})
+	ev(map[string]any{"event": EventTurnAborted, "turn": "pb", "running": true})
+	if w := e.turn(thread).Windows["ca"]; !w.Background || w.Interrupted {
+		t.Fatalf("window %+v", w)
+	}
+}
+
+// TestEventBackgroundLateOtherTurn: a late idle turn.end of an earlier
+// turn doesn't settle a later turn's background tool.
+func TestEventBackgroundLateOtherTurn(t *testing.T) {
+	e := newEnv(t)
+	thread := e.bindContract("s-late")
+	ev := func(fields map[string]any) {
+		t.Helper()
+		fields["session"] = "s-late"
+		e.mustEvent(fields)
+	}
+	ev(map[string]any{"event": EventPrompt, "turn": "pa", "text": "First"})
+	ev(map[string]any{"event": EventTurnEnd, "turn": "pa", "reply": "A done."})
+	ev(map[string]any{"event": EventPrompt, "turn": "pb", "text": "Second"})
+	ev(map[string]any{"event": EventToolStart, "turn": "pb", "call": "cb", "tool": "bash"})
+	ev(map[string]any{"event": EventTurnEnd, "turn": "pb", "reply": "B runs.", "running": true})
+	ev(map[string]any{"event": EventTurnEnd, "turn": "pa"})
+	if w, ok := e.turn(thread).Windows["cb"]; !ok || !w.Background {
+		t.Fatalf("pa's late end closed pb's background tool: %+v", e.turn(thread))
+	}
+	e.repo.Write("b.out", "b\n", 0o644)
+	ev(map[string]any{"event": EventToolEnd, "call": "cb", "tool": "bash", "outcome": "completed"})
+	if got, want := lastEvent(t, e, "b.out"), promptSeq(t, e, thread, "Second"); got != want {
+		t.Fatalf("b.out credited to #%d, want #%d", got, want)
+	}
+}

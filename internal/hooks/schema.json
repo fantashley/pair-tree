@@ -162,7 +162,7 @@
         },
         "running": {
           "type": "boolean",
-          "description": "turn.aborted: the agent says the turn's tools keep running; the turn closes and their windows outlive it."
+          "description": "turn.aborted: the agent says the turn's tools keep running; the turn closes and their windows outlive it, interrupted. turn.end: the agent says tools of the turn run on in the background; the turn closes and their windows outlive it, still the agent's, until a turn.end without running. tool.end: what the tool started runs on after it returned; its window stays open in the background likewise."
         },
         "type": {
           "type": "string",

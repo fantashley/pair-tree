@@ -4,8 +4,9 @@
 // with leases, records prompts and replies, and opens and closes tool
 // windows so that syncs attribute changes to the agent or the person.
 // `pair-tree hook event` reads contract events as they are (RunEvent);
-// `pair-tree hook claude-code` translates Claude Code's hooks (Run), and
-// `pair-tree hook codex` Codex's (RunCodex). See
+// `pair-tree hook claude-code` translates Claude Code's hooks (Run),
+// `pair-tree hook codex` Codex's (RunCodex), and `pair-tree hook
+// antigravity` the Antigravity CLI's (RunAntigravity). See
 // docs/DESIGN.md, "Agent integrations", "Claude Code integration",
 // "Attribution" and "Session leases".
 //
@@ -670,6 +671,9 @@ func (h *handler) syncWhileBusy(held *store.Locks, s *engine.Session, thread str
 	if !agentOpen {
 		return true, h.syncThread(held, thread, engine.SyncOptions{})
 	}
+	if credit, ok := h.backgroundCredit(turn, s, "", nil); ok {
+		return true, h.syncThread(held, thread, engine.SyncOptions{Agent: h.agentName(), Event: credit, Model: engine.CommonModel(models)})
+	}
 	var credit *int64
 	for _, w := range turn.Windows {
 		if !w.IsAgent() {
@@ -684,6 +688,65 @@ func (h *handler) syncWhileBusy(held *store.Locks, s *engine.Session, thread str
 		credit = &ev
 	}
 	return true, h.syncThread(held, thread, engine.SyncOptions{Agent: h.agentName(), Event: credit, Model: engine.CommonModel(models)})
+}
+
+// backgroundCredit says which turn a sync as the agent credits while
+// background windows (Window.Background) are open: what it finds may be
+// theirs, written for the turn they opened in, or the other open
+// windows', or (own, when not nil) the closing tool's, whose window
+// (skip) own stands for. It
+// returns ok false when no such window is open, leaving the credit to
+// the usual rules. Otherwise the credit is the turn all of them share,
+// else none (event 0): a batch that tools of different turns may have
+// written belongs to no one turn. A window's turn is its subagent's
+// launching turn, a background window's the turn it opened in, any
+// other's the open turn's (none if no turn is open).
+func (h *handler) backgroundCredit(turn *engine.Turn, s *engine.Session, skip string, own *int64) (*int64, bool) {
+	bg := false
+	for _, w := range turn.Windows {
+		if w.IsAgent() && w.Background {
+			bg = true
+			break
+		}
+	}
+	if !bg {
+		return nil, false
+	}
+	var open int64
+	if turn.Open != nil {
+		open = turn.Open.Prompt
+	}
+	var credit *int64
+	shared := true
+	add := func(ev int64) {
+		switch {
+		case credit == nil:
+			credit = &ev
+		case *credit != ev:
+			shared = false
+		}
+	}
+	if own != nil {
+		add(*own)
+	}
+	for id, w := range turn.Windows {
+		if id == skip || !w.IsAgent() {
+			continue
+		}
+		switch sa := turn.Subagent(w.Subagent, s); {
+		case w.Background:
+			add(w.Turn)
+		case sa != nil && (sa.Event > 0 || sa.NoTurn):
+			add(sa.Event)
+		default:
+			add(open)
+		}
+	}
+	if !shared {
+		var none int64
+		return &none, true
+	}
+	return credit, true
 }
 
 // windowKey is the window's key: the tool call's ID, or, if the agent
@@ -763,6 +826,9 @@ func (h *handler) toolStart() error {
 		// The turn its work is credited to: a running subagent's
 		// launching turn, else the open turn.
 		w.Turn = h.launcherEvent(turn, s)
+		if o := turn.Open; o != nil && o.Session == s.ID && o.Agent == s.Agent {
+			w.PromptID = o.PromptID
+		}
 		turn.Windows[h.windowKey()] = w
 		if h.ad.SubagentOwnTurns && w.LaunchesSubagents {
 			// Its subagents' starts may come after its turn has ended.
@@ -900,13 +966,60 @@ func (h *handler) toolEnd(held *store.Locks, s *engine.Session, t *engine.Thread
 	if sa := turn.Subagent(h.ev.Subagent, s); sa != nil && (sa.Event > 0 || sa.NoTurn) && opts.Agent != "" {
 		opts.Event = &sa.Event
 	}
+	if w, ok := turn.Windows[h.ev.Call]; ok && w.Background && opts.Agent != "" && opts.Event == nil && h.ev.Call != "" {
+		// A tool that ran on past its turn's end: credited to the turn
+		// it opened in, not the one open now.
+		ev := w.Turn
+		opts.Event = &ev
+	}
+	if opts.Agent != "" {
+		own := opts.Event
+		if own == nil {
+			var open int64
+			if turn.Open != nil {
+				open = turn.Open.Prompt
+			}
+			own = &open
+		}
+		if credit, ok := h.backgroundCredit(turn, s, h.ev.Call, own); ok {
+			opts.Event = credit
+		}
+	}
 	if err := h.syncThread(held, t.ID, opts); err != nil {
 		return err
+	}
+	if h.ev.Running {
+		// What it started runs on: its window stays open, in the
+		// background, until the agent's turn ends with nothing running.
+		if kept, err := h.keepInBackground(held, s, t.ID); err != nil || kept {
+			return err
+		}
 	}
 	if err := h.closeWindow(held, s, t); err != nil {
 		return err
 	}
 	return h.launched(held, s, t)
+}
+
+// keepInBackground marks the tool.end's window a background window
+// (Window.Background) instead of closing it, and reports whether it is
+// one. Only the session's agent's own tool runs on in the background:
+// the person's, a subagent's or an interrupted one closes as usual.
+func (h *handler) keepInBackground(held *store.Locks, s *engine.Session, thread string) (bool, error) {
+	turn, err := h.eng.Turn(thread)
+	if err != nil {
+		return false, err
+	}
+	w, ok := turn.Windows[h.ev.Call]
+	switch {
+	case !ok || h.ev.Call == "" || !w.IsAgent() || w.Interrupted || w.Subagent != "" || w.Session != s.ID || w.Agent != s.Agent:
+		return false, nil
+	case w.Background:
+		return true, nil
+	}
+	w.Background = true
+	turn.Windows[h.ev.Call] = w
+	return true, h.eng.SaveTurnHeld(held, thread, turn)
 }
 
 // launcherEvent returns the prompt event of the turn whose work the hook
@@ -1340,8 +1453,20 @@ func (h *handler) stop(held *store.Locks, s *engine.Session, t *engine.Thread) e
 		if err := h.endModel(s); err != nil {
 			return err
 		}
+		if h.ev.Running {
+			if err := h.runOn(held, s, t.ID); err != nil {
+				return err
+			}
+		}
 	}
 	if !match {
+		if !h.ev.Running && h.ev.Turn != "" {
+			// A late turn's end that says nothing runs any more settles
+			// the background windows of the turn it names.
+			if err := h.settleLate(held, s, t.ID); err != nil {
+				return err
+			}
+		}
 		reply := h.ev.resolvedText(h.warn)
 		if strings.TrimSpace(reply) == "" {
 			return nil
@@ -1353,6 +1478,14 @@ func (h *handler) stop(held *store.Locks, s *engine.Session, t *engine.Thread) e
 	}
 	if err := h.closeAbandoned(held, t.ID, s.ID); err != nil {
 		return err
+	}
+	if !h.ev.Running {
+		// After the abandoned windows are closed, so that expired
+		// windows and earlier leases' are captured as such, not
+		// credited to their turn.
+		if err := h.endBackground(held, s, t.ID, h.ev.Turn); err != nil {
+			return err
+		}
 	}
 	if err := h.pruneSubagents(held, t.ID, s.ID); err != nil {
 		return err
@@ -1385,6 +1518,92 @@ func (h *handler) stop(held *store.Locks, s *engine.Session, t *engine.Thread) e
 	}
 	turn.Open = nil
 	return h.eng.SaveTurnHeld(held, t.ID, turn)
+}
+
+// runOn marks the session's tool windows still open, at a turn's end
+// whose agent says its tools run on in the background, as background
+// windows, so the turn's end doesn't abandon them (Window.Background).
+// A running subagent's windows go on with it anyway.
+func (h *handler) runOn(held *store.Locks, s *engine.Session, thread string) error {
+	ws, _, err := h.eng.Windows(thread, "")
+	if err != nil {
+		return err
+	}
+	turn, err := h.eng.Turn(thread)
+	if err != nil {
+		return err
+	}
+	changed := false
+	for _, st := range ws {
+		w, ok := turn.Windows[st.ToolUse]
+		if !ok || st.Abandoned != "" || w.Session != s.ID || w.Agent != s.Agent || w.Subagent != "" || !w.IsAgent() || w.Interrupted || w.Background {
+			continue
+		}
+		w.Background, changed = true, true
+		turn.Windows[st.ToolUse] = w
+	}
+	if !changed {
+		return nil
+	}
+	return h.eng.SaveTurnHeld(held, thread, turn)
+}
+
+// settleLate closes the background windows of the turn a late turn.end
+// without running names (one already closed): abandoned windows first,
+// as at any turn's end. Other turns' windows stay open.
+func (h *handler) settleLate(held *store.Locks, s *engine.Session, thread string) error {
+	turn, err := h.eng.Turn(thread)
+	if err != nil {
+		return err
+	}
+	found := false
+	for _, w := range turn.Windows {
+		if w.Background && w.Session == s.ID && w.PromptID == h.ev.Turn {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil
+	}
+	if err := h.closeAbandoned(held, thread, ""); err != nil {
+		return err
+	}
+	return h.endBackground(held, s, thread, h.ev.Turn)
+}
+
+// endBackground closes the session's background windows at a turn's
+// end whose agent doesn't say anything runs on: their tools have ended.
+// A turn.end naming a turn (promptID) settles only that turn's.
+// What changed since the last sync is the agent's, credited as
+// backgroundCredit says (the turn every open agent window shares, else
+// none).
+func (h *handler) endBackground(held *store.Locks, s *engine.Session, thread, promptID string) error {
+	turn, err := h.eng.Turn(thread)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for id, w := range turn.Windows {
+		if w.Background && w.IsAgent() && w.Session == s.ID && w.Agent == s.Agent && w.Lease == s.Lease.ID && (promptID == "" || w.PromptID == promptID) {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	credit, _ := h.backgroundCredit(turn, s, "", nil)
+	models, _ := agentWindows(turn)
+	if err := h.syncThread(held, thread, engine.SyncOptions{Agent: h.agentName(), Model: engine.CommonModel(models), Event: credit}); err != nil {
+		return err
+	}
+	if turn, err = h.eng.Turn(thread); err != nil {
+		return err
+	}
+	for _, id := range ids {
+		delete(turn.Windows, id)
+	}
+	return h.eng.SaveTurnHeld(held, thread, turn)
 }
 
 // aborted handles a turn the person interrupted. Once the agent says
@@ -1439,7 +1658,8 @@ func (h *handler) abortedRunning(held *store.Locks, s *engine.Session, t *engine
 	changed := false
 	for id, w := range turn.Windows {
 		// A running subagent's tools go on with it, as after any turn.
-		if w.Session == s.ID && w.Agent == s.Agent && !w.Interrupted && w.Subagent == "" {
+		// A background window outlives a turn's end anyway.
+		if w.Session == s.ID && w.Agent == s.Agent && !w.Interrupted && !w.Background && w.Subagent == "" {
 			w.Interrupted, changed = true, true
 			turn.Windows[id] = w
 		}

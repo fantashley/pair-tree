@@ -1,0 +1,8 @@
+{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nCreate c.txt containing 'c'. Do not run shell commands. Reply with just: four\n</USER_REQUEST>"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":["write_file"]}
+{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE"}
+{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"four"}
+{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","content":"<USER_REQUEST>\nCreate d.txt containing 'd'. Do not run shell commands. Reply with just: five\n</USER_REQUEST>"}
+{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","tool_calls":["write_file"]}
+{"step_index":6,"source":"MODEL","type":"GENERIC","status":"ERROR"}
+{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","content":"Unable to create `d.txt`: the `write_file` tool call was denied by a pre-tool hook:\n\n> Pairtree: this session was revoked because thread `thread_7t6eiii76w68` was reverted after it started, so its tools are blocked. Exit and start a new Antigravity session in this folder to continue from the reverted conversation."}

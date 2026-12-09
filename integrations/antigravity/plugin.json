@@ -1,0 +1,7 @@
+{
+  "name": "pair-tree",
+  "version": "0.1.0",
+  "description": "Pairtree: record every Antigravity CLI session in a Pairtree thread: prompts, replies, and every edit, attributed to Antigravity or to you",
+  "homepage": "https://github.com/fantashley/pair-tree",
+  "repository": "https://github.com/fantashley/pair-tree"
+}

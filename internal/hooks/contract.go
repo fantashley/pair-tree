@@ -86,7 +86,10 @@ type Event struct {
 	// turn.end.
 	Reply string `json:"reply,omitempty"`
 	// turn.aborted: the agent says the turn's tools have stopped, or
-	// (Running) that they keep running.
+	// (Running) that they keep running. turn.end with Running: the agent
+	// says tools of the turn run on in the background past its end;
+	// tool.end with Running: what the tool started runs on after it
+	// returned.
 	Stopped bool `json:"stopped,omitempty"`
 	Running bool `json:"running,omitempty"`
 	// subagent.start, subagent.end.

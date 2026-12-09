@@ -1,0 +1,3 @@
+{"v":1,"event":"session.start","agent":"antigravity","session":"5b78c628-a160-4217-9213-4a939aba323c","cwd":"@CWD@","model":"gemini-4-neon-high","transcript":"@TRANSCRIPTS@/5b78c628-a160-4217-9213-4a939aba323c.jsonl"}
+{"v":1,"event":"prompt","agent":"antigravity","session":"5b78c628-a160-4217-9213-4a939aba323c","cwd":"@CWD@","turn":"0","model":"gemini-4-neon-high","text":"What was the last file you were asked to create before this message, according to the Pairtree system message? Answer in one short sentence and do not use tools."}
+{"v":1,"event":"turn.end","agent":"antigravity","session":"5b78c628-a160-4217-9213-4a939aba323c","cwd":"@CWD@","model":"gemini-4-neon-high"}

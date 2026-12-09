@@ -256,6 +256,17 @@ type Window struct {
 	// While it is open, nothing a hook's sync finds can be told from its
 	// writes: such syncs attribute changes to no one and no turn.
 	Interrupted bool `json:"interrupted,omitempty"`
+	// Background marks a tool the agent said runs on in the background
+	// (turn.end or tool.end with running): its turn's end doesn't
+	// abandon it, nor does the next prompt; it is closed by its tool.end,
+	// its limit, its session's lease, or the session's next turn.end that
+	// doesn't say running, and its writes are the agent's, credited to
+	// the turn it opened in.
+	Background bool `json:"background,omitempty"`
+	// PromptID is the agent's ID of the turn the window opened in
+	// (OpenTurn.PromptID), if it gave one: a turn.end naming that turn
+	// settles the window if it is a background one, another's doesn't.
+	PromptID string `json:"prompt_id,omitempty"`
 }
 
 // ActorHuman is Window.Actor for the person's own tool.
@@ -474,7 +485,7 @@ func (e *Engine) windowStatuses(thread string, t *Turn, endTurn string) ([]Windo
 		w := t.Windows[id]
 		ws := WindowStatus{ToolUse: id, Window: w}
 		switch {
-		case endTurn != "" && w.Session == endTurn && !t.runsSubagent(w) && !w.Interrupted:
+		case endTurn != "" && w.Session == endTurn && !t.runsSubagent(w) && !w.Interrupted && !w.Background:
 			ws.Abandoned = "the turn ended while it was open"
 		case now.Sub(w.Opened) > w.LimitDuration():
 			ws.Abandoned = fmt.Sprintf("it was open longer than %s", w.LimitDuration())

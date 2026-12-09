@@ -1,0 +1,30 @@
+{"v":1,"event":"session.start","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","transcript":"@TRANSCRIPTS@/3e3a9c77-890f-4150-8024-ea942e7172c7.jsonl"}
+{"v":1,"event":"prompt","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","turn":"0","model":"gemini-4-neon-high","text":"Create c1.txt containing 'c1'. Reply with just: c1"}
+{"v":1,"event":"tool.start","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_13558979624041181297","tool":"write_file"}
+{"v":1,"event":"tool.end","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_13558979624041181297","tool":"write_file","outcome":"completed"}
+null
+{"v":1,"event":"turn.end","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high"}
+null
+{"v":1,"event":"tool.start","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_2689317023759514000","tool":"write_file"}
+{"v":1,"event":"tool.end","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_2689317023759514000","tool":"write_file","outcome":"completed"}
+null
+{"v":1,"event":"turn.end","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high"}
+{"v":1,"event":"prompt","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","turn":"8","model":"gemini-4-neon-high","text":"Run the shell command 'sleep 15' in the foreground and wait for it, then reply: slept"}
+{"v":1,"event":"tool.start","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_325973077211980194","tool":"run_command"}
+null
+{"v":1,"event":"turn.end","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","running":true}
+{"v":1,"event":"prompt","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","turn":"12","model":"gemini-4-neon-high","text":"Also create q.txt containing 'q'."}
+{"v":1,"event":"tool.end","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_325973077211980194","tool":"run_command","outcome":"completed"}
+{"v":1,"event":"tool.start","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_3087152380118211904","tool":"write_file"}
+{"v":1,"event":"tool.end","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_3087152380118211904","tool":"write_file","outcome":"completed"}
+{"v":1,"event":"tool.start","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_3087152380118212031","tool":"manage_task"}
+{"v":1,"event":"tool.end","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_3087152380118212031","tool":"manage_task","outcome":"completed"}
+null
+{"v":1,"event":"turn.end","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high"}
+{"v":1,"event":"prompt","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","turn":"18","model":"gemini-4-neon-high","text":"Run the shell command 'sleep 15' in the foreground and wait for it, then reply: slept2"}
+{"v":1,"event":"tool.start","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_10699346559798194614","tool":"run_command"}
+null
+{"v":1,"event":"turn.end","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","running":true}
+{"v":1,"event":"tool.end","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_10699346559798194614","tool":"run_command","outcome":"completed"}
+null
+{"v":1,"event":"turn.end","agent":"antigravity","session":"3e3a9c77-890f-4150-8024-ea942e7172c7","cwd":"@CWD@","model":"gemini-4-neon-high"}

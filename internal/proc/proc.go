@@ -144,3 +144,25 @@ func IsCodex(info *Info) bool {
 	}
 	return false
 }
+
+// IsAntigravity reports whether a process is the Antigravity CLI
+// executable: its command name or executable is "agy" (the native
+// binary, which the Nix package runs under a shell wrapper that execs
+// it), or a wrapper's renamed copy (".agy-wrapped", "agy-unwrapped").
+// Antigravity runs its hooks as its own children, in a shell.
+func IsAntigravity(info *Info) bool {
+	var names []string
+	if len(info.Args) > 0 {
+		names = append(names, info.Args[0])
+	}
+	if info.Exe != "" {
+		names = append(names, info.Exe)
+	}
+	for _, n := range names {
+		base := strings.TrimPrefix(filepath.Base(n), ".")
+		if base == "agy" || strings.HasPrefix(base, "agy-") && strings.HasSuffix(base, "wrapped") {
+			return true
+		}
+	}
+	return false
+}

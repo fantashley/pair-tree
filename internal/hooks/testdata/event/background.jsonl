@@ -1,0 +1,13 @@
+{"v": 1, "event": "session.start", "agent": "pi", "session": "s-bg", "cwd": "@CWD@", "source": "startup"}
+{"v": 1, "event": "prompt", "agent": "pi", "session": "s-bg", "cwd": "@CWD@", "turn": "pa", "text": "First"}
+{"v": 1, "event": "tool.start", "agent": "pi", "session": "s-bg", "cwd": "@CWD@", "turn": "pa", "call": "ca", "tool": "bash"}
+{"v": 1, "event": "turn.end", "agent": "pi", "session": "s-bg", "cwd": "@CWD@", "turn": "pa", "reply": "Started it.", "running": true}
+{"@write": "bg1.out", "content": "bg1.out\n"}
+{"v": 1, "event": "prompt", "agent": "pi", "session": "s-bg", "cwd": "@CWD@", "turn": "pb", "text": "Second"}
+{"v": 1, "event": "tool.start", "agent": "pi", "session": "s-bg", "cwd": "@CWD@", "turn": "pb", "call": "cb", "tool": "write"}
+{"@write": "mixed.out", "content": "mixed.out\n"}
+{"v": 1, "event": "tool.end", "agent": "pi", "session": "s-bg", "cwd": "@CWD@", "turn": "pb", "call": "cb", "tool": "write", "outcome": "completed"}
+{"@write": "bg2.out", "content": "bg2.out\n"}
+{"v": 1, "event": "turn.end", "agent": "pi", "session": "s-bg", "cwd": "@CWD@", "turn": "pb", "reply": "Second done.", "running": true}
+{"@write": "bg3.out", "content": "bg3.out\n"}
+{"v": 1, "event": "turn.end", "agent": "pi", "session": "s-bg", "cwd": "@CWD@", "turn": "pa"}

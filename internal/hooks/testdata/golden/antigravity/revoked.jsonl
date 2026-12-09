@@ -1,0 +1,4 @@
+{"v":1,"event":"prompt","agent":"antigravity","session":"0168eded-1391-49b4-8ad6-3713a2dee51c","cwd":"@CWD@","turn":"4","model":"gemini-4-neon-high","text":"Create d.txt containing 'd'. Do not run shell commands. Reply with just: five"}
+{"v":1,"event":"tool.start","agent":"antigravity","session":"0168eded-1391-49b4-8ad6-3713a2dee51c","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_15747803443509119520","tool":"write_file"}
+null
+{"v":1,"event":"turn.end","agent":"antigravity","session":"0168eded-1391-49b4-8ad6-3713a2dee51c","cwd":"@CWD@","model":"gemini-4-neon-high"}

@@ -22,7 +22,8 @@ func (a *app) hookCommand() *cobra.Command {
 		Use:   "hook",
 		Short: "Agent integration hooks",
 		Long: `Entry points for agent integrations. They are run by the agent, not by
-hand: see integrations/claude-code, integrations/codex and integrations/pi,
+hand: see integrations/claude-code, integrations/codex, integrations/pi and
+integrations/antigravity,
 and docs/DESIGN.md, "Agent integrations", for the contract (hook event).`,
 	}
 	cc := &cobra.Command{
@@ -80,6 +81,28 @@ being reverted.`,
 			return nil
 		},
 	}
+	ag := &cobra.Command{
+		Use:   "antigravity",
+		Short: "Handle an Antigravity CLI hook (reads the hook's JSON on stdin)",
+		Long: `Handle one Antigravity CLI (agy) hook: SessionStart, PreInvocation,
+PreToolUse, PostToolUse or Stop, read as JSON from stdin. It binds the
+conversation to the thread of the checkout it runs in, records prompts
+and replies (with the model), and syncs around each tool call so that
+changes are attributed to Antigravity or the person.
+
+It always exits 0 and prints the JSON Antigravity expects ({"decision":
+"allow"} for PreToolUse, {} at least for the others), even without
+PairDB: problems are reported on stderr, and a failed sync is also
+recorded in the thread. Only PreToolUse can stop the session, by denying
+a tool to a session revoked by a revert, or while the thread is being
+reverted.`,
+		Args:              cobra.NoArgs,
+		PersistentPreRunE: cc.PersistentPreRunE,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			hooks.RunAntigravity(cmd.Context(), a.eng, cmd.InOrStdin(), a.stdout, a.stderr, hooks.Options{})
+			return nil
+		},
+	}
 	var schema bool
 	ev := &cobra.Command{
 		Use:   "event",
@@ -110,7 +133,7 @@ JSON Schema of the event and the result instead.`,
 		},
 	}
 	ev.Flags().BoolVar(&schema, "schema", false, "print the JSON Schema of the event and the result")
-	cmd.AddCommand(cc, cx, ev)
+	cmd.AddCommand(cc, cx, ag, ev)
 	return cmd
 }
 
@@ -218,6 +241,9 @@ func writeThreadStatus(b *strings.Builder, st *engine.CheckoutStatus) {
 			if w.Interrupted {
 				state = "left running after its turn was interrupted: sync and watch wait for it until it ends or passes its limit, " +
 					"and the hooks record what changes meanwhile as unknown"
+			}
+			if w.Background {
+				state = "running in the background after its turn ended: sync and watch wait for it until it ends or passes its limit"
 			}
 			if w.Abandoned != "" {
 				state = "abandoned (" + w.Abandoned + "): the next sync closes it, recording what changed as unknown"

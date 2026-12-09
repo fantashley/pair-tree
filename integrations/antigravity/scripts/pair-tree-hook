@@ -1,0 +1,46 @@
+#!/bin/sh
+# Runs `pair-tree hook antigravity`, which reads the hook's JSON on stdin
+# and always prints the JSON the Antigravity CLI expects. pair-tree is
+# $PAIRTREE_BIN, else the packaged binary (in a package's copy of the
+# plugin), else the one on PATH, else where `go install` puts it. A hook
+# never fails the session: without the binary, it warns, still answers
+# (PreToolUse needs a decision: "allow" leaves the tool to Antigravity's
+# own permissions) and exits 0.
+#
+# The Nix package sets `packaged` to its own binary; in a clone it stays
+# empty.
+packaged=''
+pt="${PAIRTREE_BIN:-}"
+if [ -z "$pt" ] && [ -n "$packaged" ] && [ -x "$packaged" ]; then
+	pt=$packaged
+fi
+if [ -z "$pt" ]; then
+	pt=$(command -v pair-tree 2>/dev/null)
+fi
+if [ -z "$pt" ]; then
+	for d in "${GOBIN:-}" "${GOPATH:+${GOPATH%%:*}/bin}" "$HOME/go/bin"; do
+		if [ -n "$d" ] && [ -x "$d/pair-tree" ]; then
+			pt="$d/pair-tree"
+			break
+		fi
+	done
+fi
+if [ -z "$pt" ] && command -v go >/dev/null 2>&1; then
+	d=$(go env GOBIN 2>/dev/null)
+	if [ -z "$d" ]; then
+		d="$(go env GOPATH 2>/dev/null)"
+		d="${d%%:*}/bin"
+	fi
+	if [ -x "$d/pair-tree" ]; then
+		pt="$d/pair-tree"
+	fi
+fi
+if [ -z "$pt" ]; then
+	echo "pair-tree: warning: the pair-tree binary wasn't found (put it on PATH or set PAIRTREE_BIN); this session isn't recorded" >&2
+	case $(cat) in
+	*'"hookEventName":"PreToolUse"'* | *'"hookEventName": "PreToolUse"'*) echo '{"decision":"allow"}' ;;
+	*) echo '{}' ;;
+	esac
+	exit 0
+fi
+exec "$pt" hook antigravity

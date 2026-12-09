@@ -1,0 +1,49 @@
+{
+  "pair-tree": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/pair-tree-hook",
+        "timeout": 90
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./scripts/pair-tree-hook",
+        "timeout": 90
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/pair-tree-hook",
+            "timeout": 90
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./scripts/pair-tree-hook",
+            "timeout": 90
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./scripts/pair-tree-hook",
+        "timeout": 90
+      }
+    ]
+  }
+}

@@ -53,7 +53,7 @@ each phase is one issue, and phases 2 to 4 need only phase 1:
 | 1 | 52 | Hook core and contract; Claude Code moved onto it unchanged; `hook event`; models; fixture recording and replay | | done |
 | 2 | 53 | Codex CLI adapter and plugin (`integrations/codex/`) | 52 | done |
 | 3 | 54 | pi extension (`integrations/pi/`) | 52 | done |
-| 4 | 55 | Antigravity CLI adapter and plugin (`integrations/antigravity/`) | 52 | next |
+| 4 | 55 | Antigravity CLI adapter and plugin (`integrations/antigravity/`) | 52 | done |
 
 Phase 1 must keep Claude Code's behaviour exactly: every existing
 `internal/hooks` test and fixture passes unmodified. Each adapter starts by
@@ -143,8 +143,8 @@ to set it up.
    (recording a new worktree from its working copy), replacing stage 1's
    setup steps there. `pair-tree status` shows the bound session and its
    lease; a second live session in the same checkout is told it isn't
-   recorded. Antigravity and other agents without a plugin keep stage 1's
-   manual sync, and so does Codex until the lead enables its plugin.
+   recorded. Agents without a plugin keep stage 1's manual sync, and so
+   do Codex, pi and Antigravity until the lead enables theirs.
 
    **Codex** (#53; status: **built, not enabled**: enabling it on the
    lead's machine needs the lead's approval). Once approved, a Codex
@@ -183,6 +183,21 @@ to set it up.
    `integrations/pi/` take effect in new sessions or after `/reload`.
    Check with `pair-tree status` in a pi session. Until then, pi keeps
    stage 1's manual sync with `--agent pi`.
+
+   **Antigravity** (#55; status: **built, not enabled**: enabling it on
+   the lead's machine needs the lead's approval). `~/.gemini` is managed
+   by Home Manager, so enable it there: link the package's
+   `share/pair-tree/antigravity` (or, to pick up edits in place,
+   `/home/ashley/src/pair-tree/integrations/antigravity`) as
+   `~/.gemini/config/plugins/pair-tree`, e.g. `home.file.".gemini/config/
+   plugins/pair-tree".source = …;`, the way agent-bus's plugin is
+   linked. A link to the clone needs the installed `pair-tree` to have
+   `hook antigravity` (`go install ./cmd/pair-tree`). Check with `agy
+   plugin list` (it lists `pair-tree`) and `pair-tree status` in an `agy`
+   session. Until then, Antigravity keeps stage 1's manual sync with
+   `--agent antigravity`. To try the plugin without touching `~/.gemini`,
+   use the live check in integrations/antigravity/README.md (a copy in a
+   temporary repository's `.agents/plugins/`, `--settings` to trust it).
 3. **Using the history** (needs 7, 8, 9; status: **active** since
    2026-12-09). Use Pairtree's history in real work instead of jj
    equivalents where they fit, and report what gets in the way as a
@@ -869,6 +884,40 @@ runs `pair-tree hook event`), packaged by the flake as
   runs in `checks.pi`. Go: `internal/hooks/pi_test.go` replays
   `testdata/event/pi-1.8.0-rpc.jsonl`, events the extension sent from
   pi 1.8.0.
+
+Antigravity integration (#55), `internal/hooks/antigravity.go`; CLI
+`hook antigravity`; `integrations/antigravity/` (`plugin.json`,
+`hooks.json` at the top, where Antigravity reads a native plugin's
+hooks, `scripts/pair-tree-hook`, which still answers without the
+binary), packaged by the flake as `share/pair-tree/antigravity`:
+
+* `AntigravityAgent` (`antigravity`), `Antigravity` (the adapter:
+  `ReplacesAny`, `proc.IsAntigravity`), `AntigravityInput` (camelCase),
+  `AntigravityEvent(in, warn)` (the mapping in DESIGN.md, "Antigravity
+  integration": a `PreInvocation` with `invocationNum` 0 is a `prompt`
+  only if transcript step `initialNumSteps-1` is a `USER_INPUT`
+  (`AntigravityUserInputAt`), its index the `turn`; `Stop` → `turn.end`
+  with the reply from the transcript (`AntigravityReply`), `running`
+  when `fullyIdle` is false, `turn.aborted` for `USER_CANCELED`;
+  `invoke_subagent`'s `tool.end` says `running`), `RunAntigravity`
+  (always prints JSON: `antigravityOutput`, `AntigravityOutput`,
+  `{"decision":"allow"}` for `PreToolUse`, context and warnings as an
+  injected system message, warning in `metadata.user_markdown`).
+  Subagents aren't recorded as such (their hooks don't name their
+  parent): their sessions are refused, and their edits credited through
+  the launching tool's background window.
+* Contract: `tool.end` and `turn.end` take `running`;
+  `engine.Window.Background` (`background`): a window a turn's end and
+  the next prompt don't abandon; its `tool.end` credits the turn it
+  opened in; the session's next `turn.end` without `running` closes it
+  after syncing as the agent (`handler.runOn`, `keepInBackground`,
+  `endBackground`). `status` says so.
+* Fixtures (agy 1.5.21, redacted: `@CWD@`, `@BRAIN@`, `@TRANSCRIPTS@`):
+  `testdata/antigravity/{print,session,clear,revoked,after-revert,
+  interrupt,background}.jsonl` with `@write` and `{"@transcript": ID,
+  "lines": N}` lines, the scrubbed transcripts in
+  `testdata/antigravity/transcripts/`, replayed by
+  `env.replayAntigravity`; goldens in `testdata/golden/antigravity/`.
 
 ## How to work
 

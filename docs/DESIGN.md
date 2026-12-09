@@ -1583,8 +1583,8 @@ Every event is one JSON object with these fields:
 | `prompt` | `text` | Sync as the person, append a `user` message, open a turn (`UserPromptSubmit`). |
 | `notification` | `text`; optional `task`, `status`, `summary`; `opens_turn` | A message the agent generated (a background task finished): a `system` message by the agent. With `opens_turn` it is handled as a prompt that doesn't title the thread (Claude Code's task notifications); without, it is appended with no sync and no turn. When `task` names a background subagent of the session whose report is already recorded, the core records a short note naming the task, `status`, `summary` and the report's event instead of `text`, deciding under the thread's locks so a concurrent `subagent.end` can't record the report twice. |
 | `tool.start` | `call`, `tool`; optional `parent_call` (kept on the window, shown by `status`); `actor`: `agent` (default) or `human`; `launches_subagents` | Deny the tool to a revoked session or while a thread is being reverted (see [Results](#results)); else open a window for `call`, recording its actor, model and whether it launches subagents, syncing as the person first if no other window is open (`PreToolUse`). |
-| `tool.end` | `call`, `tool`, `outcome`: `completed`, `failed`, `skipped` or `unknown`; `actor` as for `tool.start`; optional `launched` `{subagent, background}` | `completed` and `failed` sync as the agent, whether or not `call`'s window is still open (its `tool.start` may have found the locks busy, or the window been abandoned meanwhile), then close the window if it is; a failed tool can still have written files (`PostToolUse`, `PostToolUseFailure`). `skipped` (the tool never ran) closes the window without a sync (`PermissionDenied`); `unknown` leaves it to be abandoned. `launched` says which subagent a tool launched and whether in the background, when the agent says so at the tool's end: `background: true` marks it running in the background (recording it if `subagent.start` didn't); `background: false` means it ran in the foreground and has finished, its report being the tool's result, so it is forgotten. |
-| `turn.end` | optional `reply` | Close windows still open as abandoned (but running background subagents'), sync, append the reply as an `agent` message, close the turn (`Stop`). The adapter resolves the reply (a transcript fallback) before the core sees it. |
+| `tool.end` | `call`, `tool`, `outcome`: `completed`, `failed`, `skipped` or `unknown`; `actor` as for `tool.start`; optional `launched` `{subagent, background}`, `running` | `completed` and `failed` sync as the agent, whether or not `call`'s window is still open (its `tool.start` may have found the locks busy, or the window been abandoned meanwhile), then close the window if it is; a failed tool can still have written files (`PostToolUse`, `PostToolUseFailure`). With `running` (the tool returned, but what it started runs on, as a subagent the integration can't follow), the window isn't closed but kept as a **background** window (see `turn.end`). `skipped` (the tool never ran) closes the window without a sync (`PermissionDenied`); `unknown` leaves it to be abandoned. `launched` says which subagent a tool launched and whether in the background, when the agent says so at the tool's end: `background: true` marks it running in the background (recording it if `subagent.start` didn't); `background: false` means it ran in the foreground and has finished, its report being the tool's result, so it is forgotten. |
+| `turn.end` | optional `reply`, `running` | Close windows still open as abandoned (but running background subagents' and background windows), sync, append the reply as an `agent` message, close the turn (`Stop`). The adapter resolves the reply (a transcript fallback) before the core sees it. With `running` (the agent says tools of the turn run on in the background past its end, as a command it backgrounded), the session's open windows become background windows first. A background window outlives its turn and the next prompt: what changes while it is open is the agent's, as for any open window. Any sync as the agent while one is open credits the turn every open agent window shares (a background window's is the turn it opened in, a running subagent's its launching turn, any other's the open turn), else no turn: a batch tools of different turns may have written belongs to none. It closes at its `tool.end`, at its limit, when its session's lease ends (both captured as abandoned windows, first), or at the session's next `turn.end` without `running`, which syncs as the agent first: the agent says nothing runs any more. A `turn.end` that names a turn settles only the background windows opened in that turn, even a late one (naming a turn already closed); one naming none settles all the session's. |
 | `turn.aborted` | optional `reason`; `stopped` or `running` | The person interrupted the turn. With `stopped` (the agent says its tools have stopped), close the turn's windows now as abandoned, keeping running background subagents' windows, forget its foreground subagents, and close the turn without a reply. With `running` (the agent says its tools run on), close the turn without a reply and mark the session's open windows `interrupted`: they outlive the turn (a later prompt or `turn.end` doesn't capture them), and close only at their `tool.end`, their limit, or when the session's lease ends. A running subagent's windows are left as they are. While an interrupted window is open, a hook's sync can't tell its writes from anyone else's, so it records what it finds as `unknown`, credited to no turn, and so does the capture that closes it, or any capture while one is open. With neither, nothing changes: the next prompt, `turn.end` or a stale lease captures them. |
 | `subagent.start` | `type`; optional `background`, `launch_call` (the tool call that launched it) | Record the subagent (`subagent`), credited to `turn`'s turn, else to the turn of `launch_call`'s window (`SubagentStart`, see [Subagents](#subagents)); `background` marks it running in the background from the start. |
 | `subagent.end` | optional `type`, `report` | Mark it stopped; a background subagent's report becomes an `agent` message (`SubagentStop`). |
@@ -1642,8 +1642,11 @@ Each native adapter writes them in its agent's channel: Claude Code's and
 Codex's `hookSpecificOutput.permissionDecision: "deny"`,
 `additionalContext` and `systemMessage`; Antigravity's `{"decision":
 "deny", "reason": …}` (and `{"decision": "allow"}` otherwise, since
-`PreToolUse` requires a decision) and a `systemMessage` step in
-`injectSteps`; pi's `{block: true, reason}`, a message returned from
+`PreToolUse` requires a decision; it leaves Antigravity's own permission
+checks in force) and a `systemMessage` step in `injectSteps` on the hooks
+that take steps, its text the context and its `metadata.user_markdown`
+the warning (shown to the person, not the model), other hooks' warnings
+going to stderr; pi's `{block: true, reason}`, a message returned from
 `before_agent_start`, and a UI notification. An adapter writes only output
 its agent accepts: Codex, for instance, needs JSON from a successful `Stop`,
 `SubagentStop` or `Interrupt`, so it gets `{}`.
@@ -1690,9 +1693,12 @@ as today (including its `clear` and `compact` takeover when no process
 can be found); for Codex, any new session ID, but only when the process
 was found and the session before is idle (its TUI sends `startup` for `/new` and ends the session before
 only later, and its app server runs every client's sessions, see [Codex
-integration](#codex-integration)); for the others, `clear`, `compact` and
-`new`, and only when the process was found, so two sessions without one
-can't take each other's lease.
+integration](#codex-integration)); for Antigravity likewise (its
+`SessionStart` names no source, and a subagent is a conversation of its
+own in the same process, started while its parent is busy: see
+[Antigravity integration](#antigravity-integration)); for the others,
+`clear`, `compact` and `new`, and only when the process was found, so
+two sessions without one can't take each other's lease.
 
 ### Models
 
@@ -1752,7 +1758,7 @@ Claude Code's `/rewind` runs no hook and keeps its behaviour.
 | Claude Code | Full; native adapter today | Phase 1 moves it onto the core, unchanged. |
 | Codex CLI (0.174.0) | `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse` and `PostToolUse` with `tool_use_id`, `SubagentStart`, `SubagentStop`, `Stop`, `Interrupt`; `model` and `turn_id` in payloads | Phase 2, done: native adapter and a Codex plugin in `integrations/codex/` (see [Codex integration](#codex-integration)). |
 | pi (1.8.0) | In-process TypeScript extension events: `session_start`, `before_agent_start`, `message_end`, `tool_call` / `tool_execution_end` with `toolCallId`, `agent_end`, `agent_settled` (`aborted`), `session_shutdown`, `model_select`, `user_bash`, `session_before_tree` / `session_tree`, `session_before_fork` | Phase 3, done: an extension in `integrations/pi/` sending contract events to `hook event` (see [pi integration](#pi-integration)). |
-| Antigravity CLI (1.5.21) | `SessionStart`, `PreToolUse` / `PostToolUse` with `toolCall.id`, `PreInvocation`, `PostInvocation`, `Stop`; no session end or subagent events | Phase 4: native adapter, tool windows first. |
+| Antigravity CLI (1.5.21) | `SessionStart`, `PreToolUse` / `PostToolUse` with `toolCall.id`, `PreInvocation`, `PostInvocation`, `Stop`; no session end or subagent events | Phase 4, done: native adapter and a plugin in `integrations/antigravity/` (see [Antigravity integration](#antigravity-integration)); subagents aren't recorded as such. |
 | Copilot CLI | Hooks without a tool call ID; a failing `preToolUse` command denies the tool | Deferred until it has call IDs; `watch --agent` meanwhile. |
 
 Mappings, to be checked against payloads recorded from the installed
@@ -1762,16 +1768,10 @@ versions before each adapter ships:
   integration](#codex-integration).
 * **pi**: settled against pi 1.8.0 (its extension API's types, and live
   runs); see [pi integration](#pi-integration).
-* **Antigravity**: `SessionStart` → `session.start`; `PreToolUse` →
-  `tool.start` (`call` = `toolCall.id`); `PostToolUse` → `tool.end`
-  (`failed` when `error` is set); `Stop` → `turn.end` (the reply from
-  `transcriptPath`); `model` = `modelName`; no `session.end` (the lease
-  ends when the process does). Prompts and subagents are recorded only
-  once recorded payloads show they can be identified: a documented
-  `UserPromptSubmit` delivery, or a prompt ID (`lastUserInput` alone can't
-  tell two identical prompts apart), and what `conversationId` and
-  `rootConversationId` hold inside a subagent. Also to verify: whether
-  hooks run in the CLI's process tree, and whether `Stop` ends each turn.
+* **Antigravity**: settled from payloads recorded from 1.5.21 (print
+  mode and the TUI); see [Antigravity integration](#antigravity-integration).
+  Prompts are found through the transcript; subagents can't be told
+  apart from other conversations, so they aren't recorded as such.
 
 ### Testing integrations
 
@@ -1780,6 +1780,10 @@ versions before each adapter ships:
   it reads to `FILE`. Redacted, with the folder replaced by `@CWD@`, they
   go in `internal/hooks/testdata/<agent>/<case>.jsonl`, named for the
   agent's version. Claude Code's existing fixtures stay where they are.
+  An adapter that reads the agent's transcript (Antigravity) keeps the
+  redacted transcripts beside its fixtures, and a line `{"@transcript":
+  ID, "lines": N}` says how much of conversation ID's transcript existed
+  when its next hook ran.
 * Contract events for `hook event` are kept the same way in
   `internal/hooks/testdata/event/`; a line `{"@write": PATH, "content":
   TEXT}` writes a file of the project between events.
@@ -2117,6 +2121,116 @@ which `ctx.model` doesn't show), and a nested call its parent's):
   have taken it). If that can't be
   told, the operation goes ahead.
 
+## Antigravity integration
+
+`integrations/antigravity/` is an Antigravity CLI (`agy`) plugin
+(`plugin.json`, and `hooks.json` at its top, where Antigravity reads a
+native plugin's hooks) whose hooks run `scripts/pair-tree-hook`, which
+calls `pair-tree hook antigravity`, the `antigravity` adapter of the
+[agent integration contract](#agent-integrations). What follows was
+settled from payloads recorded from Antigravity CLI 1.5.21 (print mode,
+`agy -p`, and the TUI), kept as fixtures in
+`internal/hooks/testdata/antigravity/` with the transcripts they read.
+
+Every payload carries `conversationId` (a UUID: the session), `cwd`,
+`hookEventName`, `modelName` (passed on as `model`), `transcriptPath`
+(the conversation's `transcript_full.jsonl`, one step a line:
+`step_index`, `source`, `type`, `content`) and `lastUserInput`.
+`parentConversationId` and `rootConversationId` are empty, a subagent's
+included, and there is no `UserPromptSubmit` hook, no prompt ID and no
+session end. The plugin registers `SessionStart`, `PreInvocation`,
+`PreToolUse`, `PostToolUse` and `Stop`, each with a 90-second timeout
+(Antigravity's default is 30; the core waits up to a minute for locks).
+The mapping:
+
+* `SessionStart` → `session.start` (`transcript` = `transcriptPath`; no
+  `source`: Antigravity gives none). It runs when a conversation gets
+  its first message, not when the CLI starts; `/clear` starts a new
+  conversation, whose `SessionStart` comes with its first prompt.
+  Resuming a conversation (`agy --conversation ID`) runs none: the
+  session's first hook in the new process takes the lease over once the
+  old process is gone.
+* `PreInvocation` (before every model call) → `prompt` when it is the
+  first model call of an execution (`invocationNum` 0) and step
+  `initialNumSteps - 1` of the transcript is a `USER_INPUT`: the person's
+  message. Its text is `lastUserInput`, and that step's index is its
+  `turn`. An execution also starts when a background task (a command,
+  a subagent's message) ends, with `lastUserInput` unchanged: there the
+  step before is the model's or a system message, so it isn't a prompt
+  and two identical prompts are still two. A `Stop` hook that makes the
+  agent continue keeps counting `invocationNum`, so it opens no prompt
+  either. Other `PreInvocation`s, and a subagent's (`initialNumSteps`
+  0), map to nothing.
+* `PreToolUse` → `tool.start` (`call` = `toolCall.id`, `tool` =
+  `toolCall.name`: `write_file`, `run_command`, `read_file`, …;
+  `launches_subagents` for `invoke_subagent`).
+* `PostToolUse` → `tool.end`: `failed` when `error` is set (a
+  `read_file` of a missing file says `file does not exist`), else
+  `completed`. A tool the person declines at a permission prompt, and a
+  tool running when the person presses Esc, run no `PostToolUse` (nor
+  any other hook): see Interrupts below. For `invoke_subagent`, which
+  returns as soon as the subagent starts, the `tool.end` also says
+  `running`, so its window stays open in the background while the
+  subagent works.
+* `Stop` → `turn.end`, the reply read from the transcript: the last
+  `PLANNER_RESPONSE` with text since the last step the model didn't
+  write. `Stop` runs at the end of every execution, including ones a
+  background task's end started. With `fullyIdle: false` (a command the
+  agent ran in the background, or a subagent, still running; the agent
+  resumes when it ends) it says `running`, so those windows outlive the
+  turn; the next `Stop` with `fullyIdle: true` closes them as the agent's.
+  A `terminationReason` of `USER_CANCELED` maps to `turn.aborted` with
+  `stopped` (Esc stops the turn's tools), though 1.5.21 was seen to run
+  no hook at all on Esc.
+* `PostInvocation` maps to nothing; the plugin doesn't register it.
+
+**Output.** `PreToolUse` always gets a decision: `{"decision": "deny",
+"reason": …}`, else `{"decision": "allow"}`, which leaves Antigravity's
+own permission checks in force (a recorded headless run auto-denied a
+command the hook had allowed). `SessionStart` and `PreInvocation` get
+context and warnings as one injected system message (`injectSteps`), its
+text the context and `metadata.user_markdown` the warning, which the
+person sees and the model doesn't. The other hooks get `{}`, and their
+warnings go to stderr. The script answers the same way when the
+`pair-tree` binary is missing.
+
+**Processes and leases.** Antigravity runs hooks with `sh -c` in the
+plugin's folder, as children of its native `agy` process (the Nix
+package's `agy` is a shell wrapper that execs it), in print mode and the
+TUI alike: the matcher (`proc.IsAntigravity`) takes the nearest ancestor
+named `agy`. No hook marks the session's end, so the lease ends with the
+process. The process runs one conversation at a time, but `/clear`
+starts a new one, and a subagent is a conversation of its own in the
+same process, whose hooks carry its own `conversationId` and nothing
+naming its parent. So a new session from the process takes over the
+lease of the one before only if that one is idle (`ReplacesAny`, as for
+Codex): after `/clear`, it is (its turn ended at `Stop`); while a
+subagent starts, its parent isn't (its turn is open, and the
+`invoke_subagent` window too). The subagent's session is told it isn't
+recorded (a warning in its own conversation), its tools open no window,
+and what it writes is the agent's through its parent's background
+window, credited to the turn that launched it.
+
+**Subagents** aren't recorded as subagents: nothing in their hooks ties
+them to the conversation that launched them (the link exists only in
+the parent's transcript, as the `invoke_subagent` result's text), so
+their reports aren't recorded and their tools' windows aren't theirs.
+A subagent still running when its parent's turn ends keeps the
+background window open until the parent's next idle `Stop`, or its
+limit. Issue #62 tracks recording them once they can be identified.
+
+**Interrupts.** Esc, and declining a permission prompt, run no hook:
+the turn and the window of a tool it was running stay open (`status`
+shows them, and `watch` waits) until the session's next prompt closes
+them, recording what changed meanwhile as `unknown`, or until the
+window's limit. While that turn is open the session counts as busy, so
+a `/clear` right after an interrupt starts a conversation that isn't
+recorded: send the interrupted conversation one more prompt first, or
+restart `agy`.
+
+**Models.** Every hook names the model (`gemini-4-neon-high` in the
+recordings); `blame` shows `antigravity (gemini-4-neon-high)`.
+
 ## Code layout
 
 Go, one module (`github.com/fantashley/pair-tree`), one binary.
@@ -2133,7 +2247,7 @@ internal/proc/        process start times and parents, for session leases
 integrations/claude-code/   plugin manifest and hooks.json
 integrations/codex/   Codex plugin: marketplace, manifest and hooks.json
 integrations/pi/      pi extension (TypeScript), its tests and live check
-integrations/antigravity/   a later integration (see Agent integrations)
+integrations/antigravity/   Antigravity CLI plugin: manifest, hooks.json and script
 ```
 
 Tests build temporary Git repositories and drive the engine and the CLI end

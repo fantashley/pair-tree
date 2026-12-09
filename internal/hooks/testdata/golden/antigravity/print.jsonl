@@ -1,0 +1,6 @@
+{"v":1,"event":"session.start","agent":"antigravity","session":"8ffced59-5b08-40ae-a3dd-6c7eec90c5f7","cwd":"@CWD@","model":"gemini-4-neon-high","transcript":"@TRANSCRIPTS@/8ffced59-5b08-40ae-a3dd-6c7eec90c5f7.jsonl"}
+{"v":1,"event":"prompt","agent":"antigravity","session":"8ffced59-5b08-40ae-a3dd-6c7eec90c5f7","cwd":"@CWD@","turn":"0","model":"gemini-4-neon-high","text":"Create notes.txt containing the line 'from agy'. Then reply with just: notes written"}
+{"v":1,"event":"tool.start","agent":"antigravity","session":"8ffced59-5b08-40ae-a3dd-6c7eec90c5f7","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_7089158509488317955","tool":"write_file"}
+{"v":1,"event":"tool.end","agent":"antigravity","session":"8ffced59-5b08-40ae-a3dd-6c7eec90c5f7","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_7089158509488317955","tool":"write_file","outcome":"completed"}
+null
+{"v":1,"event":"turn.end","agent":"antigravity","session":"8ffced59-5b08-40ae-a3dd-6c7eec90c5f7","cwd":"@CWD@","model":"gemini-4-neon-high"}

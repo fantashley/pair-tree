@@ -136,6 +136,12 @@
               substituteInPlace $out/share/pair-tree/codex/scripts/pair-tree-hook \
                 --replace-fail "packaged='''" "packaged='$out/bin/pair-tree'"
 
+              # The Antigravity CLI plugin, likewise: its hook runs this
+              # package's binary.
+              cp -r integrations/antigravity $out/share/pair-tree/antigravity
+              substituteInPlace $out/share/pair-tree/antigravity/scripts/pair-tree-hook \
+                --replace-fail "packaged='''" "packaged='$out/bin/pair-tree'"
+
               # The pi extension (a pi package folder), whose hooks run
               # this package's binary too.
               cp -r integrations/pi $out/share/pair-tree/pi

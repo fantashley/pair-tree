@@ -108,3 +108,24 @@ func TestIsCodex(t *testing.T) {
 		}
 	}
 }
+
+func TestIsAntigravity(t *testing.T) {
+	for _, c := range []struct {
+		info Info
+		want bool
+	}{
+		{Info{Args: []string{"/nix/store/x-antigravity-cli-1.5.21/bin/agy", "--mode", "accept-edits"}}, true},
+		{Info{Args: []string{"agy", "-p", "hi"}}, true},
+		{Info{Exe: "/nix/store/x-antigravity-cli-1.5.21/bin/agy"}, true},
+		{Info{Args: []string{"agy"}, Exe: "/nix/store/x/bin/.agy-wrapped"}, true},
+		{Info{Args: []string{"/bin/sh", "/x/scripts/pair-tree-hook"}}, false},
+		{Info{Args: []string{"bash", "-c", "agy"}}, false},
+		{Info{Args: []string{"agy-helper"}}, false},
+		{Info{Args: []string{"codex"}}, false},
+		{Info{}, false},
+	} {
+		if got := IsAntigravity(&c.info); got != c.want {
+			t.Errorf("IsAntigravity(%+v) = %v", c.info, got)
+		}
+	}
+}
