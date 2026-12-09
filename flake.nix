@@ -59,7 +59,9 @@
       perSystem =
         pkgs:
         let
-          go = pkgs.go_1_27;
+          # A flake that makes this one follow its own nixpkgs may have
+          # no go_1_27: its default Go then, which checkGo checks.
+          go = pkgs.go_1_27 or pkgs.go;
           buildGoModule = pkgs.buildGoModule.override { inherit go; };
           goOK = lib.all (lib.versionAtLeast go.version) goWants;
           checkGo = lib.assertMsg goOK "pair-tree: go.mod needs Go ${lib.concatStringsSep " / " goWants}, but the flake's nixpkgs has ${go.version}: update the nixpkgs input or pick a newer go_1_xx in flake.nix";

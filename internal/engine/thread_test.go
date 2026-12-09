@@ -1237,3 +1237,48 @@ func fileExists(p string) bool {
 	_, err := os.Lstat(p)
 	return err == nil
 }
+
+// A prompt that arrives while a rename of an untitled thread is
+// unfinished finishes the rename instead of titling the thread itself.
+func TestTitleFromPromptFinishesRename(t *testing.T) {
+	e := newEngine(t)
+	ctx := context.Background()
+	res, err := e.CreateThread(ctx, ThreadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := res.Thread.ID
+	if res.Thread.Title != "" {
+		t.Fatalf("title %q", res.Thread.Title)
+	}
+	e.step = func(name string) error {
+		if name == "rename-event" {
+			return errors.New("stop")
+		}
+		return nil
+	}
+	if _, err := e.RenameThread(ctx, id, "Renamed"); err == nil {
+		t.Fatal("not stopped")
+	}
+	e.step = nil
+	before := len(events(t, e, id))
+	err = e.s.WithLocks(ctx, func() ([]store.LockKey, error) { return e.ThreadLocks(id) }, func(held *store.Locks) error {
+		return e.TitleFromPromptHeld(held, id, "a prompt")
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if th, _ := e.Thread(id); th.Title != "Renamed" {
+		t.Errorf("title %q, want the rename's", th.Title)
+	}
+	if n := len(events(t, e, id)); n != before {
+		t.Errorf("%d events, want %d: the rename's event was repeated", n, before)
+	}
+	if ip, _ := e.threadPath(id, RenameFile); fileExists(ip) {
+		t.Error("rename.json left")
+	}
+	// A rename after it changes nothing more than it would have.
+	if r, err := e.RenameThread(ctx, id, "Renamed"); err != nil || r.Changed {
+		t.Errorf("rename again: %+v %v", r, err)
+	}
+}

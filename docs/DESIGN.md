@@ -159,7 +159,7 @@ $PAIRTREE_HOME/
   threads/<thread-id>/
     thread.json             title, parent, archived, revert epoch, created time
     events.jsonl            messages, attaches, detaches, reverts (append-only)
-    turn.json               the open turn and tool windows, if any
+    turn.json               the open turn, tool windows and running subagents, if any
     revert.json             an unfinished revert's plan, if any
     delete.json             the worktrees an unfinished delete removes, if any
     rename.json             an unfinished rename (its event's batch and text,
@@ -184,14 +184,16 @@ $PAIRTREE_HOME/
 JSON documents are always replaced whole: written to a temporary file,
 fsynced, renamed over the old one, and the folder fsynced.
 
-`turn.json` holds the open turn (`open`: session, agent, start time and the
-event that recorded the prompt) and the open tool windows (`windows`, keyed
+`turn.json` holds the open turn (`open`: session, agent, start time, the
+event that recorded the prompt and `prompt_id`, the agent's own id for
+the prompt), the running subagents its turns launched (`subagents`, keyed
+by the subagent's id: see [Subagents](#subagents)), and the open tool windows (`windows`, keyed
 by the tool call's id: session, agent, tool, subagent, open time, `limit`,
 the seconds it may stay open, and `lease`, the id of the session's lease
 it opened under), and `closing`, a capture of abandoned windows in
 progress (the windows, the author, the heads before it synced and the
 batch id of its `system` event), so an interrupted capture is finished as
-planned. It is written under the thread's lock, and removed when all three
+planned. It is written under the thread's lock, and removed when all four
 are empty. A session record holds the agent, the session id, the thread it
 is bound to and the epoch it was bound at (kept once it is unbound, with
 `unbound` saying why), the checkout, the agent's transcript path, and `lease` (`id`,
@@ -261,6 +263,9 @@ Every change to a worktree is a record in `edits.jsonl`.
   that opened `thread`'s turn (`turn.json`'s open turn). Only the syncs
   that capture a turn's work name it: a hook's sync, the capture of
   abandoned tool windows, and the sync before the turn's reply (`Stop`).
+  The sync after a running subagent's tool names the turn that launched
+  the subagent instead, even once that turn has ended (see
+  [Subagents](#subagents)).
   Every other edit has `0`: a manual or `watch` sync (even while a turn
   is open, since a session that is gone may have left it open), the sync
   before a new prompt, a merge, a revert. Edits recorded before the field
@@ -302,6 +307,9 @@ revert exact: the files at any point in the conversation are known.
  "heads":{"wt_…":12},"detached":["wt_…"],"left":["wt_…"]}
 ```
 
+* A background subagent's final report is an `agent` message that also
+  names the subagent (`subagent`) and the prompt event of the turn that
+  launched it (`turn`): see [Subagents](#subagents).
 * Each event is its own batch, except that a message whose syncs failed
   shares its batch with the `system` message that says so. Events are numbered 1, 2, 3… (`seq`) in log
   order; `EVENT` and `--messages A-B` use these numbers. A writer holds the
@@ -414,9 +422,14 @@ the path or a folder above it; a link where a folder was doesn't count),
 the path is left out of the last-synced manifest, so the next sync installs it
 again rather than taking its absence for a deletion.
 "Spelled alike but for case" means equal under Unicode's canonical
-caseless match (full case folding between canonical decompositions), so
-names such a file system may take for one are refused: `Σ` and `ς`, `ß`
-and `ss`, and a name's composed and decomposed forms.
+caseless match (full case folding between canonical decompositions),
+after dropping default-ignorable code points (Unicode's
+`Default_Ignorable_Code_Point`: zero-width spaces and joiners, variation
+selectors, soft hyphens…), as ext4's casefold drops them, so names such a
+file system may take for one are refused: `Σ` and `ς`, `ß` and `ss`, a
+name's composed and decomposed forms, and `a` and `a` followed by a
+zero-width space. A file system that tells the last apart may see a
+refusal it didn't need; it never misses a collision.
 
 1. **Displace**: rename the file or symlink at the path into the slot,
    which is new, with a plain `rename` (never a copy, or a link and
@@ -629,7 +642,7 @@ rule or prompt (Claude Code runs no hook after either), or the agent's process
 died. A window is **abandoned** when:
 
 * the turn ends: the session's `Stop` or next `UserPromptSubmit` finds it
-  still open,
+  still open, unless it is a running subagent's (see [Subagents](#subagents)),
 * its session's lease is stale (see [Session leases](#session-leases)), or
 * it has been open longer than the longest a tool can run (10 minutes for
   Claude Code, configurable as `tool_window_limit` in the project's
@@ -658,7 +671,73 @@ abandoned meanwhile. While a window is open or a capture unfinished, the
 thread's worktrees can't be detached or attached elsewhere.
 
 A **turn** (prompt to reply) is also tracked in `turn.json`, for the
-transcript and for revert, but it does not affect attribution.
+transcript, for revert, and for the `event` its edits name (see
+[Edits](#edits)); it doesn't change who an edit is attributed to.
+
+#### Subagents
+
+An agent's turn can launch subagents, which run their own tools. A
+background subagent keeps working after the turn that launched it has
+ended, so its tools' syncs see no open turn. Pairtree records each
+subagent a turn launched in `turn.json` (`subagents`, keyed by the
+subagent's id: the session, the agent, the subagent's type, `prompt_id`,
+the prompt event `event` of the turn that launched it, `background`,
+the lease id it was recorded under, its start time, `stopped`, when it
+last stopped, and the batch id and SHA-256 of its latest report):
+
+* It is recorded when it starts, credited to the session's open turn if
+  the agent says the subagent was launched from that turn's prompt, else
+  to the turn of a running subagent launched from the same prompt (a
+  subagent launched by a subagent, after the turn ended). An agent that
+  doesn't say which prompt launched it has it recorded when the tool
+  that launched it returns, saying it runs in the background: credited
+  to the open turn if the main agent launched it, else to the turn of
+  the subagent that did. That return also marks it `background`.
+* The sync after one of its tools credits its edits (`event`) to that
+  turn, whatever turn is open then. Like any sync, it takes everything
+  that changed since the last one, so a tool of the main agent running
+  at the same time can have its writes credited to the subagent's turn
+  (and the reverse), as parallel tools share their attribution.
+* The tool windows of a running background subagent, or of a running
+  subagent launched from the prompt of one (a background subagent's own
+  subagent), aren't abandoned when a turn of its session ends, since it
+  keeps running; the other rules (the window's limit, the window's lease)
+  still apply. A foreground subagent of the ending turn ends with it: its
+  windows are abandoned and it is forgotten. A prompt or a reply while one is open
+  can't sync as the person: as any sync while a window is open, it syncs
+  as the agent, crediting the turn that launched the subagents whose
+  windows are open if they share one (else the open turn), and the
+  message's heads include what it found.
+* When it stops, a `background` subagent's final report is recorded as
+  an `agent` message with `subagent` (its id) and `turn` (the prompt
+  event of the turn that launched it). A stop is only an attempt
+  (another hook can make it go on), so it stays recorded, `stopped`:
+  its later tools are still credited to its turn, and a later stop
+  records its new report (the same report again records nothing); a
+  tool of it, or its start, marks it running again. The report's batch
+  id is saved first, so a retry appends it once. A foreground one's
+  report is the launching tool's result, which the turn's reply covers:
+  it records no report, and is forgotten when that result arrives, or at
+  its session's next prompt or reply.
+* A stop seen before the launching tool's result (which says whether it
+  runs in the background) keeps the report in the record; the result then
+  records it, giving the subagent its turn if its start wasn't recorded.
+  While a tool that launches subagents is open (a background subagent's),
+  no foreground record of its session is forgotten, so such a report
+  waits across the session's prompts and replies.
+* It counts only while its session holds, live, the lease it was recorded
+  under: a session that ended, was released, revoked by a revert, or
+  resumed in another process has no subagents running (they ran in its
+  process), and those are forgotten at the session's next prompt or
+  reply, its end, or the revert. `pair-tree status` lists only those
+  whose session's lease is live. A revoked session's hooks record nothing,
+  so its subagents' tools aren't recorded either, as for the session's
+  own.
+
+A background subagent resumed after it stopped (the agent sends it a
+new message) is still recorded while its session's lease lasts, so its
+edits are credited to the turn that first launched it. A foreground one
+resumed is recorded afresh by its start.
 
 ### Merge policy
 
@@ -1449,12 +1528,14 @@ its thread's worktrees, in the global order, for its whole run, so hooks,
 | Hook | Effect |
 |---|---|
 | `SessionStart` | In a checkout, bind the session to the checkout's owner thread, creating one if the worktree is detached. A revoked session is never rebound. If another session holds a live lease on the thread, warn and leave this one unbound (use `thread fork` for a parallel agent). See [Session leases](#session-leases) for resume, `/clear` and `/compact`. In a plain project folder, do nothing unless `.pairtree/settings.json` sets `"adopt": true`. After a revert, add the transcript as context. |
-| `UserPromptSubmit` | Close an abandoned tool window (changes become `unknown`), sync every checkout of the thread's worktrees as the person, append the prompt as a `user` message with heads taken after that sync, then open a turn. A turn still open from this session was interrupted; it is closed first. A thread without a title takes the prompt's first line. |
+| `UserPromptSubmit` | Close an abandoned tool window (changes become `unknown`), forget subagents whose session's lease ended, sync every checkout of the thread's worktrees as the person (as the agent while a running subagent's window is open), append the prompt as a `user` message with heads taken after that sync, then open a turn, recording the hook's `prompt_id`. A turn still open from this session was interrupted; it is closed first. A thread without a title takes the prompt's first line. |
 | `PreToolUse` (matcher `*`) | A revoked session, or a thread being reverted (the session's, or the thread of the checkout the hook's `cwd` is in): deny the tool. Otherwise open a window for this `tool_use_id`, syncing as the person first if no other window is open. |
-| `PostToolUse`, `PostToolUseFailure` (matcher `*`) | Sync as the agent and close this `tool_use_id`'s window. A failed tool can still have written files. |
+| `PostToolUse`, `PostToolUseFailure` (matcher `*`) | Sync as the agent and close this `tool_use_id`'s window. A failed tool can still have written files. A running subagent's tool (the hook's `agent_id`) credits its edits to the turn that launched it. The `Agent` tool's `PostToolUse` whose `tool_response` has `status: "async_launched"` marks the subagent it names (`agentId`) as running in the background, recording it if `SubagentStart` didn't. |
+| `SubagentStart` | Record the subagent (`agent_id`, `agent_type`) as running, credited to the turn of the hook's `prompt_id` (see [Subagents](#subagents)). |
+| `SubagentStop` | Mark the subagent stopped; for a background one, append its report (`last_assistant_message`, else the last assistant text in `agent_transcript_path`) as an `agent` message naming the subagent and the turn that launched it, without syncing (its tools synced). |
 | `PermissionDenied` (matcher `*`) | Close this `tool_use_id`'s window without a sync: the tool didn't run. |
-| `Stop` | Close any window still open as abandoned (changes become `unknown`), then sync as the person, append the reply as an `agent` message with heads taken after that sync, and close the turn. The reply is the hook input's `last_assistant_message`, or the last assistant text in `transcript_path` after the last prompt if that field is missing or empty. Without a reply, it only syncs. |
-| `SessionEnd` | Release the lease. The session record stays, so a revert can still revoke it. |
+| `Stop` | Close any window still open as abandoned (changes become `unknown`), but a running subagent's, then sync as the person (as the agent while a subagent's window is open), append the reply as an `agent` message with heads taken after that sync, and close the turn. The reply is the hook input's `last_assistant_message`, or the last assistant text in `transcript_path` after the last prompt if that field is missing or empty. Without a reply, it only syncs. |
+| `SessionEnd` | Release the lease, close the session's open turn and forget its running subagents. The session record stays, so a revert can still revoke it. |
 
 A hook never blocks the session, with one exception: `PreToolUse` denies
 tools to a revoked session or while the thread is being reverted

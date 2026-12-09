@@ -23,11 +23,16 @@ const TurnFile = "turn.json"
 var ErrToolRunning = errors.New("an agent's tool is running")
 
 // Turn is threads/<id>/turn.json: the open turn (prompt to reply), if
-// any, and the open tool windows, keyed by the tool call's ID. See
-// docs/DESIGN.md, "Attribution".
+// any, the open tool windows, keyed by the tool call's ID, and the
+// subagents running, keyed by the agent's subagent ID. See
+// docs/DESIGN.md, "Attribution" and "Subagents".
 type Turn struct {
 	Open    *OpenTurn         `json:"open,omitempty"`
 	Windows map[string]Window `json:"windows,omitempty"`
+	// Subagents are the subagents the thread's turns launched that are
+	// still running: their tools' edits are credited to the turn that
+	// launched them, even once it has ended.
+	Subagents map[string]Subagent `json:"subagents,omitempty"`
 	// Closing is a capture of abandoned windows in progress: see
 	// CloseAbandonedHeld. The next capture finishes it.
 	Closing *Closing `json:"closing,omitempty"`
@@ -54,6 +59,132 @@ type OpenTurn struct {
 	Started time.Time `json:"started"`
 	// Prompt is the event that recorded the prompt.
 	Prompt int64 `json:"prompt,omitempty"`
+	// PromptID is the agent's own ID for the prompt (Claude Code's
+	// prompt_id), which the hooks of the subagents it launches carry
+	// too.
+	PromptID string `json:"prompt_id,omitempty"`
+}
+
+// Subagent is a subagent a turn launched, in the session that ran the
+// turn: its tool windows' syncs credit their edits to Event, the turn's
+// prompt event, even after that turn has ended, and its windows stay
+// open when a turn of its session ends. A stop is only an attempt
+// (another hook can keep it running), so a background one stays recorded,
+// Stopped, until its session's lease ends, and is ignored (then pruned)
+// once its session no longer holds, live, the lease it was recorded
+// under. See docs/DESIGN.md, "Subagents".
+type Subagent struct {
+	Session string `json:"session"`
+	Agent   string `json:"agent"`
+	// Type is the subagent's type, as the agent names it.
+	Type string `json:"type,omitempty"`
+	// PromptID is the agent's ID of the prompt that launched it.
+	PromptID string `json:"prompt_id,omitempty"`
+	// Event is the prompt event of the turn that launched it.
+	Event int64 `json:"event"`
+	// Event 0: it stopped before the tool that launched it returned,
+	// which fills Event in.
+	// Background says it runs in the background: its final report is
+	// recorded as an agent message when it stops.
+	Background bool      `json:"background,omitempty"`
+	Lease      string    `json:"lease,omitempty"`
+	Started    time.Time `json:"started"`
+	// Stopped is when it last stopped, if it did.
+	Stopped *time.Time `json:"stopped,omitempty"`
+	// Report is the final report of a stop seen before the launching
+	// tool said whether it runs in the background: recorded then, if it
+	// does.
+	Report string `json:"report,omitempty"`
+	// ReportBatch is the batch ID of its latest report's message, and
+	// ReportSum that report's SHA-256: a stop with the same report again
+	// records nothing more, and a retry finishes an interrupted one.
+	ReportBatch string `json:"report_batch,omitempty"`
+	ReportSum   string `json:"report_sum,omitempty"`
+}
+
+// Running reports whether the subagent hasn't stopped since it started.
+func (sa *Subagent) Running() bool { return sa.Stopped == nil }
+
+// Subagent returns the running subagent id of session s, if the turn
+// records it under s's current lease; else nil.
+func (t *Turn) Subagent(id string, s *Session) *Subagent {
+	if id == "" || s == nil || s.Lease == nil {
+		return nil
+	}
+	sa, ok := t.Subagents[id]
+	if !ok || sa.Session != s.ID || sa.Agent != s.Agent || sa.Lease != s.Lease.ID {
+		return nil
+	}
+	return &sa
+}
+
+// runsSubagent reports whether the window is a tool of a subagent that
+// outlives the turn that launched it: one the turn records as running in
+// the window's session, under the window's lease, that runs in the
+// background or was launched from the prompt of one that does and still
+// runs (a subagent's own subagent). A foreground subagent of an ending
+// turn ends with it.
+func (t *Turn) runsSubagent(w Window) bool {
+	if w.Subagent == "" {
+		return false
+	}
+	sa, ok := t.Subagents[w.Subagent]
+	if !ok || sa.Session != w.Session || sa.Agent != w.Agent || w.Lease != "" && sa.Lease != w.Lease || !sa.Running() {
+		return false
+	}
+	return sa.Background || t.BackgroundFrom(sa)
+}
+
+// BackgroundFrom reports whether a running background subagent of sa's
+// session and lease was launched from the same prompt as sa.
+func (t *Turn) BackgroundFrom(sa Subagent) bool {
+	if sa.PromptID == "" {
+		return false
+	}
+	for _, o := range t.Subagents {
+		if o.Background && o.Running() && o.Session == sa.Session && o.Agent == sa.Agent && o.Lease == sa.Lease && o.PromptID == sa.PromptID {
+			return true
+		}
+	}
+	return false
+}
+
+// PruneSubagents forgets the subagents of t, the turn of thread, whose
+// session no longer holds, live, the lease they were recorded under (it
+// ended, was released, revoked or resumed elsewhere: its subagents ran
+// in the process that held it). It reports whether it forgot any; the
+// caller saves t.
+func (e *Engine) PruneSubagents(thread string, t *Turn) (bool, error) {
+	if len(t.Subagents) == 0 {
+		return false, nil
+	}
+	th, err := e.Thread(thread)
+	if err != nil {
+		return false, err
+	}
+	pruned := false
+	for id, sa := range t.Subagents {
+		s, err := e.Session(sa.Agent, sa.Session)
+		if errors.Is(err, ErrNotFound) || errors.Is(err, store.ErrInvalidID) {
+			delete(t.Subagents, id)
+			pruned = true
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		state := LeaseUnbound
+		if s.Thread == thread {
+			if state, err = e.LeaseState(s, th); err != nil {
+				return false, err
+			}
+		}
+		if state != LeaseLive || s.Lease == nil || s.Lease.ID != sa.Lease {
+			delete(t.Subagents, id)
+			pruned = true
+		}
+	}
+	return pruned, nil
 }
 
 // Window is an open tool window: an agent's tool that may be writing.
@@ -104,14 +235,19 @@ func (e *Engine) Turn(thread string) (*Turn, error) {
 }
 
 // turnEvent returns the Event of an edit recorded now in a worktree the
-// thread owns: with inTurn (the caller captures the open turn's work,
-// see SyncOptions.InTurn), the prompt event of the thread's open turn;
-// else, or with no turn open, 0. It returns nil for no thread, and for
-// an open turn that doesn't name its prompt (from before turns did), so
-// blame derives it. The caller holds the thread's lock.
-func (e *Engine) turnEvent(thread string, inTurn bool) (*int64, error) {
+// thread owns: credit if it is set (a subagent's tool, see
+// SyncOptions.Event); else with inTurn (the caller captures the open
+// turn's work, see SyncOptions.InTurn), the prompt event of the thread's
+// open turn; else, or with no turn open, 0. It returns nil for no
+// thread, and for an open turn that doesn't name its prompt (from before
+// turns did), so blame derives it. The caller holds the thread's lock.
+func (e *Engine) turnEvent(thread string, inTurn bool, credit *int64) (*int64, error) {
 	if thread == "" || CheckThreadID(thread) != nil {
 		return nil, nil
+	}
+	if credit != nil {
+		n := *credit
+		return &n, nil
 	}
 	if !inTurn {
 		var none int64
@@ -133,8 +269,8 @@ func (e *Engine) turnEvent(thread string, inTurn bool) (*int64, error) {
 
 // setTurnEvent sets the Event of edits made in worktrees thread owns
 // (see turnEvent).
-func (e *Engine) setTurnEvent(thread string, inTurn bool, edits []Edit) error {
-	ev, err := e.turnEvent(thread, inTurn)
+func (e *Engine) setTurnEvent(thread string, inTurn bool, credit *int64, edits []Edit) error {
+	ev, err := e.turnEvent(thread, inTurn, credit)
 	if err != nil || ev == nil {
 		return err
 	}
@@ -157,23 +293,25 @@ func (e *Engine) SaveTurnHeld(held *store.Locks, thread string, t *Turn) error {
 	if err != nil {
 		return err
 	}
-	if t.Open == nil && len(t.Windows) == 0 && t.Closing == nil {
+	if t.Open == nil && len(t.Windows) == 0 && t.Closing == nil && len(t.Subagents) == 0 {
 		return e.s.RemoveFile(p)
 	}
 	return e.s.WriteJSON(p, t)
 }
 
-// CloseTurnHeld closes the thread's open turn, keeping its windows. The
-// caller holds the thread's lock. Issue 7's revert calls it.
+// CloseTurnHeld closes the thread's open turn, keeping its windows, and
+// forgets its running subagents: the revert that calls it revokes their
+// sessions. The caller holds the thread's lock. Issue 7's revert calls
+// it.
 func (e *Engine) CloseTurnHeld(held *store.Locks, thread string) error {
 	t, err := e.Turn(thread)
 	if err != nil {
 		return err
 	}
-	if t.Open == nil {
+	if t.Open == nil && len(t.Subagents) == 0 {
 		return nil
 	}
-	t.Open = nil
+	t.Open, t.Subagents = nil, nil
 	return e.SaveTurnHeld(held, thread, t)
 }
 
@@ -192,7 +330,8 @@ func (e *Engine) hasWindows(thread string) (bool, error) {
 
 // Windows returns the thread's tool windows, sorted by when they opened,
 // each with why it is abandoned, if it is: endTurn names a session whose
-// turn has ended, whose windows are all abandoned. See docs/DESIGN.md,
+// turn has ended, whose windows are all abandoned but those of the
+// subagents the turn records as running. See docs/DESIGN.md,
 // "Attribution". It also returns the sessions whose stale or revoked
 // leases it found.
 func (e *Engine) Windows(thread string, endTurn string) ([]WindowStatus, []Session, error) {
@@ -260,7 +399,7 @@ func (e *Engine) windowStatuses(thread string, t *Turn, endTurn string) ([]Windo
 		w := t.Windows[id]
 		ws := WindowStatus{ToolUse: id, Window: w}
 		switch {
-		case endTurn != "" && w.Session == endTurn:
+		case endTurn != "" && w.Session == endTurn && !t.runsSubagent(w):
 			ws.Abandoned = "the turn ended while it was open"
 		case now.Sub(w.Opened) > w.LimitDuration():
 			ws.Abandoned = fmt.Sprintf("it was open longer than %s", w.LimitDuration())

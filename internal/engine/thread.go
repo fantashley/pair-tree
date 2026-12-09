@@ -74,7 +74,9 @@ type Heads map[string]int64
 // failed shares its batch with the system message that says so.
 //
 //   - message: Role (user, agent or system), Author, Text, and Heads: the
-//     head of every worktree the thread owned when it was recorded.
+//     head of every worktree the thread owned when it was recorded. A
+//     background subagent's final report also has Subagent, its ID, and
+//     Turn, the prompt event of the turn that launched it.
 //   - attach, detach: Worktree, and Head, its head at that moment.
 //   - revert: Op, the revert operation's ID; Target, the event reverted
 //     to; Heads, the heads it left; Detached and Left, the worktrees it
@@ -95,6 +97,8 @@ type Event struct {
 	Target   int64     `json:"target,omitempty"`
 	Detached []string  `json:"detached,omitempty"`
 	Left     []string  `json:"left,omitempty"`
+	Subagent string    `json:"subagent,omitempty"`
+	Turn     int64     `json:"turn,omitempty"`
 }
 
 func (e *Engine) threadPath(id, name string) (string, error) {
@@ -368,6 +372,24 @@ func (e *Engine) AppendEventsHeld(held *store.Locks, thread string, evs ...*Even
 		return err
 	}
 	return nil
+}
+
+// EventRecordedHeld reports whether the thread's log has the batch, and
+// if it has, makes the log durable (its writer may have stopped before
+// its fsync). The caller holds the thread's lock.
+func (e *Engine) EventRecordedHeld(held *store.Locks, thread, batch string) (bool, error) {
+	if err := e.checkHeld(held, "reading thread "+thread, []store.LockKey{store.ThreadLock(thread)}); err != nil {
+		return false, err
+	}
+	log, err := e.eventsLog(thread)
+	if err != nil {
+		return false, err
+	}
+	found, err := log.HasBatch(batch)
+	if err != nil || !found {
+		return false, err
+	}
+	return true, log.Sync(held)
 }
 
 // headsHeld returns the heads of the given worktrees. The caller holds
@@ -797,6 +819,14 @@ type MessageOptions struct {
 	// InTurn says the syncs capture the open turn's work (the turn's
 	// reply, as Stop records it): see SyncOptions.InTurn.
 	InTurn bool
+	// Subagent and Turn mark an agent message as the final report of a
+	// background subagent, launched by the turn whose prompt event is
+	// Turn (Event.Subagent, Event.Turn).
+	Subagent string
+	Turn     int64
+	// Batch, if set, is the batch ID the message is appended in, chosen
+	// beforehand so a retry can tell whether it was (EventRecordedHeld).
+	Batch string
 }
 
 // Appended is the result of AppendMessage.
@@ -905,7 +935,11 @@ func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, threa
 	if err != nil {
 		return nil, err
 	}
-	res.Event = Event{Kind: EventMessage, Role: opts.Role, Author: author, Text: opts.Text, Heads: heads}
+	if (opts.Subagent != "" || opts.Turn != 0) && (opts.Role != RoleAgent || opts.Subagent == "" || opts.Turn <= 0) {
+		return nil, errors.New("only an agent message is a subagent's report, naming both the subagent and the turn that launched it")
+	}
+	res.Event = Event{Kind: EventMessage, Role: opts.Role, Author: author, Text: opts.Text, Heads: heads,
+		Subagent: opts.Subagent, Turn: opts.Turn, Batch: opts.Batch}
 	evs := []*Event{&res.Event}
 	if len(res.Failed) > 0 {
 		// In the message's batch, so the warning can't be lost.
@@ -937,9 +971,31 @@ func defaultUserName(ctx context.Context) string {
 }
 
 // TitleFromPromptHeld gives a thread without a title one taken from a
-// prompt, as CreateThread does. The caller holds the thread's lock.
+// prompt, as CreateThread does. An interrupted rename (rename.json) is
+// finished instead, so its title wins. The caller holds
+// ThreadLocks(thread).
 func (e *Engine) TitleFromPromptHeld(held *store.Locks, thread, prompt string) error {
-	if err := e.checkHeld(held, "titling thread "+thread, []store.LockKey{store.ThreadLock(thread)}); err != nil {
+	want, err := e.ThreadLocks(thread)
+	if err != nil {
+		return err
+	}
+	if err := e.checkHeld(held, "titling thread "+thread, want); err != nil {
+		return err
+	}
+	ip, err := e.threadPath(thread, RenameFile)
+	if err != nil {
+		return err
+	}
+	var pending renameIntent
+	switch err := store.ReadJSON(ip, &pending); {
+	case err == nil:
+		if err := e.CheckThreadSettled(thread); err != nil {
+			// The rename finishes once the revert or delete has.
+			return nil
+		}
+		_, err := e.finishRenameHeld(held, thread, ip, &pending)
+		return err
+	case !errors.Is(err, fs.ErrNotExist):
 		return err
 	}
 	t, err := e.Thread(thread)

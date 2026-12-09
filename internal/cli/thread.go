@@ -297,14 +297,14 @@ as hidden.`,
 					if i > 0 {
 						b.WriteString("\n")
 					}
-					fmt.Fprintf(&b, "#%d %s%s%s\n", s.Seq, s.Role, byAuthor(s.Author), hidden)
+					fmt.Fprintf(&b, "#%d %s%s%s%s\n", s.Seq, s.Role, byAuthor(s.Author), subagentOf(s.Event), hidden)
 					b.WriteString(withNewline(s.Text))
 				case formatProse:
 					if i > 0 {
 						b.WriteString("\n")
 					}
 					role := strings.ToUpper(s.Role[:1]) + s.Role[1:]
-					fmt.Fprintf(&b, "%s%s%s: %s", role, byAuthor(s.Author), hidden, withNewline(s.Text))
+					fmt.Fprintf(&b, "%s%s%s%s: %s", role, byAuthor(s.Author), subagentOf(s.Event), hidden, withNewline(s.Text))
 				}
 			}
 			_, err = io.WriteString(a.stdout, b.String())
@@ -342,6 +342,14 @@ func formatHeads(h engine.Heads) string {
 	return strings.Join(parts, ", ")
 }
 
+// subagentOf says whose report a background subagent's message is.
+func subagentOf(ev engine.Event) string {
+	if ev.Subagent == "" {
+		return ""
+	}
+	return fmt.Sprintf(" (subagent %s, launched in turn #%d)", ev.Subagent, ev.Turn)
+}
+
 func writeTranscriptEvent(b *strings.Builder, ev engine.Event, hidden string) {
 	when := ev.Time.Local().Format(time.DateTime)
 	head := func() string {
@@ -352,7 +360,7 @@ func writeTranscriptEvent(b *strings.Builder, ev engine.Event, hidden string) {
 	}
 	switch ev.Kind {
 	case engine.EventMessage:
-		fmt.Fprintf(b, "#%d %s%s · %s · heads %s%s\n", ev.Seq, ev.Role, byAuthor(ev.Author), when, formatHeads(ev.Heads), hidden)
+		fmt.Fprintf(b, "#%d %s%s%s · %s · heads %s%s\n", ev.Seq, ev.Role, byAuthor(ev.Author), subagentOf(ev), when, formatHeads(ev.Heads), hidden)
 		for line := range strings.SplitSeq(strings.TrimSuffix(ev.Text, "\n"), "\n") {
 			fmt.Fprintf(b, "    %s\n", line)
 		}

@@ -60,6 +60,11 @@ type SyncOptions struct {
 	// turn is open, since that turn may have been left open by a session
 	// that is gone.
 	InTurn bool
+	// Event, if set, is the event the sync's edits are credited to
+	// (Edit.Event) instead, whatever InTurn says: the prompt event of
+	// the turn that launched the subagent whose tool the sync follows,
+	// which may have ended (see Turn.Subagents).
+	Event *int64
 }
 
 // SyncResult is what a sync did.
@@ -406,7 +411,7 @@ func (e *Engine) SyncHeld(ctx context.Context, held *store.Locks, checkout strin
 		if round > 0 {
 			r = nil
 		}
-		br, err := e.transact(ctx, held, co, w, repo, author, opts.IfChanged && r == nil || round > 0, opts.InTurn, r, res)
+		br, err := e.transact(ctx, held, co, w, repo, author, opts.IfChanged && r == nil || round > 0, opts.InTurn, opts.Event, r, res)
 		if err != nil {
 			return res, err
 		}
@@ -553,7 +558,7 @@ func (e *Engine) saveCheckout(co *Checkout) error {
 // transact runs one sync transaction: scan, plan, save the plan, append
 // the batch, write back, make it durable, finish. With ifChanged, a sync
 // with nothing to record or write back returns nil and changes nothing.
-func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo, author Author, ifChanged, inTurn bool, resolve map[string]string, res *SyncResult) (*BatchResult, error) {
+func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo, author Author, ifChanged, inTurn bool, credit *int64, resolve map[string]string, res *SyncResult) (*BatchResult, error) {
 	head, err := e.Head(w.ID)
 	if err != nil {
 		return nil, err
@@ -577,7 +582,7 @@ func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, 
 	if err != nil {
 		return nil, err
 	}
-	if err := e.setTurnEvent(w.Owner, inTurn, edits); err != nil {
+	if err := e.setTurnEvent(w.Owner, inTurn, credit, edits); err != nil {
 		return nil, err
 	}
 	res.Warnings = append(res.Warnings, info.warnings...)

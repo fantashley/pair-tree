@@ -302,7 +302,9 @@ Sync (issue 4), `internal/engine/sync.go`, `scan.go`, `dirtree.go`,
   user.name}` or `{agent, --agent}`, `Origin: sync`, one `Time` per
   batch. `Event` (`*int64`): the prompt event of the owner's open turn
   for syncs with `SyncOptions.InTurn` (hooks' syncs, abandoned-window
-  captures, `MessageOptions.InTurn` for Stop's reply), else 0; set by
+  captures, `MessageOptions.InTurn` for Stop's reply), or
+  `SyncOptions.Event` when set (a running subagent's launching turn),
+  else 0; set by
   `setTurnEvent` in sync, merge and revert; nil in edits recorded before
   it existed. Renames: a deleted and an added path with the same type and
   hash (same basename preferred).
@@ -334,7 +336,9 @@ Sync (issue 4), `internal/engine/sync.go`, `scan.go`, `dirtree.go`,
   collisions (`checkCaseCollisions`, `checkOtherSpellings`,
   `walker.actual` when exact; names are compared by `foldName` /
   `sameFolded`: full Unicode case folding between canonical
-  decompositions, never `strings.ToLower`; checks that a path is
+  decompositions, after dropping default-ignorable code points
+  (`isDefaultIgnorable`, derived from Go's `unicode` tables as
+  DerivedCoreProperties says), never `strings.ToLower`; checks that a path is
   Pairtree's own keep `strings.EqualFold`). Recovery
   treats a rescued save from an op as proof its displacement ran. Test steps
   (`Engine.step`): `pending`, `append`, `head`, `rmdir`, `displace`,
@@ -407,9 +411,18 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
 `session.go`, `settings.go`; `internal/proc`; `internal/hooks`;
 `integrations/claude-code/`; CLI `internal/cli/hook.go`:
 
-* `Turn{Open *OpenTurn, Windows map[toolUseID]Window, Closing}` in
-  `threads/<id>/turn.json` (`Turn(id)`, `SaveTurnHeld`, which removes an
-  empty one; `CloseTurnHeld`, which the revert calls).
+* `Turn{Open *OpenTurn, Windows map[toolUseID]Window, Subagents
+  map[agentID]Subagent, Closing}` in `threads/<id>/turn.json`
+  (`Turn(id)`, `SaveTurnHeld`, which removes an empty one;
+  `CloseTurnHeld`, which the revert calls, also forgets subagents).
+  `OpenTurn.PromptID` is Claude Code's `prompt_id`.
+  `Subagent{Session, Agent, Type, PromptID, Event, Background, Lease,
+  Started, Stopped, Report, ReportBatch, ReportSum}`: a subagent and the
+  prompt event of the turn that launched it, kept after a stop (DESIGN,
+  Subagents); `Turn.Subagent(id, s)` returns it
+  only under `s`'s current lease; `PruneSubagents(thread, t)` drops the
+  ones whose session's lease ended; a linked subagent's windows aren't
+  abandoned by `endTurn`.
   `Window{Session, Agent, Tool, Subagent, Opened, Limit, Lease}` (a
   window from an earlier lease ID is abandoned).
   `Windows(thread, endTurn)` → `[]WindowStatus{ToolUse, Window,
@@ -435,7 +448,10 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   `SyncHeld` without `Hook` so the rule holds, or handles the windows
   itself.**
   `MessageOptions.SyncAuthor`: an agent message can sync first (as the
-  person), as `Stop` does. `TitleFromPromptHeld`.
+  person), as `Stop` does. `MessageOptions.Subagent` / `Turn` →
+  `Event.Subagent` / `Event.Turn` (a background subagent's report).
+  `TitleFromPromptHeld` (ThreadLocks; finishes a pending `rename.json`
+  instead of titling).
 * Sessions: `Session{ID, Agent, Thread, Epoch, Checkout, Bound, Lease,
   Unbound, Transcript, Started}` in `sessions/<agent>/<id>.json`
   (`Session`, `SaveSession` under the thread's lock, `Sessions`,
@@ -474,7 +490,14 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   HookSpecificOutput}`; `AgentProcess()` (`$PAIRTREE_AGENT_PID`, else
   the nearest Claude Code ancestor); `LastAssistantText(transcript)`.
   Each bound session's hook runs under `ThreadLocks` via `WithLocks`,
-  and records only from the process its lease names.
+  and records only from the process its lease names. `SubagentStart`,
+  `SubagentStop` and the `Agent` tool's `PostToolUse`
+  (`AgentLaunch{Status, AgentID}`) record subagents (`recordReport`
+  with `MessageOptions.Batch` and `EventRecordedHeld`); prompt and Stop
+  sync as the agent while a window is open (`syncWhileBusy`).
+  `internal/hooks/testdata/subagent-*.jsonl` are hook inputs recorded
+  from Claude Code 2.1.337 (folders as `@CWD@`), replayed by
+  `subagent_test.go`.
 * `gitx.TopLevel(ctx, dir)`. CLI: `hook claude-code` (opens the store
   itself so it never fails), `session list|release`, `status` shows the
   turn, windows and sessions, `watch` waits while a window is open.

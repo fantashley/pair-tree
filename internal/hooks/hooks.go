@@ -12,6 +12,7 @@ package hooks
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,7 +41,12 @@ const (
 	Stop               = "Stop"
 	SessionEnd         = "SessionEnd"
 	PermissionDenied   = "PermissionDenied"
+	SubagentStart      = "SubagentStart"
+	SubagentStop       = "SubagentStop"
 )
+
+// AgentTools are the names of the tool that launches a subagent.
+var AgentTools = map[string]bool{"Agent": true, "Task": true}
 
 // Input is the JSON a Claude Code hook reads on stdin. Fields an event
 // doesn't have are empty; unknown fields are ignored.
@@ -60,8 +66,27 @@ type Input struct {
 	LastAssistantMessage *string `json:"last_assistant_message"`
 	// SessionEnd.
 	Reason string `json:"reason"`
-	// Set when the hook runs inside a subagent.
-	AgentID string `json:"agent_id"`
+	// Set when the hook runs inside a subagent, and for SubagentStart
+	// and SubagentStop: the subagent's ID and type.
+	AgentID   string `json:"agent_id"`
+	AgentType string `json:"agent_type"`
+	// The ID of the prompt whose turn the hook runs in; a subagent's
+	// hooks carry the ID of the prompt that launched it.
+	PromptID string `json:"prompt_id"`
+	// PostToolUse: the tool's result. The Agent tool's says whether it
+	// launched a background subagent (AgentLaunch).
+	ToolResponse json.RawMessage `json:"tool_response"`
+	// SubagentStop: the subagent's transcript.
+	AgentTranscriptPath string `json:"agent_transcript_path"`
+}
+
+// AgentLaunch is the part of the Agent tool's tool_response that says
+// which subagent it launched, and whether in the background
+// ("async_launched").
+type AgentLaunch struct {
+	Status  string `json:"status"`
+	AgentID string `json:"agentId"`
+	IsAsync bool   `json:"isAsync"`
 }
 
 // Output is the JSON a hook prints on stdout, when it has something to
@@ -188,6 +213,10 @@ func (h *handler) dispatch() error {
 		return h.withSession(h.postTool)
 	case PermissionDenied:
 		return h.withSession(h.closeWindow)
+	case SubagentStart:
+		return h.withSession(h.subagentStart)
+	case SubagentStop:
+		return h.withSession(h.subagentStop)
 	case Stop:
 		return h.withSession(h.stop)
 	case SessionEnd:
@@ -463,11 +492,18 @@ func (h *handler) userPrompt(held *store.Locks, s *engine.Session, t *engine.Thr
 	if err := h.closeAbandoned(held, t.ID, s.ID); err != nil {
 		return err
 	}
+	if err := h.pruneSubagents(held, t.ID, s.ID); err != nil {
+		return err
+	}
 	if strings.TrimSpace(h.in.Prompt) == "" {
 		return nil
 	}
+	busy, err := h.syncWhileBusy(held, s, t.ID)
+	if err != nil {
+		return err
+	}
 	ap, err := h.eng.AppendMessageHeld(h.ctx, held, t.ID, engine.MessageOptions{
-		Role: engine.RoleUser, Text: h.in.Prompt, Sync: true,
+		Role: engine.RoleUser, Text: h.in.Prompt, Sync: !busy,
 	})
 	if err != nil {
 		return err
@@ -483,8 +519,34 @@ func (h *handler) userPrompt(held *store.Locks, s *engine.Session, t *engine.Thr
 		return err
 	}
 	// A turn still open was interrupted: this one replaces it.
-	turn.Open = &engine.OpenTurn{Session: s.ID, Agent: Agent, Started: h.now(), Prompt: ap.Event.Seq}
+	turn.Open = &engine.OpenTurn{Session: s.ID, Agent: Agent, Started: h.now(), Prompt: ap.Event.Seq, PromptID: h.in.PromptID}
 	return h.eng.SaveTurnHeld(held, t.ID, turn)
+}
+
+// syncWhileBusy handles a prompt or a reply while a tool window is still
+// open once the abandoned ones are closed (a background subagent's,
+// which a turn's end leaves open): the person's sync would fail, since
+// the tool may be writing. As any sync while a window is open, it syncs
+// as the agent instead, crediting what it finds to the turn that
+// launched the subagents whose windows are open, if they all share one,
+// else to the open turn; the message's heads then include it. It
+// reports whether a window was open, so the caller doesn't sync again.
+func (h *handler) syncWhileBusy(held *store.Locks, s *engine.Session, thread string) (bool, error) {
+	turn, err := h.eng.Turn(thread)
+	if err != nil || len(turn.Windows) == 0 {
+		return false, err
+	}
+	var credit *int64
+	for _, w := range turn.Windows {
+		sa := turn.Subagent(w.Subagent, s)
+		if sa == nil || sa.Event <= 0 || credit != nil && *credit != sa.Event {
+			credit = nil
+			break
+		}
+		ev := sa.Event
+		credit = &ev
+	}
+	return true, h.syncThread(held, thread, engine.SyncOptions{Agent: Agent, Event: credit})
 }
 
 // windowKey is the window's key: the tool call's ID, or, if Claude Code
@@ -545,6 +607,11 @@ func (h *handler) preToolUse() error {
 		}
 		if turn.Windows == nil {
 			turn.Windows = map[string]engine.Window{}
+		}
+		if sa := turn.Subagent(h.in.AgentID, s); sa != nil && !sa.Running() {
+			// Its stop was blocked: it runs again.
+			sa.Stopped = nil
+			turn.Subagents[h.in.AgentID] = *sa
 		}
 		turn.Windows[h.windowKey()] = engine.Window{
 			Session: s.ID, Agent: Agent, Tool: h.in.ToolName, Subagent: h.in.AgentID,
@@ -649,15 +716,282 @@ func (h *handler) revertingReason(thread string) string {
 		"`pair-tree thread revert %s` resumes an interrupted revert.", thread, thread)
 }
 
-// postTool syncs as the agent and closes the tool's window.
+// postTool syncs as the agent and closes the tool's window. A tool of a
+// running subagent the thread's turns launched credits its edits to the
+// turn that launched it. An Agent tool that launched a subagent in the
+// background marks it so (see launched).
 func (h *handler) postTool(held *store.Locks, s *engine.Session, t *engine.Thread) error {
 	if err := h.closeAbandoned(held, t.ID, ""); err != nil {
 		return err
 	}
-	if err := h.syncThread(held, t.ID, engine.SyncOptions{Agent: Agent}); err != nil {
+	opts := engine.SyncOptions{Agent: Agent}
+	turn, err := h.eng.Turn(t.ID)
+	if err != nil {
 		return err
 	}
-	return h.closeWindow(held, s, t)
+	if sa := turn.Subagent(h.in.AgentID, s); sa != nil && sa.Event > 0 {
+		opts.Event = &sa.Event
+	}
+	if err := h.syncThread(held, t.ID, opts); err != nil {
+		return err
+	}
+	if err := h.closeWindow(held, s, t); err != nil {
+		return err
+	}
+	return h.launched(held, s, t)
+}
+
+// launcherEvent returns the prompt event of the turn whose work the hook
+// is part of: the session's open turn, if it is the one the hook's
+// prompt ID names (or the hook names none and runs in no subagent), else
+// that of the running subagent that runs the hook, or of one launched
+// from the same prompt. It returns 0 if there is none.
+func (h *handler) launcherEvent(turn *engine.Turn, s *engine.Session) int64 {
+	if o := turn.Open; o != nil && o.Session == s.ID && o.Prompt > 0 {
+		if h.in.PromptID != "" && o.PromptID == h.in.PromptID ||
+			h.in.PromptID == "" && h.in.AgentID == "" && h.in.HookEventName != SubagentStart {
+			return o.Prompt
+		}
+	}
+	if h.in.HookEventName != SubagentStart {
+		if sa := turn.Subagent(h.in.AgentID, s); sa != nil && sa.Event > 0 {
+			return sa.Event
+		}
+	}
+	if h.in.PromptID != "" {
+		for id := range turn.Subagents {
+			if sa := turn.Subagent(id, s); sa != nil && sa.PromptID == h.in.PromptID && sa.Event > 0 {
+				return sa.Event
+			}
+		}
+	}
+	return 0
+}
+
+// launched records the subagent the Agent tool launched in the
+// background, if it did: credited to the turn that launched it, unless
+// SubagentStart recorded it already; either way, as running in the
+// background. A subagent that stopped before this hook ran (recorded by
+// its SubagentStop, perhaps without its turn) gets its turn now, and its
+// report is recorded.
+func (h *handler) launched(held *store.Locks, s *engine.Session, t *engine.Thread) error {
+	if !AgentTools[h.in.ToolName] || len(h.in.ToolResponse) == 0 || h.in.HookEventName != PostToolUse {
+		return nil
+	}
+	var l AgentLaunch
+	if json.Unmarshal(h.in.ToolResponse, &l) != nil || l.AgentID == "" {
+		return nil
+	}
+	if store.CheckID(l.AgentID) != nil {
+		h.warn("the Agent tool launched a subagent with an ID Pairtree can't record: %q", l.AgentID)
+		return nil
+	}
+	turn, err := h.eng.Turn(t.ID)
+	if err != nil {
+		return err
+	}
+	sa := turn.Subagent(l.AgentID, s)
+	if l.Status != "async_launched" && !l.IsAsync {
+		// A foreground subagent finished: its report is this result.
+		if sa != nil && !sa.Background {
+			delete(turn.Subagents, l.AgentID)
+			return h.eng.SaveTurnHeld(held, t.ID, turn)
+		}
+		return nil
+	}
+	if sa != nil && sa.Background && sa.Report == "" {
+		return nil
+	}
+	if sa == nil {
+		sa = &engine.Subagent{Session: s.ID, Agent: Agent, PromptID: h.in.PromptID, Lease: s.Lease.ID, Started: h.now()}
+	}
+	if sa.Event <= 0 {
+		sa.Event = h.launcherEvent(turn, s)
+	}
+	if sa.Event <= 0 {
+		// No turn to credit: forget it.
+		delete(turn.Subagents, l.AgentID)
+		return h.eng.SaveTurnHeld(held, t.ID, turn)
+	}
+	sa.Background = true
+	if turn.Subagents == nil {
+		turn.Subagents = map[string]engine.Subagent{}
+	}
+	if !sa.Running() && sa.Report != "" {
+		return h.recordReport(held, t.ID, turn, l.AgentID, sa, sa.Report)
+	}
+	turn.Subagents[l.AgentID] = *sa
+	return h.eng.SaveTurnHeld(held, t.ID, turn)
+}
+
+// recordReport records a background subagent's report as an agent message
+// naming it and the turn that launched it, unless it is the report its
+// last stop recorded: it saves the report's batch ID in turn.json first,
+// so a retry of an interrupted one appends it once. It saves the turn
+// with sa as id's record, its held report (Report) cleared once
+// recorded.
+func (h *handler) recordReport(held *store.Locks, thread string, turn *engine.Turn, id string, sa *engine.Subagent, report string) error {
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(report)))
+	if sa.ReportSum == sum && sa.ReportBatch != "" {
+		done, err := h.eng.EventRecordedHeld(held, thread, sa.ReportBatch)
+		if err != nil {
+			return err
+		}
+		if done {
+			sa.Report = ""
+			turn.Subagents[id] = *sa
+			return h.eng.SaveTurnHeld(held, thread, turn)
+		}
+	} else {
+		sa.ReportSum, sa.ReportBatch = sum, store.NewID(store.PrefixBatch)
+	}
+	turn.Subagents[id] = *sa
+	if err := h.eng.SaveTurnHeld(held, thread, turn); err != nil {
+		return err
+	}
+	// No sync first: its tools synced when they finished, and another
+	// tool may be running.
+	if _, err := h.eng.AppendMessageHeld(h.ctx, held, thread, engine.MessageOptions{
+		Role: engine.RoleAgent, Author: Agent, Text: report, Subagent: id, Turn: sa.Event, Batch: sa.ReportBatch,
+	}); err != nil {
+		return err
+	}
+	if sa.Report == "" {
+		return nil
+	}
+	sa.Report = ""
+	turn.Subagents[id] = *sa
+	return h.eng.SaveTurnHeld(held, thread, turn)
+}
+
+// subagentStart records a subagent that a turn of the session launched
+// as running, credited to that turn: the open one, if the hook's prompt
+// ID is its prompt's, else that of a running subagent launched from the
+// same prompt (it launched this one).
+func (h *handler) subagentStart(held *store.Locks, s *engine.Session, t *engine.Thread) error {
+	if h.in.AgentID == "" || store.CheckID(h.in.AgentID) != nil {
+		return nil
+	}
+	turn, err := h.eng.Turn(t.ID)
+	if err != nil {
+		return err
+	}
+	pruned, err := h.eng.PruneSubagents(t.ID, turn)
+	if err != nil {
+		return err
+	}
+	if sa := turn.Subagent(h.in.AgentID, s); sa != nil {
+		// It starts again (resumed): running, without an old report,
+		// and with its turn if a stop before its launch left none.
+		sa.Stopped, sa.Report = nil, ""
+		if sa.Event <= 0 {
+			sa.Event = h.launcherEvent(turn, s)
+		}
+		turn.Subagents[h.in.AgentID] = *sa
+		return h.eng.SaveTurnHeld(held, t.ID, turn)
+	}
+	ev := h.launcherEvent(turn, s)
+	if ev <= 0 {
+		if pruned {
+			return h.eng.SaveTurnHeld(held, t.ID, turn)
+		}
+		return nil
+	}
+	if turn.Subagents == nil {
+		turn.Subagents = map[string]engine.Subagent{}
+	}
+	turn.Subagents[h.in.AgentID] = engine.Subagent{Session: s.ID, Agent: Agent, Type: h.in.AgentType,
+		PromptID: h.in.PromptID, Event: ev, Lease: s.Lease.ID, Started: h.now()}
+	return h.eng.SaveTurnHeld(held, t.ID, turn)
+}
+
+// subagentStop records that the subagent stopped, and a background
+// one's final report as an agent message that names it and the turn that
+// launched it. Another hook can block the stop, so the subagent stays
+// recorded: its later tools are still credited to its turn, and its next
+// stop records its new report. A stop seen before the launching tool said
+// whether the subagent runs in the background keeps the report until it
+// does (see launched).
+func (h *handler) subagentStop(held *store.Locks, s *engine.Session, t *engine.Thread) error {
+	if h.in.AgentID == "" || store.CheckID(h.in.AgentID) != nil {
+		return nil
+	}
+	turn, err := h.eng.Turn(t.ID)
+	if err != nil {
+		return err
+	}
+	report := ""
+	if h.in.LastAssistantMessage != nil {
+		report = *h.in.LastAssistantMessage
+	}
+	if strings.TrimSpace(report) == "" && h.in.AgentTranscriptPath != "" {
+		if report, err = LastAssistantText(h.in.AgentTranscriptPath); err != nil {
+			h.warn("reading the subagent's report from its transcript: %v", err)
+		}
+	}
+	if strings.TrimSpace(report) == "" {
+		report = ""
+	}
+	sa := turn.Subagent(h.in.AgentID, s)
+	if sa == nil {
+		// Its start wasn't recorded (no prompt ID): the tool that
+		// launched it may still say it runs in the background.
+		sa = &engine.Subagent{Session: s.ID, Agent: Agent, Type: h.in.AgentType, PromptID: h.in.PromptID,
+			Lease: s.Lease.ID, Started: h.now()}
+	}
+	now := h.now()
+	sa.Stopped = &now
+	if turn.Subagents == nil {
+		turn.Subagents = map[string]engine.Subagent{}
+	}
+	if sa.Background && sa.Event > 0 {
+		if report == "" {
+			turn.Subagents[h.in.AgentID] = *sa
+			return h.eng.SaveTurnHeld(held, t.ID, turn)
+		}
+		return h.recordReport(held, t.ID, turn, h.in.AgentID, sa, report)
+	}
+	sa.Report = report
+	turn.Subagents[h.in.AgentID] = *sa
+	return h.eng.SaveTurnHeld(held, t.ID, turn)
+}
+
+// pruneSubagents forgets the subagents whose session no longer holds the
+// lease they were recorded under, and, at the session's prompt or
+// reply, the foreground ones (not known to run in the background: the
+// tool that launches a background one returns at once, so before its
+// turn's reply) that stopped, or that ran in the ending turn: all but a
+// running background subagent's own, and none while a tool that
+// launches subagents is open.
+func (h *handler) pruneSubagents(held *store.Locks, thread, session string) error {
+	turn, err := h.eng.Turn(thread)
+	if err != nil {
+		return err
+	}
+	pruned, err := h.eng.PruneSubagents(thread, turn)
+	if err != nil {
+		return err
+	}
+	// While a tool that launches subagents still runs (a background
+	// subagent's: the turn's own were abandoned first), its result may
+	// yet say that one it launched runs in the background, which a stop
+	// seen first left waiting with its report.
+	launching := false
+	for _, w := range turn.Windows {
+		if w.Session == session && AgentTools[w.Tool] {
+			launching = true
+		}
+	}
+	for id, sa := range turn.Subagents {
+		if sa.Session == session && !sa.Background && !launching && (!sa.Running() || !turn.BackgroundFrom(sa)) {
+			delete(turn.Subagents, id)
+			pruned = true
+		}
+	}
+	if !pruned {
+		return nil
+	}
+	return h.eng.SaveTurnHeld(held, thread, turn)
 }
 
 // closeWindow closes the tool's window. PermissionDenied calls it alone:
@@ -684,6 +1018,9 @@ func (h *handler) stop(held *store.Locks, s *engine.Session, t *engine.Thread) e
 	if err := h.closeAbandoned(held, t.ID, s.ID); err != nil {
 		return err
 	}
+	if err := h.pruneSubagents(held, t.ID, s.ID); err != nil {
+		return err
+	}
 	reply := ""
 	if h.in.LastAssistantMessage != nil {
 		reply = *h.in.LastAssistantMessage
@@ -694,13 +1031,19 @@ func (h *handler) stop(held *store.Locks, s *engine.Session, t *engine.Thread) e
 			h.warn("reading the reply from the transcript: %v", err)
 		}
 	}
+	busy, err := h.syncWhileBusy(held, s, t.ID)
+	if err != nil {
+		return err
+	}
 	if strings.TrimSpace(reply) == "" {
-		if err := h.syncThread(held, t.ID, engine.SyncOptions{}); err != nil {
-			return err
+		if !busy {
+			if err := h.syncThread(held, t.ID, engine.SyncOptions{}); err != nil {
+				return err
+			}
 		}
 	} else {
 		ap, err := h.eng.AppendMessageHeld(h.ctx, held, t.ID, engine.MessageOptions{
-			Role: engine.RoleAgent, Author: Agent, Text: reply, Sync: true, InTurn: true,
+			Role: engine.RoleAgent, Author: Agent, Text: reply, Sync: !busy, InTurn: true,
 		})
 		if err != nil {
 			return err
@@ -737,10 +1080,23 @@ func (h *handler) sessionEnd() error {
 			return err
 		}
 		turn, err := h.eng.Turn(thread)
-		if err != nil || turn.Open == nil || turn.Open.Session != s.ID {
+		if err != nil {
 			return err
 		}
-		turn.Open = nil
+		// Its subagents ran in its process.
+		changed := false
+		for id, sa := range turn.Subagents {
+			if sa.Session == s.ID && sa.Agent == Agent {
+				delete(turn.Subagents, id)
+				changed = true
+			}
+		}
+		if turn.Open != nil && turn.Open.Session == s.ID {
+			turn.Open, changed = nil, true
+		}
+		if !changed {
+			return nil
+		}
 		return h.eng.SaveTurnHeld(held, thread, turn)
 	})
 }

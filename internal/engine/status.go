@@ -74,6 +74,9 @@ type CheckoutStatus struct {
 	// leases.
 	Turn    *OpenTurn      `json:"turn,omitempty"`
 	Windows []WindowStatus `json:"windows,omitempty"`
+	// Subagents are the subagents its turns launched, in sessions whose
+	// lease is live: running, or stopped (a stop can be blocked).
+	Subagents map[string]Subagent `json:"subagents,omitempty"`
 	// Closing says a capture of abandoned windows was interrupted: the
 	// next sync finishes it.
 	Closing  bool            `json:"closing,omitempty"`
@@ -459,6 +462,12 @@ func (e *Engine) threadStatus(ctx context.Context, thread string, st *CheckoutSt
 		return err
 	}
 	st.Turn, st.Closing = turn.Open, turn.Closing != nil
+	// Only those whose session still holds the lease they ran under
+	// (the copy read here is pruned, not saved).
+	if _, err := e.PruneSubagents(thread, turn); err != nil {
+		return err
+	}
+	st.Subagents = turn.Subagents
 	st.Windows, _, err = e.windowStatuses(thread, turn, "")
 	return err
 }

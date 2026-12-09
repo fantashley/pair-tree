@@ -402,6 +402,20 @@ func TestCaseCollisions(t *testing.T) {
 			t.Errorf("%q, %q: %v", pair[0], pair[1], err)
 		}
 	}
+	// Default-ignorable code points are dropped, as ext4's casefold
+	// drops them: in a folder above, too.
+	for _, pair := range [][2]string{{"a/x", "a\u200b/y"}, {"b\u00ad", "B"}, {"\u2764\ufe0f", "\u2764"}, {"x\U000E0001", "X"}} {
+		if err := checkCaseCollisions(Manifest{pair[0]: ent, pair[1]: ent}, againSync); !errors.Is(err, ErrCantSync) {
+			t.Errorf("%q, %q: %v", pair[0], pair[1], err)
+		}
+	}
+	// But not white space, prepended concatenation marks or the
+	// interlinear annotation characters.
+	for _, pair := range [][2]string{{"a b", "ab"}, {"\u0600x", "x"}, {"\ufff9x", "x"}, {"a\u3000", "a"}} {
+		if err := checkCaseCollisions(Manifest{pair[0]: ent, pair[1]: ent}, againSync); err != nil {
+			t.Errorf("%q, %q: %v", pair[0], pair[1], err)
+		}
+	}
 	if err := checkCaseCollisions(Manifest{"σ": ent, "τ": ent}, againSync); err != nil {
 		t.Errorf("σ, τ: %v", err)
 	}

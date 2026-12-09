@@ -374,8 +374,10 @@ type Edit struct {
 	After  *Entry    `json:"after"`
 	Thread string    `json:"thread,omitempty"`
 	// Event is the turn the edit was made in: the event (a user
-	// message) that opened Thread's turn, or 0 when no turn was open.
-	// Edits recorded before it existed have none; see Edit.TurnEvent.
+	// message) that opened Thread's turn, or that launched the
+	// background subagent that made it, or 0 when no turn was open.
+	// Edits recorded before it existed have none: blame derives theirs
+	// from the thread's events (see Engine.turnEvent and blamer.event).
 	Event  *int64    `json:"event,omitempty"`
 	Author Author    `json:"author"`
 	Origin string    `json:"origin"`

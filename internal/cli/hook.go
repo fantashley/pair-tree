@@ -3,6 +3,8 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -163,6 +165,29 @@ func writeThreadStatus(b *strings.Builder, st *engine.CheckoutStatus) {
 				state = "abandoned (" + w.Abandoned + "): the next sync closes it, recording what changed as unknown"
 			}
 			fmt.Fprintf(b, "  %s %s, %s since %s, %s\n", tool, w.ToolUse, w.Agent, w.Opened.Local().Format(time.TimeOnly), state)
+		}
+	}
+	if len(st.Subagents) > 0 {
+		fmt.Fprintf(b, "subagents:\n")
+		for _, id := range slices.Sorted(maps.Keys(st.Subagents)) {
+			sa := st.Subagents[id]
+			kind := "foreground"
+			if sa.Background {
+				kind = "background"
+			}
+			typ := ""
+			if sa.Type != "" {
+				typ = " " + sa.Type
+			}
+			state := "running since " + sa.Started.Local().Format(time.TimeOnly)
+			if !sa.Running() {
+				state = "stopped at " + sa.Stopped.Local().Format(time.TimeOnly)
+			}
+			credit := "its turn isn't known yet"
+			if sa.Event > 0 {
+				credit = fmt.Sprintf("its edits are credited to turn #%d", sa.Event)
+			}
+			fmt.Fprintf(b, "  %s%s (%s, session %s), %s: %s\n", id, typ, kind, sa.Session, state, credit)
 		}
 	}
 	for _, s := range st.Sessions {

@@ -24,14 +24,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # It authenticates GitHub API calls with the job's token by default.
       - uses: cachix/install-nix-action@v32
       # A Go dependency change without a new vendorHash fails here; the
       # error says which hash to put in flake.nix.
       - name: nix build
         run: |
           set -o pipefail
-          if ! nix build -L --no-link 2>&1 | tee build.log; then
-            got=$(sed -n 's/^ *got: *\(sha256-[^ ]*\).*/\1/p' build.log | head -n 1)
+          log="$RUNNER_TEMP/nix-build.log"
+          if ! nix build -L --no-link 2>&1 | tee "$log"; then
+            # The first "got:" line only, without a pipe that could fail.
+            got=$(sed -n 's/^ *got: *\(sha256-[^ ]*\).*/\1/;T;p;q' "$log")
             if [ -n "$got" ]; then
               echo "::error file=flake.nix::vendorHash is stale (go.mod or go.sum changed): set it to $got"
             fi
