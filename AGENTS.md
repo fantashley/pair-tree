@@ -42,6 +42,26 @@ us record our own work, so they come before 5, 7, 8 and 9.
 
 With the MVP done, issues labelled `roadmap` are in scope.
 
+**Agent integrations** (#19, #22): the design is settled in DESIGN.md,
+[Agent integrations](docs/DESIGN.md#agent-integrations): one hook core
+acting on contract events, native adapters (`pair-tree hook AGENT`) and
+`pair-tree hook event` for in-process extensions. Build it in this order;
+each phase is one issue, and phases 2 to 4 need only phase 1:
+
+| Phase | # | Issue | Needs | Status |
+|---|---|---|---|---|
+| 1 | 52 | Hook core and contract; Claude Code moved onto it unchanged; `hook event`; models; fixture recording and replay | | todo |
+| 2 | 53 | Codex CLI adapter and plugin (`integrations/codex/`) | 52 | todo |
+| 3 | 54 | pi extension (`integrations/pi/`) | 52 | todo |
+| 4 | 55 | Antigravity CLI adapter and plugin (`integrations/antigravity/`) | 52 | todo |
+
+Phase 1 must keep Claude Code's behaviour exactly: every existing
+`internal/hooks` test and fixture passes unmodified. Each adapter starts by
+recording its agent's real payloads and checking the "to verify" items in
+the design's Building order, and changes the design where they differ.
+Copilot CLI (no tool call IDs) and a `pair-tree run` wrapper are deferred;
+`watch --agent` covers agents without hooks.
+
 ## Dog-fooding
 
 Develop Pairtree with Pairtree as soon as it can record anything. Each

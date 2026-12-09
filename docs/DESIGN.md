@@ -176,7 +176,7 @@ $PAIRTREE_HOME/
   checkouts/<checkout-id>.json   path, worktree, kind, last-synced sequence and
                                  manifest, pending sync, stat cache, the
                                  commit HEAD was at when a sync last looked
-  sessions/claude-code/<session-id>.json   binding, epoch, lease
+  sessions/<agent>/<session-id>.json   binding, epoch, lease, current model
   adopt/<folder-key>.json   an unfinished adopt: the folder and its worktree's id
   locks/                    advisory lock files
 ```
@@ -254,7 +254,8 @@ Every change to a worktree is a record in `edits.jsonl`.
   batch have the same content. Any other move is a delete plus a write, and
   blame starts over for the new path.
 * `author.kind` is `human`, `agent` or `unknown` (see
-  [Attribution](#attribution)).
+  [Attribution](#attribution)). An agent's edit can name its model
+  (`author.model`, omitted when unknown; see [Models](#models)).
 * `origin` says how the edit was captured: `import`, `sync`, `merge`,
   `revert`, `resolve` or `conflict`. A `merge` edit also names its source
   state (`src`: worktree and sequence), and a `revert` edit that writes a
@@ -989,7 +990,8 @@ the process by walking up its parent processes to the agent's executable.
   (`…/claude/versions/<version>`), a wrapper's renamed copy
   (`.claude-wrapped`, `claude-unwrapped`), or a JavaScript runtime running
   the `@anthropic-ai/claude-code` package. `$PAIRTREE_AGENT_PID` names the
-  process instead.
+  process instead. Other agents' integrations find theirs as
+  [Processes](#processes) describes.
 * `pair-tree session list` shows bindings, and
   `pair-tree session release SESSION` releases one by hand.
 * SessionStart for a session id that already holds the lease (on resume,
@@ -1461,7 +1463,8 @@ pair-tree session release SESSION
 
 pair-tree blame FILE [-L A,B] [--revision REV] [--json]
 
-pair-tree hook claude-code              Claude Code hook entry point (stdin JSON)
+pair-tree hook claude-code|codex|antigravity   an agent's native hook entry point (stdin JSON)
+pair-tree hook event [--schema]         one contract event on stdin, its result on stdout
 ```
 
 `status`, `sync`, `watch` and `add` work on the checkout at `DIR`, or the
@@ -1518,12 +1521,314 @@ trimming the lines both share at the start and the end). An edit with two
 changes far apart therefore also matches the lines between them; deleting
 or renaming away the file matches any range.
 
+## Agent integrations
+
+The rules of [Attribution](#attribution), [Session leases](#session-leases)
+and [Revert and agent sessions](#revert-and-agent-sessions) don't depend on
+the agent. An integration reports an agent's lifecycle to Pairtree as
+**events** of one contract, and one hook core acts on them: it takes the
+thread's locks (every checkout of its worktrees, in the global order),
+checks the session's lease, opens and closes tool windows, syncs and
+records messages, exactly as the [Claude Code
+integration](#claude-code-integration) describes for Claude Code's hooks.
+There are two ways in:
+
+* **A native adapter**, `pair-tree hook AGENT` (`claude-code`, `codex`,
+  `antigravity`): the agent's hook configuration runs it with the agent's
+  own JSON on stdin. The adapter, in Go, translates the payload into
+  contract events, runs the core, and writes the result in the agent's
+  own output format. Quirks of one agent (a transcript fallback, a task
+  notification's text, an `Agent` tool's launch status) stay in its
+  adapter.
+* **The contract itself**, `pair-tree hook event`: reads one event as JSON
+  on stdin and writes one result as JSON on stdout. Extensions that run
+  inside the agent's process (pi) and third-party integrations use it
+  without changes to Pairtree. `pair-tree hook event --schema` prints the
+  JSON Schema of both.
+
+Each adapter names its agent (`agent`), which names its session records
+(`sessions/<agent>/<session>.json`) and the authors of its edits and
+messages.
+
+### Events
+
+Every event is one JSON object with these fields:
+
+| Field | Meaning |
+|---|---|
+| `v` | The contract's version, `1`. Another version records nothing and warns. |
+| `event` | One of the events below. |
+| `agent` | The agent's name (lowercase, as any Pairtree ID). |
+| `session` | The agent's session ID, opaque to Pairtree but usable as one file name (`store.CheckID`: letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 128 characters); an integration whose agent uses other IDs sends a stable encoding of them. |
+| `cwd` | The folder the agent works in (absolute); for `tool.start`, the folder the tool runs in when the agent says. |
+| `pid` | Optional: the agent's process (see [Processes](#processes)). |
+| `turn` | Optional: the agent's ID for the prompt the event's turn answers (Claude Code's `prompt_id`, Codex's `turn_id`). A subagent's events carry the prompt that launched it. |
+| `subagent` | Optional: the subagent the event comes from, or is about. |
+| `model` | Optional: the model behind the event (see [Models](#models)). |
+
+| Event | Its own fields | Effect |
+|---|---|---|
+| `session.start` | `source`: `startup`, `resume`, `clear`, `compact`, `new`, `fork` or `reload`; optional `transcript` (the agent's transcript file, kept in the session record) | Bind the session (Claude Code's `SessionStart`). The result's `context` (the transcript after a revert, or that the session is revoked) is for the agent's next model call: an integration that can only add context to a prompt keeps it until then (pi returns it from `before_agent_start`). |
+| `session.end` | `reason` | Release the lease, close the session's turn, forget its subagents. |
+| `prompt` | `text` | Sync as the person, append a `user` message, open a turn (`UserPromptSubmit`). |
+| `notification` | `text`; optional `task`, `status`, `summary`; `opens_turn` | A message the agent generated (a background task finished): a `system` message by the agent. With `opens_turn` it is handled as a prompt that doesn't title the thread (Claude Code's task notifications); without, it is appended with no sync and no turn. When `task` names a background subagent of the session whose report is already recorded, the core records a short note naming the task, `status`, `summary` and the report's event instead of `text`, deciding under the thread's locks so a concurrent `subagent.end` can't record the report twice. |
+| `tool.start` | `call`, `tool`; optional `parent_call` (kept on the window, shown by `status`); `actor`: `agent` (default) or `human`; `launches_subagents` | Deny the tool to a revoked session or while a thread is being reverted (see [Results](#results)); else open a window for `call`, recording its actor, model and whether it launches subagents, syncing as the person first if no other window is open (`PreToolUse`). |
+| `tool.end` | `call`, `tool`, `outcome`: `completed`, `failed`, `skipped` or `unknown`; `actor` as for `tool.start`; optional `launched` `{subagent, background}` | `completed` and `failed` sync as the agent, whether or not `call`'s window is still open (its `tool.start` may have found the locks busy, or the window been abandoned meanwhile), then close the window if it is; a failed tool can still have written files (`PostToolUse`, `PostToolUseFailure`). `skipped` (the tool never ran) closes the window without a sync (`PermissionDenied`); `unknown` leaves it to be abandoned. `launched` says which subagent a tool launched and whether in the background, when the agent says so at the tool's end: `background: true` marks it running in the background (recording it if `subagent.start` didn't); `background: false` means it ran in the foreground and has finished, its report being the tool's result, so it is forgotten. |
+| `turn.end` | optional `reply` | Close windows still open as abandoned (but running background subagents'), sync, append the reply as an `agent` message, close the turn (`Stop`). The adapter resolves the reply (a transcript fallback) before the core sees it. |
+| `turn.aborted` | optional `reason`; `stopped` | The person interrupted the turn. With `stopped` (the agent says its tools have stopped), close the turn's windows now as abandoned, keeping running background subagents' windows, forget its foreground subagents, and close the turn without a reply. Without it, nothing changes: the next prompt, `turn.end` or a stale lease captures them. |
+| `subagent.start` | `type`; optional `background`, `launch_call` (the tool call that launched it) | Record the subagent (`subagent`), credited to `turn`'s turn, else to the turn of `launch_call`'s window (`SubagentStart`, see [Subagents](#subagents)); `background` marks it running in the background from the start. |
+| `subagent.end` | optional `type`, `report` | Mark it stopped; a background subagent's report becomes an `agent` message (`SubagentStop`). |
+
+**Matching a turn's end.** `turn.end` and `turn.aborted` act on the
+session's open turn. One that carries `turn` matches only if the thread
+has an open turn, the session opened it, and its `prompt_id` (in
+`turn.json`) is `turn`. Otherwise it is late (turn A's end arriving after
+prompt B opened turn B, or after A was already closed): the core captures
+no windows, syncs nothing and closes nothing, and only appends a
+`turn.end`'s non-empty reply as an `agent` message. Without `turn` it
+matches whatever turn the session has open, as Claude Code's `Stop` does
+today; an integration whose agent can deliver a
+turn's end after the next prompt must send `turn`. Callbacks of A's
+background subagents keep crediting A's turn through their subagent
+records, whatever turn is open.
+
+**Matching tool calls.** Tool calls are told apart only by `call`, which
+must be unique in the session; windows are keyed by it. Pairtree never
+pairs a `tool.end` with a `tool.start` by tool name or order, so an
+integration sends tool events only for an agent that gives call IDs (see
+[Building order](#building-order)). A `tool.start` that lacks one anyway
+opens a window no `tool.end` can close, abandoned at the turn's end (what
+Claude Code's hooks do today when `tool_use_id` is missing). A second
+`tool.end` for a call syncs again like the first.
+
+**The person's tools.** A `human` tool (a shell command the person ran
+through the agent, pi's `!`) opens a window that records its actor and no
+model, so `watch` waits for it like any other. But a human window never
+makes a sync the agent's: a sync while only human windows are open (its
+own `tool.end`, a capture of abandoned windows, a prompt, a reply)
+attributes changes as it would with no window open, and one while an
+agent's window is open too attributes them to that agent, as any sync
+while a window is open does. Its `tool.end` carries `actor: human` too, so
+it is the person's even when its window is gone.
+
+**Launching subagents.** A `tool.start` with `launches_subagents` (Claude
+Code's `Agent` and `Task` tools) marks its window as one that can launch
+subagents. While such a window of the session is open, a turn's end or a
+prompt doesn't forget the session's stopped foreground subagents, since
+the tool's result may yet say one runs in the background (see
+[Subagents](#subagents)); the core doesn't know tools by name.
+
+### Results
+
+The result is one JSON object, empty when there is nothing to say:
+
+| Field | Meaning |
+|---|---|
+| `deny` | `tool.start` only: deny the tool, with this reason. |
+| `context` | Text for the agent's context (the transcript after a revert, or that the session is revoked). |
+| `warning` | Text for the person. |
+
+Each native adapter writes them in its agent's channel: Claude Code's and
+Codex's `hookSpecificOutput.permissionDecision: "deny"`,
+`additionalContext` and `systemMessage`; Antigravity's `{"decision":
+"deny", "reason": …}` (and `{"decision": "allow"}` otherwise, since
+`PreToolUse` requires a decision) and a `systemMessage` step in
+`injectSteps`; pi's `{block: true, reason}`, a message returned from
+`before_agent_start`, and a UI notification. An adapter writes only output
+its agent accepts: Codex, for instance, needs JSON from a successful `Stop`
+or `SubagentStop`, so it gets `{}`.
+
+**When a tool is denied.** The core denies a `tool.start` when the
+session is revoked, when its thread is being reverted, or when the
+checkout around the event's `cwd` belongs to a thread being reverted or
+to a worktree an unfinished revert holds (`reserved_by`), whatever thread
+the session is bound to, and even if it is unbound or Pairtree has no
+record of it. Adapters send the tool's own working folder as `cwd` when
+the agent gives one.
+
+**A hook never blocks the agent by failing.** Only a deliberate `deny`
+blocks a tool. Every other
+failure (no `pair-tree` binary, a timeout, a lock that stayed busy, bad
+JSON, a failed sync) warns and leaves the agent's own permissions in
+force: native adapters always exit 0, and an integration whose agent
+treats a failing hook as a denial (a thrown pi `tool_call` handler blocks
+the tool) catches every failure itself. Lock waits stay inside the
+agent's hook deadline: the adapter sets them per event (a second for
+Claude Code's `SessionEnd`, a minute otherwise).
+
+### Processes
+
+A lease names the agent's process (see [Session leases](#session-leases)).
+The hook finds it, in order:
+
+1. the event's `pid` (an extension running in the agent's process passes
+   its own, pi's `process.pid`),
+2. `$PAIRTREE_AGENT_PID`,
+3. the adapter's matcher: the nearest ancestor process that is the agent,
+   seen through shell and package wrappers (`claude` as today; `codex`;
+   `agy`), or
+4. none: the lease falls back to the 12-hour limit, with the warnings it
+   has today.
+
+Pairtree reads the process's start time itself (`proc.Lookup`); a `pid`
+that doesn't exist counts as none. A new session ID from the same process
+takes the lease over only when the adapter recognizes it as a replacement
+of the session the process ran before: for Claude Code, any new session ID,
+as today (including its `clear` and `compact` takeover when no process
+can be found); for the others, `clear`, `compact` and `new`, and only when
+the process was found, so two sessions without one can't take each
+other's lease.
+
+### Models
+
+An agent's edits and messages can name the model that made them:
+`author.model` on edits, `model` on events, both omitted when unknown, so
+existing PairDBs read unchanged. The session record keeps the last model
+reported by an event of the session's own (not a subagent's, not a human
+tool's); a subagent's record keeps the last its own events reported. An
+agent window records, when it opens, the event's model, else its
+subagent's, else the session's, so switching models later doesn't
+relabel its edits. A sync as the agent names a model only if every agent
+window open during it (those it closes and those still running, whose
+tools' writes it may also see), and a `tool.end` whose window is gone
+(with the model its window would have recorded), name the same one; if
+any is unknown or they differ, or none is open, it names none. A reply
+names `turn.end`'s model, else the session's; a background subagent's
+report names the subagent's. `blame`, `thread show` and
+`thread search` show it after the agent's name. The `claude-code` adapter
+reports no model until a later change adds it, so its records don't change.
+
+### Agents without hooks
+
+`pair-tree watch --agent NAME` records an agent that has no hooks: every
+change it sees is that agent's. A wrapper, `pair-tree run AGENT -- CMD…`,
+is deferred until there is demand: it would sync before the command, watch
+while it runs and sync when it exits, and could claim only "changed while
+the command ran", the person's own saves included, with no prompts,
+replies, turns or tool windows, and no way to deny a revoked session's
+tools.
+
+### In-session rewinds and forks
+
+Pairtree never rewinds files because the agent's conversation moved.
+In a recorded pi session:
+
+* `/tree` (going back to an earlier entry) goes ahead only once the person
+  confirms that it rewinds the conversation, not the files; the entry it
+  lands on is recorded as a `notification`. To rewind files too, revert
+  the thread (`thread revert T --to EVENT`) and start a new session.
+* `/fork` and `/clone` are cancelled, with a message to use `pair-tree
+  thread fork T --at EVENT`, mount the fork's worktree and start a new
+  session there. A native fork would hand a new session, carrying history
+  from before a revert, the lease of the reverted thread.
+
+Claude Code's `/rewind` runs no hook and keeps its behaviour.
+
+### Building order
+
+| Agent | Hooks | Plan |
+|---|---|---|
+| Claude Code | Full; native adapter today | Phase 1 moves it onto the core, unchanged. |
+| Codex CLI (0.174.0) | `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse` and `PostToolUse` with `tool_use_id`, `SubagentStart`, `SubagentStop`, `Stop`, `Interrupt`; `model` and `turn_id` in payloads | Phase 2: native adapter and a Codex plugin in `integrations/codex/`. |
+| pi | In-process TypeScript extension events: `session_start`, `before_agent_start`, `tool_call` / `tool_execution_end` with `toolCallId`, `agent_end`, `agent_settled` (`aborted`), `session_shutdown`, `model_select`, `session_before_fork`, `session_tree` | Phase 3: an extension in `integrations/pi/` sending contract events to `hook event`. |
+| Antigravity CLI (1.5.21) | `SessionStart`, `PreToolUse` / `PostToolUse` with `toolCall.id`, `PreInvocation`, `PostInvocation`, `Stop`; no session end or subagent events | Phase 4: native adapter, tool windows first. |
+| Copilot CLI | Hooks without a tool call ID; a failing `preToolUse` command denies the tool | Deferred until it has call IDs; `watch --agent` meanwhile. |
+
+Mappings, to be checked against payloads recorded from the installed
+versions before each adapter ships:
+
+* **Codex**: `SessionStart` → `session.start` (`source`); `SessionEnd` →
+  `session.end`; `UserPromptSubmit` → `prompt` (`turn` = `turn_id`);
+  `PreToolUse` → `tool.start` (`call` = `tool_use_id`); `PostToolUse` →
+  `tool.end` (`completed`, or `failed` when the response says so);
+  `SubagentStart` / `SubagentStop` → `subagent.start` / `subagent.end`
+  (`subagent` = `agent_id`, `report` = `last_assistant_message`); `Stop`
+  → `turn.end` (`reply` = `last_assistant_message`); `Interrupt` →
+  `turn.aborted`; `PermissionRequest` has no `tool_use_id` and maps to
+  nothing (a denied tool's window is abandoned at the turn's end). To
+  verify: that hooks run outside Codex's sandbox and can write
+  `$PAIRTREE_HOME`, the process tree under wrappers, whether `PostToolUse`
+  runs for failed tools other than shell commands, whether `Interrupt`
+  means the tools have stopped, how subagent hooks name their subagent,
+  and which `SessionStart` sources a new session in the same process
+  sends.
+* **pi**: `session_start` → `session.start` (`reason` as `source`; the
+  result's `context` is kept in the extension for `before_agent_start`);
+  each user message when pi delivers it to the model (`message_end` of a
+  user message, queued steering and follow-up messages included, which
+  reach the model inside a run without another `before_agent_start`) →
+  `prompt`, once per message, with an ID the extension generates for it
+  then as `turn` (pi assigns the message's entry ID only after the
+  callback returns), opening a new turn and closing the one before it
+  without a reply;
+  `before_agent_start` sends nothing and returns the kept context;
+  `tool_call` → `tool.start` (returns `{block: true, reason}` on `deny`);
+  `tool_execution_end` → `tool.end` (`skipped` when `durationMs` is
+  absent, else `failed` or `completed` by `isError`); `agent_end` buffers
+  the reply and `agent_settled` sends `turn.end`, or `turn.aborted`
+  (`stopped`) when `aborted`, with `turn` = the ID the extension
+  generated for the last user message delivered in that run; `session_shutdown` → `session.end`;
+  `model_select` updates the model the extension sends; `user_bash` →
+  `tool.start` / `tool.end` with `actor: human` when the extension
+  brackets the command's run; `session_before_tree`, `session_tree`,
+  `session_before_fork` as above. The extension runs `pair-tree hook
+  event` with the event on stdin (Node's `child_process`, with a timeout),
+  passes `pid: process.pid`, and catches every failure. Built against a
+  pinned pi release. To verify: `message_end` for queued messages, and
+  whether `/resume` and `/new` in the same process send `session_shutdown`
+  for the session before (else the new one, from the same process, must
+  be a recognized replacement to get the lease).
+* **Antigravity**: `SessionStart` → `session.start`; `PreToolUse` →
+  `tool.start` (`call` = `toolCall.id`); `PostToolUse` → `tool.end`
+  (`failed` when `error` is set); `Stop` → `turn.end` (the reply from
+  `transcriptPath`); `model` = `modelName`; no `session.end` (the lease
+  ends when the process does). Prompts and subagents are recorded only
+  once recorded payloads show they can be identified: a documented
+  `UserPromptSubmit` delivery, or a prompt ID (`lastUserInput` alone can't
+  tell two identical prompts apart), and what `conversationId` and
+  `rootConversationId` hold inside a subagent. Also to verify: whether
+  hooks run in the CLI's process tree, and whether `Stop` ends each turn.
+
+### Testing integrations
+
+* Native payloads are recorded from real sessions: with
+  `PAIRTREE_HOOK_RECORD=FILE`, `pair-tree hook AGENT` appends each payload
+  it reads to `FILE`. Redacted, with the folder replaced by `@CWD@`, they
+  go in `internal/hooks/testdata/<agent>/<case>.jsonl`, named for the
+  agent's version. Claude Code's existing fixtures stay where they are.
+* A replay test feeds a fixture through the adapter against a temporary
+  repository and PairDB, changing files between events, and checks the
+  native output, the thread's events, the edits' authors and models, the
+  windows and the leases. Golden tests check each adapter's translation
+  into contract events.
+* Cases: parallel and nested tool calls, a failed write versus a skipped
+  call, an interrupt with late callbacks, a dead agent process and a
+  reused PID, a revoked session, context after a revert, and a hook that
+  can't run (no binary, a timeout).
+* Each integration's README lists a short live check per supported
+  version: a session records a prompt, a tool's edit and the reply, and a
+  revoked session's tool is denied. The pi extension is also tested with
+  a mocked extension API and a `pair-tree` stub that fails and hangs.
+
 ## Claude Code integration
 
 `integrations/claude-code/` is a Claude Code plugin whose hooks call
-`pair-tree hook claude-code`. Each hook takes the locks of every checkout of
-its thread's worktrees, in the global order, for its whole run, so hooks,
-`sync`, `watch` and revert never interleave.
+`pair-tree hook claude-code`, the `claude-code` adapter of the [agent
+integration contract](#agent-integrations). Each hook below is one
+contract event: `SessionStart` → `session.start` (`transcript` =
+`transcript_path`); `UserPromptSubmit` → `prompt`, or, for a task
+notification the adapter recognizes by its text, `notification` with
+`opens_turn` and the parsed `task`, `status` and `summary`; `PreToolUse`
+→ `tool.start` (`launches_subagents` for the `Agent` and `Task` tools);
+`PostToolUse` → `tool.end` `completed`, with `launched` when an `Agent`
+tool's `tool_response` names the subagent it ran (`background` when its
+status is `async_launched`); `PostToolUseFailure` → `tool.end` `failed`;
+`PermissionDenied` → `tool.end` `skipped`; `SubagentStart` /
+`SubagentStop` → `subagent.start` / `subagent.end`; `Stop` →
+`turn.end`, sent without `turn`; `SessionEnd` → `session.end`. The table
+describes what the core does with each. Each hook takes the locks of
+every checkout of its thread's worktrees, in the global order, for its
+whole run, so hooks, `sync`, `watch` and revert never interleave.
 
 | Hook | Effect |
 |---|---|
@@ -1598,9 +1903,10 @@ internal/gitx/        thin wrapper over the git CLI
 internal/difftext/    Myers line diff and unified diff output
 internal/engine/      worktrees, checkouts, sync, merge, revert, fork, blame
 internal/cli/         commands (cobra)
-internal/hooks/       Claude Code hook handling and session binding
+internal/hooks/       the hook core (contract events, session binding) and native adapters
 internal/proc/        process start times and parents, for session leases
 integrations/claude-code/   plugin manifest and hooks.json
+integrations/codex/, pi/, antigravity/   later integrations (see Agent integrations)
 ```
 
 Tests build temporary Git repositories and drive the engine and the CLI end
