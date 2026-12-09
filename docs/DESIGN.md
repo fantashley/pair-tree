@@ -1731,11 +1731,12 @@ tools.
 ### In-session rewinds and forks
 
 Pairtree never rewinds files because the agent's conversation moved.
-In a recorded pi session:
+In a recorded pi session (one Pairtree has bound, with a live lease):
 
 * `/tree` (going back to an earlier entry) goes ahead only once the person
   confirms that it rewinds the conversation, not the files; the entry it
-  lands on is recorded as a `notification`. To rewind files too, revert
+  lands on is recorded as a `notification`. Without a UI to confirm in,
+  it is cancelled. To rewind files too, revert
   the thread (`thread revert T --to EVENT`) and start a new session.
 * `/fork` and `/clone` are cancelled, with a message to use `pair-tree
   thread fork T --at EVENT`, mount the fork's worktree and start a new
@@ -1750,7 +1751,7 @@ Claude Code's `/rewind` runs no hook and keeps its behaviour.
 |---|---|---|
 | Claude Code | Full; native adapter today | Phase 1 moves it onto the core, unchanged. |
 | Codex CLI (0.174.0) | `SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse` and `PostToolUse` with `tool_use_id`, `SubagentStart`, `SubagentStop`, `Stop`, `Interrupt`; `model` and `turn_id` in payloads | Phase 2, done: native adapter and a Codex plugin in `integrations/codex/` (see [Codex integration](#codex-integration)). |
-| pi | In-process TypeScript extension events: `session_start`, `before_agent_start`, `tool_call` / `tool_execution_end` with `toolCallId`, `agent_end`, `agent_settled` (`aborted`), `session_shutdown`, `model_select`, `session_before_fork`, `session_tree` | Phase 3: an extension in `integrations/pi/` sending contract events to `hook event`. |
+| pi (1.8.0) | In-process TypeScript extension events: `session_start`, `before_agent_start`, `message_end`, `tool_call` / `tool_execution_end` with `toolCallId`, `agent_end`, `agent_settled` (`aborted`), `session_shutdown`, `model_select`, `user_bash`, `session_before_tree` / `session_tree`, `session_before_fork` | Phase 3, done: an extension in `integrations/pi/` sending contract events to `hook event` (see [pi integration](#pi-integration)). |
 | Antigravity CLI (1.5.21) | `SessionStart`, `PreToolUse` / `PostToolUse` with `toolCall.id`, `PreInvocation`, `PostInvocation`, `Stop`; no session end or subagent events | Phase 4: native adapter, tool windows first. |
 | Copilot CLI | Hooks without a tool call ID; a failing `preToolUse` command denies the tool | Deferred until it has call IDs; `watch --agent` meanwhile. |
 
@@ -1759,32 +1760,8 @@ versions before each adapter ships:
 
 * **Codex**: settled from recorded payloads; see [Codex
   integration](#codex-integration).
-* **pi**: `session_start` → `session.start` (`reason` as `source`; the
-  result's `context` is kept in the extension for `before_agent_start`);
-  each user message when pi delivers it to the model (`message_end` of a
-  user message, queued steering and follow-up messages included, which
-  reach the model inside a run without another `before_agent_start`) →
-  `prompt`, once per message, with an ID the extension generates for it
-  then as `turn` (pi assigns the message's entry ID only after the
-  callback returns), opening a new turn and closing the one before it
-  without a reply;
-  `before_agent_start` sends nothing and returns the kept context;
-  `tool_call` → `tool.start` (returns `{block: true, reason}` on `deny`);
-  `tool_execution_end` → `tool.end` (`skipped` when `durationMs` is
-  absent, else `failed` or `completed` by `isError`); `agent_end` buffers
-  the reply and `agent_settled` sends `turn.end`, or `turn.aborted`
-  (`stopped`) when `aborted`, with `turn` = the ID the extension
-  generated for the last user message delivered in that run; `session_shutdown` → `session.end`;
-  `model_select` updates the model the extension sends; `user_bash` →
-  `tool.start` / `tool.end` with `actor: human` when the extension
-  brackets the command's run; `session_before_tree`, `session_tree`,
-  `session_before_fork` as above. The extension runs `pair-tree hook
-  event` with the event on stdin (Node's `child_process`, with a timeout),
-  passes `pid: process.pid`, and catches every failure. Built against a
-  pinned pi release. To verify: `message_end` for queued messages, and
-  whether `/resume` and `/new` in the same process send `session_shutdown`
-  for the session before (else the new one, from the same process, must
-  be a recognized replacement to get the lease).
+* **pi**: settled against pi 1.8.0 (its extension API's types, and live
+  runs); see [pi integration](#pi-integration).
 * **Antigravity**: `SessionStart` → `session.start`; `PreToolUse` →
   `tool.start` (`call` = `toolCall.id`); `PostToolUse` → `tool.end`
   (`failed` when `error` is set); `Stop` → `turn.end` (the reply from
@@ -1819,7 +1796,11 @@ versions before each adapter ships:
 * Each integration's README lists a short live check per supported
   version: a session records a prompt, a tool's edit and the reply, and a
   revoked session's tool is denied. The pi extension is also tested with
-  a mocked extension API and a `pair-tree` stub that fails and hangs.
+  a mocked extension API and a `pair-tree` stub that fails and hangs, and
+  its live check is a script (`integrations/pi/test/live.sh`) that runs
+  the pinned pi offline, with a scripted model provider, in `nix flake
+  check`; the events it sent through RPC mode are a contract fixture
+  (`testdata/event/pi-1.8.0-rpc.jsonl`).
 
 ## Claude Code integration
 
@@ -2037,6 +2018,105 @@ in the recordings), a subagent's hooks the subagent's. Edits, replies
 and reports carry it as `author.model`; `blame` shows `codex
 (gpt-6.2-sol)`.
 
+## pi integration
+
+`integrations/pi/` is a pi extension (a pi package: `package.json` names
+`index.ts`) that sends contract events to `pair-tree hook event` from
+inside pi's process. It is plain TypeScript with no dependencies of its
+own, built against the pi release the flake pins (`nixpkgs-pi`,
+`piVersion`: 1.8.0), and type-checked against that release's own type
+definitions. What follows was settled from pi 1.8.0's extension API and
+live runs (print, RPC and interactive modes).
+
+pi runs extension handlers in its own process and awaits them; an
+exception thrown from a `tool_call` handler blocks the tool. So every
+handler catches every failure, and the extension blocks a tool only on a
+result's `deny`. It runs `pair-tree hook event` through Node's
+`child_process` (in a process group of its own, so a Ctrl-C meant for pi
+doesn't reach it), one event at a time in the order pi sends them, with
+`pid: process.pid`. An event that takes longer than 90 seconds (the core
+waits up to a minute for locks) is abandoned and its process group
+killed; when pi quits, `session.end` waits 5 seconds, then leaves
+`pair-tree` running to finish after pi exits. A missing binary, a crash or output that isn't a
+result warns once (a pi notification, or stderr without a UI), and pi
+goes on. The binary is `$PAIRTREE_BIN`, else the Nix package's own (the
+package sets it in its copy, `share/pair-tree/pi`), else `pair-tree` on
+`PATH`, else in `$GOBIN`, `$GOPATH/bin` or `~/go/bin`.
+
+The mapping (`session` = pi's session ID, which is already a valid file
+name unless set with `--session-id` to something longer, else
+`pi-` and a hash of it; `cwd` = pi's working folder; `model` =
+`provider/id`, from `ctx.model` at `session_start` and from each
+`model_select`, since restoring a session doesn't fire one; a tool
+call's events name instead the model of the assistant message that made
+it (its `provider` and `model`, the model a virtual model dispatched to,
+which `ctx.model` doesn't show), and a nested call its parent's):
+
+* `session_start` → `session.start` (`reason` as `source`; `transcript` =
+  the session file). The result's `context` is kept for the next run:
+  `before_agent_start` sends nothing and returns it as a hidden message
+  (`customType: "pair-tree"`), once.
+* `message_end` of a `user` message → `prompt` (`text`: its text parts,
+  and `[N images]`), once per message object, with an ID the extension
+  generates as `turn` (pi assigns the message's entry ID only after the
+  callback returns). pi emits it for every user message it hands the
+  model: the prompt that starts a run, and queued steering and follow-up
+  messages, which reach the model inside the same run without another
+  `before_agent_start`. A follow-up queued while the agent replied is
+  delivered in the same low-level run, with no `agent_end` between, so
+  the reply is buffered from each assistant `message_end` with text (and
+  from `agent_end`, the last assistant text of the run): a user message
+  delivered after a reply first sends `turn.end` for the turn before,
+  with that reply; one delivered before any reply (a steering message
+  taken at the start of the run) lets the new prompt close the turn
+  before without one.
+* `tool_call` → `tool.start` (`call` = `toolCallId`, `tool` =
+  `toolName`, `parent_call` = `parentToolCallId` for a call another tool
+  made, `turn`), returning `{block: true, reason}` on `deny`. pi emits it
+  after `tool_execution_start`, and skips it for an unknown tool or
+  invalid arguments.
+* `tool_execution_end` → `tool.end`: `skipped` when `durationMs` is
+  absent (the tool never ran: blocked, unknown, invalid arguments), else
+  `failed` or `completed` by `isError`. pi emits it for every finalized
+  call, in completion order when sibling calls run in parallel.
+* `agent_settled` → `turn.end` with `turn` and the buffered reply (named
+  with the model of the message that wrote it), or, with `aborted`,
+  `turn.aborted` with `stopped`: pi aborts the run's tools (its bash
+  tool kills the command) before `agent_end`, so a tool's
+  `tool_execution_end` comes first, and an aborted run skips
+  `agent_before_settle`.
+* `session_shutdown` → `session.end` (`reason`). pi sends it for quit,
+  `/reload`, and before `/new`, `/resume`, `/fork` and `/clone` replace
+  the session (aborting a running turn first), and awaits the handler
+  before it starts the next one. So for those the extension waits for
+  `session.end` to finish (up to the 90 seconds): a new session in the
+  same process then binds after the old one released the lease and needs
+  no takeover, and a late end can't release the lease of the session
+  `/reload` starts again with the same ID. Only on quit is it left
+  running after 5 seconds.
+* `user_bash` (the person's `!` and `!!`) → a `human` tool. pi has no
+  event after the command, so the extension returns `operations` that
+  wrap pi's local shell (`createLocalBashOperations`, given pi's
+  `shellPath` setting from `pi.getSettings()`, as pi does for its own
+  backend): `tool.start`
+  (`tool: user_bash`, `actor: human`, a generated `call`) before the
+  command runs, `tool.end` after (`completed` on exit 0, else
+  `failed`). A `deny` doesn't run the command (exit 1, with the reason
+  as its output). pi takes the first `user_bash` result, so another
+  extension that runs these commands elsewhere must load first.
+* `session_before_tree` → in a recorded session, `ctx.ui.confirm`; a
+  refusal cancels. pi asks it after the person has picked the entry and
+  answered pi's own summary question. `session_tree` → `notification`
+  naming where it went (`newLeafId`, and the prompt or reply text there)
+  and that the files were not rewound.
+* `session_before_fork` (`/fork`, `/clone`) → cancelled in a recorded
+  session, with a notification pointing at `pair-tree thread fork`.
+  Whether the session is recorded is `pair-tree session list --json`:
+  the session (agent `pi`) has a live lease on a thread, held by this
+  process (another pi that opened the same session with `--session` may
+  have taken it). If that can't be
+  told, the operation goes ahead.
+
 ## Code layout
 
 Go, one module (`github.com/fantashley/pair-tree`), one binary.
@@ -2052,7 +2132,8 @@ internal/hooks/       the hook core (contract events, session binding) and nativ
 internal/proc/        process start times and parents, for session leases
 integrations/claude-code/   plugin manifest and hooks.json
 integrations/codex/   Codex plugin: marketplace, manifest and hooks.json
-integrations/pi/, antigravity/   later integrations (see Agent integrations)
+integrations/pi/      pi extension (TypeScript), its tests and live check
+integrations/antigravity/   a later integration (see Agent integrations)
 ```
 
 Tests build temporary Git repositories and drive the engine and the CLI end

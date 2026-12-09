@@ -22,8 +22,8 @@ func (a *app) hookCommand() *cobra.Command {
 		Use:   "hook",
 		Short: "Agent integration hooks",
 		Long: `Entry points for agent integrations. They are run by the agent, not by
-hand: see integrations/claude-code and integrations/codex, and
-docs/DESIGN.md, "Agent integrations", for the contract (hook event).`,
+hand: see integrations/claude-code, integrations/codex and integrations/pi,
+and docs/DESIGN.md, "Agent integrations", for the contract (hook event).`,
 	}
 	cc := &cobra.Command{
 		Use:   "claude-code",

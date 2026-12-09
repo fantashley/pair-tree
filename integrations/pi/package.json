@@ -1,0 +1,20 @@
+{
+	"name": "pair-tree-pi",
+	"version": "0.0.0",
+	"private": true,
+	"description": "Pairtree for pi: record every pi session in a Pairtree thread",
+	"license": "MIT",
+	"type": "module",
+	"pi": {
+		"extensions": [
+			"./index.ts"
+		]
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-coding-agent": "*"
+	},
+	"scripts": {
+		"test": "node --test test/*.test.ts",
+		"typecheck": "tsc -p ."
+	}
+}

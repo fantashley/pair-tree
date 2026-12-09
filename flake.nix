@@ -7,6 +7,10 @@
     # Nixpkgs 26.11 dropped x86_64-darwin; 26.05 keeps it (with security
     # fixes until the end of 2026), so that system builds from it.
     nixpkgs-x86_64-darwin.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
+    # pi, which the pi extension (integrations/pi) is built and checked
+    # against: flake.lock pins its release (piVersion below says which).
+    # Only pi is taken from it.
+    nixpkgs-pi.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
   };
 
   outputs =
@@ -14,6 +18,7 @@
       self,
       nixpkgs,
       nixpkgs-x86_64-darwin,
+      nixpkgs-pi,
     }:
     let
       inherit (nixpkgs) lib;
@@ -26,7 +31,7 @@
       pkgsFor =
         system:
         (if system == "x86_64-darwin" then nixpkgs-x86_64-darwin else nixpkgs).legacyPackages.${system};
-      # f pkgs s, where s is perSystem pkgs.
+      # f pkgs s, where s is perSystem pkgs pi.
       forAllSystems =
         f:
         lib.genAttrs systems (
@@ -34,8 +39,26 @@
           let
             pkgs = pkgsFor system;
           in
-          f pkgs (perSystem pkgs)
+          f pkgs (perSystem pkgs (piFor system))
         );
+
+      # The pi release integrations/pi is built against. When
+      # `nix flake update nixpkgs-pi` brings another, checks.pi fails
+      # until this says it: check the extension against it (checks.pi
+      # runs its tests and live check), then change this and
+      # integrations/pi/README.md.
+      piVersion = "1.8.0";
+      # pi, where nixpkgs-pi has it (not on x86_64-darwin, which
+      # nixpkgs-unstable dropped), else null.
+      piFor =
+        system:
+        let
+          p = nixpkgs-pi.legacyPackages.${system};
+        in
+        if system != "x86_64-darwin" && lib.meta.availableOn p.stdenv.hostPlatform p.pi-coding-agent then
+          p.pi-coding-agent
+        else
+          null;
 
       # go.mod's `go` line, and its `toolchain` line if it has one: the
       # Go below must be at least both (GOTOOLCHAIN=local in Nix builds,
@@ -57,7 +80,7 @@
       version = "0-unstable-${builtins.substring 0 4 date}-${builtins.substring 4 2 date}-${builtins.substring 6 2 date}-${rev}";
 
       perSystem =
-        pkgs:
+        pkgs: pi:
         let
           # A flake that makes this one follow its own nixpkgs may have
           # no go_1_27: its default Go then, which checkGo checks.
@@ -112,6 +135,12 @@
               cp -r integrations/codex $out/share/pair-tree/codex
               substituteInPlace $out/share/pair-tree/codex/scripts/pair-tree-hook \
                 --replace-fail "packaged='''" "packaged='$out/bin/pair-tree'"
+
+              # The pi extension (a pi package folder), whose hooks run
+              # this package's binary too.
+              cp -r integrations/pi $out/share/pair-tree/pi
+              substituteInPlace $out/share/pair-tree/pi/hook.ts \
+                --replace-fail 'const packaged = "";' "const packaged = \"$out/bin/pair-tree\";"
             '';
             meta = {
               description = "Record every edit to a Git project with the conversation that caused it";
@@ -124,7 +153,7 @@
         in
         assert checkGo;
         {
-          inherit go pair-tree;
+          inherit go pair-tree pi;
 
           # go vet, gofmt and the tests, with git, ps on macOS (and jj, for the tests
           # that use it), and HOME and PAIRTREE_HOME in the build folder.
@@ -153,6 +182,42 @@
             postInstall = "";
             doInstallCheck = false;
           });
+        }
+        // lib.optionalAttrs (pi != null) {
+          # The pi extension's checks: its types against pi's (tsc), its
+          # tests against a mocked pi and stub binaries, and the live
+          # check: a real pi, offline, with a scripted model, against this
+          # package's pair-tree. Nothing is downloaded: pi's own packages
+          # give the types.
+          pi-tests =
+            assert lib.assertMsg (pi.version == piVersion)
+              "pair-tree: nixpkgs-pi has pi ${pi.version}, but integrations/pi is built against ${piVersion}: check the extension against it, then update piVersion in flake.nix and integrations/pi/README.md";
+            pkgs.stdenvNoCC.mkDerivation {
+              name = "pair-tree-pi-tests";
+              src = lib.fileset.toSource {
+                root = ./integrations/pi;
+                fileset = ./integrations/pi;
+              };
+              nativeBuildInputs = [
+                pkgs.nodejs
+                pkgs.typescript
+                pkgs.git
+              ]
+              ++ lib.optional pkgs.stdenv.hostPlatform.isDarwin pkgs.ps;
+              dontConfigure = true;
+              buildPhase = ''
+                runHook preBuild
+                export HOME=$TMPDIR/home
+                mkdir -p $HOME
+                patchShebangs scripts test
+                scripts/link-pi ${pi}/lib/node_modules/pi-monorepo
+                tsc -p .
+                node --test test/*.test.ts
+                PAIRTREE_BIN=${pair-tree}/bin/pair-tree test/live.sh ${pi}/bin/pi
+                runHook postBuild
+              '';
+              installPhase = "touch $out";
+            };
         };
     in
     {
@@ -164,10 +229,12 @@
       );
 
       checks = forAllSystems (
-        pkgs: s: {
+        pkgs: s:
+        {
           package = s.pair-tree;
           inherit (s) tests;
         }
+        // lib.optionalAttrs (s ? pi-tests) { pi = s.pi-tests; }
       );
 
       devShells = forAllSystems (
@@ -178,7 +245,11 @@
               pkgs.git
               pkgs.gopls
               pkgs.jujutsu
-            ];
+              # For integrations/pi: its tests, tsc, and the pinned pi.
+              pkgs.nodejs
+              pkgs.typescript
+            ]
+            ++ lib.optional (s.pi != null) s.pi;
           };
         }
       );

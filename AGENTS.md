@@ -52,8 +52,8 @@ each phase is one issue, and phases 2 to 4 need only phase 1:
 |---|---|---|---|---|
 | 1 | 52 | Hook core and contract; Claude Code moved onto it unchanged; `hook event`; models; fixture recording and replay | | done |
 | 2 | 53 | Codex CLI adapter and plugin (`integrations/codex/`) | 52 | done |
-| 3 | 54 | pi extension (`integrations/pi/`) | 52 | next |
-| 4 | 55 | Antigravity CLI adapter and plugin (`integrations/antigravity/`) | 52 | todo |
+| 3 | 54 | pi extension (`integrations/pi/`) | 52 | done |
+| 4 | 55 | Antigravity CLI adapter and plugin (`integrations/antigravity/`) | 52 | next |
 
 Phase 1 must keep Claude Code's behaviour exactly: every existing
 `internal/hooks` test and fixture passes unmodified. Each adapter starts by
@@ -167,6 +167,22 @@ to set it up.
    app-server daemon's process, which outlives the TUI: see
    integrations/codex/README.md). Until then, Codex keeps stage 1's
    manual sync with `--agent codex`.
+
+   **pi** (#54; status: **built, not enabled**: enabling it on the
+   lead's machine needs the lead's approval). Once approved, a pi agent
+   working on Pairtree enables it once, after `go install
+   ./cmd/pair-tree`:
+
+   ```sh
+   pi install /home/ashley/src/pair-tree/integrations/pi
+   ```
+
+   which adds the folder to `packages` in `~/.pi/agent/settings.json`
+   (the lead's dotfiles may manage that file instead; then add it
+   there). pi loads the extension in place, so edits to
+   `integrations/pi/` take effect in new sessions or after `/reload`.
+   Check with `pair-tree status` in a pi session. Until then, pi keeps
+   stage 1's manual sync with `--agent pi`.
 3. **Using the history** (needs 7, 8, 9; status: **active** since
    2026-12-09). Use Pairtree's history in real work instead of jj
    equivalents where they fit, and report what gets in the way as a
@@ -820,6 +836,40 @@ Codex integration (#53), `internal/hooks/codex.go`; CLI `hook codex`;
   failed-patch}.jsonl` with `@write` lines, replayed by
   `env.replayCodex`; goldens in `testdata/golden/codex/`.
 
+pi extension (#54), `integrations/pi/` (TypeScript, no dependencies;
+`index.ts` is the entry pi loads, `extension.ts` the mapping, `hook.ts`
+runs `pair-tree hook event`), packaged by the flake as
+`share/pair-tree/pi` (its `hook.ts` names the package's binary):
+
+* `pairtree(pi, Options{env, localBash, timeoutMs, endTimeoutMs,
+  checkTimeoutMs, pid})` registers the handlers (mapping in DESIGN.md,
+  "pi integration"). Events go one at a time through a queue; every
+  handler is wrapped in `guard` (a failure warns, never throws), and only
+  a result's `deny` blocks (`tool_call`, and the person's `!` commands,
+  bracketed as `human` tools through `localBash(shellPath)`, with
+  `shellPathOf(pi)`). `recorded(ctx)` asks `pair-tree --json session
+  list` whether the session has a live lease held by this process (for
+  `/tree`'s confirmation and cancelling `/fork` and `/clone`). Tool
+  events name the model of the assistant message that made the call
+  (`callModels`, `modelOf`). `session.end` is left running after
+  `endTimeoutMs` only on quit. `sessionKey`, `modelName` (`provider/id`),
+  `textOf`, `lastReply`, `describeEntry` are exported for tests.
+* `hook.ts`: `findBinary(env)` (`$PAIRTREE_BIN`, the packaged binary,
+  `PATH`, `$GOBIN`, `$GOPATH/bin`, `~/go/bin`), `run` (never rejects; its
+  own process group; kills the group at the timeout, or leaves it
+  running with `leaveRunning`), `sendEvent` → `Outcome{result, stderr,
+  error}` (a run that exits nonzero is an error, its output ignored).
+* Tests (`node --test test/*.test.ts`, Node 24 strips the types):
+  `test/extension.test.ts` with a `MockPi` and `test/stub.ts`, a stub
+  `pair-tree` (`STUB_MODE` ok/fail/garbage/hang, `STUB_RESULTS`,
+  `STUB_SESSIONS`, `STUB_DELAY_MS`, `STUB_EXIT`). `scripts/link-pi [DIR]` links a pi's packages into
+  `node_modules/` (ignored) for `tsc -p .`. `test/live.sh [PI]` is the
+  live check: a real pi, offline, with `test/faux-provider.ts` (a
+  scripted `faux/faux-1` model) and `test/live-rpc.ts` (RPC mode); it
+  runs in `checks.pi`. Go: `internal/hooks/pi_test.go` replays
+  `testdata/event/pi-1.8.0-rpc.jsonl`, events the extension sent from
+  pi 1.8.0.
+
 ## How to work
 
 * **Build and test:** `go vet ./... && go test -race ./...`. Tests build
@@ -828,14 +878,21 @@ Codex integration (#53), `internal/hooks/codex.go`; CLI `hook codex`;
   each step.
 * **Nix:** `flake.nix` builds the package (`nix build`), the dev shell
   (`nix develop`) and the checks (`nix flake check`: vet, gofmt and the
-  tests). **Whenever Go dependencies change (`go.mod` or `go.sum`),
+  tests, and `checks.pi`: the pi extension's `tsc`, tests and live
+  check). **Whenever Go dependencies change (`go.mod` or `go.sum`),
   update `vendorHash` in `flake.nix` in the same change:** set it to
   `lib.fakeHash`, run `nix build`, and copy the `got:` hash (CI's `nix`
   job fails with that hash otherwise, Renovate's bumps included). When
   `go.mod`'s `go` line passes what the flake's nixpkgs has, the flake
   says so: move the nixpkgs input or `go_1_xx` in `flake.nix` forward.
   `nix build` leaves a `result` link, which `.gitignore` keeps out of
-  recordings.
+  recordings. **pi** comes from a separate input, `nixpkgs-pi`
+  (nixpkgs-unstable, locked): the extension has no npm dependencies, and
+  its types, tests and live check use that pi's own packages. `nix flake
+  update nixpkgs-pi` moves to the pi there; `checks.pi` then fails until
+  `piVersion` in `flake.nix` names it: check the extension against it
+  (integrations/pi/README.md, "Updating pi") and update `piVersion` and
+  the README's version.
 * **Version control:** the repo is colocated with jj; use `jj`, not `git`.
   New files are not auto-tracked: `jj file track` them.
 * **Landing changes:** one issue per change, reviewed through agent-bus

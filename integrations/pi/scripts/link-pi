@@ -1,0 +1,44 @@
+#!/bin/sh
+# Links pi's own packages into node_modules/, so `tsc -p .` checks the
+# extension against the pi release it was built for: the types of
+# @earendil-works/pi-coding-agent, and Node's (@types/node), which pi
+# ships. Nothing is downloaded.
+#
+#   scripts/link-pi [PI_PACKAGE_DIR]
+#
+# PI_PACKAGE_DIR is the folder of pi's package.json
+# (lib/node_modules/pi-monorepo in the Nix package); without it, the one
+# of the `pi` on PATH.
+set -eu
+cd "$(dirname "$0")/.."
+pkg=${1:-}
+if [ -z "$pkg" ]; then
+	pi=$(command -v pi) || {
+		echo "link-pi: no pi on PATH; give pi's package folder" >&2
+		exit 1
+	}
+	bin=$(readlink -f "$pi")
+	for d in "$(dirname "$bin")/../lib/node_modules/pi-monorepo" \
+		"$(dirname "$bin")/../lib/node_modules/@earendil-works/pi-coding-agent" \
+		"$(dirname "$bin")/.."; do
+		if [ -f "$d/package.json" ] && grep -q '"@earendil-works/pi-coding-agent"' "$d/package.json"; then
+			pkg=$d
+			break
+		fi
+	done
+	if [ -z "$pkg" ]; then
+		echo "link-pi: can't find the package of $bin; give its folder" >&2
+		exit 1
+	fi
+fi
+pkg=$(cd "$pkg" && pwd -P)
+# Its dependencies sit in its own node_modules, or beside it (npm).
+deps=$pkg/node_modules
+[ -d "$deps/@types/node" ] || deps=$(cd "$pkg/../.." && pwd -P)
+rm -rf node_modules
+mkdir -p node_modules/@earendil-works node_modules/@types
+ln -s "$pkg" node_modules/@earendil-works/pi-coding-agent
+ln -s "$deps/@types/node" node_modules/@types/node
+# For test/faux-provider.ts (the live check).
+ln -s "$deps/@earendil-works/pi-ai" node_modules/@earendil-works/pi-ai
+echo "linked pi $(sed -n 's/^[[:space:]]*"version": "\(.*\)",$/\1/p' "$pkg/package.json" | head -1) from $pkg"

@@ -30,6 +30,7 @@ the thread and turn of the conversation that asked for it
 * [Getting started](#getting-started)
 * [Recording Claude Code](#recording-claude-code)
 * [Recording Codex](#recording-codex)
+* [Recording pi](#recording-pi)
 * [Threads](#threads)
 * [Conflicts](#conflicts)
 * [Using the history](#using-the-history): [blame](#blame),
@@ -109,13 +110,16 @@ Manager configuration) and use its package:
 
 The package runs the `git` on your `PATH`, falling back to its own when
 there is none. It also installs the Claude Code plugin under
-`share/pair-tree/claude-code` and the Codex plugin under
-`share/pair-tree/codex`, whose hooks run the packaged binary: see
-[integrations/claude-code](integrations/claude-code/README.md) and
-[integrations/codex](integrations/codex/README.md).
+`share/pair-tree/claude-code`, the Codex plugin under
+`share/pair-tree/codex` and the pi extension under `share/pair-tree/pi`,
+which run the packaged binary: see
+[integrations/claude-code](integrations/claude-code/README.md),
+[integrations/codex](integrations/codex/README.md) and
+[integrations/pi](integrations/pi/README.md).
 
-`nix develop` gives a shell with Go, `git`, `gopls` and `jj`, and
-`nix flake check` runs `go vet` and the tests.
+`nix develop` gives a shell with Go, `git`, `gopls`, `jj`, Node.js,
+TypeScript and pi, and `nix flake check` runs `go vet` and the tests,
+and the pi extension's tests and live check.
 
 ## Getting started
 
@@ -258,6 +262,24 @@ Then trust its hooks once in `codex` ("Trust all and continue", or
 `/hooks`). With Nix, add `~/.nix-profile/share/pair-tree/codex` as the
 marketplace instead. Leases follow the Codex process that runs the
 session, often its shared app-server daemon: see the plugin's README.
+
+## Recording pi
+
+The pi extension in [integrations/pi](integrations/pi/README.md) records
+pi sessions from inside pi, sending each event to `pair-tree hook event`:
+prompts (queued ones too), replies, each tool call's changes credited to
+`pi` with its model (`pi (anthropic/claude-sonnet-5)` in `blame`), and
+your own `!` commands as yours.
+
+```sh
+pi install ./integrations/pi
+```
+
+With Nix, install `~/.nix-profile/share/pair-tree/pi` instead. Because
+Pairtree never rewinds files when the conversation moves, `/tree` asks
+you to confirm that it rewinds only the conversation, and `/fork` and
+`/clone` are turned off in a recorded session: use `pair-tree thread
+fork` instead.
 
 ## Threads
 
@@ -495,8 +517,9 @@ machines and garbage collection, is tracked in the issues labelled
 
 * [docs/DESIGN.md](docs/DESIGN.md): the model, the on-disk formats and
   every command's exact behaviour.
-* [integrations/claude-code](integrations/claude-code/README.md) and
-  [integrations/codex](integrations/codex/README.md): the Claude Code and
-  Codex plugins.
+* [integrations/claude-code](integrations/claude-code/README.md),
+  [integrations/codex](integrations/codex/README.md) and
+  [integrations/pi](integrations/pi/README.md): the Claude Code and Codex
+  plugins and the pi extension.
 * [AGENTS.md](AGENTS.md): how to work on Pairtree, for contributors and
   their agents.

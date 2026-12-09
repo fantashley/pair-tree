@@ -1,0 +1,33 @@
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"session.start","source":"startup"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"prompt","text":"Please write notes","turn":"prompt-1"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"tool.start","call":"tool:1796834152093:20v9tyz7zkh","tool":"write","turn":"prompt-1"}
+{"@write":"notes.txt","content":"written by pi\n"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"tool.end","call":"tool:1796834152093:20v9tyz7zkh","tool":"write","outcome":"completed","turn":"prompt-1"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"turn.end","turn":"prompt-1","reply":"notes written"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","event":"tool.start","tool":"user_bash","call":"user-bash-0f7522af-2ba5-4fa8-a7e8-3674f919364c","actor":"human"}
+{"@write":"human.txt","content":"by hand\n"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","event":"tool.end","tool":"user_bash","call":"user-bash-0f7522af-2ba5-4fa8-a7e8-3674f919364c","actor":"human","outcome":"completed"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"prompt","text":"Now two files","turn":"prompt-2"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"tool.start","call":"tool:1796834152196:77z936kdj3r","tool":"write","turn":"prompt-2"}
+{"@write":"a.txt","content":"a, by pi\n"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"tool.start","call":"tool:1796834152196:8yg5s9vaq7u","tool":"write","turn":"prompt-2"}
+{"@write":"b.txt","content":"b, by pi\n"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"tool.end","call":"tool:1796834152196:77z936kdj3r","tool":"write","outcome":"completed","turn":"prompt-2"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"tool.end","call":"tool:1796834152196:8yg5s9vaq7u","tool":"write","outcome":"completed","turn":"prompt-2"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"turn.end","turn":"prompt-2","reply":"two files written"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"prompt","text":"Something slow","turn":"prompt-3"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"turn.end","turn":"prompt-3","reply":"slow done"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"prompt","text":"And then this","turn":"prompt-4"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"turn.end","turn":"prompt-4","reply":"ok"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"prompt","text":"Slow again","turn":"prompt-5"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"prompt","text":"Steer this way","turn":"prompt-6"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"turn.end","turn":"prompt-6","reply":"ok"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"prompt","text":"Go to sleep","turn":"prompt-7"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"tool.start","call":"tool:1796834153374:rf1ww5rp3go","tool":"bash","turn":"prompt-7"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"tool.end","call":"tool:1796834153374:rf1ww5rp3go","tool":"bash","outcome":"failed","turn":"prompt-7"}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","model":"faux/faux-1","event":"turn.aborted","turn":"prompt-7","reason":"aborted","stopped":true}
+{"v":1,"agent":"pi","session":"pi-session-1","cwd":"@CWD@","event":"session.end","reason":"new"}
+{"v":1,"agent":"pi","session":"pi-session-2","cwd":"@CWD@","model":"faux/faux-1","event":"session.start","source":"new"}
+{"v":1,"agent":"pi","session":"pi-session-2","cwd":"@CWD@","model":"faux/faux-1","event":"prompt","text":"Hello in the new session","turn":"prompt-8"}
+{"v":1,"agent":"pi","session":"pi-session-2","cwd":"@CWD@","model":"faux/faux-1","event":"turn.end","turn":"prompt-8","reply":"ok"}
+{"v":1,"agent":"pi","session":"pi-session-2","cwd":"@CWD@","event":"session.end","reason":"quit"}
