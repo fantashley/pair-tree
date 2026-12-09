@@ -570,7 +570,7 @@ func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, 
 	if err := e.cleanup(co); err != nil {
 		res.Warnings = append(res.Warnings, err.Error())
 	}
-	blobs := e.s.NewBlobBatch()
+	blobs := e.s.NewBlobBatch(held)
 	synced, heads := scanSources(co.Synced, head.Manifest)
 	sc, err := e.scan(ctx, scanInput{
 		repo: repo, dir: co.Path, synced: synced, head: heads,
@@ -596,6 +596,12 @@ func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, 
 	}) && maps.EqualFunc(pending.Synced.Manifest, co.Synced.Manifest, func(a, b Entry) bool { return a.Equal(&b) }) {
 		// Keep what this sync learnt: a stat cache, so polling needn't
 		// reread every file, and a cleanup done.
+		// What the scan stored (or a cache hit reused) is durable
+		// before a stat cache names it, and before a later sync's
+		// cache hit takes it as stored.
+		if err := blobs.Commit(); err != nil {
+			return nil, err
+		}
 		if co.Stat == nil || hadCleanup && co.Cleanup == nil {
 			co.Stat = sc.stat
 			if err := e.saveCheckout(co); err != nil {

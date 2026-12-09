@@ -239,10 +239,16 @@ happened, then carry on without Pairtree if it blocks you.
 * `s.WriteJSON` / `s.WriteFile` / `s.RemoveFile` (paths inside the store
   only), `ReadJSON`, `SyncDir`: whole-document replacement (temp, fsync,
   rename, folder fsync), with new folders made durable.
-* `PutBlob` / `GetBlob` / `HasBlob`: SHA-256-named, zlib-compressed,
-  verified on read. For many blobs (an import, a sync) use
-  `s.NewBlobBatch()`, `Put` each, then `Commit` once before appending the
-  log record that names them: it fsyncs each folder once.
+* `PutBlob(held, data)` / `GetBlob` / `HasBlob`: SHA-256-named,
+  zlib-compressed, verified on read. For many blobs (an import, a sync)
+  use `s.NewBlobBatch(held)`, `Put` each, then `Commit` once before
+  appending the log record that names them: it fsyncs each folder once.
+  `held` must hold the blob guard (`GuardKey`) from before the first
+  `Put` until that record is durable, else `Put` returns `ErrNoGuard`.
+  `Keep(hash)` adds a blob already stored (a stat cache hit) to
+  `Commit`'s fsyncs.
+  `s.NewMemoryBlobs()` stores nothing (a diff's blobs); `BlobBatch.Get`
+  reads a batch's own, else the store's.
 * The store keeps no in-memory state about what is durable: every write
   fsyncs the folders it depends on, and the root and top-level folders are
   never removed.
@@ -258,8 +264,15 @@ happened, then carry on without Pairtree if it blocks you.
   but a torn append, and refuses (changing nothing) when the tail itself
   is damaged. `HasBatch` is for sync and revert recovery.
 * Locks: `s.Lock(ctx, keys...)` (none if `ctx` is done) takes a whole set in the global order
-  (folder → checkout → worktree → thread → project, ascending ID). Never call `Lock`
-  while holding another set, except that an adopt holding a folder lock
+  (blob guard → folder → checkout → worktree → thread → project, ascending ID). Every set
+  takes the blob guard (`LockGC`, `GuardKey`, `locks/gc/gc.lock`)
+  shared, counted per `*Store` so a nested set doesn't lock it again;
+  `s.Lock(ctx)` with no keys takes it alone (create before reading
+  files, `Blame`, `DiffWorktree`, `SearchThreads` with `wrote:`);
+  `Keys()` leaves it out, `Retain` drops it unless kept.
+  `s.LockGCExclusive(ctx)` (gc only; `ErrGuardHeld` if this handle
+  holds it shared) takes it exclusive. Never call `Lock`
+  while holding another set, except a guard-only set, and an adopt holding a folder lock
   (`FolderLock(FolderKey(path))`) takes a create's and a mount's sets in
   turn. `s.WithLocks(ctx, plan, fn)` implements
   compute, lock, re-read, retry. `s.AdoptPath(key)` → `adopt/<key>.json`.
@@ -923,6 +936,33 @@ binary), packaged by the flake as `share/pair-tree/antigravity`:
   "lines": N}` lines, the scrubbed transcripts in
   `testdata/antigravity/transcripts/`, replayed by
   `env.replayAntigravity`; goldens in `testdata/golden/antigravity/`.
+
+Garbage collection (#14), `internal/engine/gc.go`; CLI `internal/cli/gc.go`
+(`gc [--dry-run] [--grace DUR] [--wait DUR] [--json]`):
+
+* `e.GC(ctx, GCOptions{DryRun, Grace, Wait})` → `GCResult{Worktrees,
+  Tombstones, Checkouts, PendingSyncs, Blobs, Referenced, Removed,
+  RemovedBytes, KeptByGrace, TempRemoved, Missing []MissingBlob,
+  Warnings, Remarked, Locked}` (returned with the error too);
+  `ErrGCBusy`, `ErrGCDamaged` (nothing deleted). DESIGN.md, "Garbage
+  collection", has the roots and steps. A `gcMarker` (`markAll`, called
+  again to catch up: worktree documents again, logs from the offset
+  it stopped at, checkout records whose `fileStatOf` identity changed or was
+  racy) marks `gcKey`s with `gcRequired` or `gcStat`, replaying each log onto `start.json` (`readStart`, `readHistory`; a catch-up applies only the new tail to `gcWorktree.state`) and comparing a `head.json` at its end; `check` refuses
+  what shows lost records (a `head.json`, a checkout's `synced.seq`, a
+  fork origin or merge `src` past a log's end; a folder without
+  `worktree.json` that has a log, a head past 0, or is named); a marked
+  blob missing from `listBlobs` makes a fresh marker under the guard
+  (`want`/`found` record its sources). Steps: `gc-marked`, `gc-locked`,
+  `gc-caught-up`, `gc-synced`, `gc-swept-one`.
+* **A new persisted field holding an `Entry`, `Manifest` or `FileStat`**
+  fails `TestGCRootCoverage`: make the marker read it (or say why not)
+  and list it there.
+* A stat cache hit whose blob is missing is a miss (`cachedBlob`), and
+  the no-op sync commits its blobs before saving a stat cache.
+  `worktree diff` stores nothing (`NewMemoryBlobs`; type changes are
+  diffed up front, so `WriteText(w)` reads no blob); `NewMerger(nil, …)`
+  keeps its results in memory.
 
 ## How to work
 

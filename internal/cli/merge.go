@@ -49,7 +49,7 @@ A summary (the merge base, the conflicts) comes before the first diff.
 			if a.json {
 				return a.printJSON(d)
 			}
-			return d.WriteText(a.stdout, a.eng)
+			return d.WriteText(a.stdout)
 		},
 	}
 	cmd.Flags().StringVar(&merge, "merge", "", "preview merging this worktree in")

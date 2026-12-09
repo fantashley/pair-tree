@@ -1382,8 +1382,8 @@ none of them is running (restart a long-running `watch` after upgrading).
 3. **Catch up**, under the guard: list `worktrees/` again; read a new
    published worktree in full, and read every other `worktree.json` again,
    so the checkouts each lists now are known; read each log on from the
-   offset step 1 remembered, checking that its sequences continue (a log
-   now shorter is damage); read a checkout record that is newly listed,
+   offset step 1 remembered, applying it to the state step 1 replayed (a
+   log now shorter is damage); read a checkout record that is newly listed,
    or whose identity changed or was within the racy margin of its read.
    Then list `blobs/`. A marked blob that isn't there is either damage or
    was named only by something deleted since step 1 (and collected by
@@ -1403,18 +1403,29 @@ none of them is running (restart a long-running `watch` after upgrading).
 
 gc writes nothing but those deletions, so a gc interrupted anywhere leaves
 a valid store, and the next one finishes the job. The exclusive part reads
-only what changed since step 1, the worktree documents and the blob
-listing, so writers wait briefly even on a large store; marking streams
-the logs and never decompresses a blob.
+only what changed since step 1 (a log that grew from where step 1 stopped,
+applied to the state step 1 replayed), the worktree documents and the
+blob listing, so writers usually wait briefly; its time still grows with the
+number of blobs (the listing) and of worktrees, and a missing blob makes
+it mark everything again. Marking streams the logs and never
+decompresses a blob.
 
 **Damage.** gc deletes nothing unless it knows every root:
 
 * It refuses on a damaged log (`ErrLogCorrupt`, a record that doesn't
-  parse, a sequence gap, an unknown record kind, an invalid hash), on an
-  unreadable `worktree.json`, on a published worktree whose `start.json`
-  is missing or unreadable, and on a listed checkout record that is unreadable, or
-  missing while its owner thread has no `delete.json` (an interrupted
-  delete removes checkout records before the worktree stops listing them).
+  parse, a sequence gap, an unknown record kind, an invalid hash, an edit
+  that doesn't apply to `start.json` and the records before it, as a
+  replay applies it), on a `head.json` at the log's end that differs from
+  that replay (its sequence or its manifest), on a checkout two
+  worktrees list, on an entry of `worktrees/` named like a
+  worktree that isn't a folder (a link would be followed by every other
+  reader), on an unreadable `worktree.json`, on a published worktree whose
+  `start.json` is missing, unreadable or without a manifest (a null one
+  included), and on a
+  listed checkout record that is unreadable, names another checkout or
+  worktree, or is missing while its owner thread has no `delete.json` (an
+  interrupted delete removes checkout records before the worktree stops
+  listing them).
 * It refuses when a blob that a log, a `start.json` or a checkout's synced
   or pending state names is missing, and lists each with what names it.
 * A missing blob that only a stat cache names is a warning: a sync takes

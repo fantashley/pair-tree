@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -15,14 +16,19 @@ import (
 // global lock order: every command takes all its checkout locks, then all
 // its worktree locks, then thread locks, then project locks.
 //
-// A folder lock comes before all of them. It serializes adopting one
+// The blob guard (LockGC) comes first of all: every lock set takes it
+// shared, and only gc takes it exclusive (see Store.LockGCExclusive and
+// docs/DESIGN.md, "Garbage collection").
+//
+// A folder lock comes before all the others. It serializes adopting one
 // project folder, which runs a create and then a mount: a command holding
 // a folder lock may take other sets one after another (each in order),
 // since nothing takes a folder lock while it holds another lock.
 type LockClass int
 
 const (
-	LockFolder LockClass = iota
+	LockGC LockClass = iota
+	LockFolder
 	LockCheckout
 	LockWorktree
 	LockThread
@@ -31,6 +37,8 @@ const (
 
 func (c LockClass) String() string {
 	switch c {
+	case LockGC:
+		return "gc"
 	case LockFolder:
 		return "folder"
 	case LockCheckout:
@@ -61,6 +69,10 @@ func WorktreeLock(id string) LockKey { return LockKey{LockWorktree, id} }
 func ThreadLock(id string) LockKey   { return LockKey{LockThread, id} }
 func ProjectLock(id string) LockKey  { return LockKey{LockProject, id} }
 
+// GuardKey is the blob guard's key. Every lock set holds it (shared), unless
+// Retain dropped it; NewBlobBatch and PutBlob need a set that does.
+var GuardKey = LockKey{LockGC, "gc"}
+
 func compareKeys(a, b LockKey) int {
 	if a.Class != b.Class {
 		return int(a.Class) - int(b.Class)
@@ -83,13 +95,17 @@ func SortLockKeys(keys []LockKey) []LockKey {
 
 // Locks is a set of held locks. Release it exactly once.
 type Locks struct {
-	root  string // the PairDB folder the locks belong to
+	s     *Store // the store the locks belong to
+	root  string // its PairDB folder
 	keys  []LockKey
-	files []*os.File
+	files []*os.File // nil for the blob guard, which the store counts
 }
 
-// Keys returns the held keys, in lock order.
-func (l *Locks) Keys() []LockKey { return slices.Clone(l.keys) }
+// Keys returns the held keys, in lock order, without the blob guard, which
+// every set holds shared (Holds(GuardKey) says whether this one does).
+func (l *Locks) Keys() []LockKey {
+	return slices.DeleteFunc(slices.Clone(l.keys), func(k LockKey) bool { return k == GuardKey })
+}
 
 // Holds reports whether k is one of the held locks.
 func (l *Locks) Holds(k LockKey) bool {
@@ -113,11 +129,8 @@ func (l *Locks) HoldsIn(s *Store, k LockKey) bool {
 // Release releases every lock in the set, in reverse order.
 func (l *Locks) Release() error {
 	var errs []error
-	for _, f := range slices.Backward(l.files) {
-		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
-			errs = append(errs, err)
-		}
-		if err := f.Close(); err != nil {
+	for i := len(l.keys) - 1; i >= 0; i-- {
+		if err := l.releaseOne(i); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -127,11 +140,27 @@ func (l *Locks) Release() error {
 	return errors.Join(errs...)
 }
 
+// releaseOne releases the i'th held lock.
+func (l *Locks) releaseOne(i int) error {
+	if l.keys[i] == GuardKey {
+		return l.s.releaseGuard()
+	}
+	f := l.files[i]
+	var errs []error
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		errs = append(errs, err)
+	}
+	if err := f.Close(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
 // Retain releases every held lock except those in keep, which must all be
 // held, and goes on holding those. Releasing never breaks the global
 // order, so a command can keep part of its set, say a checkout's lock
 // while it runs something slow, without letting another command in
-// between.
+// between. The blob guard is released too unless keep names GuardKey.
 func (l *Locks) Retain(keep ...LockKey) error {
 	for _, k := range keep {
 		if !l.Holds(k) {
@@ -145,11 +174,7 @@ func (l *Locks) Retain(keep ...LockKey) error {
 		if slices.Contains(keep, l.keys[i]) {
 			continue
 		}
-		f := l.files[i]
-		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
-			errs = append(errs, err)
-		}
-		if err := f.Close(); err != nil {
+		if err := l.releaseOne(i); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -165,26 +190,42 @@ func (l *Locks) Retain(keep ...LockKey) error {
 
 func (s *Store) lockPath(k LockKey) (string, error) {
 	switch k.Class {
-	case LockFolder, LockCheckout, LockWorktree, LockThread, LockProject:
+	case LockGC, LockFolder, LockCheckout, LockWorktree, LockThread, LockProject:
 	default:
 		return "", fmt.Errorf("unknown lock class %d", int(k.Class))
 	}
 	return s.objectPath(k.ID, "locks", k.Class.String(), k.ID+".lock")
 }
 
-// Lock takes every lock in keys, in the global lock order, and returns them
-// as one set. Duplicates are ignored. It waits for locks held elsewhere
-// until ctx is done, and takes none if ctx is already done.
+// Lock takes every lock in keys, and the blob guard (shared), in the global
+// lock order, and returns them as one set. Duplicates are ignored. It
+// waits for locks held elsewhere until ctx is done, and takes none if ctx
+// is already done. With no keys it takes the blob guard alone.
 //
 // A goroutine must not call Lock while it holds another set: that would
 // break the global order. Compute the whole set first, or use WithLocks.
+// A set holding only the blob guard is the exception: the guard comes
+// first in the order, and a process holding it doesn't lock it again.
 func (s *Store) Lock(ctx context.Context, keys ...LockKey) (*Locks, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	sorted := SortLockKeys(keys)
-	held := &Locks{root: s.root}
+	sorted := SortLockKeys(append(slices.Clone(keys), GuardKey))
+	held := &Locks{s: s, root: s.root}
 	for _, k := range sorted {
+		if k == GuardKey {
+			if err := s.acquireGuard(ctx); err != nil {
+				held.Release()
+				return nil, err
+			}
+			held.files = append(held.files, nil)
+			held.keys = append(held.keys, k)
+			continue
+		}
+		if k.Class == LockGC {
+			held.Release()
+			return nil, fmt.Errorf("%s: unknown blob guard", k)
+		}
 		f, err := s.lockOne(ctx, k)
 		if err != nil {
 			held.Release()
@@ -206,22 +247,28 @@ func (s *Store) lockOne(ctx context.Context, k LockKey) (*os.File, error) {
 	}
 	// Lock files are never deleted: removing one while another process
 	// waits on it would let two holders in at once.
+	return s.lockFile(ctx, p, k, syscall.LOCK_EX)
+}
+
+// lockFile opens the lock file at p and flocks it with how (LOCK_EX or
+// LOCK_SH).
+func (s *Store) lockFile(ctx context.Context, p string, k LockKey, how int) (*os.File, error) {
 	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
 		return nil, err
 	}
-	if err := flock(ctx, f); err != nil {
+	if err := flock(ctx, f, how); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("locking %s: %w", k, err)
 	}
 	return f, nil
 }
 
-func flock(ctx context.Context, f *os.File) error {
+func flock(ctx context.Context, f *os.File, how int) error {
 	fd := int(f.Fd())
 	if ctx.Done() == nil {
 		for {
-			err := syscall.Flock(fd, syscall.LOCK_EX)
+			err := syscall.Flock(fd, how)
 			if err != syscall.EINTR {
 				return err
 			}
@@ -229,7 +276,7 @@ func flock(ctx context.Context, f *os.File) error {
 	}
 	delay := time.Millisecond
 	for {
-		err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		err := syscall.Flock(fd, how|syscall.LOCK_NB)
 		if err == nil {
 			return nil
 		}
@@ -302,4 +349,112 @@ func runHolding(held *Locks, fn func(*Locks) error) (err error) {
 		}
 	}()
 	return fn(held)
+}
+
+// guard counts this store handle's shared holds of the blob guard: the
+// file is locked once, by the first hold, and unlocked by the last.
+type guard struct {
+	mu sync.Mutex
+	n  int
+	f  *os.File
+}
+
+// acquireGuard takes a shared hold of the blob guard.
+func (s *Store) acquireGuard(ctx context.Context) error {
+	s.guard.mu.Lock()
+	defer s.guard.mu.Unlock()
+	if s.guard.n > 0 {
+		s.guard.n++
+		return nil
+	}
+	p, err := s.guardPath()
+	if err != nil {
+		return err
+	}
+	f, err := s.lockFile(ctx, p, GuardKey, syscall.LOCK_SH)
+	if err != nil {
+		return err
+	}
+	s.guard.f, s.guard.n = f, 1
+	return nil
+}
+
+// releaseGuard ends a shared hold of the blob guard.
+func (s *Store) releaseGuard() error {
+	s.guard.mu.Lock()
+	defer s.guard.mu.Unlock()
+	if s.guard.n == 0 {
+		return fmt.Errorf("%s: %w", GuardKey, ErrLockNotHeld)
+	}
+	s.guard.n--
+	if s.guard.n > 0 {
+		return nil
+	}
+	f := s.guard.f
+	s.guard.f = nil
+	var errs []error
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		errs = append(errs, err)
+	}
+	if err := f.Close(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func (s *Store) guardPath() (string, error) {
+	p := filepath.Join(s.root, "locks", "gc", "gc.lock")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return "", err
+	}
+	return p, nil
+}
+
+// ErrGuardHeld is returned by LockGCExclusive when this store handle holds
+// the blob guard shared: waiting would never end.
+var ErrGuardHeld = errors.New("this process holds the blob guard")
+
+// GCLock is the blob guard held exclusive. Release it once.
+type GCLock struct{ f *os.File }
+
+// Release releases the exclusive blob guard.
+func (g *GCLock) Release() error {
+	if g == nil || g.f == nil {
+		return nil
+	}
+	f := g.f
+	g.f = nil
+	var errs []error
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		errs = append(errs, err)
+	}
+	if err := f.Close(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// LockGCExclusive takes the blob guard exclusive, waiting until ctx is
+// done. While it is held no lock set can be taken, so no command is
+// between storing a blob and publishing what names it. Only gc takes it,
+// and it must hold no other lock.
+func (s *Store) LockGCExclusive(ctx context.Context) (*GCLock, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.guard.mu.Lock()
+	n := s.guard.n
+	s.guard.mu.Unlock()
+	if n > 0 {
+		return nil, ErrGuardHeld
+	}
+	p, err := s.guardPath()
+	if err != nil {
+		return nil, err
+	}
+	f, err := s.lockFile(ctx, p, GuardKey, syscall.LOCK_EX)
+	if err != nil {
+		return nil, err
+	}
+	return &GCLock{f: f}, nil
 }

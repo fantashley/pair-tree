@@ -66,10 +66,10 @@ func (s *Store) HasBlob(hash string) (bool, error) {
 }
 
 // PutBlob stores data and returns its hash. The blob is durable when
-// PutBlob returns. To store many blobs, use a BlobBatch, which syncs each
-// folder once.
-func (s *Store) PutBlob(data []byte) (string, error) {
-	b := s.NewBlobBatch()
+// PutBlob returns. held must hold the blob guard (see NewBlobBatch). To
+// store many blobs, use a BlobBatch, which syncs each folder once.
+func (s *Store) PutBlob(held *Locks, data []byte) (string, error) {
+	b := s.NewBlobBatch(held)
 	h, err := b.Put(data)
 	if err != nil {
 		return "", err
@@ -77,17 +77,45 @@ func (s *Store) PutBlob(data []byte) (string, error) {
 	return h, b.Commit()
 }
 
+// ErrNoGuard is returned by Put on a batch whose lock set doesn't hold the
+// blob guard.
+var ErrNoGuard = errors.New("storing a blob needs a lock set that holds the blob guard")
+
 // BlobBatch stores several blobs and makes them durable together. Blobs
 // are readable as soon as Put returns, but durable only after Commit:
 // commit before writing a record that names them.
+//
+// A memory batch (NewMemoryBlobs) stores nothing: it keeps the blobs the
+// store doesn't hold in memory, and Get reads them from there.
 type BlobBatch struct {
 	s      *Store
+	held   *Locks
 	shards map[string]bool
+	mem    map[string][]byte // a memory batch's blobs; nil otherwise
 }
 
-// NewBlobBatch starts a batch of blob writes.
-func (s *Store) NewBlobBatch() *BlobBatch {
-	return &BlobBatch{s: s, shards: map[string]bool{}}
+// NewBlobBatch starts a batch of blob writes. held is the lock set the
+// writer holds from before its first Put until the record that names the
+// blobs is durable: it must hold the blob guard, which keeps gc from
+// deleting a blob between Put (which may find it already stored) and that
+// record. Put refuses otherwise.
+func (s *Store) NewBlobBatch(held *Locks) *BlobBatch {
+	return &BlobBatch{s: s, held: held, shards: map[string]bool{}}
+}
+
+// NewMemoryBlobs returns a batch that writes nothing to the store: for
+// blobs a read-only command makes (a diff's), which no record will name.
+func (s *Store) NewMemoryBlobs() *BlobBatch {
+	return &BlobBatch{s: s, shards: map[string]bool{}, mem: map[string][]byte{}}
+}
+
+// Get returns the contents of the blob named hash: a memory batch's own,
+// else the store's.
+func (b *BlobBatch) Get(hash string) ([]byte, error) {
+	if data, ok := b.mem[hash]; ok {
+		return data, nil
+	}
+	return b.s.GetBlob(hash)
 }
 
 // Put stores data, if the store doesn't hold it yet, and returns its hash.
@@ -98,6 +126,17 @@ func (b *BlobBatch) Put(data []byte) (string, error) {
 	p, err := b.s.blobPath(hash)
 	if err != nil {
 		return "", err
+	}
+	if b.mem != nil {
+		if _, ok := b.mem[hash]; !ok {
+			if _, err := os.Stat(p); err != nil {
+				b.mem[hash] = bytes.Clone(data)
+			}
+		}
+		return hash, nil
+	}
+	if !b.held.HoldsIn(b.s, GuardKey) {
+		return "", ErrNoGuard
 	}
 	shard := filepath.Dir(p)
 	// Commit syncs the shard even when the blob is already there: the
@@ -123,6 +162,24 @@ func (b *BlobBatch) Put(data []byte) (string, error) {
 		return "", fmt.Errorf("storing blob %s: %w", hash, err)
 	}
 	return hash, nil
+}
+
+// Keep adds a blob the store already holds, which the batch's writer
+// reuses without putting it (a cached hash), to the blobs Commit makes
+// durable: whoever stored it may not have synced it yet.
+func (b *BlobBatch) Keep(hash string) error {
+	if b.mem != nil {
+		return nil
+	}
+	if !b.held.HoldsIn(b.s, GuardKey) {
+		return ErrNoGuard
+	}
+	p, err := b.s.blobPath(hash)
+	if err != nil {
+		return err
+	}
+	b.shards[filepath.Dir(p)] = true
+	return nil
 }
 
 // Commit makes every blob put in the batch durable: it fsyncs each shard

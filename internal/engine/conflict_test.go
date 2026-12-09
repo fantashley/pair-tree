@@ -26,7 +26,7 @@ func doResolve(t *testing.T, e *Engine, dir string, resolve map[string]string) *
 // put stores data as a blob and returns a file entry for it.
 func put(t *testing.T, e *Engine, mode, data string) *Entry {
 	t.Helper()
-	h, err := e.s.PutBlob([]byte(data))
+	h, err := testPutBlob(e, []byte(data))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,7 +36,7 @@ func put(t *testing.T, e *Engine, mode, data string) *Entry {
 
 func symlinkEntry(t *testing.T, e *Engine, target string) *Entry {
 	t.Helper()
-	h, err := e.s.PutBlob([]byte(target))
+	h, err := testPutBlob(e, []byte(target))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,12 @@ func symlinkEntry(t *testing.T, e *Engine, target string) *Entry {
 
 func TestMergeEntryTable(t *testing.T) {
 	e := newEngine(t)
-	m := e.NewMerger(nil, MergeLabels{Ours: "mine", Base: "old", Theirs: "yours"})
+	guard, err := e.s.Lock(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Release()
+	m := e.NewMerger(e.s.NewBlobBatch(guard), MergeLabels{Ours: "mine", Base: "old", Theirs: "yours"})
 	ctx := context.Background()
 	base := put(t, e, ModeFile, "1\n2\n3\n4\n5\n")
 	ours := put(t, e, ModeFile, "one\n2\n3\n4\n5\n")

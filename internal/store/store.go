@@ -25,7 +25,8 @@ import (
 // Open, and are never removed. Every write below them fsyncs the folders
 // it depends on, so a handle keeps no state about what is durable.
 type Store struct {
-	root string
+	root  string
+	guard guard
 }
 
 // DefaultHome returns the PairDB folder to use: $PAIRTREE_HOME, else

@@ -674,7 +674,7 @@ func TestMergePreview(t *testing.T) {
 		t.Errorf("files %v", paths)
 	}
 	var text strings.Builder
-	if err := d.WriteText(&text, e); err != nil {
+	if err := d.WriteText(&text); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"conflict (text): a.txt\n", "+<<<<<<< ", "-b\n+b2\n", "base " + sc.main} {
@@ -725,7 +725,7 @@ func TestDiffMatchesGit(t *testing.T) {
 		t.Errorf("from %+v", d.From)
 	}
 	var got strings.Builder
-	if err := d.WriteText(&got, e); err != nil {
+	if err := d.WriteText(&got); err != nil {
 		t.Fatal(err)
 	}
 	git(t, dir, "add", "-A")

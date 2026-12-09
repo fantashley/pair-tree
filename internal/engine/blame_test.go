@@ -632,7 +632,7 @@ func manyEdits(tb testing.TB, e *Engine, wt, path string, n int) []string {
 			lines = slices.Insert(lines, (i*13)%len(lines), fmt.Sprintf("insert %d\n", i))
 		}
 		lines[(i*37)%len(lines)] = fmt.Sprintf("edit %d\n", i)
-		hash, err := e.s.PutBlob([]byte(strings.Join(lines, "")))
+		hash, err := testPutBlob(e, []byte(strings.Join(lines, "")))
 		if err != nil {
 			tb.Fatal(err)
 		}

@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -194,17 +195,30 @@ func TestOpenCreatesMissingParents(t *testing.T) {
 	}
 }
 
+// guarded returns a lock set holding only the blob guard, released when
+// the test ends.
+func guarded(t *testing.T, s *Store) *Locks {
+	t.Helper()
+	held, err := s.Lock(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { held.Release() })
+	return held
+}
+
 func TestBlobs(t *testing.T) {
 	s := newStore(t)
+	g := guarded(t, s)
 	for _, data := range [][]byte{nil, []byte("hello\r\nworld\n"), bytes.Repeat([]byte{0, 1, 2, 255}, 100000)} {
-		h, err := s.PutBlob(data)
+		h, err := s.PutBlob(g, data)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if h != HashBytes(data) {
 			t.Fatalf("hash %s, want %s", h, HashBytes(data))
 		}
-		if h2, err := s.PutBlob(data); err != nil || h2 != h {
+		if h2, err := s.PutBlob(g, data); err != nil || h2 != h {
 			t.Fatalf("second put: %s, %v", h2, err)
 		}
 		ok, err := s.HasBlob(h)
@@ -242,7 +256,7 @@ func TestBlobs(t *testing.T) {
 
 func TestBlobBatch(t *testing.T) {
 	s := newStore(t)
-	b := s.NewBlobBatch()
+	b := s.NewBlobBatch(guarded(t, s))
 	var hashes []string
 	for i := range 50 {
 		h, err := b.Put([]byte(fmt.Sprint("blob ", i)))
@@ -284,8 +298,9 @@ func TestEnsureDirStaysInStore(t *testing.T) {
 
 func TestBlobCorrupt(t *testing.T) {
 	s := newStore(t)
-	h, _ := s.PutBlob([]byte("original"))
-	other, _ := s.PutBlob([]byte("other"))
+	g := guarded(t, s)
+	h, _ := s.PutBlob(g, []byte("original"))
+	other, _ := s.PutBlob(g, []byte("other"))
 	p := filepath.Join(s.Root(), "blobs", h[:2], h[2:])
 	op := filepath.Join(s.Root(), "blobs", other[:2], other[2:])
 	os.Chmod(p, 0o644)

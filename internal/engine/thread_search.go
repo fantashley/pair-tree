@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -214,6 +215,13 @@ func (e *Engine) SearchThreads(q *Query) ([]ThreadSummary, error) {
 	}
 	var wrote map[string][]bool
 	if len(q.Wrote) > 0 {
+		// wrote: reads blobs: the guard keeps gc from deleting one
+		// meanwhile.
+		guard, err := e.s.Lock(context.Background())
+		if err != nil {
+			return nil, err
+		}
+		defer guard.Release()
 		if wrote, err = e.wroteBy(q.Wrote); err != nil {
 			return nil, err
 		}

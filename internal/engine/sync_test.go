@@ -408,7 +408,7 @@ func TestSyncRacyGit(t *testing.T) {
 	if co.Stat == nil || co.Stat.Files["mod.txt"].Hash == "" {
 		t.Fatalf("stat cache: %+v", co.Stat)
 	}
-	other, err := e.s.PutBlob([]byte("abcd\n"))
+	other, err := testPutBlob(e, []byte("abcd\n"))
 	if err != nil {
 		t.Fatal(err)
 	}

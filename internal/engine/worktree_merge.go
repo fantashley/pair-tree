@@ -205,7 +205,7 @@ func (e *Engine) mergeHeld(ctx context.Context, held *store.Locks, src, dest str
 	if err != nil {
 		return res, err
 	}
-	blobs := e.s.NewBlobBatch()
+	blobs := e.s.NewBlobBatch(held)
 	merged, err := e.previewMerge(ctx, blobs, destRef, dh.Manifest, res.Src, sh.Manifest, res)
 	if err != nil {
 		return res, err

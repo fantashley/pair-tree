@@ -88,6 +88,13 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 	if err != nil {
 		return nil, err
 	}
+	// The blob guard, from the first blob to worktree.json, which names
+	// them: gc can't delete one in between (see "Garbage collection").
+	guard, err := e.s.Lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer guard.Release()
 	if !utf8.ValidString(repo.Dir) {
 		return nil, fmt.Errorf("%q: Pairtree can't record a folder whose path isn't valid UTF-8", repo.Dir)
 	}
@@ -108,7 +115,7 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 		return nil, fmt.Errorf("%q is not a worktree ID", w.ID)
 	}
 	out := &Created{Skipped: []Skipped{}}
-	blobs := e.s.NewBlobBatch()
+	blobs := e.s.NewBlobBatch(guard)
 	var m Manifest
 	if opts.FromWorkingCopy {
 		w.Source = SourceWorkingCopy

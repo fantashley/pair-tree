@@ -350,7 +350,7 @@ func (e *Engine) scanPath(w *walker, p string, tracked bool, in scanInput, sc *s
 			if fst.Perm&0o100 != 0 {
 				mode = ModeExecutable
 			}
-			if hash, ok := in.cache.lookup(p, fst); ok {
+			if hash, ok := in.cache.lookup(p, fst); ok && e.cachedBlob(in, p, hash) {
 				fst.Hash = hash
 				sc.stat.Files[p] = fst
 				sc.disk[p] = File(mode, hash)
@@ -394,6 +394,28 @@ func (e *Engine) scanPath(w *walker, p string, tracked bool, in scanInput, sc *s
 			return nil
 		}
 	}
+}
+
+// cachedBlob reports whether a stat cache hit's hash can be used without
+// storing the file again: always when only hashing (blobs nil), else when
+// the store holds the blob (a missing one, say one lost to damage, is
+// taken as a miss, so the file is read and stored again). A blob no
+// record names yet (a file under a conflict, which no sync records) is
+// added to the batch's Commit, since whoever stored it may not have
+// synced it; one the head or the last sync has is durable.
+func (e *Engine) cachedBlob(in scanInput, p, hash string) bool {
+	if in.blobs == nil {
+		return true
+	}
+	if ok, err := e.s.HasBlob(hash); err != nil || !ok {
+		return false
+	}
+	for _, m := range []Manifest{in.head, in.synced} {
+		if ent, ok := m[p]; ok && ent.Type == TypeFile && ent.Hash == hash {
+			return true
+		}
+	}
+	return in.blobs.Keep(hash) == nil
 }
 
 // putBlob stores data in blobs, or only hashes it if blobs is nil.

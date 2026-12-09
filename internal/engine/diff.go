@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/fantashley/pair-tree/internal/difftext"
+	"github.com/fantashley/pair-tree/internal/store"
 )
 
 // DiffOptions say what DiffWorktree compares the worktree's head with.
@@ -68,6 +69,9 @@ type FileDiff struct {
 	Binary   bool            `json:"binary,omitempty"`
 	Hunks    []difftext.Hunk `json:"hunks,omitempty"`
 	Conflict string          `json:"conflict,omitempty"`
+
+	// typeHalves are a type change's deletion and addition, diffed.
+	typeHalves *[2]FileDiff
 }
 
 // WorktreeDiff is a diff of a worktree from one state to another.
@@ -87,7 +91,9 @@ type WorktreeDiff struct {
 // tree (nothing, if it has none), with its state after record
 // opts.Since, or, with opts.Merge, with the result of merging that
 // worktree's head into it: a preview of MergeWorktrees that reads the
-// recorded states only (no sync) and writes nothing but blobs. The merge
+// recorded states only (no sync) and writes nothing: the blobs it makes
+// (a base commit's files, merged results) stay in memory. It holds the
+// blob guard until its last read, so the result needs no blob to print. The merge
 // preview refuses as the merge does while either side has a conflict,
 // unless the head already holds that worktree's head (UpToDate).
 func (e *Engine) DiffWorktree(ctx context.Context, ref string, opts DiffOptions) (*WorktreeDiff, error) {
@@ -98,6 +104,11 @@ func (e *Engine) DiffWorktree(ctx context.Context, ref string, opts DiffOptions)
 	if opts.Since != nil && opts.Merge != "" {
 		return nil, fmt.Errorf("a diff compares with one state: give --since or --merge, not both")
 	}
+	guard, err := e.s.Lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer guard.Release()
 	head, err := e.PeekHead(ref)
 	if err != nil {
 		return nil, err
@@ -107,7 +118,7 @@ func (e *Engine) DiffWorktree(ctx context.Context, ref string, opts DiffOptions)
 	from, to := Manifest{}, head.Manifest
 	d.From = DiffSide{Kind: DiffEmpty}
 	d.To = DiffSide{Kind: DiffState, State: &headRef}
-	blobs := e.s.NewBlobBatch()
+	blobs := e.s.NewMemoryBlobs()
 	switch {
 	case opts.Merge != "":
 		src, err := e.ownableWorktree(opts.Merge)
@@ -171,20 +182,18 @@ func (e *Engine) DiffWorktree(ctx context.Context, ref string, opts DiffOptions)
 		}
 		d.From = DiffSide{Kind: DiffCommit, Commit: w.BaseCommit}
 	}
-	if err := blobs.Commit(); err != nil {
-		return nil, err
-	}
 	d.Conflicts = conflictStatuses(to)
-	if d.Files, err = e.diffFiles(from, to); err != nil {
+	if d.Files, err = diffFiles(from, to, blobs); err != nil {
 		return nil, err
 	}
 	return d, nil
 }
 
 // diffFiles lists the changes from the manifest a to b, as a checkout
-// shows them, with their line diffs (none for a type change, which
-// WriteText shows as a deletion and an addition).
-func (e *Engine) diffFiles(a, b Manifest) ([]FileDiff, error) {
+// shows them, with their line diffs (for a type change, which WriteText
+// shows as a deletion and an addition, those two's), reading contents
+// through blobs.
+func diffFiles(a, b Manifest, blobs *store.BlobBatch) ([]FileDiff, error) {
 	av, _ := diskFiles(a)
 	bv, owned := diskFiles(b)
 	var added, deleted []string
@@ -244,26 +253,30 @@ func (e *Engine) diffFiles(a, b Manifest) ([]FileDiff, error) {
 		if de, ok := owned[fd.Path]; ok {
 			fd.Conflict = de.Conflict
 		}
-		if fd.Status == DiffRenamed || fd.Status == DiffTypeChanged {
+		switch fd.Status {
+		case DiffRenamed:
 			continue
-		}
-		var old, new []byte
-		var err error
-		if fd.Old != nil {
-			if old, err = e.s.GetBlob(fd.Old.Hash); err != nil {
+		case DiffTypeChanged:
+			// A deletion and an addition, as WriteText shows it.
+			del, err := diffOne(fd.Old, nil, blobs)
+			if err != nil {
 				return nil, err
 			}
-		}
-		if fd.New != nil {
-			if new, err = e.s.GetBlob(fd.New.Hash); err != nil {
+			add, err := diffOne(nil, fd.New, blobs)
+			if err != nil {
 				return nil, err
 			}
-		}
-		if difftext.IsBinary(old) || difftext.IsBinary(new) {
-			fd.Binary = string(old) != string(new)
+			fd.typeHalves = &[2]FileDiff{
+				{Path: fd.Path, Status: DiffDeleted, Old: fd.Old, Hunks: del.Hunks, Binary: del.Binary},
+				{Path: fd.Path, Status: DiffAdded, New: fd.New, Hunks: add.Hunks, Binary: add.Binary},
+			}
 			continue
 		}
-		fd.Hunks = difftext.Hunks(old, new, difftext.Context)
+		one, err := diffOne(fd.Old, fd.New, blobs)
+		if err != nil {
+			return nil, err
+		}
+		fd.Binary, fd.Hunks = one.Binary, one.Hunks
 	}
 	return out, nil
 }
@@ -279,8 +292,8 @@ func entryMode(ent *Entry) string {
 // WriteText writes the diff as a unified diff, the way `git diff` does,
 // after a summary: what it compares and, for a merge preview, its base,
 // and the conflicts. The summary lines come before the first "diff
-// --git" line, where patch tools ignore them.
-func (d *WorktreeDiff) WriteText(w io.Writer, e *Engine) error {
+// --git" line, where patch tools ignore them. It reads no blob.
+func (d *WorktreeDiff) WriteText(w io.Writer) error {
 	var b strings.Builder
 	if m := d.Merge; m != nil {
 		fmt.Fprintf(&b, "merge of %s (seq %d) into %s", m.Src.Worktree, m.Src.Seq, d.From)
@@ -303,16 +316,11 @@ func (d *WorktreeDiff) WriteText(w io.Writer, e *Engine) error {
 			continue
 		}
 		// A type change is a deletion and an addition.
-		del, err := e.diffOne(fd.Old, nil)
-		if err != nil {
-			return err
+		if fd.typeHalves == nil {
+			return fmt.Errorf("%s: a type change without its diff", fd.Path)
 		}
-		add, err := e.diffOne(nil, fd.New)
-		if err != nil {
-			return err
-		}
-		writeFileDiff(&b, FileDiff{Path: fd.Path, Status: DiffDeleted, Old: fd.Old, Hunks: del.Hunks, Binary: del.Binary})
-		writeFileDiff(&b, FileDiff{Path: fd.Path, Status: DiffAdded, New: fd.New, Hunks: add.Hunks, Binary: add.Binary})
+		writeFileDiff(&b, fd.typeHalves[0])
+		writeFileDiff(&b, fd.typeHalves[1])
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
@@ -360,16 +368,16 @@ func fileHeaderName(name string) string {
 }
 
 // diffOne returns the line diff of two entries' contents.
-func (e *Engine) diffOne(old, new *Entry) (*FileDiff, error) {
+func diffOne(old, new *Entry, blobs *store.BlobBatch) (*FileDiff, error) {
 	var a, b []byte
 	var err error
 	if old != nil {
-		if a, err = e.s.GetBlob(old.Hash); err != nil {
+		if a, err = blobs.Get(old.Hash); err != nil {
 			return nil, err
 		}
 	}
 	if new != nil {
-		if b, err = e.s.GetBlob(new.Hash); err != nil {
+		if b, err = blobs.Get(new.Hash); err != nil {
 			return nil, err
 		}
 	}

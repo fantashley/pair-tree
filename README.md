@@ -522,7 +522,11 @@ Pairtree is built so that recording your work can't destroy it:
   and merges take locks in one global order.
 * **Deleting is explicit.** `thread delete` only prints what would go
   until you add `--force`, and keeps the history that a surviving
-  worktree still came from.
+  worktree still came from. The file contents it leaves unreferenced stay
+  in PairDB until `pair-tree gc` deletes them (`--dry-run` says what would
+  go); gc never deletes history, and deletes nothing when it finds
+  damage. Run it once no older `pair-tree` (a long-running `watch`, say)
+  is running.
 * **No credentials in remote URLs' userinfo.** Remote URLs are stored
   without the user name, password or token written before the host
   (`https://TOKEN@host/…`); an `ssh://` URL keeps its user name. A

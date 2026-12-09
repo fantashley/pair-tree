@@ -667,11 +667,16 @@ func (e *Engine) Blame(ctx context.Context, file string, opts BlameOptions) (*Bl
 	if opts.Start < 0 || opts.End < 0 || opts.End > 0 && opts.End < opts.Start {
 		return nil, fmt.Errorf("bad line range %d,%d", opts.Start, opts.End)
 	}
+	// Blame reads blobs: the guard keeps gc from deleting one meanwhile.
+	guard, err := e.s.Lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer guard.Release()
 	b := e.newBlamer(ctx)
 	var res *BlameResult
 	var attrs []lineAttr
 	var repo *gitx.Repo
-	var err error
 	if opts.Revision != "" {
 		res, attrs, repo, err = b.revision(file, opts.Revision)
 	} else {

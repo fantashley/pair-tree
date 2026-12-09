@@ -64,8 +64,13 @@ type Merger struct {
 	Labels MergeLabels
 }
 
-// NewMerger returns a Merger that stores what it makes through blobs.
+// NewMerger returns a Merger that stores what it makes through blobs, and
+// reads through them too. With nil blobs it stores nothing: what it makes
+// stays in memory (a memory batch, see store.NewMemoryBlobs).
 func (e *Engine) NewMerger(blobs *store.BlobBatch, labels MergeLabels) *Merger {
+	if blobs == nil {
+		blobs = e.s.NewMemoryBlobs()
+	}
 	return &Merger{e: e, Blobs: blobs, Labels: labels}
 }
 
@@ -125,15 +130,15 @@ func (m *Merger) MergeEntry(ctx context.Context, p string, base, ours, theirs *E
 	var baseData []byte
 	if baseFile != nil {
 		var err error
-		if baseData, err = m.e.s.GetBlob(baseFile.Hash); err != nil {
+		if baseData, err = m.Blobs.Get(baseFile.Hash); err != nil {
 			return nil, nil, fmt.Errorf("merging %s: %w", p, err)
 		}
 	}
-	oursData, err := m.e.s.GetBlob(ours.Hash)
+	oursData, err := m.Blobs.Get(ours.Hash)
 	if err != nil {
 		return nil, nil, fmt.Errorf("merging %s: %w", p, err)
 	}
-	theirsData, err := m.e.s.GetBlob(theirs.Hash)
+	theirsData, err := m.Blobs.Get(theirs.Hash)
 	if err != nil {
 		return nil, nil, fmt.Errorf("merging %s: %w", p, err)
 	}
@@ -145,12 +150,7 @@ func (m *Merger) MergeEntry(ctx context.Context, p string, base, ours, theirs *E
 	if err != nil {
 		return nil, nil, fmt.Errorf("merging %s: %w", p, err)
 	}
-	var hash string
-	if m.Blobs != nil {
-		hash, err = m.Blobs.Put(merged)
-	} else {
-		hash, err = m.e.s.PutBlob(merged)
-	}
+	hash, err := m.Blobs.Put(merged)
 	if err != nil {
 		return nil, nil, err
 	}

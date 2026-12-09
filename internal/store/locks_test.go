@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -317,5 +318,127 @@ func TestLockCanceled(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		held.Release()
 		t.Fatalf("Lock with a canceled context: %v", err)
+	}
+}
+
+func TestBlobGuard(t *testing.T) {
+	s := newStore(t)
+	other, err := Open(s.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	held, err := s.Lock(ctx, CheckoutLock("c"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !held.HoldsIn(s, GuardKey) || len(held.Keys()) != 1 {
+		t.Fatalf("set %v doesn't hold the guard", held.Keys())
+	}
+	// Nested sets share the hold.
+	inner, err := s.Lock(ctx, ThreadLock("t"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.LockGCExclusive(ctx); !errors.Is(err, ErrGuardHeld) {
+		t.Errorf("exclusive while holding it shared: %v", err)
+	}
+	// Another handle (another process) can't take it exclusive.
+	if _, err := other.LockGCExclusive(ctx2short(t)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("exclusive while shared: %v", err)
+	}
+	inner.Release()
+	if _, err := other.LockGCExclusive(ctx2short(t)); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("exclusive while the outer set holds it: %v", err)
+	}
+	// A retained set drops the guard: it can't store blobs.
+	if err := held.Retain(CheckoutLock("c")); err != nil {
+		t.Fatal(err)
+	}
+	if held.Holds(GuardKey) {
+		t.Error("Retain kept the guard")
+	}
+	if _, err := s.NewBlobBatch(held).Put([]byte("x")); !errors.Is(err, ErrNoGuard) {
+		t.Errorf("put without the guard: %v", err)
+	}
+	if _, err := s.PutBlob(nil, []byte("x")); !errors.Is(err, ErrNoGuard) {
+		t.Errorf("put with no set: %v", err)
+	}
+	ex, err := other.LockGCExclusive(ctx2short(t))
+	if err != nil {
+		t.Fatalf("exclusive once released: %v", err)
+	}
+	// While gc holds it, no set can be taken.
+	if _, err := s.Lock(ctx2short(t), WorktreeLock("w")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a set while gc holds the guard: %v", err)
+	}
+	ex.Release()
+	held.Release()
+	g, err := s.Lock(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Release()
+}
+
+func TestMemoryBlobs(t *testing.T) {
+	s := newStore(t)
+	g, err := s.Lock(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Release()
+	stored, err := s.PutBlob(g, []byte("stored"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := s.NewMemoryBlobs()
+	h, err := m.Put([]byte("memory only"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.HasBlob(h); ok {
+		t.Error("a memory batch stored a blob")
+	}
+	for hash, want := range map[string]string{h: "memory only", stored: "stored"} {
+		if got, err := m.Get(hash); err != nil || string(got) != want {
+			t.Errorf("Get %s: %q, %v", hash, got, err)
+		}
+	}
+	if err := m.Commit(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func ctx2short(t *testing.T) context.Context {
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func TestBlobBatchKeep(t *testing.T) {
+	s := newStore(t)
+	g, err := s.Lock(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Release()
+	h, err := s.PutBlob(g, []byte("kept"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := s.NewBlobBatch(g)
+	if err := b.Keep(h); err != nil {
+		t.Fatal(err)
+	}
+	p, _ := s.blobPath(h)
+	if !b.shards[filepath.Dir(p)] {
+		t.Error("Keep didn't add the blob's folder to the batch's fsyncs")
+	}
+	if err := b.Keep("nothex"); err == nil {
+		t.Error("Keep took an invalid hash")
+	}
+	if err := b.Commit(); err != nil {
+		t.Fatal(err)
 	}
 }

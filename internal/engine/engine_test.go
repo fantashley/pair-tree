@@ -575,7 +575,7 @@ func TestHeadRebuiltFromLog(t *testing.T) {
 	}
 
 	// A head.json behind the log is rebuilt.
-	h, err := e.s.PutBlob([]byte("c\n"))
+	h, err := testPutBlob(e, []byte("c\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1023,4 +1023,14 @@ func TestConflictSidesValidated(t *testing.T) {
 	if err := (Manifest{}).Apply(Edit{Seq: 1, Op: OpWrite, Path: "a", After: &c}); err == nil {
 		t.Error("applied a conflict with a bad side")
 	}
+}
+
+// testPutBlob stores data under the blob guard, as a writer does.
+func testPutBlob(e *Engine, data []byte) (string, error) {
+	held, err := e.s.Lock(context.Background())
+	if err != nil {
+		return "", err
+	}
+	defer held.Release()
+	return e.s.PutBlob(held, data)
 }
