@@ -267,33 +267,53 @@ func (e *Engine) releaseStaleHeld(held *store.Locks, thread string, sessions []S
 // release), holding its thread's lock. Its record stays, so a revert can
 // still revoke it; its tool windows are abandoned. changed reports
 // whether it held a lease.
+//
+// The locks are planned from the record. If the record names a thread
+// whose lock isn't held when it is read again under them (a SessionStart
+// bound it, for the first time or to another thread, in between), it
+// plans again: a lease is never cleared without its thread's lock.
 func (e *Engine) ReleaseSession(ctx context.Context, agent, id string) (s *Session, changed bool, err error) {
 	if _, err := e.Session(agent, id); err != nil {
 		return nil, false, err
 	}
-	err = e.s.WithLocks(ctx, func() ([]store.LockKey, error) {
+	plan := func() ([]store.LockKey, error) {
 		cur, err := e.Session(agent, id)
 		if err != nil || cur.Thread == "" {
 			return nil, err
 		}
 		return []store.LockKey{store.ThreadLock(cur.Thread)}, nil
-	}, func(held *store.Locks) error {
-		// The plan ran again holding the locks: the record's thread is
-		// locked.
-		if s, err = e.Session(agent, id); err != nil {
-			return err
-		}
-		if s.Lease == nil {
-			return nil
-		}
-		s.Lease, changed = nil, true
-		return e.SaveSession(s)
-	})
-	if err != nil {
-		return nil, false, err
 	}
-	return s, changed, nil
+	for range maxReleaseAttempts {
+		replan := false
+		err = e.s.WithLocks(ctx, plan, func(held *store.Locks) error {
+			if err := e.atStep("release-read"); err != nil {
+				return err
+			}
+			if s, err = e.Session(agent, id); err != nil {
+				return err
+			}
+			if s.Thread != "" && !held.HoldsIn(e.s, store.ThreadLock(s.Thread)) {
+				replan = true
+				return nil
+			}
+			if s.Lease == nil {
+				return nil
+			}
+			s.Lease, changed = nil, true
+			return e.SaveSession(s)
+		})
+		if err != nil {
+			return nil, false, err
+		}
+		if !replan {
+			return s, changed, nil
+		}
+	}
+	return nil, false, store.ErrLockSetUnstable
 }
+
+// maxReleaseAttempts bounds ReleaseSession's plans.
+const maxReleaseAttempts = 16
 
 // FindSession finds a session by ID among every agent's sessions.
 func (e *Engine) FindSession(id string) (*Session, error) {

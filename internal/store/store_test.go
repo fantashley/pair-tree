@@ -48,7 +48,7 @@ func TestDefaultHome(t *testing.T) {
 
 func TestOpenCreatesLayout(t *testing.T) {
 	s := newStore(t)
-	for _, d := range []string{"blobs", "projects", "threads", "worktrees", "checkouts", "sessions", "locks"} {
+	for _, d := range []string{"blobs", "projects", "threads", "worktrees", "checkouts", "sessions", "adopt", "locks"} {
 		if st, err := os.Stat(filepath.Join(s.Root(), d)); err != nil || !st.IsDir() {
 			t.Errorf("%s: not a folder (%v)", d, err)
 		}

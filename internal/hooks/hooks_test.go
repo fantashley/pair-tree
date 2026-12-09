@@ -1214,3 +1214,84 @@ func TestReservedCheckout(t *testing.T) {
 	out, _ = e.pre("s1", "toolu_1", "Edit")
 	checkDeny(t, out, "held by an unfinished revert")
 }
+
+// Two sessions starting at once in a folder to adopt record one
+// worktree, and both find its checkout.
+func TestAdoptModeConcurrent(t *testing.T) {
+	home := gittest.Setup(t)
+	s, err := store.Open(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := gittest.Init(t)
+	r.Write("a.txt", "a\n", 0o644)
+	r.Write(engine.SettingsFile, `{"adopt": true}`+"\n", 0o644)
+	r.Commit("one")
+	const n = 4
+	done := make(chan string, n)
+	for i := range n {
+		go func() {
+			data, _ := json.Marshal(map[string]any{"hook_event_name": SessionStart, "session_id": fmt.Sprintf("s%d", i),
+				"cwd": r.Dir, "source": "startup"})
+			var out, errb bytes.Buffer
+			// Each its own engine, as separate hook processes are.
+			Run(context.Background(), engine.New(s), bytes.NewReader(data), &out, &errb,
+				Options{FindAgent: func() *proc.Process { return nil }})
+			done <- errb.String()
+		}()
+	}
+	for range n {
+		// The sessions that lose the lease say so, and nothing else.
+		if errs := <-done; errs != "" && !strings.Contains(errs, "another live session") {
+			t.Errorf("stderr %q", errs)
+		}
+	}
+	eng := engine.New(s)
+	wts, err := eng.ListWorktrees("")
+	if err != nil || len(wts) != 1 {
+		t.Fatalf("worktrees %+v %v", wts, err)
+	}
+	w, ref, err := eng.FindCheckout(r.Dir)
+	if err != nil || w.ID != wts[0].ID || w.Owner == "" {
+		t.Fatalf("checkout %+v of %+v: %v", ref, w, err)
+	}
+	bound := 0
+	for i := range n {
+		sess, err := eng.Session(Agent, fmt.Sprintf("s%d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		switch {
+		case sess.Lease != nil && sess.Thread == w.Owner:
+			bound++
+		case sess.Lease == nil && strings.Contains(sess.Unbound, w.Owner):
+		default:
+			t.Errorf("session %+v", sess)
+		}
+	}
+	if bound != 1 {
+		t.Errorf("%d sessions hold the lease", bound)
+	}
+}
+
+// SessionStart in a checkout removes the intent an adopt of it left when
+// it was interrupted after registering the checkout.
+func TestSessionStartSettlesAdopt(t *testing.T) {
+	e := newEnv(t)
+	p, err := e.eng.Store().AdoptPath(store.FolderKey(e.repo.Dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.eng.Store().WriteJSON(p, map[string]any{"path": e.repo.Dir, "worktree": e.wt, "time": time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, errs := e.start("s1"); errs != "" {
+		t.Fatalf("stderr %q", errs)
+	}
+	if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("intent left: %v", err)
+	}
+	if s := e.session("s1"); s.Lease == nil {
+		t.Fatalf("session %+v", s)
+	}
+}

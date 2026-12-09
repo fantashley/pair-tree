@@ -278,6 +278,9 @@ type MountOptions struct {
 	Existing bool
 	// Output receives the prepare script's output. nil discards it.
 	Output io.Writer
+	// fresh is set by AdoptFolder, which holds Dir's folder lock: the
+	// worktree must be as its create left it (see errAdoptTaken).
+	fresh bool
 }
 
 // Mounted is the result of Mount.
@@ -354,7 +357,7 @@ func (e *Engine) Mount(ctx context.Context, opts MountOptions) (*Mounted, error)
 		if opts.Dir == "" {
 			return nil, errors.New("--existing-checkout needs the folder to adopt")
 		}
-		return e.adopt(ctx, w, opts.Dir)
+		return e.adopt(ctx, w, opts.Dir, opts.fresh)
 	}
 	return e.mountManaged(ctx, w, p, opts)
 }
@@ -375,7 +378,16 @@ func (e *Engine) lockedWorktree(id string) (*Worktree, *State, error) {
 	return w, st, nil
 }
 
-func (e *Engine) adopt(ctx context.Context, w *Worktree, dir string) (*Mounted, error) {
+// errAdoptTaken is returned by an AdoptFolder's mount for a worktree
+// that something else took up since its create: an owner, a checkout, a
+// pending owner event, a revert holding it, or records (edits, a merge)
+// that moved its head past the folder's files.
+var errAdoptTaken = errors.New("was taken up since the adopt created it")
+
+// adopt adopts dir as a checkout of w. Unless fresh (an AdoptFolder,
+// which holds it already), it takes dir's folder lock with the others,
+// so it never races an adopt of the same folder.
+func (e *Engine) adopt(ctx context.Context, w *Worktree, dir string, fresh bool) (*Mounted, error) {
 	repo, err := gitx.Open(ctx, dir)
 	if err != nil {
 		return nil, fmt.Errorf("adopting %s: %w", dir, err)
@@ -390,7 +402,11 @@ func (e *Engine) adopt(ctx context.Context, w *Worktree, dir string) (*Mounted, 
 			repo.Dir, id, kind, ident, w.ID, w.Project)
 	}
 	co := Checkout{ID: store.NewID(store.PrefixCheckout), Worktree: w.ID, Path: repo.Dir, Kind: CheckoutAdopted}
-	held, err := e.s.Lock(ctx, store.CheckoutLock(co.ID), store.WorktreeLock(w.ID), store.ProjectLock(w.Project))
+	keys := []store.LockKey{store.CheckoutLock(co.ID), store.WorktreeLock(w.ID), store.ProjectLock(w.Project)}
+	if !fresh {
+		keys = append(keys, store.FolderLock(store.FolderKey(co.Path)))
+	}
+	held, err := e.s.Lock(ctx, keys...)
 	if err != nil {
 		return nil, err
 	}
@@ -401,6 +417,9 @@ func (e *Engine) adopt(ctx context.Context, w *Worktree, dir string) (*Mounted, 
 	}
 	if err := e.checkPathFree(co.Path); err != nil {
 		return nil, err
+	}
+	if fresh && (w.Owner != "" || len(w.Checkouts) > 0 || w.PendingEvent != nil || w.ReservedBy != "" || st.Seq != 0) {
+		return nil, fmt.Errorf("worktree %s %w", w.ID, errAdoptTaken)
 	}
 	// Nothing is written, so no conflict's disk form is on disk yet: the
 	// record leaves the conflicts out, so the first sync sees them as the
@@ -415,6 +434,8 @@ func (e *Engine) adopt(ctx context.Context, w *Worktree, dir string) (*Mounted, 
 	if err := e.register(ctx, w, &co); err != nil {
 		return nil, err
 	}
+	// An interrupted adopt's intent, if any, is settled by the next
+	// adopt or SessionStart here (see SettleAdopt).
 	return &Mounted{ID: co.ID, Worktree: w.ID, Path: co.Path, Kind: co.Kind, Seq: st.Seq, Conflicts: conflictPaths(st.Manifest)}, nil
 }
 

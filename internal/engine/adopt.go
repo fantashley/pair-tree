@@ -1,0 +1,309 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/fantashley/pair-tree/internal/gitx"
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+// adoptIntent is an unfinished adopt's record, adopt/<key>.json: the
+// folder and the ID of the worktree it records from it. It is written
+// before the create and removed once the folder is a checkout, so an
+// adopt that was interrupted in between is finished by the next one
+// with the same worktree. See docs/DESIGN.md, "Adopting a folder".
+type adoptIntent struct {
+	Path     string    `json:"path"`
+	Worktree string    `json:"worktree"`
+	Time     time.Time `json:"time"`
+}
+
+// Adopted is the result of AdoptFolder.
+type Adopted struct {
+	Worktree Worktree    `json:"worktree"`
+	Checkout CheckoutRef `json:"checkout"`
+	// Existing is true if the folder was a checkout already: another
+	// adopt got there first.
+	Existing bool `json:"existing,omitempty"`
+	// Resumed is true if it finished an interrupted adopt, with the
+	// worktree that one recorded.
+	Resumed  bool     `json:"resumed,omitempty"`
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// AdoptFolder adopts the top-level folder of the Git repository dir as
+// a checkout of a worktree recorded from its working copy, as
+// `worktree create --from-working-copy` and `worktree mount WT DIR
+// --existing-checkout` would, unless it is a checkout already. It holds
+// the folder's lock throughout (and an explicit mount of the folder takes
+// it too), so of two adopts of one folder only one records a worktree,
+// and the other returns its checkout (Existing). An adopt interrupted
+// between the create and the mount left its intent: the next one
+// finishes it with the same worktree, unless something else took that
+// worktree up meanwhile (then it is left as it is, and the adopt starts
+// afresh).
+func (e *Engine) AdoptFolder(ctx context.Context, dir string) (*Adopted, error) {
+	repo, err := gitx.Open(ctx, dir)
+	if err != nil {
+		return nil, err
+	}
+	top := repo.Dir
+	key := store.FolderKey(top)
+	intentPath, err := e.s.AdoptPath(key)
+	if err != nil {
+		return nil, err
+	}
+	held, err := e.s.Lock(ctx, store.FolderLock(key))
+	if err != nil {
+		return nil, err
+	}
+	defer held.Release()
+
+	intent, hasIntent, err := e.readAdoptIntent(intentPath, top)
+	if err != nil {
+		return nil, err
+	}
+	out := &Adopted{}
+	var pending *adoptIntent
+	if hasIntent {
+		pending = &intent
+	}
+	if done, err := e.adoptedAlready(ctx, top, intentPath, pending, out); err != nil {
+		return nil, err
+	} else if done {
+		return out, nil
+	}
+
+	reuse := false
+	if hasIntent {
+		// The interrupted adopt may have stopped before its intent was
+		// durable: make it so before anything relies on it.
+		if err := store.SyncDir(filepath.Dir(intentPath)); err != nil {
+			return nil, err
+		}
+		var warning string
+		reuse, warning, err = e.resumeAdopt(ctx, repo, intent)
+		if err != nil {
+			return nil, err
+		}
+		if warning != "" {
+			out.Warnings = append(out.Warnings, warning)
+		}
+		out.Resumed = reuse
+	}
+	for attempt := 0; ; attempt++ {
+		if !reuse {
+			intent = adoptIntent{Path: top, Worktree: store.NewID(store.PrefixWorktree), Time: e.now()}
+			if err := e.atStep("adopt-intent"); err != nil {
+				return nil, err
+			}
+			if err := e.s.WriteJSON(intentPath, &intent); err != nil {
+				return nil, err
+			}
+			created, err := e.CreateWorktree(ctx, CreateOptions{Repo: top, FromWorkingCopy: true, id: intent.Worktree})
+			if err != nil {
+				return nil, err
+			}
+			out.Warnings = append(out.Warnings, created.Warnings...)
+		}
+		if err := e.atStep("adopt-mount"); err != nil {
+			return nil, err
+		}
+		m, err := e.Mount(ctx, MountOptions{Worktree: intent.Worktree, Dir: top, Existing: true, fresh: true})
+		if (errors.Is(err, errAdoptTaken) || errors.Is(err, ErrNotFound)) && attempt < 2 {
+			// Taken up (or tombstoned, or deleted) between its create (or
+			// the check above) and this mount: leave it, and start afresh.
+			out.Warnings = append(out.Warnings, fmt.Sprintf("worktree %s, from an adopt of %s, %v; left as it is", intent.Worktree, top, errAdoptTaken))
+			reuse, out.Resumed = false, false
+			continue
+		}
+		if err != nil {
+			// The intent stays: the next adopt mounts the same worktree.
+			return nil, err
+		}
+		out.Warnings = append(out.Warnings, m.Warnings...)
+		if err := e.atStep("adopt-done"); err != nil {
+			return nil, err
+		}
+		// The folder is a checkout now, durably (register syncs its
+		// folders): a failure here leaves the intent for the next adopt
+		// to remove.
+		if err := e.s.RemoveFile(intentPath); err != nil {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("removing %s: %v", intentPath, err))
+		}
+		w, err := e.Worktree(intent.Worktree)
+		if err != nil {
+			return nil, err
+		}
+		out.Worktree, out.Checkout = *w, CheckoutRef{ID: m.ID, Path: m.Path}
+		return out, nil
+	}
+}
+
+// SettleAdopt settles the intent an interrupted adopt of the folder dir
+// left, if the folder is a checkout now: registered by that adopt, or by
+// an explicit mount, of its worktree or another (see adoptedAlready). It
+// returns the warnings as its error. SessionStart calls it in a
+// checkout: it reads nothing but the intent's file unless there is one.
+func (e *Engine) SettleAdopt(ctx context.Context, dir string) error {
+	dir, err := filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
+	if dir, err = filepath.EvalSymlinks(dir); err != nil {
+		return err
+	}
+	key := store.FolderKey(dir)
+	intentPath, err := e.s.AdoptPath(key)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Lstat(intentPath); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	held, err := e.s.Lock(ctx, store.FolderLock(key))
+	if err != nil {
+		return err
+	}
+	defer held.Release()
+	intent, hasIntent, err := e.readAdoptIntent(intentPath, dir)
+	if err != nil || !hasIntent {
+		return err
+	}
+	out := &Adopted{}
+	if _, err := e.adoptedAlready(ctx, dir, intentPath, &intent, out); err != nil {
+		return err
+	}
+	return errors.Join(warningErrors(out.Warnings)...)
+}
+
+func warningErrors(ws []string) []error {
+	var errs []error
+	for _, w := range ws {
+		errs = append(errs, errors.New(w))
+	}
+	return errs
+}
+
+func (e *Engine) readAdoptIntent(intentPath, top string) (intent adoptIntent, ok bool, err error) {
+	if err := store.ReadJSON(intentPath, &intent); errors.Is(err, fs.ErrNotExist) {
+		return intent, false, nil
+	} else if err != nil {
+		return intent, false, err
+	}
+	if intent.Path != top || !store.HasPrefix(intent.Worktree, store.PrefixWorktree) {
+		return intent, false, fmt.Errorf("%s doesn't record an adopt of %s", intentPath, top)
+	}
+	return intent, true, nil
+}
+
+// adoptedAlready reports whether the folder top is a checkout already,
+// filling out: adopted by another adopt, by an interrupted one that got
+// as far as registering it, or by an explicit mount. Then it settles the
+// intent, if any: if the checkout isn't of the intent's worktree, a
+// never-published worktree's folder is removed, and a published one is
+// left detached, with a warning; then, once the registration is durable
+// (an interrupted adopt may not have synced its folders), the intent is
+// removed. The caller holds the folder's lock.
+func (e *Engine) adoptedAlready(ctx context.Context, top, intentPath string, intent *adoptIntent, out *Adopted) (bool, error) {
+	w, ref, err := e.CheckoutAt(top)
+	if errors.Is(err, ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	out.Worktree, out.Checkout, out.Existing = *w, *ref, true
+	if intent == nil {
+		return true, nil
+	}
+	if intent.Worktree != w.ID {
+		switch _, err := e.Worktree(intent.Worktree); {
+		case errors.Is(err, ErrNotFound):
+			if err := e.removeUnpublished(ctx, intent.Worktree); err != nil {
+				return true, err
+			}
+		case err != nil:
+			return true, err
+		default:
+			out.Warnings = append(out.Warnings, fmt.Sprintf("worktree %s, from an interrupted adopt of %s, is left detached: the folder is checkout %s of worktree %s now",
+				intent.Worktree, top, ref.ID, w.ID))
+		}
+	}
+	wdir, err := e.s.WorktreeDir(w.ID)
+	if err != nil {
+		return true, err
+	}
+	for _, d := range []string{filepath.Join(e.s.Root(), "checkouts"), wdir} {
+		if err := store.SyncDir(d); err != nil {
+			out.Warnings = append(out.Warnings, fmt.Sprintf("leaving %s: syncing %s: %v", intentPath, d, err))
+			return true, nil
+		}
+	}
+	if err := e.s.RemoveFile(intentPath); err != nil {
+		out.Warnings = append(out.Warnings, fmt.Sprintf("removing %s: %v", intentPath, err))
+	}
+	return true, nil
+}
+
+// resumeAdopt decides how to finish the interrupted adopt intent, the
+// caller holding the folder's lock: reuse is true if its worktree can be
+// mounted as it is. A worktree that was never published is removed (its
+// unpublished folder, if any: no one reads it), and the adopt starts
+// afresh with a new ID, so an ID is never used twice. If something else
+// took the worktree up since (an owner, a checkout, a revert holding
+// it), or it belongs to another project now, it is left alone: warning
+// says so, and the adopt starts afresh too.
+func (e *Engine) resumeAdopt(ctx context.Context, repo *gitx.Repo, intent adoptIntent) (reuse bool, warning string, err error) {
+	w, err := e.Worktree(intent.Worktree)
+	if errors.Is(err, ErrNotFound) {
+		return false, "", e.removeUnpublished(ctx, intent.Worktree)
+	}
+	if err != nil {
+		return false, "", err
+	}
+	remotes, err := repo.Remotes(ctx)
+	if err != nil {
+		return false, "", err
+	}
+	kind, ident := ProjectIdentity(repo.Dir, remotes)
+	switch {
+	case w.Tombstone || w.Owner != "" || len(w.Checkouts) > 0 || w.PendingEvent != nil || w.ReservedBy != "":
+		return false, fmt.Sprintf("worktree %s, from an interrupted adopt of %s, is in use elsewhere now; left as it is", w.ID, repo.Dir), nil
+	case w.Project != ProjectID(kind, ident):
+		return false, fmt.Sprintf("worktree %s, from an interrupted adopt of %s, belongs to another project now; left as it is", w.ID, repo.Dir), nil
+	}
+	return true, "", nil
+}
+
+// removeUnpublished removes the folder of an interrupted create of the
+// worktree id, if there is one, holding its lock: without worktree.json,
+// no one reads it.
+func (e *Engine) removeUnpublished(ctx context.Context, id string) error {
+	dir, err := e.s.WorktreeDir(id)
+	if err != nil {
+		return err
+	}
+	held, err := e.s.Lock(ctx, store.WorktreeLock(id))
+	if err != nil {
+		return err
+	}
+	defer held.Release()
+	if _, err := e.Worktree(id); err == nil {
+		return fmt.Errorf("worktree %s was published meanwhile", id)
+	} else if !errors.Is(err, ErrNotFound) {
+		return err
+	}
+	if err := e.atStep("adopt-remove"); err != nil {
+		return err
+	}
+	return e.s.RemoveTree(dir)
+}

@@ -185,9 +185,11 @@ happened, then carry on without Pairtree if it blocks you.
   but a torn append, and refuses (changing nothing) when the tail itself
   is damaged. `HasBatch` is for sync and revert recovery.
 * Locks: `s.Lock(ctx, keys...)` (none if `ctx` is done) takes a whole set in the global order
-  (checkout → worktree → thread → project, ascending ID). Never call `Lock`
-  while holding another set. `s.WithLocks(ctx, plan, fn)` implements
-  compute, lock, re-read, retry.
+  (folder → checkout → worktree → thread → project, ascending ID). Never call `Lock`
+  while holding another set, except that an adopt holding a folder lock
+  (`FolderLock(FolderKey(path))`) takes a create's and a mount's sets in
+  turn. `s.WithLocks(ctx, plan, fn)` implements
+  compute, lock, re-read, retry. `s.AdoptPath(key)` → `adopt/<key>.json`.
 
 `internal/gitx` (issue 2): every call takes a `ctx` and runs `git -C dir`,
 with `GIT_DIR` and friends removed from the environment. `gitx.Open`
@@ -425,7 +427,9 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   Unbound, Transcript, Started}` in `sessions/<agent>/<id>.json`
   (`Session`, `SaveSession` under the thread's lock, `Sessions`,
   `ThreadSessions`, `FindSession`, `ListSessions` →
-  `SessionStatus{Session, State}`, `ReleaseSession`). `Lease{ID, PID,
+  `SessionStatus{Session, State}`, `ReleaseSession`, which plans again
+  when the record names a thread whose lock it doesn't hold; step
+  `release-read`). `Lease{ID, PID,
   Start, Seen}` (`NewLease(p)`); `LeaseState` → live/stale/released/revoked/unbound;
   An unbound session (`Unbound` set) keeps `Thread` and `Epoch`.
   `Revoked(s, t)` is `s.Epoch < t.Epoch` (the revert raises
@@ -435,6 +439,20 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   and `Abandoning()`.
 * `Settings{Adopt, ToolWindowLimit}` from `.pairtree/settings.json`
   (`ReadSettings(dir)`, `WindowLimit()`, default 10m).
+* `e.AdoptFolder(ctx, dir)` → `Adopted{Worktree, Checkout, Existing,
+  Resumed, Warnings}` (`adopt.go`): create from the working copy and
+  mount `--existing-checkout`, under the folder's lock, with an intent
+  (`adopt/<key>.json`: path, worktree ID, chosen beforehand through the
+  unexported `CreateOptions.id`) that lets the next adopt finish an
+  interrupted one with the same worktree, if its mount (unexported
+  `MountOptions.fresh`) finds it untouched under the worktree's lock
+  (else `errAdoptTaken`, and it starts afresh); a never-published one's
+  folder is removed (`removeUnpublished`) and it starts afresh with a new
+  ID. Steps: `adopt-intent`, `adopt-remove`, `adopt-mount`, `adopt-done`
+  (and create's and mount's own). The
+  SessionStart hook calls it, and `SettleAdopt(ctx, dir)` in a
+  checkout (removes an intent left after registration). Explicit
+  `Mount{Existing}` takes the folder lock too.
 * `proc`: `Lookup(pid)` → `Info{Process{PID, Start}, PPID, Exe, Args}`
   (`/proc/<pid>/stat` field 22 on Linux, `ps -o lstart=` on macOS),
   `Alive(Process)`, `FindAncestor`, `IsClaudeCode`.

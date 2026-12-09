@@ -6,6 +6,8 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -43,7 +45,7 @@ func DefaultHome() (string, error) {
 }
 
 // topDirs are PairDB's top-level folders.
-var topDirs = []string{"blobs", "projects", "threads", "worktrees", "checkouts", "sessions", "locks"}
+var topDirs = []string{"blobs", "projects", "threads", "worktrees", "checkouts", "sessions", "adopt", "locks"}
 
 // Open opens the PairDB folder at root, creating it and its top-level
 // folders durably if they don't exist.
@@ -244,6 +246,20 @@ func (s *Store) WorktreeDir(id string) (string, error) {
 // CheckoutPath returns checkouts/<id>.json.
 func (s *Store) CheckoutPath(id string) (string, error) {
 	return s.objectPath(id, "checkouts", id+".json")
+}
+
+// FolderKey returns the key that names a folder, given its absolute path
+// with symbolic links resolved, in folder locks and adopt/: the SHA-256 of
+// the path, in hex.
+func FolderKey(path string) string {
+	sum := sha256.Sum256([]byte(path))
+	return hex.EncodeToString(sum[:])
+}
+
+// AdoptPath returns adopt/<key>.json, the record of an unfinished adopt
+// of the folder whose FolderKey is key.
+func (s *Store) AdoptPath(key string) (string, error) {
+	return s.objectPath(key, "adopt", key+".json")
 }
 
 // SessionPath returns sessions/<agent>/<id>.json.

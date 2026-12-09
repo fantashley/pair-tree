@@ -26,6 +26,10 @@ type CreateOptions struct {
 	// FromWorkingCopy records the files on disk instead: tracked files and
 	// untracked files Git doesn't ignore. It can't be combined with Rev.
 	FromWorkingCopy bool
+	// id, if set, is the new worktree's ID, chosen beforehand by an adopt
+	// (see AdoptFolder), which records it in its intent first. A create
+	// refuses an ID that is already published.
+	id string
 }
 
 // Skipped is a path a create didn't record, and why.
@@ -97,7 +101,12 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 		}
 	}
 
-	w := Worktree{ID: store.NewID(store.PrefixWorktree), Repo: repo.Dir}
+	w := Worktree{ID: opts.id, Repo: repo.Dir}
+	if w.ID == "" {
+		w.ID = store.NewID(store.PrefixWorktree)
+	} else if !store.HasPrefix(w.ID, store.PrefixWorktree) {
+		return nil, fmt.Errorf("%q is not a worktree ID", w.ID)
+	}
 	out := &Created{Skipped: []Skipped{}}
 	blobs := e.s.NewBlobBatch()
 	var m Manifest
@@ -165,6 +174,16 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 	// nothing names.
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	if opts.id != "" {
+		// An interrupted create of this ID left at most an unpublished
+		// folder, which this one overwrites.
+		if _, err := e.Worktree(w.ID); !errors.Is(err, ErrNotFound) {
+			if err == nil {
+				err = fmt.Errorf("worktree %s already exists", w.ID)
+			}
+			return nil, err
+		}
 	}
 	p, created, err := e.findProject(held, kind, ident, repo.Dir, remotes)
 	if err != nil {

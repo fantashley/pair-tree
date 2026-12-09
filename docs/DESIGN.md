@@ -175,6 +175,7 @@ $PAIRTREE_HOME/
                                  manifest, pending sync, stat cache, the
                                  commit HEAD was at when a sync last looked
   sessions/claude-code/<session-id>.json   binding, epoch, lease
+  adopt/<folder-key>.json   an unfinished adopt: the folder and its worktree's id
   locks/                    advisory lock files
 ```
 
@@ -506,6 +507,20 @@ then project locks, and within each class, ascending by id. A command that needs
 computes the set, takes them in that order, then **re-reads** the state it
 depends on (owners, checkouts, `turn.json`). If the set it needs has
 changed, it releases everything and starts over.
+
+A **folder lock**, keyed by the SHA-256 of a folder's path (absolute,
+symlinks resolved), comes before every other class. Adopting a folder
+takes one: the Claude Code integration's adopt (see [Adopting a
+folder](#adopting-a-folder)) holds it while it takes a create's set and
+then a mount's, one after the other, which keeps the order since nothing
+takes a folder lock while it holds another lock; `worktree mount
+--existing-checkout` takes it in its own set.
+
+`pair-tree session release` plans its locks from the session record and
+re-reads the record under them: if it names a thread whose lock isn't held
+(a SessionStart bound it in between, for the first time or to another
+thread), the release plans again, so a lease is never cleared without its
+thread's lock.
 
 ## Sync
 
@@ -1006,6 +1021,43 @@ anything in `.pairtree/`. With `"adopt": true` in
 `.pairtree/settings.json`, the Claude Code integration creates the worktree
 with `--from-working-copy`, so there is no difference to begin with.
 
+### Adopting a folder
+
+The Claude Code integration's adopt (`AdoptFolder`) is a create followed
+by a mount, and two sessions may start in one folder at once. It runs
+under the folder's lock, from start to end:
+
+1. If the folder is a checkout already, another adopt won: it returns that
+   checkout (removing a leftover intent, below).
+2. Otherwise it writes an **intent**, `adopt/<folder-key>.json`, with the
+   folder and the ID of the worktree it is about to record, then creates
+   the worktree with that ID from the working copy, mounts it
+   (`--existing-checkout`), and removes the intent.
+
+An explicit `worktree mount --existing-checkout` takes the folder's lock
+too, so nothing else can make the folder a checkout meanwhile, and a lost
+race records nothing. An adopt interrupted between the create and the
+mount leaves its intent for the next one, which first fsyncs `adopt/` (the
+interrupted write may not have) and then finishes it with the same
+worktree, if that was published and is still as its create left it. A
+worktree that was never published has its folder, if any, removed (no one
+reads a folder without `worktree.json`), and the adopt starts afresh with
+a new ID, so no ID is ever used twice. The mount checks that under the worktree's lock: no owner, no
+checkout, no pending owner event, no revert holding it, and no records (a
+merge into it would have moved its head past the folder's files). A
+worktree taken up in any of these ways, or that belongs to another project
+now, is left as it is, with a warning, and the adopt starts afresh with a
+new intent. Nothing is ever deleted: reusing rather than removing the
+worktree means an adopt never has to prove that no one refers to a
+published worktree (a merge may name it as its source). An adopt
+interrupted after registering the checkout leaves only its intent: the
+next adopt, or SessionStart in the checkout (which looks for the intent's
+file), fsyncs the folders the registration renamed into and then removes
+it. The same happens when an explicit mount made the folder a checkout
+of another worktree after an adopt was interrupted: then the intent's
+worktree, if it was never published, has its folder removed, and if it
+was, it is left detached with a warning.
+
 **Records.** `checkouts/<id>.json` holds the checkout's path (absolute,
 symlinks resolved), worktree, kind (`managed` or `adopted`), last-synced
 state (`synced`: the worktree's sequence and manifest, and its
@@ -1392,8 +1444,9 @@ to check that they come from the lease's.
 SessionStart in a plain project folder with `"adopt": true` finds the Git
 top level above the session's folder, runs the equivalent of `worktree
 create --from-working-copy` and `worktree mount WT TOP --existing-checkout`,
-then binds as in a checkout. If another session adopted the folder first,
-it binds to that checkout instead. A revoked session's SessionStart adds
+then binds as in a checkout, all under the folder's lock (see
+[Adopting a folder](#adopting-a-folder)). If another session adopted the
+folder first, it binds to that checkout instead, and records no worktree. A revoked session's SessionStart adds
 context telling the agent it is revoked. A new session that binds to a
 thread that has been reverted (its epoch is above 0) gets the thread's
 visible messages as context (`hookSpecificOutput.additionalContext`), the

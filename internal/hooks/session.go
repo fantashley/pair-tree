@@ -200,6 +200,10 @@ func (h *handler) bind() error {
 		}
 	} else if err != nil {
 		return err
+	} else if err := h.eng.SettleAdopt(h.ctx, ref.Path); err != nil {
+		// An adopt of this folder was interrupted after it registered
+		// the checkout; the next SessionStart tries again.
+		h.warn("finishing the adopt of %s: %v", ref.Path, err)
 	}
 	thread := w.Owner
 	for attempt := 0; thread == "" && attempt < 3; attempt++ {
@@ -295,29 +299,16 @@ func (h *handler) adopt(dir string) (*engine.Worktree, *engine.CheckoutRef, erro
 	if !settings.Adopt {
 		return nil, nil, nil
 	}
-	created, err := h.eng.CreateWorktree(h.ctx, engine.CreateOptions{Repo: top, FromWorkingCopy: true})
+	// The engine adopts it under the folder's lock: if another session
+	// adopted it first, this returns that checkout.
+	a, err := h.eng.AdoptFolder(h.ctx, top)
 	if err != nil {
 		return nil, nil, fmt.Errorf("adopting %s: %w", top, err)
 	}
-	for _, w := range created.Warnings {
+	for _, w := range a.Warnings {
 		h.warn("%s", w)
 	}
-	m, err := h.eng.Mount(h.ctx, engine.MountOptions{Worktree: created.Worktree.ID, Dir: top, Existing: true})
-	if err != nil {
-		// Another session may have adopted it first.
-		if w, ref, ferr := h.eng.FindCheckout(dir); ferr == nil {
-			return w, ref, nil
-		}
-		return nil, nil, fmt.Errorf("adopting %s: %w", top, err)
-	}
-	for _, w := range m.Warnings {
-		h.warn("%s", w)
-	}
-	w, err := h.eng.Worktree(created.Worktree.ID)
-	if err != nil {
-		return nil, nil, err
-	}
-	return w, &engine.CheckoutRef{ID: m.ID, Path: m.Path}, nil
+	return &a.Worktree, &a.Checkout, nil
 }
 
 // maxContext bounds the transcript given as context, in bytes: the

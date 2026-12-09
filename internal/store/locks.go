@@ -14,10 +14,16 @@ import (
 // LockClass is the kind of object a lock protects. Classes are listed in the
 // global lock order: every command takes all its checkout locks, then all
 // its worktree locks, then thread locks, then project locks.
+//
+// A folder lock comes before all of them. It serializes adopting one
+// project folder, which runs a create and then a mount: a command holding
+// a folder lock may take other sets one after another (each in order),
+// since nothing takes a folder lock while it holds another lock.
 type LockClass int
 
 const (
-	LockCheckout LockClass = iota
+	LockFolder LockClass = iota
+	LockCheckout
 	LockWorktree
 	LockThread
 	LockProject
@@ -25,6 +31,8 @@ const (
 
 func (c LockClass) String() string {
 	switch c {
+	case LockFolder:
+		return "folder"
 	case LockCheckout:
 		return "checkout"
 	case LockWorktree:
@@ -45,7 +53,9 @@ type LockKey struct {
 
 func (k LockKey) String() string { return k.Class.String() + ":" + k.ID }
 
-// CheckoutLock, WorktreeLock, ThreadLock and ProjectLock build lock keys.
+// FolderLock, CheckoutLock, WorktreeLock, ThreadLock and ProjectLock
+// build lock keys. A folder lock's id is the folder's key (FolderKey).
+func FolderLock(key string) LockKey  { return LockKey{LockFolder, key} }
 func CheckoutLock(id string) LockKey { return LockKey{LockCheckout, id} }
 func WorktreeLock(id string) LockKey { return LockKey{LockWorktree, id} }
 func ThreadLock(id string) LockKey   { return LockKey{LockThread, id} }
@@ -155,7 +165,7 @@ func (l *Locks) Retain(keep ...LockKey) error {
 
 func (s *Store) lockPath(k LockKey) (string, error) {
 	switch k.Class {
-	case LockCheckout, LockWorktree, LockThread, LockProject:
+	case LockFolder, LockCheckout, LockWorktree, LockThread, LockProject:
 	default:
 		return "", fmt.Errorf("unknown lock class %d", int(k.Class))
 	}
