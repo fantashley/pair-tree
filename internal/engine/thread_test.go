@@ -236,9 +236,6 @@ func TestAppendUserSyncsFirst(t *testing.T) {
 	if len(res.Syncs) != 0 || !reflect.DeepEqual(res.Event.Heads, Heads{w.ID: 2, w2.ID: 0}) || res.Event.Author != "claude-code" {
 		t.Errorf("agent append: %+v", res)
 	}
-	if _, err := e.AppendMessage(context.Background(), thread, MessageOptions{Role: RoleSystem, Text: "x", Sync: true}); err == nil {
-		t.Error("a system message synced")
-	}
 	if _, err := e.AppendMessage(context.Background(), thread, MessageOptions{Role: RoleAgent, Author: "Claude Code", Text: "x"}); err == nil {
 		t.Error("an agent name that isn't an object ID was accepted")
 	}
@@ -273,6 +270,17 @@ func TestAppendUserSyncsFirst(t *testing.T) {
 		if ev.Seq != int64(i+1) || ev.Batch == "" || ev.Time.IsZero() {
 			t.Errorf("event %d: %+v", i, ev)
 		}
+	}
+
+	// A system message (a task notification the hook records) can sync
+	// first too, as the person.
+	write(t, a, "sys.txt", "person edit\n", 0o644)
+	res = appendMsg(t, e, thread, MessageOptions{Role: RoleSystem, Author: "claude-code", Text: "x", Sync: true})
+	if len(res.Syncs) != 2 || res.Event.Role != RoleSystem || res.Event.Author != "claude-code" || res.Event.Heads[w.ID] != 5 {
+		t.Errorf("system append with a sync: %+v", res)
+	}
+	if eds := allEdits(t, e, w.ID); eds[len(eds)-1].Author != (Author{AuthorHuman, "Pat Person"}) {
+		t.Errorf("last edit %+v", eds[len(eds)-1])
 	}
 }
 

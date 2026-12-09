@@ -10,11 +10,64 @@ on isolated copies of a project, rewind a thread to any earlier point, fork
 and merge threads, and see which agent wrote each line.
 
 The CLI is `pair-tree`. It is local-first: all state lives in plain files on
-your machine.
+your machine, and your project stays an ordinary Git repository.
 
-> Status: early development. See [docs/DESIGN.md](docs/DESIGN.md) for the
-> model and the [issues](https://github.com/fantashley/pair-tree/issues) for
-> the roadmap.
+```console
+$ pair-tree blame greet.py
+Ashley       git 44211dda962b       2026-12-09 07:18 1) def hello(name):
+Ashley       wt_ql6ed2i3mb5j@2      2026-12-09 07:18 2)     return f"Hi, {name}!"
+claude-code  thread_qtbp5xngbksg#2  2026-12-09 07:18 3)
+claude-code  thread_qtbp5xngbksg#2  2026-12-09 07:18 4) def goodbye(name):
+claude-code  thread_qtbp5xngbksg#4  2026-12-09 07:18 5)     return f"GOODBYE, {name.upper()}!"
+```
+
+Each line names who wrote it, and where: a Git commit, a recorded edit, or
+the thread and turn of the conversation that asked for it
+(`thread show thread_qtbp5xngbksg --messages 4` shows that prompt).
+
+* [How it works](#how-it-works)
+* [Install](#install)
+* [Getting started](#getting-started)
+* [Recording Claude Code](#recording-claude-code)
+* [Threads](#threads)
+* [Conflicts](#conflicts)
+* [Using the history](#using-the-history): [blame](#blame),
+  [revert](#revert-a-thread), [fork](#fork-a-thread),
+  [diff and merge](#diff-and-merge-worktrees)
+* [Safety](#safety)
+* [Status](#status)
+
+## How it works
+
+* A **project** is a Git repository's top folder. Pairtree records the
+  files Git tracks plus the untracked files Git doesn't ignore.
+* A **worktree** is a copy of a project's files whose history Pairtree
+  records edit by edit: every write, delete and rename, who made it (a
+  person or an agent), and when. It is not a `git worktree`.
+* A **checkout** is a worktree as real files in a folder, so your editor,
+  terminal and build tools use it as usual. It can be your existing clone
+  (adopted as it is) or a fresh clone Pairtree makes. Pairtree keeps
+  checkouts and worktrees in sync both ways; a worktree can have several
+  checkouts.
+* A **thread** is a conversation with an agent: the person's prompts, the
+  agent's replies, and the worktrees it owns. Each worktree has one owner
+  thread at a time, so every edit belongs to a thread and every message
+  records how far each of its worktrees had got.
+
+```
+thread (conversation with an agent)
+  └─ works on ─▶ project (a Git repository folder)
+                   └─ via ─▶ Pairtree worktree (files + history, in PairDB)
+                               └─ mounted as ─▶ checkout (real files on disk)
+```
+
+Everything lives in **PairDB**, a folder of plain files:
+`$PAIRTREE_HOME`, by default `$XDG_DATA_HOME/pairtree`
+(`~/.local/share/pairtree`). It holds JSON documents, append-only JSON
+Lines logs and a content-addressed blob store. There is no server or
+account: nothing leaves your machine, and a Git remote is optional.
+Pairtree never commits: commits, branches and pushes stay yours, and
+it follows the commits you make.
 
 ## Install
 
@@ -60,3 +113,368 @@ there is none. It also installs the Claude Code plugin under
 
 `nix develop` gives a shell with Go, `git`, `gopls` and `jj`, and
 `nix flake check` runs `go vet` and the tests.
+
+## Getting started
+
+Every command takes `--json` for machine-readable output, and `--help`
+explains it in full.
+
+### Adopt the folder you work in
+
+The quickest start records your existing clone as it is, uncommitted
+changes included, and adopts the folder as a checkout without writing to
+it:
+
+```console
+$ cd ~/src/greeter
+$ WT=$(pair-tree worktree create --from-working-copy)
+recorded 1 file and 0 symlinks from the working copy; new project proj_ehybwblaqm6d at ~/src/greeter
+$ pair-tree worktree mount $WT . --existing-checkout
+adopted ~/src/greeter as checkout co_efcndvbif2i5 of wt_ql6ed2i3mb5j; what differs from the worktree becomes a local change on the first sync
+```
+
+Git keeps working as before. The first sync adds Pairtree's generated
+folders under `.pairtree/` to `.git/info/exclude`.
+
+### Or make a separate checkout
+
+`pair-tree worktree create` without `--from-working-copy` records a
+commit (`HEAD` by default). `pair-tree worktree mount WT [DIR]` makes a
+checkout of any worktree: a Git clone of the project (with its remotes,
+plus one named `local` for the project folder), detached at the
+worktree's base commit, holding exactly the worktree's files. `DIR`
+defaults to `.pairtree/worktrees/<worktree>` inside the project. Two
+optional project files set a new checkout up: `.pairtree/linked` lists
+ignored files (say `.env`) to symlink from the project, and
+`.pairtree/prepare` is a script run in the new checkout (say, to install
+dependencies).
+
+### Sync, watch and status
+
+Edits on disk are recorded when a checkout syncs:
+
+```console
+$ pair-tree status
+checkout co_efcndvbif2i5 (adopted) at ~/src/greeter
+worktree wt_ql6ed2i3mb5j, owned by thread_qtbp5xngbksg
+last synced at seq 1; the worktree is at seq 1
+changes on disk (the next sync records them):
+  M greet.py
+$ pair-tree sync
+M greet.py
+synced co_efcndvbif2i5 with wt_ql6ed2i3mb5j at seq 2: 1 edit recorded, 0 paths written
+```
+
+* `pair-tree sync` records the checkout's changes and writes back what the
+  worktree gained elsewhere (another checkout, a merge, a revert). Changes
+  are credited to Git's `user.name`, or `--author NAME`; `--agent NAME`
+  credits them to an agent.
+* `pair-tree watch` syncs whenever the checkout or its worktree changes,
+  until you stop it with Ctrl-C.
+* `pair-tree status` shows what the next sync would record and write,
+  conflicts, and the owner thread's agent sessions. It leaves files and
+  history alone (it only releases the leases of sessions whose process is
+  gone).
+* `pair-tree add PATH` adds an ignored path (with `--force`) or an
+  untracked file over 10 MiB, which sync otherwise skips, to the
+  worktree's included paths; the next sync records it.
+
+With the Claude Code plugin you rarely run these yourself: its hooks sync
+around every prompt and tool call.
+
+## Recording Claude Code
+
+The Claude Code plugin in
+[integrations/claude-code](integrations/claude-code/README.md) records a
+session in a thread as it happens:
+
+* your prompts, as `user` messages, after syncing your own edits;
+* each tool call's changes, credited to `claude-code` and to the turn
+  (the prompt) it ran in, including a background subagent's, even after
+  its turn has ended;
+* Claude's replies, and a background subagent's final report, as `agent`
+  messages; a background task's notification as a `system` message.
+
+To enable it, install `pair-tree` (above), then from a clone:
+
+```sh
+claude plugin marketplace add ./integrations/claude-code
+claude plugin install pair-tree@pair-tree
+```
+
+With Nix, add the packaged copy instead, e.g.
+`claude plugin marketplace add ~/.nix-profile/share/pair-tree/claude-code`.
+
+The hooks record only where Pairtree is set up: in a checkout (or an
+adopted folder), or in a project whose `.pairtree/settings.json` asks to
+adopt the folder when a session starts there. That file is meant to be
+committed:
+
+```json
+{
+  "adopt": true,
+  "tool_window_limit": "10m"
+}
+```
+
+`tool_window_limit` is how long a tool may run before Pairtree treats it as
+abandoned and records what it changed as `unknown` (default `10m`); raise
+it if you let commands run longer.
+
+A session binds to the checkout's owner thread (creating one if the
+worktree has none) and holds a **lease** on it, tied to the Claude Code
+process. One live session records a thread at a time: a second session in
+the same checkout is told it isn't recorded (fork the thread to run
+another agent in parallel). While a tool runs, a manual `sync` records
+nothing and `watch` waits; the hooks record the tool's changes when it
+finishes.
+
+```console
+$ pair-tree session list
+SESSION  AGENT        THREAD               STATE  PROCESS     STARTED
+sess-1   claude-code  thread_qtbp5xngbksg  live   pid 176258  2026-12-09 07:18
+```
+
+A lease whose process is gone is released by the next hook, sync or
+status; `pair-tree session release SESSION` frees a thread by hand.
+
+## Threads
+
+```console
+$ pair-tree thread show
+thread thread_qtbp5xngbksg: Add a goodbye function
+
+#1 attached wt_ql6ed2i3mb5j at seq 0 · 2026-12-09 07:18:48
+
+#2 user (Ashley) · 2026-12-09 07:18:48 · heads wt_ql6ed2i3mb5j@0
+    Add a goodbye function
+
+#3 agent (claude-code) · 2026-12-09 07:18:48 · heads wt_ql6ed2i3mb5j@1
+    Added goodbye() to greet.py.
+
+#4 user (Ashley) · 2026-12-09 07:18:48 · heads wt_ql6ed2i3mb5j@2
+    Make goodbye shout
+
+#5 agent (claude-code) · 2026-12-09 07:18:48 · heads wt_ql6ed2i3mb5j@3
+    goodbye() now shouts.
+```
+
+Events are numbered in order. Each message records its **heads**: how far
+each of the thread's worktrees had got (`wt…@3` is record 3), so the files
+at any point of the conversation are known.
+
+| Command | What it does |
+|---|---|
+| `thread create [--title T] [--prompt P] [--worktree WT]` | Make a thread, optionally owning a worktree and starting with a prompt. |
+| `thread list [--archived]` | List threads, most recently updated first. |
+| `thread show [T] [--format transcript\|messages\|prose\|json] [--messages A-B] [--all]` | Show the conversation; `--all` includes events a revert hid. |
+| `thread append [T] --role user\|agent [TEXT]` | Add a message (a `user` message syncs first). |
+| `thread rename`, `thread archive`, `thread unarchive` | Retitle a thread, or hide it from list and search. |
+| `thread search QUERY` | Find threads (below). |
+| `thread delete [T] [--force]` | Delete a thread and its worktrees; without `--force`, print what would go. |
+| `worktree attach` / `worktree detach` | Give a worktree an owner thread, or leave it without one. |
+
+`T` defaults to `$PAIRTREE_THREAD`, else the owner of the checkout you are
+in.
+
+`thread search` matches words against titles and messages, and takes
+qualifiers: `title:`, `body:`, `repo:`, `is:archived`, `after:DATE`,
+`before:DATE`, and `wrote:PATH` or `wrote:PATH#La-Lb` for threads whose
+edits changed a file, or those lines of it:
+
+```console
+$ pair-tree thread search 'wrote:greet.py#L5-5'
+THREAD               UPDATED           WORKTREES        TITLE
+thread_qtbp5xngbksg  2026-12-09 07:18  wt_ql6ed2i3mb5j  Add a goodbye function
+```
+
+## Conflicts
+
+When a path changed both on disk and in the worktree since the last sync
+(say, in two checkouts of one worktree), the sync merges them: text files
+line by line, as Git does. What can't be merged becomes a **conflict**,
+recorded in the worktree and written the same way in every checkout.
+Here a second checkout of the same worktree (`pair-tree worktree mount
+wt_ql6ed2i3mb5j ../greeter-2`) changed a line that the first had already
+recorded differently:
+
+```console
+$ pair-tree sync
+C greet.py (text conflict)
+wrote greet.py
+synced co_d7qcrc8agymq with wt_ql6ed2i3mb5j at seq 8: 1 edit recorded, 1 path written
+pair-tree: 1 conflict: greet.py; edit the files, then sync (a text conflict's file without markers resolves it), or run pair-tree resolve
+$ cat greet.py
+def hello(name):
+    return f"Hallo, {name}!"
+
+def goodbye(name):
+<<<<<<< disk (co_d7qcrc8agymq):greet.py
+    return f"Farewell, {name}."
+=======
+    return f"Bye, {name}."
+>>>>>>> worktree (seq 7):greet.py
+```
+
+* A text conflict is a file with conflict markers. Saving it without
+  markers and syncing resolves it.
+* Any other conflict (binary files, a file against a folder, a change
+  against a delete) keeps one side at the path and the other in
+  `.pairtree/conflicts/PATH`.
+* `pair-tree resolve PATH...` records the file as it is on disk, or one
+  side with `--ours` or `--theirs`. `pair-tree status` lists unresolved
+  conflicts.
+* Until a conflict is resolved, changes to its files stay on disk and
+  aren't recorded, and a sync that makes a conflict exits 1.
+
+```console
+$ pair-tree resolve greet.py --theirs
+resolved greet.py
+wrote greet.py
+synced co_d7qcrc8agymq with wt_ql6ed2i3mb5j at seq 9: 1 edit recorded, 1 path written
+```
+
+## Using the history
+
+### Blame
+
+`pair-tree blame FILE [-L A,B]` shows, for each line on disk, the
+recorded edit that last wrote it: the agent or person, and the thread
+and turn (`thread#event`, the prompt it answered), or the worktree and
+record (`wt…@seq`) for an edit made outside a turn. Lines from before
+Pairtree recorded the file get their Git commit, and lines no sync has
+recorded yet are marked `unrecorded`. Renames, forks, merges and reverts
+are followed back to the edit that first wrote a line.
+
+`--revision REV` blames a Git commit (`main`, a commit ID) from any folder
+of the project: each line's commit leads to the edit that wrote it, once
+a sync has seen that commit.
+
+```console
+$ git add greet.py && git commit -qm "Add goodbye" && pair-tree sync
+recorded 1 new commit, matching 1 committed file to edits
+synced co_efcndvbif2i5 with wt_ql6ed2i3mb5j at seq 10: 0 edits recorded, 0 paths written
+$ pair-tree blame --revision main greet.py -L 4,5
+claude-code  thread_qtbp5xngbksg#2  2026-12-09 07:18 4) def goodbye(name):
+Ashley       wt_ql6ed2i3mb5j@7      2026-12-09 07:19 5)     return f"Bye, {name}."
+```
+
+### Revert a thread
+
+`pair-tree thread revert [T] --to EVENT` rewinds a thread and its
+worktrees to an event: the files go back to what they were then, and the
+later events are hidden. It syncs first, so nothing on disk is lost: the
+reverted work stays in the history.
+
+```console
+$ pair-tree thread revert --to 3
+wrote greet.py
+reverted thread_qtbp5xngbksg to #3 (event #6)
+restored wt_ql6ed2i3mb5j at seq 4 (1 edit)
+sessions started before the revert are revoked; start a new one to continue
+$ pair-tree thread show --all --messages 4-
+thread thread_qtbp5xngbksg: Add a goodbye function
+
+#4 user (Ashley) · 2026-12-09 07:18:48 · heads wt_ql6ed2i3mb5j@2 (hidden by a revert)
+    Make goodbye shout
+
+#5 agent (claude-code) · 2026-12-09 07:18:48 · heads wt_ql6ed2i3mb5j@3 (hidden by a revert)
+    goodbye() now shouts.
+
+#6 reverted to #3 · 2026-12-09 07:18:54 · heads wt_ql6ed2i3mb5j@4
+```
+
+Agent sessions bound to the thread are revoked: their tools are denied,
+and a new session continues from the reverted conversation. A revert
+refuses while an agent's tool runs; an interrupted one is finished by
+running `thread revert` again without `--to`. Blame credits restored lines
+to the edits that first wrote them.
+
+### Fork a thread
+
+`pair-tree thread fork [T] [--at EVENT] [--name N]` copies a thread's
+conversation up to an event (default: now) into a new thread, with a new
+worktree for each one it owned, starting from its state then. Mount the
+new worktree to work on it in parallel:
+
+```console
+$ pair-tree thread fork --name "Try a German greeting"
+forked thread_qtbp5xngbksg at #6 as thread_sh54x1mfdw49: 6 events copied
+forked wt_ql6ed2i3mb5j (seq 4) as wt_hv9t9dygjotz; pair-tree worktree mount wt_hv9t9dygjotz makes a checkout
+thread_sh54x1mfdw49
+$ pair-tree worktree mount wt_hv9t9dygjotz
+mounted wt_hv9t9dygjotz at ~/src/greeter/.pairtree/worktrees/wt_hv9t9dygjotz as checkout co_iyygxmwaqoy9: 1 file and 0 symlinks
+~/src/greeter/.pairtree/worktrees/wt_hv9t9dygjotz
+```
+
+### Diff and merge worktrees
+
+`pair-tree worktree diff WT` shows a worktree's changes since its base
+commit as a unified diff, `--since SEQ` since one of its records, and
+`--merge SRC` previews merging worktree `SRC` into it. `pair-tree worktree
+merge SRC --into DEST` merges, by the same rules as a sync, from the most
+recent state both share; it records the merge in `DEST` and writes its
+checkouts.
+
+```console
+$ pair-tree worktree diff wt_ql6ed2i3mb5j --merge wt_hv9t9dygjotz
+merge of wt_hv9t9dygjotz (seq 1) into wt_ql6ed2i3mb5j (seq 4), base wt_ql6ed2i3mb5j (seq 4)
+diff --git a/greet.py b/greet.py
+--- a/greet.py
++++ b/greet.py
+@@ -1,5 +1,5 @@
+ def hello(name):
+-    return f"Hello, {name}!"
++    return f"Hallo, {name}!"
+ 
+ def goodbye(name):
+     return f"Goodbye, {name}."
+$ pair-tree worktree merge wt_hv9t9dygjotz --into wt_ql6ed2i3mb5j
+wrote greet.py
+merged wt_hv9t9dygjotz (seq 1) into wt_ql6ed2i3mb5j at seq 6, base wt_ql6ed2i3mb5j (seq 4): 1 edit
+M greet.py
+```
+
+## Safety
+
+Pairtree is built so that recording your work can't destroy it:
+
+* **Nothing on disk is overwritten.** When a sync writes a file, it moves
+  the old one aside first and installs the new one only if nothing has
+  taken its place. A file saved while a sync writes is kept: it is moved
+  to `.pairtree/rescued/` and recorded by the next sync.
+* **Unrecorded work is kept.** A revert, a merge and a fork of the
+  present sync first, so edits on disk enter the history before anything
+  changes. A checkout that can't be synced (while an agent's tool runs,
+  say) is reported: its edits stay on disk, unrecorded, and the command
+  goes on without them. Edits to a file in conflict, which no sync
+  records until it is resolved, are rescued rather than discarded.
+* **Crashes are recoverable.** Logs are append-only and fsynced batch by
+  batch; a torn write is detected and dropped, and every other file is
+  replaced atomically. An interrupted sync is finished (or dropped, if it
+  published nothing) by the next one; an interrupted revert or delete is
+  finished by running it again.
+* **Concurrent commands don't interleave.** Syncs, hooks, `watch`, reverts
+  and merges take locks in one global order.
+* **Deleting is explicit.** `thread delete` only prints what would go
+  until you add `--force`, and keeps the history that a surviving
+  worktree still came from.
+* **No credentials in remote URLs' userinfo.** Remote URLs are stored
+  without the user name, password or token written before the host
+  (`https://TOKEN@host/…`); an `ssh://` URL keeps its user name. A
+  credential in a URL's path or query is kept as it is.
+
+## Status
+
+The first full set of features (everything above) has landed and is used
+to develop Pairtree itself, but the formats may still change. Planned
+work, such as integrations for other coding agents, syncing between
+machines and garbage collection, is tracked in the issues labelled
+[`roadmap`](https://github.com/fantashley/pair-tree/issues?q=is%3Aopen+label%3Aroadmap).
+
+* [docs/DESIGN.md](docs/DESIGN.md): the model, the on-disk formats and
+  every command's exact behaviour.
+* [integrations/claude-code](integrations/claude-code/README.md): the
+  Claude Code plugin.
+* [AGENTS.md](AGENTS.md): how to work on Pairtree, for contributors and
+  their agents.

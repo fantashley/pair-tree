@@ -811,7 +811,8 @@ type MessageOptions struct {
 	Text   string
 	// Sync syncs every checkout of the thread's worktrees first, as the
 	// person SyncAuthor names, so the message's heads include their
-	// edits. A user or agent message can sync.
+	// edits. Any message can sync (a hook records Claude Code's task
+	// notifications as system messages that do).
 	Sync bool
 	// SyncAuthor names the person the syncs attribute changes to: ""
 	// means Author for a user message, else Git's user.name.
@@ -891,9 +892,6 @@ func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, threa
 			}
 		}
 	case RoleSystem:
-		if opts.Sync {
-			return nil, errors.New("a system message doesn't sync first")
-		}
 	default:
 		return nil, fmt.Errorf("a message's role is user, agent or system, not %q", opts.Role)
 	}

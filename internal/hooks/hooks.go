@@ -487,7 +487,8 @@ func (h *handler) closeAbandoned(held *store.Locks, thread, endTurn string) erro
 
 // userPrompt records the prompt: it closes the windows the last turn
 // left open, syncs as the person, appends the prompt as a user message
-// and opens a turn.
+// (a task notification as a system message: see ParseTaskNotification)
+// and opens a turn on it, so the agent's response is credited to it.
 func (h *handler) userPrompt(held *store.Locks, s *engine.Session, t *engine.Thread) error {
 	if err := h.closeAbandoned(held, t.ID, s.ID); err != nil {
 		return err
@@ -502,17 +503,27 @@ func (h *handler) userPrompt(held *store.Locks, s *engine.Session, t *engine.Thr
 	if err != nil {
 		return err
 	}
-	ap, err := h.eng.AppendMessageHeld(h.ctx, held, t.ID, engine.MessageOptions{
-		Role: engine.RoleUser, Text: h.in.Prompt, Sync: !busy,
-	})
+	msg := engine.MessageOptions{Role: engine.RoleUser, Text: h.in.Prompt, Sync: !busy}
+	note := ParseTaskNotification(h.in.Prompt)
+	if note != nil {
+		// Claude Code wrote it, not the person: a system message, still
+		// syncing first as the person, since no turn was open.
+		msg.Role, msg.Author = engine.RoleSystem, Agent
+		if msg.Text, err = h.notificationText(t.ID, s, note); err != nil {
+			return err
+		}
+	}
+	ap, err := h.eng.AppendMessageHeld(h.ctx, held, t.ID, msg)
 	if err != nil {
 		return err
 	}
 	for _, f := range ap.Failed {
 		h.warn("%s", f)
 	}
-	if err := h.eng.TitleFromPromptHeld(held, t.ID, h.in.Prompt); err != nil {
-		return err
+	if note == nil {
+		if err := h.eng.TitleFromPromptHeld(held, t.ID, h.in.Prompt); err != nil {
+			return err
+		}
 	}
 	turn, err := h.eng.Turn(t.ID)
 	if err != nil {
@@ -521,6 +532,98 @@ func (h *handler) userPrompt(held *store.Locks, s *engine.Session, t *engine.Thr
 	// A turn still open was interrupted: this one replaces it.
 	turn.Open = &engine.OpenTurn{Session: s.ID, Agent: Agent, Started: h.now(), Prompt: ap.Event.Seq, PromptID: h.in.PromptID}
 	return h.eng.SaveTurnHeld(held, t.ID, turn)
+}
+
+// TaskNotification is a prompt Claude Code submits by itself when a
+// background task (a subagent, a shell command, a monitor) finishes or
+// reports. The hook's input doesn't mark it: only its text does.
+type TaskNotification struct {
+	TaskID    string
+	ToolUseID string
+	Status    string
+	Summary   string
+}
+
+const (
+	notificationOpen  = "<task-notification>"
+	notificationClose = "</task-notification>"
+)
+
+// ParseTaskNotification returns the task notification the prompt is, or
+// nil. It matches conservatively: the whole prompt, but for surrounding
+// white space, must be one <task-notification> block whose first field
+// is the task's ID.
+func ParseTaskNotification(prompt string) *TaskNotification {
+	p := strings.TrimSpace(prompt)
+	if !strings.HasPrefix(p, notificationOpen) || !strings.HasSuffix(p, notificationClose) {
+		return nil
+	}
+	// The free text may hold any text, a closing tag included: what
+	// marks a notification is its first field, the task's ID.
+	body := p[len(notificationOpen) : len(p)-len(notificationClose)]
+	if !strings.HasPrefix(strings.TrimSpace(body), "<task-id>") {
+		return nil
+	}
+	// Each field is a line of its own, <tag>value</tag>, before the
+	// free text (a note, a result, a monitor's event) that may span
+	// lines and hold tags of its own.
+	fields := map[string]string{}
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		end := strings.Index(line, ">")
+		if !strings.HasPrefix(line, "<") || end < 0 {
+			break
+		}
+		tag := line[1:end]
+		if !strings.HasSuffix(line, "</"+tag+">") || len(line) < 2*len(tag)+5 {
+			break
+		}
+		if _, seen := fields[tag]; !seen {
+			fields[tag] = strings.TrimSpace(line[end+1 : len(line)-len(tag)-3])
+		}
+	}
+	if fields["task-id"] == "" {
+		return nil
+	}
+	return &TaskNotification{TaskID: fields["task-id"], ToolUseID: fields["tool-use-id"],
+		Status: fields["status"], Summary: fields["summary"]}
+}
+
+// notificationText is what a task notification is recorded as: the
+// notification itself, or, when it is about a background subagent whose
+// report the thread already records, a short note naming the task, its
+// status and the report's event.
+func (h *handler) notificationText(thread string, s *engine.Session, n *TaskNotification) (string, error) {
+	turn, err := h.eng.Turn(thread)
+	if err != nil {
+		return "", err
+	}
+	sa := turn.Subagent(n.TaskID, s)
+	if sa == nil || sa.Running() || sa.ReportBatch == "" || sa.Report != "" {
+		return h.in.Prompt, nil
+	}
+	evs, err := h.eng.Events(thread)
+	if err != nil {
+		return "", err
+	}
+	for i := len(evs) - 1; i >= 0; i-- {
+		ev := evs[i]
+		if ev.Batch != sa.ReportBatch || ev.Subagent != n.TaskID {
+			continue
+		}
+		text := "Task notification for task " + n.TaskID
+		if n.Status != "" {
+			text += " (" + n.Status + ")"
+		}
+		if n.Summary != "" {
+			text += ": " + strings.TrimSuffix(n.Summary, ".")
+		}
+		return fmt.Sprintf("%s. Its report is event %d.", text, ev.Seq), nil
+	}
+	return h.in.Prompt, nil
 }
 
 // syncWhileBusy handles a prompt or a reply while a tool window is still

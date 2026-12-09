@@ -58,7 +58,7 @@ To remove it: `claude plugin uninstall pair-tree@pair-tree`, then
 | Hook | What Pairtree does |
 |---|---|
 | `SessionStart` | Binds the session to the checkout's owner thread (making one for a detached worktree), with a lease on the Claude Code process. A second live session on the same thread isn't recorded, and says so. |
-| `UserPromptSubmit` | Syncs your edits, then records the prompt. |
+| `UserPromptSubmit` | Syncs your edits, then records the prompt. A background task's notification, which Claude Code submits as a prompt, is recorded as a system message, not as yours. |
 | `PreToolUse` | Opens a tool window (syncing your edits first). Denies the tool if a revert of the thread revoked this session, or while the thread is being reverted. |
 | `PostToolUse`, `PostToolUseFailure` | Records the tool's changes as Claude's and closes its window. |
 | `PermissionDenied` | Closes the window of a tool that didn't run. |

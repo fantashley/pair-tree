@@ -1528,7 +1528,7 @@ its thread's worktrees, in the global order, for its whole run, so hooks,
 | Hook | Effect |
 |---|---|
 | `SessionStart` | In a checkout, bind the session to the checkout's owner thread, creating one if the worktree is detached. A revoked session is never rebound. If another session holds a live lease on the thread, warn and leave this one unbound (use `thread fork` for a parallel agent). See [Session leases](#session-leases) for resume, `/clear` and `/compact`. In a plain project folder, do nothing unless `.pairtree/settings.json` sets `"adopt": true`. After a revert, add the transcript as context. |
-| `UserPromptSubmit` | Close an abandoned tool window (changes become `unknown`), forget subagents whose session's lease ended, sync every checkout of the thread's worktrees as the person (as the agent while a running subagent's window is open), append the prompt as a `user` message with heads taken after that sync, then open a turn, recording the hook's `prompt_id`. A turn still open from this session was interrupted; it is closed first. A thread without a title takes the prompt's first line. |
+| `UserPromptSubmit` | Close an abandoned tool window (changes become `unknown`), forget subagents whose session's lease ended, sync every checkout of the thread's worktrees as the person (as the agent while a running subagent's window is open), append the prompt as a `user` message with heads taken after that sync, then open a turn, recording the hook's `prompt_id`. A turn still open from this session was interrupted; it is closed first. A thread without a title takes the prompt's first line. A task notification (see below) is recorded as a `system` message instead, and still opens the turn. |
 | `PreToolUse` (matcher `*`) | A revoked session, or a thread being reverted (the session's, or the thread of the checkout the hook's `cwd` is in): deny the tool. Otherwise open a window for this `tool_use_id`, syncing as the person first if no other window is open. |
 | `PostToolUse`, `PostToolUseFailure` (matcher `*`) | Sync as the agent and close this `tool_use_id`'s window. A failed tool can still have written files. A running subagent's tool (the hook's `agent_id`) credits its edits to the turn that launched it. The `Agent` tool's `PostToolUse` whose `tool_response` has `status: "async_launched"` marks the subagent it names (`agentId`) as running in the background, recording it if `SubagentStart` didn't. |
 | `SubagentStart` | Record the subagent (`agent_id`, `agent_type`) as running, credited to the turn of the hook's `prompt_id` (see [Subagents](#subagents)). |
@@ -1536,6 +1536,23 @@ its thread's worktrees, in the global order, for its whole run, so hooks,
 | `PermissionDenied` (matcher `*`) | Close this `tool_use_id`'s window without a sync: the tool didn't run. |
 | `Stop` | Close any window still open as abandoned (changes become `unknown`), but a running subagent's, then sync as the person (as the agent while a subagent's window is open), append the reply as an `agent` message with heads taken after that sync, and close the turn. The reply is the hook input's `last_assistant_message`, or the last assistant text in `transcript_path` after the last prompt if that field is missing or empty. Without a reply, it only syncs. |
 | `SessionEnd` | Release the lease, close the session's open turn and forget its running subagents. The session record stays, so a revert can still revoke it. |
+
+When a background task (a subagent, a shell command, a monitor)
+finishes or reports, Claude Code submits a prompt of its own: a
+`<task-notification>` block holding the task's ID (`task-id`), the tool
+call that started it, its status, a summary and, for a subagent, its
+result. The hook input doesn't mark such a prompt (Claude Code 2.1.337
+sends the same fields as for the person's), so the hook recognizes it by
+its text, conservatively: the whole prompt, but for surrounding white
+space, is one block whose leading `<tag>value</tag>` lines name a
+`task-id`. It is recorded as a `system` message by `claude-code`, not as
+the person's, after the same sync as the person (no turn was open while
+the task ran). When the task is a background subagent whose report
+`SubagentStop` has already recorded, the message is a short note naming
+the task, its status, its summary and the report's event; otherwise it
+is the notification's text. It doesn't title the thread. It still opens
+a turn, so the edits the agent makes in response, and its reply, are
+credited to it.
 
 A hook never blocks the session, with one exception: `PreToolUse` denies
 tools to a revoked session or while the thread is being reverted

@@ -495,9 +495,18 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   (`AgentLaunch{Status, AgentID}`) record subagents (`recordReport`
   with `MessageOptions.Batch` and `EventRecordedHeld`); prompt and Stop
   sync as the agent while a window is open (`syncWhileBusy`).
-  `internal/hooks/testdata/subagent-*.jsonl` are hook inputs recorded
-  from Claude Code 2.1.337 (folders as `@CWD@`), replayed by
-  `subagent_test.go`.
+  `ParseTaskNotification(prompt)` → `*TaskNotification{TaskID,
+  ToolUseID, Status, Summary}` recognizes the prompt Claude Code submits
+  when a background task finishes (the whole prompt one
+  `<task-notification>` block; the hook input doesn't mark it): the
+  prompt hook records it as a `system` message by `claude-code`
+  (`notificationText`: a short note when a subagent's report is already
+  recorded), still syncing first as the person (`MessageOptions.Sync`
+  now works for any role) and opening a turn, but not titling the
+  thread. `internal/hooks/testdata/subagent-*.jsonl` and
+  `background-command.jsonl` are hook inputs recorded from Claude Code
+  2.1.337 (folders as `@CWD@`), replayed by `subagent_test.go` and
+  `notification_test.go`.
 * `gitx.TopLevel(ctx, dir)`. CLI: `hook claude-code` (opens the store
   itself so it never fails), `session list|release`, `status` shows the
   turn, windows and sessions, `watch` waits while a window is open.
