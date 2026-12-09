@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/fantashley/pair-tree/hook-event/v1",
+  "title": "Pairtree hook event contract, version 1",
+  "$defs": {
+    "event": {
+      "type": "object",
+      "description": "One event of Pairtree's agent integration contract (docs/DESIGN.md, Agent integrations). Unknown fields are ignored.",
+      "required": [
+        "v",
+        "event",
+        "agent",
+        "session",
+        "cwd"
+      ],
+      "properties": {
+        "v": {
+          "const": 1,
+          "description": "The contract's version. Another version records nothing and warns."
+        },
+        "event": {
+          "enum": [
+            "session.start",
+            "session.end",
+            "prompt",
+            "notification",
+            "tool.start",
+            "tool.end",
+            "turn.end",
+            "turn.aborted",
+            "subagent.start",
+            "subagent.end"
+          ]
+        },
+        "agent": {
+          "type": "string",
+          "description": "The agent's name: lowercase letters, digits, '-' and '_'.",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "session": {
+          "type": "string",
+          "description": "The agent's session ID, usable as a file name.",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+        },
+        "cwd": {
+          "type": "string",
+          "description": "The folder the agent works in (absolute); for tool.start, the folder the tool runs in when the agent says."
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The agent's process."
+        },
+        "turn": {
+          "type": "string",
+          "description": "The agent's ID for the prompt the event's turn answers; a subagent's events carry the prompt that launched it."
+        },
+        "subagent": {
+          "type": "string",
+          "description": "The subagent the event comes from, or is about."
+        },
+        "model": {
+          "type": "string",
+          "description": "The model behind the event."
+        },
+        "source": {
+          "enum": [
+            "startup",
+            "resume",
+            "clear",
+            "compact",
+            "new",
+            "fork",
+            "reload"
+          ],
+          "description": "session.start: why the session starts."
+        },
+        "transcript": {
+          "type": "string",
+          "description": "session.start: the agent's transcript file."
+        },
+        "reason": {
+          "type": "string",
+          "description": "session.end, turn.aborted: why."
+        },
+        "text": {
+          "type": "string",
+          "description": "prompt, notification: the text."
+        },
+        "task": {
+          "type": "string",
+          "description": "notification: the background task it is about."
+        },
+        "status": {
+          "type": "string",
+          "description": "notification: the task's status."
+        },
+        "summary": {
+          "type": "string",
+          "description": "notification: the task's summary."
+        },
+        "opens_turn": {
+          "type": "boolean",
+          "description": "notification: handled as a prompt that doesn't title the thread."
+        },
+        "call": {
+          "type": "string",
+          "description": "tool.start, tool.end: the tool call's ID, unique in the session."
+        },
+        "tool": {
+          "type": "string",
+          "description": "tool.start, tool.end: the tool's name."
+        },
+        "parent_call": {
+          "type": "string",
+          "description": "tool.start: the call this one runs inside."
+        },
+        "actor": {
+          "enum": [
+            "agent",
+            "human"
+          ],
+          "description": "tool.start, tool.end: whose tool it is (default agent)."
+        },
+        "launches_subagents": {
+          "type": "boolean",
+          "description": "tool.start: the tool can launch subagents."
+        },
+        "outcome": {
+          "enum": [
+            "completed",
+            "failed",
+            "skipped",
+            "unknown"
+          ],
+          "description": "tool.end: how the tool ended."
+        },
+        "launched": {
+          "type": "object",
+          "description": "tool.end: the subagent the tool launched.",
+          "required": [
+            "subagent",
+            "background"
+          ],
+          "properties": {
+            "subagent": {
+              "type": "string"
+            },
+            "background": {
+              "type": "boolean",
+              "description": "It runs in the background; false: it ran in the foreground and has finished."
+            }
+          }
+        },
+        "reply": {
+          "type": "string",
+          "description": "turn.end: the agent's reply."
+        },
+        "stopped": {
+          "type": "boolean",
+          "description": "turn.aborted: the agent says the turn's tools have stopped."
+        },
+        "type": {
+          "type": "string",
+          "description": "subagent.start, subagent.end: the subagent's type."
+        },
+        "background": {
+          "type": "boolean",
+          "description": "subagent.start: it runs in the background from the start."
+        },
+        "launch_call": {
+          "type": "string",
+          "description": "subagent.start: the tool call that launched it."
+        },
+        "report": {
+          "type": "string",
+          "description": "subagent.end: its final report."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "event": {
+                "const": "tool.end"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "outcome"
+            ]
+          }
+        }
+      ]
+    },
+    "result": {
+      "type": "object",
+      "description": "The hook core's answer to an event; {} when it has nothing to say.",
+      "properties": {
+        "deny": {
+          "type": "string",
+          "description": "tool.start only: deny the tool, with this reason."
+        },
+        "context": {
+          "type": "string",
+          "description": "Text for the agent's context."
+        },
+        "warning": {
+          "type": "string",
+          "description": "Text for the person."
+        }
+      }
+    }
+  },
+  "$ref": "#/$defs/event"
+}

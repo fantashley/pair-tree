@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 	"strings"
@@ -21,7 +22,8 @@ func (a *app) hookCommand() *cobra.Command {
 		Use:   "hook",
 		Short: "Agent integration hooks",
 		Long: `Entry points for agent integrations. They are run by the agent, not by
-hand: see integrations/claude-code.`,
+hand: see integrations/claude-code, and docs/DESIGN.md, "Agent
+integrations", for the contract (hook event).`,
 	}
 	cc := &cobra.Command{
 		Use:   "claude-code",
@@ -56,7 +58,37 @@ being reverted.`,
 			return nil
 		},
 	}
-	cmd.AddCommand(cc)
+	var schema bool
+	ev := &cobra.Command{
+		Use:   "event",
+		Short: "Handle one agent integration contract event (JSON on stdin)",
+		Long: `Handle one event of Pairtree's agent integration contract, read as JSON
+from stdin, and print the result as JSON on stdout ({} when there is
+nothing to say): {"deny": …} denies a tool.start's tool, "context" is
+text for the agent's context, "warning" text for the person. Extensions
+that run inside an agent, and third-party integrations, use it; see
+docs/DESIGN.md, "Agent integrations".
+
+It always exits 0: problems are reported on stderr. --schema prints the
+JSON Schema of the event and the result instead.`,
+		Args: cobra.NoArgs,
+		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			if schema {
+				return nil
+			}
+			return cc.PersistentPreRunE(cmd, args)
+		},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if schema {
+				_, err := io.WriteString(a.stdout, hooks.Schema)
+				return err
+			}
+			hooks.RunEvent(cmd.Context(), a.eng, cmd.InOrStdin(), a.stdout, a.stderr, hooks.Options{})
+			return nil
+		},
+	}
+	ev.Flags().BoolVar(&schema, "schema", false, "print the JSON Schema of the event and the result")
+	cmd.AddCommand(cc, ev)
 	return cmd
 }
 
@@ -164,7 +196,17 @@ func writeThreadStatus(b *strings.Builder, st *engine.CheckoutStatus) {
 			if w.Abandoned != "" {
 				state = "abandoned (" + w.Abandoned + "): the next sync closes it, recording what changed as unknown"
 			}
-			fmt.Fprintf(b, "  %s %s, %s since %s, %s\n", tool, w.ToolUse, w.Agent, w.Opened.Local().Format(time.TimeOnly), state)
+			who := w.Agent
+			if w.Model != "" {
+				who += " (" + w.Model + ")"
+			}
+			if !w.IsAgent() {
+				who = "the person, through " + w.Agent
+			}
+			if w.ParentCall != "" {
+				tool += " (inside " + w.ParentCall + ")"
+			}
+			fmt.Fprintf(b, "  %s %s, %s since %s, %s\n", tool, w.ToolUse, who, w.Opened.Local().Format(time.TimeOnly), state)
 		}
 	}
 	if len(st.Subagents) > 0 {

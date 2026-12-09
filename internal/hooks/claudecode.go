@@ -1,0 +1,323 @@
+package hooks
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/fantashley/pair-tree/internal/engine"
+	"github.com/fantashley/pair-tree/internal/proc"
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+// Agent is the agent name Claude Code's sessions, edits and messages
+// are recorded under.
+const Agent = "claude-code"
+
+// Claude Code's hook event names.
+const (
+	SessionStart       = "SessionStart"
+	UserPromptSubmit   = "UserPromptSubmit"
+	PreToolUse         = "PreToolUse"
+	PostToolUse        = "PostToolUse"
+	PostToolUseFailure = "PostToolUseFailure"
+	Stop               = "Stop"
+	SessionEnd         = "SessionEnd"
+	PermissionDenied   = "PermissionDenied"
+	SubagentStart      = "SubagentStart"
+	SubagentStop       = "SubagentStop"
+)
+
+// AgentTools are the names of the tool that launches a subagent.
+var AgentTools = map[string]bool{"Agent": true, "Task": true}
+
+// ClaudeCode is the claude-code adapter: Claude Code's process is found
+// among the hook's ancestors, any new session from it takes over the
+// lease of the one it ran before, and SessionEnd, which Claude Code
+// gives 1.5 seconds, waits a second for its locks.
+var ClaudeCode = &Adapter{
+	Agent:          Agent,
+	Name:           "Claude Code",
+	Match:          proc.IsClaudeCode,
+	AnyReplacement: true,
+	SessionEndWait: time.Second,
+	// Windows opened before windows said whether they launch subagents.
+	LegacyLauncher: func(w engine.Window) bool { return AgentTools[w.Tool] },
+}
+
+// Input is the JSON a Claude Code hook reads on stdin. Fields an event
+// doesn't have are empty; unknown fields are ignored.
+type Input struct {
+	SessionID      string `json:"session_id"`
+	TranscriptPath string `json:"transcript_path"`
+	Cwd            string `json:"cwd"`
+	HookEventName  string `json:"hook_event_name"`
+	// PreToolUse, PostToolUse, PostToolUseFailure.
+	ToolName  string `json:"tool_name"`
+	ToolUseID string `json:"tool_use_id"`
+	// UserPromptSubmit.
+	Prompt string `json:"prompt"`
+	// SessionStart: startup, resume, clear, compact or fork.
+	Source string `json:"source"`
+	// Stop: Claude's final reply, if Claude Code sends it.
+	LastAssistantMessage *string `json:"last_assistant_message"`
+	// SessionEnd.
+	Reason string `json:"reason"`
+	// Set when the hook runs inside a subagent, and for SubagentStart
+	// and SubagentStop: the subagent's ID and type.
+	AgentID   string `json:"agent_id"`
+	AgentType string `json:"agent_type"`
+	// The ID of the prompt whose turn the hook runs in; a subagent's
+	// hooks carry the ID of the prompt that launched it.
+	PromptID string `json:"prompt_id"`
+	// PostToolUse: the tool's result. The Agent tool's says whether it
+	// launched a background subagent (AgentLaunch).
+	ToolResponse json.RawMessage `json:"tool_response"`
+	// SubagentStop: the subagent's transcript.
+	AgentTranscriptPath string `json:"agent_transcript_path"`
+}
+
+// AgentLaunch is the part of the Agent tool's tool_response that says
+// which subagent it launched, and whether in the background
+// ("async_launched").
+type AgentLaunch struct {
+	Status  string `json:"status"`
+	AgentID string `json:"agentId"`
+	IsAsync bool   `json:"isAsync"`
+}
+
+// Output is the JSON a hook prints on stdout, when it has something to
+// say.
+type Output struct {
+	// SystemMessage is a warning Claude Code shows the user.
+	SystemMessage      string    `json:"systemMessage,omitempty"`
+	HookSpecificOutput *Specific `json:"hookSpecificOutput,omitempty"`
+}
+
+// Specific is an event's own output.
+type Specific struct {
+	HookEventName string `json:"hookEventName"`
+	// PreToolUse: "deny" blocks the tool; the reason is shown to Claude.
+	PermissionDecision       string `json:"permissionDecision,omitempty"`
+	PermissionDecisionReason string `json:"permissionDecisionReason,omitempty"`
+	// SessionStart: text added to Claude's context.
+	AdditionalContext string `json:"additionalContext,omitempty"`
+}
+
+// AgentProcess finds the Claude Code process that runs this hook:
+// $PAIRTREE_AGENT_PID if it is set, else the nearest ancestor process
+// that is the Claude Code executable. It returns nil if there is none.
+func AgentProcess() *proc.Process { return agentProcess(proc.IsClaudeCode) }
+
+// Run handles one Claude Code hook: it reads the hook's JSON from stdin,
+// translates it into a contract event (ClaudeCodeEvent), runs the hook
+// core on it, and prints JSON on stdout if it has something to tell
+// Claude Code. It returns the exit code, which is always 0: problems are
+// reported on stderr.
+func Run(ctx context.Context, eng *engine.Engine, stdin io.Reader, stdout, stderr io.Writer, opts Options) int {
+	warn := func(format string, args ...any) {
+		fmt.Fprintf(stderr, "pair-tree: warning: "+format+"\n", args...)
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			warn("internal error: %v", r)
+		}
+	}()
+	data, err := io.ReadAll(stdin)
+	if err != nil {
+		warn("reading the hook input: %v", err)
+		return 0
+	}
+	record(data, warn)
+	var in Input
+	if err := json.Unmarshal(data, &in); err != nil {
+		warn("reading the hook input: %v", err)
+		return 0
+	}
+	if err := store.CheckID(in.SessionID); err != nil {
+		warn("%s: session_id: %v", in.HookEventName, err)
+		return 0
+	}
+	ev := ClaudeCodeEvent(&in)
+	if ev == nil {
+		return 0
+	}
+	res, err := ClaudeCode.handle(ctx, eng, ev, opts, stderr)
+	if err != nil {
+		warn("%s: %v", in.HookEventName, err)
+	}
+	out := claudeCodeOutput(in.HookEventName, res)
+	if out.SystemMessage != "" || out.HookSpecificOutput != nil {
+		if err := json.NewEncoder(stdout).Encode(out); err != nil {
+			warn("writing the hook output: %v", err)
+		}
+	}
+	return 0
+}
+
+// claudeCodeOutput writes a result in Claude Code's channels: a denial
+// as PreToolUse's permission decision, context as additionalContext, a
+// warning as systemMessage.
+func claudeCodeOutput(hook string, res Result) Output {
+	out := Output{SystemMessage: res.Warning}
+	switch {
+	case res.Deny != "":
+		out.HookSpecificOutput = &Specific{HookEventName: PreToolUse, PermissionDecision: "deny", PermissionDecisionReason: res.Deny}
+	case res.Context != "":
+		out.HookSpecificOutput = &Specific{HookEventName: hook, AdditionalContext: res.Context}
+	}
+	return out
+}
+
+// ClaudeCodeEvent translates a Claude Code hook's input into a contract
+// event, or returns nil for a hook Pairtree doesn't handle. See
+// docs/DESIGN.md, "Claude Code integration".
+func ClaudeCodeEvent(in *Input) *Event {
+	ev := &Event{V: ContractVersion, Agent: Agent, Session: in.SessionID, Cwd: in.Cwd, Turn: in.PromptID, Subagent: in.AgentID}
+	switch in.HookEventName {
+	case SessionStart:
+		ev.Event, ev.Source, ev.Transcript = EventSessionStart, in.Source, in.TranscriptPath
+	case UserPromptSubmit:
+		ev.Event, ev.Text = EventPrompt, in.Prompt
+		if n := ParseTaskNotification(in.Prompt); n != nil {
+			ev.Event, ev.OpensTurn = EventNotification, true
+			ev.Task, ev.Status, ev.Summary = n.TaskID, n.Status, n.Summary
+		}
+	case PreToolUse:
+		ev.Event, ev.Call, ev.Tool, ev.LaunchesSubagents = EventToolStart, in.ToolUseID, in.ToolName, AgentTools[in.ToolName]
+	case PostToolUse, PostToolUseFailure, PermissionDenied:
+		ev.Event, ev.Call, ev.Tool = EventToolEnd, in.ToolUseID, in.ToolName
+		switch in.HookEventName {
+		case PostToolUse:
+			ev.Outcome = OutcomeCompleted
+			ev.Launched = agentLaunched(in)
+		case PostToolUseFailure:
+			ev.Outcome = OutcomeFailed
+		default:
+			ev.Outcome = OutcomeSkipped
+		}
+	case SubagentStart:
+		ev.Event, ev.Type = EventSubagentStart, in.AgentType
+	case SubagentStop:
+		ev.Event, ev.Type = EventSubagentEnd, in.AgentType
+		if in.LastAssistantMessage != nil {
+			ev.Report = *in.LastAssistantMessage
+		}
+		ev.text = transcriptFallback(ev.Report, in.AgentTranscriptPath, "reading the subagent's report from its transcript")
+	case Stop:
+		// Claude Code's Stop matches whatever turn the session has open.
+		ev.Event, ev.Turn = EventTurnEnd, ""
+		if in.LastAssistantMessage != nil {
+			ev.Reply = *in.LastAssistantMessage
+		}
+		ev.text = transcriptFallback(ev.Reply, in.TranscriptPath, "reading the reply from the transcript")
+	case SessionEnd:
+		ev.Event, ev.Reason = EventSessionEnd, in.Reason
+	default:
+		return nil
+	}
+	return ev
+}
+
+// transcriptFallback resolves a reply or report: the text Claude Code
+// sent, or, if that is empty, the last assistant text in the transcript.
+func transcriptFallback(text, transcript, failure string) func(func(string, ...any)) string {
+	return func(warn func(string, ...any)) string {
+		if strings.TrimSpace(text) != "" || transcript == "" {
+			return text
+		}
+		t, err := LastAssistantText(transcript)
+		if err != nil {
+			warn("%s: %v", failure, err)
+		}
+		return t
+	}
+}
+
+// agentLaunched reads, from the Agent tool's tool_response, the subagent
+// it launched, if it names one.
+func agentLaunched(in *Input) *Launched {
+	if !AgentTools[in.ToolName] || len(in.ToolResponse) == 0 {
+		return nil
+	}
+	var l AgentLaunch
+	if json.Unmarshal(in.ToolResponse, &l) != nil || l.AgentID == "" {
+		return nil
+	}
+	return &Launched{Subagent: l.AgentID, Background: l.Status == "async_launched" || l.IsAsync}
+}
+
+// TaskNotification is a prompt Claude Code submits by itself when a
+// background task (a subagent, a shell command, a monitor) finishes or
+// reports. The hook's input doesn't mark it: only its text does.
+type TaskNotification struct {
+	TaskID    string
+	ToolUseID string
+	Status    string
+	Summary   string
+}
+
+var concatenated = regexp.MustCompile(`</task-notification>\s*<task-notification>`)
+
+const (
+	notificationOpen  = "<task-notification>"
+	notificationClose = "</task-notification>"
+)
+
+// ParseTaskNotification returns the task notification the prompt is, or
+// nil. It matches conservatively: the whole prompt, but for surrounding
+// white space, must be one <task-notification> block whose first field
+// is the task's ID.
+func ParseTaskNotification(prompt string) *TaskNotification {
+	p := strings.TrimSpace(prompt)
+	if !strings.HasPrefix(p, notificationOpen) || !strings.HasSuffix(p, notificationClose) {
+		return nil
+	}
+	// The free text may hold any text, a closing tag included: what
+	// marks a notification is its first field, the task's ID.
+	body := p[len(notificationOpen) : len(p)-len(notificationClose)]
+	if !strings.HasPrefix(strings.TrimSpace(body), "<task-id>") {
+		return nil
+	}
+	// Each field is a line of its own, <tag>value</tag>, before the
+	// free text (a note, a result, a monitor's event) that may span
+	// lines and hold tags of its own.
+	fields := map[string]string{}
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if line == notificationClose {
+			// The block ends among its fields: the prompt holds more
+			// than one.
+			return nil
+		}
+		end := strings.Index(line, ">")
+		if !strings.HasPrefix(line, "<") || end < 0 {
+			break
+		}
+		tag := line[1:end]
+		if !strings.HasSuffix(line, "</"+tag+">") || len(line) < 2*len(tag)+5 {
+			break
+		}
+		if _, seen := fields[tag]; !seen {
+			fields[tag] = strings.TrimSpace(line[end+1 : len(line)-len(tag)-3])
+		}
+	}
+	if fields["task-id"] == "" {
+		return nil
+	}
+	// A closing tag followed, but for white space, by an opening one
+	// means the prompt holds more than one block (a closing tag quoted
+	// inside a result alone doesn't).
+	if concatenated.MatchString(body) {
+		return nil
+	}
+	return &TaskNotification{TaskID: fields["task-id"], ToolUseID: fields["tool-use-id"],
+		Status: fields["status"], Summary: fields["summary"]}
+}

@@ -57,7 +57,7 @@ func (h *handler) resume(thread string) (done bool, err error) {
 		}
 		if r, err := h.eng.Reverting(thread); err != nil || r {
 			if r {
-				h.out.SystemMessage = h.revertingReason(thread)
+				h.res.Warning = h.revertingReason(thread)
 			}
 			return err
 		}
@@ -72,8 +72,11 @@ func (h *handler) resume(thread string) (done bool, err error) {
 			s.Lease, s.Unbound = nil, fmt.Sprintf("its checkout %s no longer belongs to thread %s", s.Checkout, thread)
 			return h.eng.SaveSession(s)
 		}
-		if h.in.TranscriptPath != "" {
-			s.Transcript = h.in.TranscriptPath
+		if h.ev.Model != "" {
+			s.Model = h.ev.Model
+		}
+		if h.ev.Transcript != "" {
+			s.Transcript = h.ev.Transcript
 		}
 		state, err := h.eng.LeaseState(s, t)
 		if err != nil {
@@ -82,13 +85,13 @@ func (h *handler) resume(thread string) (done bool, err error) {
 		if state == engine.LeaseLive && h.ownsLease(s.Lease) && s.Unbound == "" {
 			// Keep the lease (resume in the same process, /clear,
 			// /compact).
-			if s.Lease.PID == 0 && h.in.Source == "resume" {
+			if s.Lease.PID == 0 && h.ev.Source == "resume" {
 				// Without a process, a copy of this session still
 				// running elsewhere can't be told from this one.
-				msg := "Pairtree can't find Claude Code's process, so it can't tell whether this session is still open " +
+				msg := "Pairtree can't find " + h.displayName() + "'s process, so it can't tell whether this session is still open " +
 					"in another window: if it is, close that one, or both are recorded as one session."
 				h.warn("%s", msg)
-				h.out.SystemMessage = "Pairtree: " + msg
+				h.res.Warning = "Pairtree: " + msg
 			}
 			s.Lease.Seen = h.now()
 			return h.eng.SaveSession(s)
@@ -109,6 +112,19 @@ func (h *handler) resume(thread string) (done bool, err error) {
 	return done, err
 }
 
+// replaces reports whether this session.start may take over the lease
+// of a live session the same process ran before (found says whether the
+// process was found): see Adapter.AnyReplacement.
+func (h *handler) replaces(found bool) bool {
+	switch {
+	case h.ad.AnyReplacement && found:
+		return true
+	case h.ad.AnyReplacement:
+		return h.ev.Source == "clear" || h.ev.Source == "compact"
+	}
+	return found && (h.ev.Source == "clear" || h.ev.Source == "compact" || h.ev.Source == "new")
+}
+
 // liveHolder looks at the other sessions bound to the thread with a
 // lease. It releases the stale and revoked ones. If sameProcess is
 // allowed, a live one run by the same process p (a new session in the
@@ -121,7 +137,7 @@ func (h *handler) liveHolder(held *store.Locks, t *engine.Thread, self string, p
 		return nil, false, err
 	}
 	for _, o := range sessions {
-		if o.ID == self && o.Agent == Agent || o.Lease == nil {
+		if o.ID == self && o.Agent == h.agentName() || o.Lease == nil {
 			continue
 		}
 		state, err := h.eng.LeaseState(&o, t)
@@ -129,9 +145,10 @@ func (h *handler) liveHolder(held *store.Locks, t *engine.Thread, self string, p
 			return nil, false, err
 		}
 		// After /clear or /compact the new session runs in the same
-		// process, even if neither could be found.
-		sameProcess := allowTakeover && (p != nil && o.Lease.PID == p.PID && o.Lease.Start == p.Start ||
-			p == nil && o.Lease.PID == 0 && (h.in.Source == "clear" || h.in.Source == "compact"))
+		// process, even if neither could be found. Only a session of the
+		// same agent is replaced.
+		sameProcess := allowTakeover && o.Agent == h.agentName() && h.replaces(p != nil) && (p != nil && o.Lease.PID == p.PID && o.Lease.Start == p.Start ||
+			p == nil && o.Lease.PID == 0)
 		if state == engine.LeaseLive && !sameProcess {
 			if other == nil {
 				other = &o
@@ -169,15 +186,14 @@ func (h *handler) refuse(s *engine.Session, t *engine.Thread, other *engine.Sess
 	msg := fmt.Sprintf("Pairtree: another live session (%s) is recording thread %s, so this session isn't recorded. "+
 		"Use `pair-tree thread fork` for a parallel agent, or end the other session and start this one again.", other.ID, t.ID)
 	h.warn("%s", msg)
-	h.out.SystemMessage = msg
+	h.res.Warning = msg
 	return nil
 }
 
 func (h *handler) revokedContext(thread string) {
 	msg := h.revokedReason(thread)
-	h.out.SystemMessage = msg
-	h.out.HookSpecificOutput = &Specific{HookEventName: SessionStart, AdditionalContext: msg +
-		" Pairtree records nothing from this session. Tell the user this before doing anything else."}
+	h.res.Warning = msg
+	h.res.Context = msg + " Pairtree records nothing from this session. Tell the user this before doing anything else."
 }
 
 // bind binds the session to the owner thread of the checkout around
@@ -186,7 +202,7 @@ func (h *handler) revokedContext(thread string) {
 // project's .pairtree/settings.json says "adopt": true: then it records
 // a worktree from the working copy and adopts the folder first.
 func (h *handler) bind() error {
-	cwd := h.in.Cwd
+	cwd := h.ev.Cwd
 	if cwd == "" {
 		var err error
 		if cwd, err = os.Getwd(); err != nil {
@@ -210,7 +226,7 @@ func (h *handler) bind() error {
 		res, err := h.eng.CreateThread(h.ctx, engine.ThreadOptions{Worktree: w.ID})
 		if errors.Is(err, engine.ErrReserved) {
 			// A revert detached it and hasn't finished.
-			h.out.SystemMessage = fmt.Sprintf("Pairtree: this session isn't recorded: %v", err)
+			h.res.Warning = fmt.Sprintf("Pairtree: this session isn't recorded: %v", err)
 			return nil
 		}
 		if errors.Is(err, engine.ErrOwned) {
@@ -243,7 +259,7 @@ func (h *handler) bind() error {
 			return err
 		}
 		if err := h.eng.CheckThreadSettled(thread); err != nil {
-			h.out.SystemMessage = fmt.Sprintf("Pairtree: this session isn't recorded: %v", err)
+			h.res.Warning = fmt.Sprintf("Pairtree: this session isn't recorded: %v", err)
 			return nil
 		}
 		s, err := h.session()
@@ -251,15 +267,18 @@ func (h *handler) bind() error {
 			return err
 		}
 		if s == nil {
-			s = &engine.Session{ID: h.in.SessionID, Agent: Agent, Started: h.now()}
+			s = &engine.Session{ID: h.ev.Session, Agent: h.agentName(), Started: h.now(), Model: h.ev.Model}
 		}
 		if engine.Revoked(s, t) {
 			// It was bound to this thread before a revert: never again.
 			h.revokedContext(thread)
 			return nil
 		}
-		if h.in.TranscriptPath != "" {
-			s.Transcript = h.in.TranscriptPath
+		if h.ev.Model != "" {
+			s.Model = h.ev.Model
+		}
+		if h.ev.Transcript != "" {
+			s.Transcript = h.ev.Transcript
 		}
 		other, _, err := h.liveHolder(held, t, s.ID, p, true)
 		if err != nil {
@@ -278,7 +297,7 @@ func (h *handler) bind() error {
 			if err != nil {
 				return err
 			}
-			h.out.HookSpecificOutput = &Specific{HookEventName: SessionStart, AdditionalContext: ctxText}
+			h.res.Context = ctxText
 		}
 		return nil
 	})

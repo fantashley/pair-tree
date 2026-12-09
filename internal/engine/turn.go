@@ -100,6 +100,8 @@ type Subagent struct {
 	// records nothing more, and a retry finishes an interrupted one.
 	ReportBatch string `json:"report_batch,omitempty"`
 	ReportSum   string `json:"report_sum,omitempty"`
+	// Model is the last model the subagent's own events reported.
+	Model string `json:"model,omitempty"`
 }
 
 // Running reports whether the subagent hasn't stopped since it started.
@@ -136,13 +138,19 @@ func (t *Turn) runsSubagent(w Window) bool {
 }
 
 // BackgroundFrom reports whether a running background subagent of sa's
-// session and lease was launched from the same prompt as sa.
+// session and lease was launched from the same prompt as sa: one with
+// the same prompt ID, or, when either names none (one credited through
+// the call that launched it), the same turn.
 func (t *Turn) BackgroundFrom(sa Subagent) bool {
-	if sa.PromptID == "" {
+	if sa.PromptID == "" && sa.Event <= 0 {
 		return false
 	}
 	for _, o := range t.Subagents {
-		if o.Background && o.Running() && o.Session == sa.Session && o.Agent == sa.Agent && o.Lease == sa.Lease && o.PromptID == sa.PromptID {
+		if !o.Background || !o.Running() || o.Session != sa.Session || o.Agent != sa.Agent || o.Lease != sa.Lease {
+			continue
+		}
+		if sa.PromptID != "" && o.PromptID == sa.PromptID ||
+			(sa.PromptID == "" || o.PromptID == "") && sa.Event > 0 && o.Event == sa.Event {
 			return true
 		}
 	}
@@ -201,6 +209,40 @@ type Window struct {
 	// Lease is the ID of the session's lease the window was opened
 	// under: a window from an earlier lease is abandoned.
 	Lease string `json:"lease,omitempty"`
+	// Actor is ActorHuman for a tool the person ran through the agent,
+	// else "" (the agent's): a human window never makes a sync the
+	// agent's.
+	Actor string `json:"actor,omitempty"`
+	// Model is the model behind the tool, recorded when it opened.
+	Model string `json:"model,omitempty"`
+	// LaunchesSubagents marks a tool that can launch subagents.
+	LaunchesSubagents bool `json:"launches_subagents,omitempty"`
+	// ParentCall is the tool call this one runs inside, if the agent
+	// said.
+	ParentCall string `json:"parent_call,omitempty"`
+	// Turn is the prompt event of its session's turn open when it
+	// opened, if any.
+	Turn int64 `json:"turn,omitempty"`
+}
+
+// ActorHuman is Window.Actor for the person's own tool.
+const ActorHuman = "human"
+
+// IsAgent reports whether the window is an agent's tool.
+func (w Window) IsAgent() bool { return w.Actor != ActorHuman }
+
+// CommonModel returns the model every one of models names, or "" if
+// there are none, any is unknown, or they differ.
+func CommonModel(models []string) string {
+	if len(models) == 0 {
+		return ""
+	}
+	for _, m := range models[1:] {
+		if m != models[0] {
+			return ""
+		}
+	}
+	return models[0]
 }
 
 // LimitDuration returns the window's limit.
@@ -538,9 +580,26 @@ func (e *Engine) closeAbandonedHeld(ctx context.Context, held *store.Locks, thre
 		if err != nil {
 			return nil, nil, false, err
 		}
+		// A human window never makes the capture the agent's; the model
+		// is named only if every agent window, closed or still open,
+		// names the same one.
 		author := Author{Kind: AuthorUnknown}
-		if len(open) > 0 {
-			author = Author{Kind: AuthorAgent, Name: open[0].Agent}
+		var models []string
+		for _, ws := range open {
+			if ws.IsAgent() {
+				if author.Kind == AuthorUnknown {
+					author = Author{Kind: AuthorAgent, Name: ws.Agent}
+				}
+				models = append(models, ws.Model)
+			}
+		}
+		if author.Kind == AuthorAgent {
+			for _, ws := range abandoned {
+				if ws.IsAgent() {
+					models = append(models, ws.Model)
+				}
+			}
+			author.Model = CommonModel(models)
 		}
 		t.Closing = &Closing{Batch: store.NewID(store.PrefixBatch), Windows: abandoned, Author: author, Heads: heads, Time: e.now()}
 		if err := e.SaveTurnHeld(held, thread, t); err != nil {
@@ -570,7 +629,7 @@ func (e *Engine) closeAbandonedHeld(ctx context.Context, held *store.Locks, thre
 		}
 		opts := SyncOptions{Hook: true, InTurn: true, Unknown: true, IfChanged: true}
 		if cl.Author.Kind == AuthorAgent {
-			opts = SyncOptions{Hook: true, InTurn: true, Agent: cl.Author.Name, IfChanged: true}
+			opts = SyncOptions{Hook: true, InTurn: true, Agent: cl.Author.Name, Model: cl.Author.Model, IfChanged: true}
 		}
 		if c.Syncs, c.Failed, err = e.SyncThreadHeld(ctx, held, thread, opts); err != nil {
 			return nil, nil, false, err

@@ -1,0 +1,7 @@
+{"v": 1, "event": "session.start", "agent": "pi", "session": "s-abort", "cwd": "@CWD@", "source": "startup"}
+{"v": 1, "event": "prompt", "agent": "pi", "session": "s-abort", "cwd": "@CWD@", "turn": "p1", "text": "Start something long"}
+{"v": 1, "event": "tool.start", "agent": "pi", "session": "s-abort", "cwd": "@CWD@", "turn": "p1", "call": "c1", "tool": "bash"}
+{"@write": "partial.txt", "content": "half\n"}
+{"v": 1, "event": "turn.aborted", "agent": "pi", "session": "s-abort", "cwd": "@CWD@", "turn": "p1", "reason": "interrupted"}
+{"v": 1, "event": "turn.aborted", "agent": "pi", "session": "s-abort", "cwd": "@CWD@", "turn": "p1", "reason": "interrupted", "stopped": true}
+{"v": 1, "event": "tool.end", "agent": "pi", "session": "s-abort", "cwd": "@CWD@", "turn": "p1", "call": "c1", "tool": "bash", "outcome": "unknown"}

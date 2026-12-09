@@ -1,0 +1,11 @@
+{"v": 1, "event": "session.start", "agent": "pi", "session": "s-late", "cwd": "@CWD@", "source": "startup"}
+{"v": 1, "event": "prompt", "agent": "pi", "session": "s-late", "cwd": "@CWD@", "turn": "pa", "text": "First"}
+{"v": 1, "event": "tool.start", "agent": "pi", "session": "s-late", "cwd": "@CWD@", "turn": "pa", "call": "ca", "tool": "write"}
+{"@write": "a.out", "content": "a\n"}
+{"v": 1, "event": "prompt", "agent": "pi", "session": "s-late", "cwd": "@CWD@", "turn": "pb", "text": "Second, while the first runs"}
+{"v": 1, "event": "tool.start", "agent": "pi", "session": "s-late", "cwd": "@CWD@", "turn": "pb", "call": "cb", "tool": "write"}
+{"v": 1, "event": "turn.end", "agent": "pi", "session": "s-late", "cwd": "@CWD@", "turn": "pa", "reply": "First done."}
+{"v": 1, "event": "tool.end", "agent": "pi", "session": "s-late", "cwd": "@CWD@", "turn": "pa", "call": "ca", "tool": "write", "outcome": "completed"}
+{"@write": "b.out", "content": "b\n"}
+{"v": 1, "event": "tool.end", "agent": "pi", "session": "s-late", "cwd": "@CWD@", "turn": "pb", "call": "cb", "tool": "write", "outcome": "completed"}
+{"v": 1, "event": "turn.end", "agent": "pi", "session": "s-late", "cwd": "@CWD@", "turn": "pb", "reply": "Second done."}

@@ -99,6 +99,9 @@ type Event struct {
 	Left     []string  `json:"left,omitempty"`
 	Subagent string    `json:"subagent,omitempty"`
 	Turn     int64     `json:"turn,omitempty"`
+	// Model is the model behind an agent's message, when its
+	// integration reported it.
+	Model string `json:"model,omitempty"`
 }
 
 func (e *Engine) threadPath(id, name string) (string, error) {
@@ -828,6 +831,8 @@ type MessageOptions struct {
 	// Batch, if set, is the batch ID the message is appended in, chosen
 	// beforehand so a retry can tell whether it was (EventRecordedHeld).
 	Batch string
+	// Model is the model behind an agent's message (Event.Model).
+	Model string
 }
 
 // Appended is the result of AppendMessage.
@@ -937,7 +942,7 @@ func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, threa
 		return nil, errors.New("only an agent message is a subagent's report, naming both the subagent and the turn that launched it")
 	}
 	res.Event = Event{Kind: EventMessage, Role: opts.Role, Author: author, Text: opts.Text, Heads: heads,
-		Subagent: opts.Subagent, Turn: opts.Turn, Batch: opts.Batch}
+		Subagent: opts.Subagent, Turn: opts.Turn, Batch: opts.Batch, Model: opts.Model}
 	evs := []*Event{&res.Event}
 	if len(res.Failed) > 0 {
 		// In the message's batch, so the warning can't be lost.

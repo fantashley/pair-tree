@@ -297,14 +297,14 @@ as hidden.`,
 					if i > 0 {
 						b.WriteString("\n")
 					}
-					fmt.Fprintf(&b, "#%d %s%s%s%s\n", s.Seq, s.Role, byAuthor(s.Author), subagentOf(s.Event), hidden)
+					fmt.Fprintf(&b, "#%d %s%s%s%s\n", s.Seq, s.Role, byAuthor(s.Author, s.Model), subagentOf(s.Event), hidden)
 					b.WriteString(withNewline(s.Text))
 				case formatProse:
 					if i > 0 {
 						b.WriteString("\n")
 					}
 					role := strings.ToUpper(s.Role[:1]) + s.Role[1:]
-					fmt.Fprintf(&b, "%s%s%s%s: %s", role, byAuthor(s.Author), subagentOf(s.Event), hidden, withNewline(s.Text))
+					fmt.Fprintf(&b, "%s%s%s%s: %s", role, byAuthor(s.Author, s.Model), subagentOf(s.Event), hidden, withNewline(s.Text))
 				}
 			}
 			_, err = io.WriteString(a.stdout, b.String())
@@ -317,9 +317,12 @@ as hidden.`,
 	return cmd
 }
 
-func byAuthor(name string) string {
+func byAuthor(name, model string) string {
 	if name == "" {
 		return ""
+	}
+	if model != "" {
+		name += ", " + model
 	}
 	return " (" + name + ")"
 }
@@ -360,7 +363,7 @@ func writeTranscriptEvent(b *strings.Builder, ev engine.Event, hidden string) {
 	}
 	switch ev.Kind {
 	case engine.EventMessage:
-		fmt.Fprintf(b, "#%d %s%s%s · %s · heads %s%s\n", ev.Seq, ev.Role, byAuthor(ev.Author), subagentOf(ev), when, formatHeads(ev.Heads), hidden)
+		fmt.Fprintf(b, "#%d %s%s%s · %s · heads %s%s\n", ev.Seq, ev.Role, byAuthor(ev.Author, ev.Model), subagentOf(ev), when, formatHeads(ev.Heads), hidden)
 		for line := range strings.SplitSeq(strings.TrimSuffix(ev.Text, "\n"), "\n") {
 			fmt.Fprintf(b, "    %s\n", line)
 		}
@@ -589,6 +592,7 @@ Text matches ignore case. Qualifiers:
 
   title:TEXT        the title contains TEXT
   body:TEXT         a message contains TEXT
+  model:TEXT        an agent's message names a model containing TEXT
   repo:TEXT         a worktree the thread owns or attached comes from a
                     project whose ID is TEXT, or whose identity (origin
                     URL or folder) or folder contains TEXT

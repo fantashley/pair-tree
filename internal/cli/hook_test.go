@@ -152,3 +152,56 @@ func TestHookWatchAndSessions(t *testing.T) {
 		t.Fatalf("bad input: exit %d, %q", code, out)
 	}
 }
+
+// TestHookEvent drives `pair-tree hook event` in a project that adopts
+// itself, and checks that blame, thread show and thread search show the
+// models the events named.
+func TestHookEvent(t *testing.T) {
+	gittest.Setup(t)
+	t.Setenv("PAIRTREE_AGENT_PID", "")
+	out, _ := mustRun(t, "hook", "event", "--schema")
+	var schema map[string]any
+	if err := json.Unmarshal([]byte(out), &schema); err != nil || schema["$defs"] == nil {
+		t.Fatalf("schema %q: %v", out, err)
+	}
+	r := gittest.Init(t)
+	r.Git("config", "user.name", "Pat")
+	r.Write(".pairtree/settings.json", `{"adopt": true}`+"\n", 0o644)
+	r.Write("a.txt", "a\n", 0o644)
+	r.Commit("one")
+	send := func(fields map[string]any) string {
+		t.Helper()
+		fields["v"], fields["agent"], fields["session"], fields["cwd"] = 1, "pi", "s1", r.Dir
+		data, _ := json.Marshal(fields)
+		code, out, errs := runIn(t, string(data), "hook", "event")
+		if code != 0 || errs != "" {
+			t.Fatalf("%v: exit %d: %s", fields["event"], code, errs)
+		}
+		return strings.TrimSpace(out)
+	}
+	for _, ev := range []map[string]any{
+		{"event": "session.start", "source": "startup", "model": "m1"},
+		{"event": "prompt", "turn": "p1", "text": "write b"},
+		{"event": "tool.start", "turn": "p1", "call": "c1", "tool": "write"},
+	} {
+		if out := send(ev); out != "{}" {
+			t.Fatalf("%v: %s", ev["event"], out)
+		}
+	}
+	r.Write("b.txt", "b\n", 0o644)
+	send(map[string]any{"event": "tool.end", "turn": "p1", "call": "c1", "tool": "write", "outcome": "completed"})
+	send(map[string]any{"event": "turn.end", "turn": "p1", "reply": "wrote b"})
+	t.Chdir(r.Dir)
+	if out, _ := mustRun(t, "blame", "b.txt"); !strings.Contains(out, "pi (m1)") {
+		t.Errorf("blame: %s", out)
+	}
+	if out, _ := mustRun(t, "thread", "show", "--format", "messages"); !strings.Contains(out, "agent (pi, m1)") {
+		t.Errorf("thread show: %s", out)
+	}
+	if out, _ := mustRun(t, "thread", "search", "model:M1"); !strings.Contains(out, "write b") {
+		t.Errorf("search: %s", out)
+	}
+	if out, _ := mustRun(t, "thread", "search", "model:m2"); strings.Contains(out, "write b") {
+		t.Errorf("search model:m2: %s", out)
+	}
+}

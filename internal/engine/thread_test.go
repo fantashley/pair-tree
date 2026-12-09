@@ -171,7 +171,7 @@ func TestThreadCreateWithWorktreeAndPrompt(t *testing.T) {
 		t.Errorf("message %+v", m)
 	}
 	eds := allEdits(t, e, w.ID)
-	if len(eds) != 1 || eds[0].Path != "mod.txt" || eds[0].Thread != id || eds[0].Author != (Author{AuthorHuman, "Pat"}) {
+	if len(eds) != 1 || eds[0].Path != "mod.txt" || eds[0].Thread != id || eds[0].Author != (Author{Kind: AuthorHuman, Name: "Pat"}) {
 		t.Errorf("edits %+v", eds)
 	}
 
@@ -248,7 +248,7 @@ func TestAppendUserSyncsFirst(t *testing.T) {
 	if res.Event.Author != "Sam" || res.Event.Heads[w.ID] != 3 {
 		t.Errorf("append as Sam: %+v", res.Event)
 	}
-	if eds := allEdits(t, e, w.ID); eds[len(eds)-1].Author != (Author{AuthorHuman, "Sam"}) {
+	if eds := allEdits(t, e, w.ID); eds[len(eds)-1].Author != (Author{Kind: AuthorHuman, Name: "Sam"}) {
 		t.Errorf("last edit %+v", eds[len(eds)-1])
 	}
 
@@ -259,7 +259,7 @@ func TestAppendUserSyncsFirst(t *testing.T) {
 	if len(res.Syncs) != 2 || res.Event.Author != "claude-code" || res.Event.Heads[w.ID] != 4 {
 		t.Errorf("agent append with a sync: %+v", res)
 	}
-	if eds := allEdits(t, e, w.ID); eds[len(eds)-1].Author != (Author{AuthorHuman, "Sam"}) {
+	if eds := allEdits(t, e, w.ID); eds[len(eds)-1].Author != (Author{Kind: AuthorHuman, Name: "Sam"}) {
 		t.Errorf("last edit %+v", eds[len(eds)-1])
 	}
 	evs := events(t, e, thread)
@@ -279,7 +279,7 @@ func TestAppendUserSyncsFirst(t *testing.T) {
 	if len(res.Syncs) != 2 || res.Event.Role != RoleSystem || res.Event.Author != "claude-code" || res.Event.Heads[w.ID] != 5 {
 		t.Errorf("system append with a sync: %+v", res)
 	}
-	if eds := allEdits(t, e, w.ID); eds[len(eds)-1].Author != (Author{AuthorHuman, "Pat Person"}) {
+	if eds := allEdits(t, e, w.ID); eds[len(eds)-1].Author != (Author{Kind: AuthorHuman, Name: "Pat Person"}) {
 		t.Errorf("last edit %+v", eds[len(eds)-1])
 	}
 }

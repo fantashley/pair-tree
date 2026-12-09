@@ -1,0 +1,187 @@
+package hooks
+
+import (
+	_ "embed"
+	"errors"
+	"fmt"
+
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+// ContractVersion is the version of the agent integration contract
+// (Event.V) this Pairtree reads. See docs/DESIGN.md, "Agent
+// integrations".
+const ContractVersion = 1
+
+// The contract's events.
+const (
+	EventSessionStart  = "session.start"
+	EventSessionEnd    = "session.end"
+	EventPrompt        = "prompt"
+	EventNotification  = "notification"
+	EventToolStart     = "tool.start"
+	EventToolEnd       = "tool.end"
+	EventTurnEnd       = "turn.end"
+	EventTurnAborted   = "turn.aborted"
+	EventSubagentStart = "subagent.start"
+	EventSubagentEnd   = "subagent.end"
+)
+
+// A tool.end's outcomes.
+const (
+	OutcomeCompleted = "completed"
+	OutcomeFailed    = "failed"
+	OutcomeSkipped   = "skipped"
+	OutcomeUnknown   = "unknown"
+)
+
+// A tool's actors.
+const (
+	ActorAgent = "agent"
+	ActorHuman = "human"
+)
+
+// Event is one event of the agent integration contract: what an
+// integration reports of an agent's lifecycle. The first fields are
+// common to every event; the others belong to the events their comments
+// name. See docs/DESIGN.md, "Events".
+type Event struct {
+	// V is the contract's version, ContractVersion.
+	V       int    `json:"v"`
+	Event   string `json:"event"`
+	Agent   string `json:"agent"`
+	Session string `json:"session"`
+	Cwd     string `json:"cwd"`
+	// PID is the agent's process, if the integration knows it.
+	PID int `json:"pid,omitempty"`
+	// Turn is the agent's ID of the prompt the event's turn answers.
+	Turn string `json:"turn,omitempty"`
+	// Subagent is the subagent the event comes from, or is about.
+	Subagent string `json:"subagent,omitempty"`
+	// Model is the model behind the event.
+	Model string `json:"model,omitempty"`
+
+	// session.start: startup, resume, clear, compact, new, fork or
+	// reload, and the agent's transcript file.
+	Source     string `json:"source,omitempty"`
+	Transcript string `json:"transcript,omitempty"`
+	// session.end, turn.aborted.
+	Reason string `json:"reason,omitempty"`
+	// prompt, notification.
+	Text string `json:"text,omitempty"`
+	// notification: the background task it is about, its status and
+	// summary, and whether it opens a turn like a prompt.
+	Task      string `json:"task,omitempty"`
+	Status    string `json:"status,omitempty"`
+	Summary   string `json:"summary,omitempty"`
+	OpensTurn bool   `json:"opens_turn,omitempty"`
+	// tool.start, tool.end.
+	Call              string    `json:"call,omitempty"`
+	Tool              string    `json:"tool,omitempty"`
+	ParentCall        string    `json:"parent_call,omitempty"`
+	Actor             string    `json:"actor,omitempty"`
+	LaunchesSubagents bool      `json:"launches_subagents,omitempty"`
+	Outcome           string    `json:"outcome,omitempty"`
+	Launched          *Launched `json:"launched,omitempty"`
+	// turn.end.
+	Reply string `json:"reply,omitempty"`
+	// turn.aborted: the agent says the turn's tools have stopped.
+	Stopped bool `json:"stopped,omitempty"`
+	// subagent.start, subagent.end.
+	Type       string `json:"type,omitempty"`
+	Background bool   `json:"background,omitempty"`
+	LaunchCall string `json:"launch_call,omitempty"`
+	Report     string `json:"report,omitempty"`
+
+	// text, if set, resolves Reply (turn.end) or Report (subagent.end)
+	// under the thread's locks instead: an adapter's fallback, such as
+	// reading the agent's transcript, which warn reports failures of.
+	text func(warn func(format string, args ...any)) string
+}
+
+// Launched is a tool.end's report of the subagent its tool launched.
+type Launched struct {
+	Subagent string `json:"subagent"`
+	// Background says it runs in the background; false, that it ran in
+	// the foreground and has finished.
+	Background bool `json:"background"`
+}
+
+// Result is the hook core's answer to an event, empty when there is
+// nothing to say. See docs/DESIGN.md, "Results".
+type Result struct {
+	// Deny denies a tool.start's tool, with this reason.
+	Deny string `json:"deny,omitempty"`
+	// Context is text for the agent's context.
+	Context string `json:"context,omitempty"`
+	// Warning is text for the person.
+	Warning string `json:"warning,omitempty"`
+}
+
+// Empty reports whether the result says nothing.
+func (r Result) Empty() bool { return r == Result{} }
+
+var events = map[string]bool{
+	EventSessionStart: true, EventSessionEnd: true, EventPrompt: true, EventNotification: true,
+	EventToolStart: true, EventToolEnd: true, EventTurnEnd: true, EventTurnAborted: true,
+	EventSubagentStart: true, EventSubagentEnd: true,
+}
+
+// errVersion is wrapped by Validate's error for another contract
+// version.
+var errVersion = errors.New("unsupported contract version")
+
+// Validate checks the event's common fields and the fields its event
+// needs.
+func (ev *Event) Validate() error {
+	if ev.V != ContractVersion {
+		return fmt.Errorf("%w %d (this pair-tree reads version %d); nothing recorded", errVersion, ev.V, ContractVersion)
+	}
+	if !events[ev.Event] {
+		return fmt.Errorf("unknown event %q", ev.Event)
+	}
+	if err := store.CheckObjectID(ev.Agent); err != nil {
+		return fmt.Errorf("agent: %w", err)
+	}
+	if err := store.CheckID(ev.Session); err != nil {
+		return fmt.Errorf("session: %w", err)
+	}
+	if ev.PID < 0 {
+		return fmt.Errorf("pid %d", ev.PID)
+	}
+	switch ev.Actor {
+	case "", ActorAgent, ActorHuman:
+	default:
+		return fmt.Errorf("actor %q: agent or human", ev.Actor)
+	}
+	switch ev.Event {
+	case EventToolEnd:
+		switch ev.Outcome {
+		case OutcomeCompleted, OutcomeFailed, OutcomeSkipped, OutcomeUnknown:
+		default:
+			return fmt.Errorf("tool.end outcome %q: completed, failed, skipped or unknown", ev.Outcome)
+		}
+	}
+	return nil
+}
+
+// human reports whether the event is about the person's own tool.
+func (ev *Event) human() bool { return ev.Actor == ActorHuman }
+
+// resolvedText returns Reply or Report, or what the adapter's fallback
+// resolves them to.
+func (ev *Event) resolvedText(warn func(string, ...any)) string {
+	if ev.text != nil {
+		return ev.text(warn)
+	}
+	if ev.Event == EventSubagentEnd {
+		return ev.Report
+	}
+	return ev.Reply
+}
+
+// Schema is the JSON Schema of the contract's event and result, as
+// `pair-tree hook event --schema` prints it.
+//
+//go:embed schema.json
+var Schema string

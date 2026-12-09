@@ -189,14 +189,19 @@ event that recorded the prompt and `prompt_id`, the agent's own id for
 the prompt), the running subagents its turns launched (`subagents`, keyed
 by the subagent's id: see [Subagents](#subagents)), and the open tool windows (`windows`, keyed
 by the tool call's id: session, agent, tool, subagent, open time, `limit`,
-the seconds it may stay open, and `lease`, the id of the session's lease
-it opened under), and `closing`, a capture of abandoned windows in
+the seconds it may stay open, `lease`, the id of the session's lease
+it opened under, and, when they apply, `actor: human`, `model`,
+`launches_subagents`, `parent_call` and `turn`, the prompt event of the
+turn its work is credited to (a running subagent's launching turn, else
+the session's open turn), which credits a subagent its `launch_call`
+names), and `closing`, a capture of abandoned windows in
 progress (the windows, the author, the heads before it synced and the
 batch id of its `system` event), so an interrupted capture is finished as
 planned. It is written under the thread's lock, and removed when all four
 are empty. A session record holds the agent, the session id, the thread it
 is bound to and the epoch it was bound at (kept once it is unbound, with
-`unbound` saying why), the checkout, the agent's transcript path, and `lease` (`id`,
+`unbound` saying why), the checkout, the agent's transcript path, the
+last `model` its own events reported, and `lease` (`id`,
 new for each lease taken, `pid`, `start`, and `seen`, the time of the hook
 that took or renewed it; none once released). A record naming a thread
 is written under that thread's lock; binding it to another thread holds
@@ -1450,7 +1455,7 @@ pair-tree thread create [--title T] [--prompt P] [--worktree REF]
 pair-tree thread list [--archived]       --archived lists only archived threads
 pair-tree thread show T [--format transcript|messages|prose|json] [--messages A-B] [--all]
 pair-tree thread append T --role user|agent [--author NAME] [TEXT]   (stdin if TEXT omitted)
-pair-tree thread search QUERY            title:, repo:, body:, is:archived,
+pair-tree thread search QUERY            title:, repo:, body:, model:, is:archived,
                                          after:, before:, wrote:PATH#La-Lb
 pair-tree thread revert T [--to EVENT]     without --to, resume an interrupted revert
 pair-tree thread fork T [--name N] [--at EVENT] [--author NAME]
@@ -1544,7 +1549,8 @@ There are two ways in:
   on stdin and writes one result as JSON on stdout. Extensions that run
   inside the agent's process (pi) and third-party integrations use it
   without changes to Pairtree. `pair-tree hook event --schema` prints the
-  JSON Schema of both.
+  JSON Schema of both. It always prints one result, `{}` when there is
+  nothing to say, and exits 0.
 
 Each adapter names its agent (`agent`), which names its session records
 (`sessions/<agent>/<session>.json`) and the authors of its edits and
@@ -1556,7 +1562,7 @@ Every event is one JSON object with these fields:
 
 | Field | Meaning |
 |---|---|
-| `v` | The contract's version, `1`. Another version records nothing and warns. |
+| `v` | The contract's version, `1`. Another version records nothing and warns (on stderr and in the result's `warning`). |
 | `event` | One of the events below. |
 | `agent` | The agent's name (lowercase, as any Pairtree ID). |
 | `session` | The agent's session ID, opaque to Pairtree but usable as one file name (`store.CheckID`: letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 128 characters); an integration whose agent uses other IDs sends a stable encoding of them. |
@@ -1673,7 +1679,8 @@ The hook finds it, in order:
 Pairtree reads the process's start time itself (`proc.Lookup`); a `pid`
 that doesn't exist counts as none. A new session ID from the same process
 takes the lease over only when the adapter recognizes it as a replacement
-of the session the process ran before: for Claude Code, any new session ID,
+of the session of the same agent the process ran before (another agent's
+session is never taken over): for Claude Code, any new session ID,
 as today (including its `clear` and `compact` takeover when no process
 can be found); for the others, `clear`, `compact` and `new`, and only when
 the process was found, so two sessions without one can't take each
@@ -1692,10 +1699,15 @@ relabel its edits. A sync as the agent names a model only if every agent
 window open during it (those it closes and those still running, whose
 tools' writes it may also see), and a `tool.end` whose window is gone
 (with the model its window would have recorded), name the same one; if
-any is unknown or they differ, or none is open, it names none. A reply
-names `turn.end`'s model, else the session's; a background subagent's
-report names the subagent's. `blame`, `thread show` and
-`thread search` show it after the agent's name. The `claude-code` adapter
+any is unknown or they differ, it names none. So a lone `tool.end` with
+no window open at all names its own model (the event's, else its
+subagent's, else the session's): its tool is the only one the sync can
+be credited to. A sync while no agent window is open is the person's,
+and names none. A reply names `turn.end`'s model, else the session's; a
+background subagent's report names the subagent's. `blame` and `thread
+show` show it after the agent's name, and `thread search model:TEXT`
+finds the threads whose agent messages name a model containing TEXT
+(search lists threads, not authors). The `claude-code` adapter
 reports no model until a later change adds it, so its records don't change.
 
 ### Agents without hooks
@@ -1796,11 +1808,15 @@ versions before each adapter ships:
   it reads to `FILE`. Redacted, with the folder replaced by `@CWD@`, they
   go in `internal/hooks/testdata/<agent>/<case>.jsonl`, named for the
   agent's version. Claude Code's existing fixtures stay where they are.
+* Contract events for `hook event` are kept the same way in
+  `internal/hooks/testdata/event/`; a line `{"@write": PATH, "content":
+  TEXT}` writes a file of the project between events.
 * A replay test feeds a fixture through the adapter against a temporary
   repository and PairDB, changing files between events, and checks the
   native output, the thread's events, the edits' authors and models, the
   windows and the leases. Golden tests check each adapter's translation
-  into contract events.
+  into contract events (`testdata/golden/<agent>/`; `go test -update`
+  rewrites them).
 * Cases: parallel and nested tool calls, a failed write versus a skipped
   call, an interrupt with late callbacks, a dead agent process and a
   reused PID, a revoked session, context after a revert, and a hook that

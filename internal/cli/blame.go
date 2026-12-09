@@ -89,10 +89,7 @@ func writeBlame(a *app, res *engine.BlameResult) error {
 		switch {
 		case l.Edit != nil:
 			ed := l.Edit
-			r.who = ed.Author.Name
-			if r.who == "" {
-				r.who = ed.Author.Kind
-			}
+			r.who = ed.Author.String()
 			if ed.Origin != engine.OriginSync {
 				r.who += " (" + ed.Origin + ")"
 			}

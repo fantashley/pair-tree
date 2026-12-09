@@ -340,6 +340,22 @@ const (
 type Author struct {
 	Kind string `json:"kind"`
 	Name string `json:"name,omitempty"`
+	// Model is the model behind an agent's edit, when the agent's
+	// integration reported it (see docs/DESIGN.md, "Models").
+	Model string `json:"model,omitempty"`
+}
+
+// String returns the author's name, or its kind if it has none, with
+// its model after it, if known.
+func (a Author) String() string {
+	s := a.Name
+	if s == "" {
+		s = a.Kind
+	}
+	if a.Model != "" {
+		s += " (" + a.Model + ")"
+	}
+	return s
 }
 
 // StateRef names a worktree's state: its contents after record Seq.

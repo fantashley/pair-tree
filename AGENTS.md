@@ -50,8 +50,8 @@ each phase is one issue, and phases 2 to 4 need only phase 1:
 
 | Phase | # | Issue | Needs | Status |
 |---|---|---|---|---|
-| 1 | 52 | Hook core and contract; Claude Code moved onto it unchanged; `hook event`; models; fixture recording and replay | | todo |
-| 2 | 53 | Codex CLI adapter and plugin (`integrations/codex/`) | 52 | todo |
+| 1 | 52 | Hook core and contract; Claude Code moved onto it unchanged; `hook event`; models; fixture recording and replay | | done |
+| 2 | 53 | Codex CLI adapter and plugin (`integrations/codex/`) | 52 | next |
 | 3 | 54 | pi extension (`integrations/pi/`) | 52 | todo |
 | 4 | 55 | Antigravity CLI adapter and plugin (`integrations/antigravity/`) | 52 | todo |
 
@@ -724,6 +724,41 @@ Blame and commit tracking (issue 9), `internal/engine/blame.go`,
   --stdin`), `FileAt(commit, path)`, `Blame(rev, path, contents)` →
   `[]BlameLine` (`--line-porcelain`). gittest's `Setup` and `Init`, and
   the engine tests' `newEngine`, take a `testing.TB` (benchmarks).
+
+Hook core and contract (#52), `internal/hooks`: `contract.go`,
+`hooks.go` + `session.go` (the core), `claudecode.go`, `event.go`,
+`schema.json`; CLI `hook event [--schema]`:
+
+* `Event` (the contract's fields, `V` = `ContractVersion`, event names
+  `EventSessionStart` … `EventSubagentEnd`, outcomes, actors,
+  `Launched`), `Event.Validate`, `Result{Deny, Context, Warning}`,
+  `Schema` (embedded). An adapter's lazy fallback for a reply or report
+  (Claude Code's transcript) is the unexported `Event.text`, resolved
+  under the locks.
+* `Adapter{Agent, Name, Match, AnyReplacement, SessionEndWait,
+  LegacyLauncher}`: `ClaudeCode`, and `Contract` for `hook event`
+  (agent taken from the event, no matcher, takeover only on `clear`,
+  `compact`, `new` with the process found). `ad.handle(ctx, eng, ev,
+  opts, stderr)` runs the core. Process lookup: `Event.PID`, then
+  `Options.FindAgent` (tests) or `$PAIRTREE_AGENT_PID`, then `Match`.
+  **A new adapter** is a translation function like `ClaudeCodeEvent`
+  plus an output writer like `claudeCodeOutput`, with golden tests in
+  `testdata/golden/<agent>/` (`go test ./internal/hooks -update`).
+* Turn matching (`matchesTurn`): a `turn.end`/`turn.aborted` with `turn`
+  acts only on the open turn that prompt opened; a late one only appends
+  its reply. Claude Code's `Stop` is sent without `turn`. Windows are
+  keyed by `call` only.
+* `Run` (claude-code) and `RunEvent` (contract) append each payload to
+  `$PAIRTREE_HOOK_RECORD` (`RecordEnv`). Contract fixtures:
+  `testdata/event/*.jsonl` (`@write` lines), replayed by
+  `env.replayEvents`; `env.event` runs one event.
+* engine: `Author.Model` (+ `Author.String()`), `Event.Model`,
+  `MessageOptions.Model`, `SyncOptions.Model`, `Session.Model`,
+  `Subagent.Model` (a resume clears `ReportBatch`/`ReportSum`: a new
+  run); `Turn.BackgroundFrom` also matches subagents without a prompt
+  ID by their turn; `Window{Actor, Model, LaunchesSubagents, ParentCall,
+  Turn}`, `ActorHuman`, `Window.IsAgent()`, `CommonModel`. A capture's
+  author is the first open *agent* window's. Search: `model:TEXT`.
 
 ## How to work
 

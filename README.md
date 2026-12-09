@@ -278,7 +278,7 @@ at any point of the conversation are known.
 in.
 
 `thread search` matches words against titles and messages, and takes
-qualifiers: `title:`, `body:`, `repo:`, `is:archived`, `after:DATE`,
+qualifiers: `title:`, `body:`, `model:`, `repo:`, `is:archived`, `after:DATE`,
 `before:DATE`, and `wrote:PATH` or `wrote:PATH#La-Lb` for threads whose
 edits changed a file, or those lines of it:
 
@@ -445,9 +445,9 @@ Pairtree is built so that recording your work can't destroy it:
   to `.pairtree/rescued/` and recorded by the next sync.
 * **Unrecorded work is kept.** A revert, a merge and a fork of the
   present sync first, so edits on disk enter the history before anything
-  changes. A checkout that can't be synced (while an agent's tool runs,
-  say) is reported: its edits stay on disk, unrecorded, and the command
-  goes on without them. Edits to a file in conflict, which no sync
+  changes. A revert refuses while an agent's tool runs; a fork or a merge
+  goes on past a checkout it can't sync (an agent's tool running there,
+  say), reporting it: its edits stay on disk, unrecorded. Edits to a file in conflict, which no sync
   records until it is resolved, are rescued rather than discarded.
 * **Crashes are recoverable.** Logs are append-only and fsynced batch by
   batch; a torn write is detected and dropped, and every other file is

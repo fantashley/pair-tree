@@ -44,6 +44,9 @@ type Session struct {
 	// Transcript is the agent's own transcript file, if it said.
 	Transcript string    `json:"transcript,omitempty"`
 	Started    time.Time `json:"started"`
+	// Model is the last model an event of the session's own (not a
+	// subagent's, not the person's tool) reported, if any.
+	Model string `json:"model,omitempty"`
 }
 
 // Lease names the agent's process: its PID and start time. A lease

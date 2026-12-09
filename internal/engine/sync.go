@@ -65,6 +65,9 @@ type SyncOptions struct {
 	// the turn that launched the subagent whose tool the sync follows,
 	// which may have ended (see Turn.Subagents).
 	Event *int64
+	// Model is the model behind the agent's edits (Author.Model), if
+	// known; only with Agent.
+	Model string
 }
 
 // SyncResult is what a sync did.
@@ -535,7 +538,7 @@ func syncAuthor(ctx context.Context, repo *gitx.Repo, opts SyncOptions) (Author,
 		if err := store.CheckObjectID(opts.Agent); err != nil {
 			return Author{}, fmt.Errorf("agent name: %w (lowercase letters, digits, '-' and '_')", err)
 		}
-		return Author{Kind: AuthorAgent, Name: opts.Agent}, nil
+		return Author{Kind: AuthorAgent, Name: opts.Agent, Model: opts.Model}, nil
 	case opts.Author != "":
 		return Author{Kind: AuthorHuman, Name: opts.Author}, nil
 	}

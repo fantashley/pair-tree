@@ -18,6 +18,7 @@ import (
 //
 //   - Words: each word is in the title or in a message.
 //   - Title, Body: each is in the title, or in a message's text.
+//   - Model: each is in the model of a message (Event.Model).
 //   - Repo: each matches a worktree the thread owns or ever attached:
 //     its project's ID or identity, or the folder it was recorded from.
 //   - Archived: search archived threads instead of the others.
@@ -31,6 +32,7 @@ type Query struct {
 	Words    []string
 	Title    []string
 	Body     []string
+	Model    []string
 	Repo     []string
 	Archived bool
 	After    time.Time
@@ -56,7 +58,7 @@ type WroteFilter struct {
 
 // ParseQuery parses a search query: words and qualifiers separated by
 // spaces, where "double quotes" group words. Qualifiers are title:,
-// body:, repo:, is:archived, after:DATE, before:DATE and
+// body:, model:, repo:, is:archived, after:DATE, before:DATE and
 // wrote:PATH[#La[-Lb]]. A DATE is YYYY-MM-DD, in local time, or an
 // RFC 3339 time; after: a date means after that day ends, and before:
 // means before it starts.
@@ -73,7 +75,7 @@ func ParseQuery(q string) (*Query, error) {
 			continue
 		}
 		switch key {
-		case "title", "body", "repo", "is", "after", "before", "wrote":
+		case "title", "body", "model", "repo", "is", "after", "before", "wrote":
 			if val == "" {
 				return nil, fmt.Errorf("%s needs a value", tok.text)
 			}
@@ -83,6 +85,8 @@ func ParseQuery(q string) (*Query, error) {
 			out.Title = append(out.Title, val)
 		case "body":
 			out.Body = append(out.Body, val)
+		case "model":
+			out.Model = append(out.Model, val)
 		case "repo":
 			out.Repo = append(out.Repo, val)
 		case "is":
@@ -292,6 +296,18 @@ func matchText(t Thread, events []Event, q *Query) bool {
 	}
 	for _, s := range q.Body {
 		if !inBody(s) {
+			return false
+		}
+	}
+	for _, s := range q.Model {
+		found := false
+		for _, ev := range events {
+			if ev.Kind == EventMessage && ev.Model != "" && containsFold(ev.Model, s) {
+				found = true
+				break
+			}
+		}
+		if !found {
 			return false
 		}
 	}
