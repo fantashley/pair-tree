@@ -178,7 +178,8 @@ $PAIRTREE_HOME/
                                  commit HEAD was at when a sync last looked
   sessions/<agent>/<session-id>.json   binding, epoch, lease, current model
   adopt/<folder-key>.json   an unfinished adopt: the folder and its worktree's id
-  locks/                    advisory lock files
+  locks/                    advisory lock files; locks/gc/gc.lock is the blob
+                            guard (see Garbage collection)
 ```
 
 JSON documents are always replaced whole: written to a temporary file,
@@ -537,14 +538,16 @@ batch's `batch_end`.
 ### Locks
 
 Locks are `flock` locks on files in `locks/`. One global order prevents
-deadlocks: all checkout locks, then all worktree locks, then all thread locks,
-then project locks, and within each class, ascending by id. A command that needs several locks
+deadlocks: the blob guard, then all checkout locks, then all worktree locks,
+then all thread locks, then project locks, and within each class, ascending
+by id (folder locks come right after the guard, below). A command that needs several locks
 computes the set, takes them in that order, then **re-reads** the state it
 depends on (owners, checkouts, `turn.json`). If the set it needs has
 changed, it releases everything and starts over.
 
 A **folder lock**, keyed by the SHA-256 of a folder's path (absolute,
-symlinks resolved), comes before every other class. Adopting a folder
+symlinks resolved), comes before every other class but the blob guard
+(below). Adopting a folder
 takes one: the Claude Code integration's adopt (see [Adopting a
 folder](#adopting-a-folder)) holds it while it takes a create's set and
 then a mount's, one after the other, which keeps the order since nothing
@@ -556,6 +559,17 @@ re-reads the record under them: if it names a thread whose lock isn't held
 (a SessionStart bound it in between, for the first time or to another
 thread), the release plans again, so a lease is never cleared without its
 thread's lock.
+
+The **blob guard** (`locks/gc/gc.lock`) comes before every other lock.
+Every lock set takes it shared, as its first lock, and so does every
+command that reads or writes blobs outside a lock set; only `pair-tree gc`
+takes it exclusive, holding nothing else (see [Garbage
+collection](#garbage-collection)). Within one process and store the shared
+hold is counted, so a set taken while the process already holds the guard
+(an adopt's create and mount sets under its folder lock) doesn't lock the
+file again, and can't queue behind a waiting gc while holding it.
+Releasing part of a set (`Retain`) drops the guard unless it is kept, so a
+mount's prepare command doesn't hold it.
 
 ## Sync
 
@@ -1271,7 +1285,8 @@ owns. A worktree that another surviving worktree names as its fork origin or
 as a merge source, directly or through other tombstoned worktrees, is
 **tombstoned** instead: hidden from lists, its log kept
 so that merge bases and blame still work. It is removed once no live worktree
-reaches it. Blobs are not deleted; `pair-tree gc` is a roadmap item.
+reaches it. Deleting removes no blobs: `pair-tree gc` removes the ones
+nothing references any more (see [Garbage collection](#garbage-collection)).
 
 * The edges are `fork_origin` in `worktree.json` and the `src` of merge
   records and merge edits in `edits.jsonl`. Reachability starts from every
@@ -1298,6 +1313,138 @@ reaches it. Blobs are not deleted; `pair-tree gc` is a roadmap item.
   renaming it to a temporary name next to it and then deleting that, and a
   removal of the same name finishes a leftover first.
 * Without `--force` it prints what would go and changes nothing.
+
+## Garbage collection
+
+`pair-tree gc` deletes the blobs nothing references. It deletes no
+history: worktrees, tombstones included, stay until `thread delete` removes
+them, and gc never touches a checkout's folder.
+
+**Roots.** A blob is kept when one of these names it:
+
+* every published worktree (one with `worktree.json`), live, detached or
+  tombstoned: every entry of `start.json`, and the `before` and `after` of
+  every edit in every complete batch of `edits.jsonl` (merge and commit
+  records name no blobs);
+* every checkout a published worktree lists: its last-synced manifest and
+  disk entries (`synced.manifest`, `synced.disk`); its pending sync's
+  `synced` and each operation's `from` and `to` (recovery reads `to`, and a
+  `from` can be a merged local version no edit records); and the hashes in
+  its stat cache, since a cache hit reuses a hash without storing the blob
+  again (a file under a conflict is hashed and cached but not recorded
+  until it is resolved).
+
+A conflict entry names its `merged` blob and every side, a `tree` side
+every entry in it. Nothing else names a blob: `head.json` is derived from
+`start.json` and the log, and events, `turn.json`, `revert.json`,
+`delete.json`, `rename.json`, sessions, adopt intents and the commit files
+hold none. Rescue, displacement and conflict slots are files in a
+checkout's `.pairtree/`, not blobs: the sync that records a rescued save
+stores its blob then. An unpublished worktree folder (a create or fork
+that died before writing `worktree.json`), a checkout record no worktree
+lists (a mount that died before registering it) and a folder an
+interrupted removal left (`RemoveTreeTemp`) are read by nothing, so their
+blobs go.
+
+**The blob guard.** A writer stores a blob (or finds it already stored,
+which writes nothing) before it appends the record that names it, and a
+sync may reuse a cached hash without storing anything. Every such writer
+holds the [blob guard](#locks) shared from before its first blob until the
+record naming it is durable: its lock set holds it, and a create takes it
+before it reads its files. A sync that saves a stat cache commits its
+blobs first, even when it records nothing, so a cache never names a blob
+that isn't durable. Commands that read blobs outside a lock set
+(`blame`, `worktree diff`, `thread search` with `wrote:`) hold it until
+their last read, printing included, so a concurrent delete and gc can't
+take a blob from under them. Storing a blob needs a lock set that holds
+the guard: the store refuses one that doesn't. `worktree diff` stores
+nothing: the blobs it makes (a base commit's files, a merge preview's
+results) stay in memory.
+So while gc holds the guard exclusive, nothing is between storing (or
+reusing) a blob and publishing the record that names it, and what gc reads
+is the whole truth. A writer that dies releases its lock; what it left is
+either a root (a pending sync, a published worktree) or garbage.
+
+`pair-tree` binaries from before the guard don't take it: run gc only once
+none of them is running (restart a long-running `watch` after upgrading).
+
+**Steps.**
+
+1. **Mark**, without the exclusive guard: read every root, streaming each
+   log's complete batches into a set of hashes, and remember for each log
+   the offset after the last batch read and its last sequence, and for each
+   checkout record its identity (device, inode, size, modification and
+   change times, from the file it decoded). Marks only grow: a blob marked
+   here stays marked even if what named it is deleted before step 3, and
+   is collected by the next gc.
+2. **Lock**: take the guard exclusive, waiting up to `--wait` (default
+   30s). Past it, gc fails as busy, having deleted nothing.
+3. **Catch up**, under the guard: list `worktrees/` again; read a new
+   published worktree in full, and read every other `worktree.json` again,
+   so the checkouts each lists now are known; read each log on from the
+   offset step 1 remembered, checking that its sequences continue (a log
+   now shorter is damage); read a checkout record that is newly listed,
+   or whose identity changed or was within the racy margin of its read.
+   Then list `blobs/`. A marked blob that isn't there is either damage or
+   was named only by something deleted since step 1 (and collected by
+   another gc): if there is any, gc marks again from scratch, still under
+   the guard, and that mark replaces step 1's. A missing blob the current
+   roots name is then damage, unless only a stat cache names it (see
+   Damage). The blobs not marked are the candidates (with `--grace DUR`,
+   only those modified longer than `DUR` ago; the default is 0).
+4. **Make the state durable**: fsync `worktrees/`, `checkouts/` and every
+   worktree folder. A writer that died after a rename and before its
+   folder's fsync (a delete's removal, a replaced checkout record) could
+   otherwise lose that rename to a power loss, bringing back a reference
+   to a blob gc deleted.
+5. **Sweep**, under the guard: unlink every candidate, and the temporary
+   files in `blobs/` (no writer can be storing one), then fsync each
+   shard folder that changed. Empty shard folders stay.
+
+gc writes nothing but those deletions, so a gc interrupted anywhere leaves
+a valid store, and the next one finishes the job. The exclusive part reads
+only what changed since step 1, the worktree documents and the blob
+listing, so writers wait briefly even on a large store; marking streams
+the logs and never decompresses a blob.
+
+**Damage.** gc deletes nothing unless it knows every root:
+
+* It refuses on a damaged log (`ErrLogCorrupt`, a record that doesn't
+  parse, a sequence gap, an unknown record kind, an invalid hash), on an
+  unreadable `worktree.json`, on a published worktree whose `start.json`
+  is missing or unreadable, and on a listed checkout record that is unreadable, or
+  missing while its owner thread has no `delete.json` (an interrupted
+  delete removes checkout records before the worktree stops listing them).
+* It refuses when a blob that a log, a `start.json` or a checkout's synced
+  or pending state names is missing, and lists each with what names it.
+* A missing blob that only a stat cache names is a warning: a sync takes
+  a cache hit whose blob is missing as a miss, and stores the file again.
+* A worktree folder without `worktree.json` is an unpublished create or
+  fork only if nothing shows it had history: a create or fork writes no
+  `edits.jsonl` and no `head.json` past sequence 0 before `worktree.json`,
+  and a removal renames the folder away first. So gc refuses on such a
+  folder that has an `edits.jsonl`, a `head.json` past sequence 0, or
+  that a published worktree's fork origin, a merge's source or a listed
+  checkout names.
+* A torn tail is not damage: its batch was never published. A log cut
+  short at a batch boundary, or gone, reads as a valid shorter log, so gc
+  checks it against what else knows its length: it refuses when the
+  worktree's `head.json` has a larger offset or sequence, when a checkout
+  of the worktree was synced past its last sequence (a pending sync's
+  sequence doesn't count: its batch may never have been appended), or
+  when a fork origin or a merge's source names a sequence past it. A new
+  worktree with no log, and nothing naming a sequence in it, is fine.
+* A file in `blobs/` that is neither a shard, a blob nor a temporary file
+  is a warning, and is left alone.
+* A worktree or checkout record that disappears while step 1 reads it (a
+  concurrent delete) is skipped; step 3 decides.
+
+**Output.** `pair-tree gc` prints the worktrees (and tombstones) and
+checkouts it read, the pending syncs, the blobs in the store, referenced
+and removed, with their sizes on disk, the temporary files removed, missing
+blobs, warnings, and how long it held the guard. `--dry-run` runs step 1
+and lists `blobs/`: it takes no exclusive lock and deletes nothing, so its
+numbers are an estimate. gc exits 1 on a refusal or when busy.
 
 ## Agent blame
 
@@ -1476,6 +1623,10 @@ pair-tree session list
 pair-tree session release SESSION
 
 pair-tree blame FILE [-L A,B] [--revision REV] [--json]
+
+pair-tree gc [--dry-run] [--grace DUR] [--wait DUR] [--json]
+                                        delete the blobs nothing references;
+                                        --dry-run reports what would go
 
 pair-tree hook claude-code|codex|antigravity   an agent's native hook entry point (stdin JSON)
 pair-tree hook event [--schema]         one contract event on stdin, its result on stdout
@@ -2282,5 +2433,5 @@ leases, and a revoked session trying to run a tool.
 ## Out of scope for now
 
 Hosted sync between machines, sharing and organizations, shared worktrees,
-submodules, garbage collection, cloud runners, review threads and LLM-backed
+submodules, cloud runners, review threads and LLM-backed
 commands (`thread ask`, summaries) are tracked as roadmap issues on GitHub.
