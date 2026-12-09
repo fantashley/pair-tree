@@ -195,8 +195,9 @@ it opened under, and, when they apply, `actor: human`, `model`,
 turn its work is credited to (a running subagent's launching turn, else
 the session's open turn), which credits a subagent its `launch_call`
 names), and `closing`, a capture of abandoned windows in
-progress (the windows, the author, the heads before it synced and the
-batch id of its `system` event), so an interrupted capture is finished as
+progress (the windows, the author, the heads before it synced, the
+batch id of its `system` event, and `no_turn` or `event`, the turn it
+credits), so an interrupted capture is finished as
 planned. It is written under the thread's lock, and removed when all four
 are empty. A session record holds the agent, the session id, the thread it
 is bound to and the epoch it was bound at (kept once it is unbound, with
@@ -662,7 +663,11 @@ opened under, counts as one whose lease is stale.
 The capture that closes abandoned windows first records its plan in
 `turn.json` (`closing`), then syncs every checkout of the thread's
 worktrees, recording the changes it finds as `unknown` if no window remains
-open (else as the agent of one that does), adds a `system` event naming
+open (else as the agent of one that does), credited to the open turn,
+or, while an agent window it closes or leaves open belongs to another
+turn (a background window's turn is the one it opened in, a running
+subagent's its launching turn), to the turn they all share, else to none,
+as a hook's sync credits it then; it adds a `system` event naming
 the windows, why they were abandoned and how many changes it found
 (counted from the heads in its plan), closes them, and releases the stale
 leases it found. A capture interrupted at any point is finished by the
@@ -2000,7 +2005,9 @@ the session. Consequences:
   session belongs to. So a new session from the found process takes
   over the lease of the one it ran before whatever its source, if that
   one is idle: no turn open, no subagent running, and no tool window
-  open but abandoned ones, an interrupted one included (`Adapter.ReplacesAny`). A session still working
+  open but abandoned ones; a window left running after its turn was
+  interrupted counts as open, since its tool may still write, until it
+  is abandoned (`Adapter.ReplacesAny`). A session still working
   (another client's, mid-turn) keeps the lease, and the new one is told
   it isn't recorded, as for any second session. A late `SessionEnd` of
   a session whose lease is gone changes nothing. Two Codex windows on

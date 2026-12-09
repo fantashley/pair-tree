@@ -10,6 +10,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type {
 	BashOperations,
@@ -294,16 +295,6 @@ export function pairtree(pi: ExtensionAPI, opts: Options = {}) {
 		return parent === undefined ? state.model : modelOf(parent, undefined);
 	}
 
-	// flushReply ends the open turn with the buffered reply, if any.
-	async function flushReply(ctx: ExtensionContext) {
-		const { turn, reply } = state;
-		if (turn === undefined || reply === undefined) {
-			return;
-		}
-		state.reply = undefined;
-		await send(ctx, { event: "turn.end", turn, reply: reply.text, model: reply.model ?? state.model });
-	}
-
 	pi.on("session_start", (event, ctx) =>
 		guard(ctx, async () => {
 			state.session = sessionKey(ctx.sessionManager.getSessionId());
@@ -382,11 +373,17 @@ export function pairtree(pi: ExtensionAPI, opts: Options = {}) {
 			}
 			state.seen.add(m);
 			// A queued message delivered after the agent replied: that
-			// reply ends the turn before.
-			await flushReply(ctx);
+			// reply ends the turn before. The new turn is set before
+			// anything is awaited, so the state stays consistent should
+			// events ever overlap; the earlier turn's end is still sent
+			// first.
+			const { turn: before, reply } = state;
 			const turn = randomUUID();
 			state.turn = turn;
 			state.reply = undefined;
+			if (before !== undefined && reply !== undefined) {
+				await send(ctx, { event: "turn.end", turn: before, reply: reply.text, model: reply.model ?? state.model });
+			}
 			const res = await send(ctx, { event: "prompt", text: textOf(m.content), turn });
 			if (res.context) {
 				state.context = res.context;
@@ -466,7 +463,9 @@ export function pairtree(pi: ExtensionAPI, opts: Options = {}) {
 					const human = { tool: "user_bash", call, actor: "human" as const, cwd, model: undefined };
 					const res = await guard(ctx, () => send(ctx, { event: "tool.start", ...human }));
 					if (res?.deny) {
-						o.onData(Buffer.from(`Pairtree: ${res.deny}\n`));
+						// The hook core's reasons say "Pairtree: " already.
+						const why = res.deny.startsWith("Pairtree: ") ? res.deny : `Pairtree: ${res.deny}`;
+						o.onData(Buffer.from(`${why}\n`));
 						return { exitCode: 1 };
 					}
 					let outcome: "completed" | "failed" = "failed";
@@ -542,7 +541,8 @@ export function pairtree(pi: ExtensionAPI, opts: Options = {}) {
 }
 
 // shellPathOf returns pi's effective `shellPath` setting, as pi resolves it
-// for `!` commands it runs itself (a leading `~` is the home folder).
+// for `!` commands it runs itself (a leading `~` is the home folder, and a
+// `file://` URL its path).
 export function shellPathOf(pi: Pick<ExtensionAPI, "getSettings">): string | undefined {
 	let p: unknown;
 	try {
@@ -556,5 +556,15 @@ export function shellPathOf(pi: Pick<ExtensionAPI, "getSettings">): string | und
 	if (p === "~") {
 		return homedir();
 	}
-	return p.startsWith("~/") ? join(homedir(), p.slice(2)) : p;
+	if (p.startsWith("~/")) {
+		return join(homedir(), p.slice(2));
+	}
+	if (p.startsWith("file://")) {
+		try {
+			return fileURLToPath(p);
+		} catch {
+			return p;
+		}
+	}
+	return p;
 }

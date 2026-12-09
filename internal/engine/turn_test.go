@@ -282,3 +282,68 @@ func TestCaptureResumedThenMore(t *testing.T) {
 		t.Fatalf("system events: %+v", sys)
 	}
 }
+
+// TestCaptureCreditsBackgroundTurns: a capture of an abandoned window
+// of the open turn while an earlier turn's background window is open
+// credits what it finds to no turn, since either tool may have written
+// it; a background window captured alone credits the turn it opened
+// in; with only the open turn's windows, the open turn, as before.
+func TestCaptureCreditsBackgroundTurns(t *testing.T) {
+	old := func(e *Engine) time.Time { return e.now().Add(-time.Hour) }
+	for _, tc := range []struct {
+		name    string
+		windows func(e *Engine) map[string]Window
+		want    int64
+	}{
+		{"background open", func(e *Engine) map[string]Window {
+			return map[string]Window{
+				"fg": {Session: "s1", Agent: "codex", Tool: "Bash", Opened: old(e), Lease: "l1", Turn: 5},
+				"bg": {Session: "s1", Agent: "codex", Tool: "Bash", Opened: e.now(), Lease: "l1", Turn: 3, Background: true},
+			}
+		}, 0},
+		{"background alone", func(e *Engine) map[string]Window {
+			return map[string]Window{
+				"bg": {Session: "s1", Agent: "codex", Tool: "Bash", Opened: old(e), Lease: "l1", Turn: 3, Background: true},
+			}
+		}, 3},
+		{"background subagent open", func(e *Engine) map[string]Window {
+			return map[string]Window{
+				"fg":  {Session: "s1", Agent: "codex", Tool: "Bash", Opened: old(e), Lease: "l1", Turn: 5},
+				"sub": {Session: "s1", Agent: "codex", Tool: "Bash", Subagent: "sub1", Opened: e.now(), Lease: "l1", Turn: 3},
+			}
+		}, 0},
+		{"open turn only", func(e *Engine) map[string]Window {
+			return map[string]Window{
+				"fg": {Session: "s1", Agent: "codex", Tool: "Bash", Opened: old(e), Lease: "l1", Turn: 5},
+			}
+		}, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEngine(t)
+			w, thread, dir := windowThread(t, e)
+			sess := &Session{ID: "s1", Agent: "codex", Thread: thread, Bound: e.now(), Lease: &Lease{ID: "l1", Seen: e.now()}, Started: e.now()}
+			if err := e.SaveSession(sess); err != nil {
+				t.Fatal(err)
+			}
+			saveTurn(t, e, thread, &Turn{
+				Open:    &OpenTurn{Session: "s1", Agent: "codex", Started: e.now(), Prompt: 5},
+				Windows: tc.windows(e),
+				Subagents: map[string]Subagent{
+					"sub1": {Session: "s1", Agent: "codex", Event: 3, Background: true, Lease: "l1", Started: old(e)},
+				},
+			})
+			write(t, dir, "found.txt", "found by the capture\n", 0o644)
+			res, err := e.Sync(context.Background(), dir, SyncOptions{Author: "Sam"})
+			if err != nil && !errors.Is(err, ErrToolRunning) {
+				t.Fatal(err)
+			}
+			if res == nil || res.Abandoned == nil || len(res.Abandoned.Closed) == 0 {
+				t.Fatalf("nothing captured: %+v", res)
+			}
+			ed := lastEdit(t, e, w.ID, "found.txt")
+			if ed.Event == nil || *ed.Event != tc.want {
+				t.Fatalf("found.txt credited to %v, want %d", ed.Event, tc.want)
+			}
+		})
+	}
+}

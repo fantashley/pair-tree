@@ -73,6 +73,12 @@ type Closing struct {
 	// closes or leaves open was interrupted, so its tool may have written
 	// anything found.
 	NoTurn bool `json:"no_turn,omitempty"`
+	// Event, when set, is the turn the capture credits its edits to
+	// instead of the open turn: the one every agent window it closes or
+	// leaves open shares, else none (0), when a window's turn isn't the
+	// open turn's (a background window's or a running subagent's from
+	// an earlier turn). See captureCredit.
+	Event *int64 `json:"event,omitempty"`
 }
 
 // OpenTurn is a turn that started with a prompt and hasn't ended yet.
@@ -528,8 +534,9 @@ type Capture struct {
 // The capture first records its plan in turn.json (Closing): the windows,
 // the author, the heads, and the batch ID of its system event. Then it
 // syncs every checkout of the thread's worktrees, attributing what it
-// finds to no one (unknown), or to the agent of a window that stays open;
-// appends the system event; closes the windows; and releases the stale
+// finds to no one (unknown), or to the agent of a window that stays open,
+// and crediting it to the open turn, or as captureCredit says while a
+// window of another turn is among them; appends the system event; closes the windows; and releases the stale
 // leases it found. A failed sync is reported in the event and doesn't
 // stop the rest. An interrupted capture is finished by the next one, as
 // planned (without syncing again once its event is recorded), which then
@@ -651,6 +658,9 @@ func (e *Engine) closeAbandonedHeld(ctx context.Context, held *store.Locks, thre
 			author.Model = CommonModel(models)
 		}
 		t.Closing = &Closing{Batch: store.NewID(store.PrefixBatch), Windows: abandoned, Author: author, Heads: heads, Time: e.now(), NoTurn: interrupted}
+		if !interrupted {
+			t.Closing.Event = t.captureCredit(append(append([]WindowStatus(nil), open...), abandoned...))
+		}
 		if err := e.SaveTurnHeld(held, thread, t); err != nil {
 			return nil, nil, false, err
 		}
@@ -679,6 +689,9 @@ func (e *Engine) closeAbandonedHeld(ctx context.Context, held *store.Locks, thre
 		opts := SyncOptions{Hook: true, InTurn: !cl.NoTurn, Unknown: true, IfChanged: true}
 		if cl.Author.Kind == AuthorAgent {
 			opts = SyncOptions{Hook: true, InTurn: !cl.NoTurn, Agent: cl.Author.Name, Model: cl.Author.Model, IfChanged: true}
+		}
+		if !cl.NoTurn {
+			opts.Event = cl.Event
 		}
 		if c.Syncs, c.Failed, err = e.SyncThreadHeld(ctx, held, thread, opts); err != nil {
 			return nil, nil, false, err
@@ -723,6 +736,52 @@ func (e *Engine) closeAbandonedHeld(ctx context.Context, held *store.Locks, thre
 		return nil, nil, false, err
 	}
 	return c, open, resumed, nil
+}
+
+// captureCredit returns the turn a capture credits what it finds to when
+// that isn't simply the open turn: while one of the agent windows it
+// closes or leaves open has a turn of its own (a background window's
+// is the turn it opened in, a running subagent's its launching turn,
+// any other's the open turn) other than the open turn's, any of them
+// may have written what it finds, so it is the turn they all share,
+// else none (0). It returns nil when every agent window is the open
+// turn's, leaving the credit to the open turn, as before.
+func (t *Turn) captureCredit(windows []WindowStatus) *int64 {
+	var open int64
+	if t.Open != nil {
+		open = t.Open.Prompt
+	}
+	var credit *int64
+	shared, other := true, false
+	for _, ws := range windows {
+		if !ws.IsAgent() {
+			continue
+		}
+		ev := open
+		sa, ok := t.Subagents[ws.Subagent]
+		switch {
+		case ws.Background:
+			ev = ws.Turn
+		case ws.Subagent != "" && ok && sa.Session == ws.Session && sa.Agent == ws.Agent &&
+			(ws.Lease == "" || sa.Lease == ws.Lease) && (sa.Event > 0 || sa.NoTurn):
+			ev = sa.Event
+		}
+		other = other || ev != open
+		switch {
+		case credit == nil:
+			credit = &ev
+		case *credit != ev:
+			shared = false
+		}
+	}
+	if !other {
+		return nil
+	}
+	if !shared {
+		var none int64
+		return &none
+	}
+	return credit
 }
 
 // captureText is the system event of a capture of abandoned windows.

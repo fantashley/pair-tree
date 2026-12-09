@@ -439,6 +439,9 @@ func TestRevertRefusesInterruptedWindow(t *testing.T) {
 			t.Errorf("message %q lacks %q", msg, want)
 		}
 	}
+	if strings.Contains(msg, "what it writes later is recorded as unknown") || !strings.Contains(msg, "found when the window is closed are recorded as unknown") {
+		t.Errorf("message %q misstates what a release records as unknown", msg)
+	}
 	if strings.Contains(msg, "stop the agent") {
 		t.Errorf("message %q tells the person to interrupt again", msg)
 	}

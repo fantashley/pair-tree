@@ -12,6 +12,7 @@ import (
 
 	"github.com/fantashley/pair-tree/internal/engine"
 	"github.com/fantashley/pair-tree/internal/proc"
+	"github.com/fantashley/pair-tree/internal/store"
 )
 
 // The Codex fixtures in testdata/codex were recorded from Codex CLI
@@ -688,5 +689,38 @@ func TestCodexNestedLaunchNoTurn(t *testing.T) {
 	}
 	if report == nil || report.Text != "sub-3 done" || report.Turn != 0 {
 		t.Fatalf("report %+v", report)
+	}
+}
+
+// TestCodexLegacyLaunchEventZero: a launch a Pairtree from before no-turn
+// launches named -1 saved with event 0 (a tool in no turn) still has its
+// subagent recorded, credited to no turn, rather than dropped.
+func TestCodexLegacyLaunchEventZero(t *testing.T) {
+	e := newEnv(t)
+	e.repo.Git("config", "user.name", "Test Author")
+	e.mustCodex(map[string]any{"hook_event_name": SessionStart, "session_id": "s1", "source": "startup"})
+	e.mustCodex(map[string]any{"hook_event_name": UserPromptSubmit, "session_id": "s1", "turn_id": "ta", "prompt": "A"})
+	e.mustCodex(map[string]any{"hook_event_name": PreToolUse, "session_id": "s1", "turn_id": "ta", "tool_name": "collaborationspawn_agent", "tool_use_id": "spawn-a"})
+	e.mustCodex(map[string]any{"hook_event_name": PostToolUse, "session_id": "s1", "turn_id": "ta", "tool_name": "collaborationspawn_agent", "tool_use_id": "spawn-a"})
+	e.mustCodex(map[string]any{"hook_event_name": Stop, "session_id": "s1", "turn_id": "ta", "last_assistant_message": "a"})
+	thread := e.owner()
+	// As the older binary saved it.
+	tu := e.turn(thread)
+	if len(tu.Launches) != 1 {
+		t.Fatalf("launches %+v", tu.Launches)
+	}
+	tu.Launches[0].Event = 0
+	err := e.eng.Store().WithLocks(context.Background(), func() ([]store.LockKey, error) { return e.eng.ThreadLocks(thread) },
+		func(held *store.Locks) error { return e.eng.SaveTurnHeld(held, thread, tu) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mustCodex(map[string]any{"hook_event_name": SubagentStart, "session_id": "s1", "turn_id": "own-sub", "agent_id": "sub", "agent_type": "default"})
+	sa, ok := e.turn(thread).Subagents["sub"]
+	if !ok || !sa.NoTurn || sa.Event != 0 || !sa.Running() {
+		t.Fatalf("subagent %+v (recorded %v)", sa, ok)
+	}
+	if ls := e.turn(thread).Launches; len(ls) != 0 {
+		t.Fatalf("launches left %+v", ls)
 	}
 }

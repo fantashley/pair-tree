@@ -409,7 +409,8 @@ func openWindowsAdvice(open []WindowStatus) string {
 			" left running after its turn was interrupted; it may still be writing, and interrupting or exiting the agent doesn't end it: "+
 			"revert again once it ends or passes its tool window limit (at "+until.Local().Format(time.TimeOnly)+
 			"), or release its session ("+strings.Join(release, ", ")+
-			") to close it as abandoned (stop the command first: what it writes later is recorded as unknown)")
+			") to close it as abandoned (stop the command first: only the changes found when the window is closed are recorded as unknown, "+
+			"and what it writes after that is recorded by later syncs like any other edit)")
 	}
 	return strings.Join(parts, "; ")
 }

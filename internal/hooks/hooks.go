@@ -1069,12 +1069,16 @@ const maxLaunches = 16
 
 // liveLaunches returns the session's launches still pending under its
 // lease, but those from before its tool window limit (a launch whose
-// subagent never started).
+// subagent never started). A launch naming event 0, which an older
+// Pairtree saved for a tool in no turn, names -1, as one now does.
 func (h *handler) liveLaunches(turn *engine.Turn, s *engine.Session) []engine.Launch {
 	var out []engine.Launch
 	cutoff := h.now().Add(-h.windowLimit(s))
 	for _, l := range turn.Launches {
 		if l.Session == s.ID && l.Agent == s.Agent && l.Lease == s.Lease.ID && l.Time.After(cutoff) {
+			if l.Event == 0 {
+				l.Event = -1
+			}
 			out = append(out, l)
 		}
 	}

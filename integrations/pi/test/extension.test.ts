@@ -4,7 +4,7 @@
 // Run: node --test test/
 
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -297,6 +297,26 @@ describe("a turn", () => {
 		assert.equal(evs[3].turn, evs[2].turn);
 	});
 
+	it("starts the new turn before the earlier one's end is sent", async () => {
+		const { pi, ctx, stub } = setup();
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		await pi.emit("message_end", { message: user("Slow") }, ctx);
+		await pi.emit("message_end", { message: assistant("Slow done.") }, ctx);
+		// A tool call overlapping the follow-up's handler names the new turn.
+		const follow = pi.emit("message_end", { message: user("And then this") }, ctx);
+		const call = pi.emit("tool_call", { toolCallId: "c1", toolName: "write" }, ctx);
+		await Promise.all([follow, call]);
+		const evs = stub.events().slice(1);
+		assert.deepEqual(
+			evs.map((e) => e.event),
+			["prompt", "turn.end", "tool.start", "prompt"],
+		);
+		assert.equal(evs[1].turn, evs[0].turn);
+		assert.equal(evs[1].reply, "Slow done.");
+		assert.equal(evs[2].turn, evs[3].turn);
+		assert.notEqual(evs[2].turn, evs[0].turn);
+	});
+
 	it("ends an aborted turn as stopped", async () => {
 		const { pi, ctx, stub } = setup();
 		await pi.emit("session_start", { reason: "startup" }, ctx);
@@ -456,6 +476,7 @@ describe("the person's commands", () => {
 			[undefined, undefined],
 			["/bin/zsh", "/bin/zsh"],
 			["~/bin/fish", join(homedir(), "bin/fish")],
+			["file:///bin/bash", "/bin/bash"],
 		] as const) {
 			const lb = localBash(0);
 			const { pi, ctx } = setup({}, { localBash: lb.ops });
@@ -500,6 +521,16 @@ describe("the person's commands", () => {
 		assert.deepEqual(await r.operations.exec("make", ctx.cwd, { onData: (d: Buffer) => out.push(d) }), { exitCode: 1 });
 		assert.deepEqual(lb.runs, []);
 		assert.match(Buffer.concat(out).toString(), /reverting/);
+	});
+
+	it("denied with the hook core's reason, prefixed once", async () => {
+		const lb = localBash(0);
+		const deny = "Pairtree: thread thread_a is being reverted";
+		const { pi, ctx } = setup({ STUB_RESULTS: JSON.stringify({ "tool.start": { deny } }) }, { localBash: lb.ops });
+		const r = await pi.emit("user_bash", { command: "make", excludeFromContext: false, cwd: ctx.cwd }, ctx);
+		const out: Buffer[] = [];
+		assert.deepEqual(await r.operations.exec("make", ctx.cwd, { onData: (d: Buffer) => out.push(d) }), { exitCode: 1 });
+		assert.equal(Buffer.concat(out).toString(), `${deny}\n`);
 	});
 
 	it("still run when pair-tree hangs", async () => {
@@ -620,5 +651,17 @@ describe("helpers", () => {
 		assert.equal(findBinary({ PATH: "", GOBIN: s.dir }), join(s.dir, "pair-tree"));
 		assert.equal(findBinary({ PATH: "", HOME: "/nonexistent" }), undefined);
 		assert.equal(findBinary({ PAIRTREE_BIN: "/x/pair-tree" }), "/x/pair-tree");
+		// An empty HOME is the account's home folder, not a relative path.
+		const prev = process.cwd();
+		const cwd = makeStub().dir;
+		mkdirSync(join(cwd, "go", "bin"), { recursive: true });
+		copyFileSync(s.bin, join(cwd, "go", "bin", "pair-tree"));
+		process.chdir(cwd);
+		try {
+			const got = findBinary({ PATH: "", GOBIN: "", GOPATH: "", HOME: "" });
+			assert.ok(got === undefined || got.startsWith(homedir()), `found ${got}`);
+		} finally {
+			process.chdir(prev);
+		}
 	});
 });

@@ -89,7 +89,7 @@ export function findBinary(env: NodeJS.ProcessEnv = process.env): string | undef
 		}
 	}
 	const gopath = (env.GOPATH ?? "").split(delimiter)[0];
-	for (const dir of [env.GOBIN, gopath ? join(gopath, "bin") : "", join(env.HOME ?? homedir(), "go", "bin")]) {
+	for (const dir of [env.GOBIN, gopath ? join(gopath, "bin") : "", join(env.HOME || homedir(), "go", "bin")]) {
 		if (dir && executable(join(dir, "pair-tree"))) {
 			return join(dir, "pair-tree");
 		}

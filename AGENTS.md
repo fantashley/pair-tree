@@ -144,29 +144,29 @@ to set it up.
    setup steps there. `pair-tree status` shows the bound session and its
    lease; a second live session in the same checkout is told it isn't
    recorded. Agents without a plugin keep stage 1's manual sync, and so
-   do Codex, pi and Antigravity until the lead enables theirs.
+   do pi and Antigravity until the lead enables theirs, and Codex until
+   its hooks are trusted (below).
 
-   **Codex** (#53; status: **built, not enabled**: enabling it on the
-   lead's machine needs the lead's approval). Once approved, a Codex
-   agent working on Pairtree enables it once, after `go install
-   ./cmd/pair-tree` (the installed binary must have `hook codex`):
-
-   ```sh
-   codex plugin marketplace add /home/ashley/src/pair-tree/integrations/codex
-   codex plugin add pair-tree@pair-tree
-   ```
-
-   then trusts the nine `pair-tree` hooks in `codex` ("Hooks need
-   review" → "Trust all and continue", or `/hooks`). Both land in
-   `~/.codex/config.toml`, which Home Manager's `codex.nix` edits in
-   place (model and MCP servers only), so they last. Unlike Claude
-   Code's, Codex's plugin is a copy in `~/.codex/plugins/cache/`: after
-   changing `integrations/codex/`, run `codex plugin add pair-tree@pair-tree`
-   again and re-trust. Check with `pair-tree status` in a Codex
-   session: it shows the `codex` session and its lease (on the Codex
-   app-server daemon's process, which outlives the TUI: see
-   integrations/codex/README.md). Until then, Codex keeps stage 1's
-   manual sync with `--agent codex`.
+   **Codex** (#53; status: **enabled on the lead's machine through
+   Home Manager**). The lead's dotfiles do it: `home-manager/codex.nix`
+   has `local.codex.localPlugins`, and
+   `home-manager/machines/ashley-nuc.nix` sets
+   `local.codex.localPlugins.pair-tree = { path =
+   "/home/ashley/src/pair-tree/integrations/codex"; plugins = [
+   "pair-tree" ]; }`, so each rebuild runs `codex plugin marketplace
+   add` and `codex plugin add`, refreshing Codex's cached copy in
+   `~/.codex/plugins/cache/` (unlike Claude Code's, Codex's plugin is a
+   copy: changes to `integrations/codex/` reach Codex at the next
+   rebuild). Don't change the dotfiles or `~/.codex` yourself. The hooks
+   need the installed `pair-tree` to have `hook codex` (`go install
+   ./cmd/pair-tree`), and the person must trust the nine `pair-tree`
+   hooks once in `codex` (`/hooks`, or "Hooks need review" → "Trust all
+   and continue"), and again whenever they change. Until they are
+   trusted, Codex sessions aren't recorded, so **a Codex agent keeps
+   stage 1's manual sync with `--agent codex` unless `pair-tree status`
+   shows its `codex` session** (and its lease, on the Codex app-server
+   daemon's process, which outlives the TUI: see
+   integrations/codex/README.md).
 
    **pi** (#54; status: **built, not enabled**: enabling it on the
    lead's machine needs the lead's approval). Once approved, a pi agent
@@ -502,7 +502,10 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   Abandoned}` (why: turn ended, over the limit, lease not live).
   `CloseAbandonedHeld(ctx, held, thread, endTurn)` (ThreadLocks) records
   its plan in `Turn.Closing`, syncs every checkout as `unknown` (or as
-  the agent of a window still open), appends a `system` event (once, by
+  the agent of a window still open), crediting the open turn, or, while
+  a window of another turn (a background window, a running subagent's)
+  is among those it closes or leaves open, the turn they all share,
+  else none (`Turn.captureCredit` → `Closing.Event`), appends a `system` event (once, by
   batch ID), closes them, releases stale leases → `*Capture` and the
   windows still open, classified once; an interrupted capture is
   finished by the next. It does nothing while `revert.json` or
@@ -832,7 +835,9 @@ Codex integration (#53), `internal/hooks/codex.go`; CLI `hook codex`;
   credited to the turn the pending launches share, else to none
   (`engine.Subagent.NoTurn`; a report may then name no turn), else to
   the open turn; a launch from a tool in no turn, a no-turn
-  subagent's, queues event -1, so its subagent is no-turn too),
+  subagent's, queues event -1, so its subagent is no-turn too, and
+  `liveLaunches` reads a launch an older binary saved with event 0 as
+  -1),
   `CodexInput`, `CodexEvent(in)` (the mapping in DESIGN.md, "Codex
   integration"; `PermissionRequest` → nil), `RunCodex` (records
   `$PAIRTREE_HOOK_RECORD`; `{}` for `Stop`, `SubagentStop` and
