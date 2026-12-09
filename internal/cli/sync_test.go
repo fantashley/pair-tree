@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -276,6 +278,88 @@ func TestWatchCLI(t *testing.T) {
 	}
 	if !strings.Contains(errs.String(), "stopped watching") || !strings.Contains(out.String(), "1 edit recorded") {
 		t.Errorf("stdout %q, stderr %q", out.String(), errs.String())
+	}
+}
+
+// TestWatchCommitsFailed: when recording a moved HEAD's commits fails,
+// watch warns once and doesn't sync again for that HEAD alone; the next
+// sync it runs for a change records them.
+func TestWatchCommitsFailed(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	wt, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt = strings.TrimSpace(wt)
+	dir, _ := mustRun(t, "worktree", "mount", wt)
+	dir = strings.TrimSpace(dir)
+	mustRun(t, "sync", dir) // the checkout's HEAD is looked at
+	s, err := store.OpenDefault()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := engine.New(s)
+	var failing atomic.Bool
+	var failures atomic.Int32
+	failing.Store(true)
+	e.Fail = func(name string) error {
+		if name == "commits" && failing.Load() {
+			failures.Add(1)
+			return errors.New("injected failure")
+		}
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out, errs syncBuffer
+	a := &app{stdout: &out, stderr: &errs, eng: e}
+	done := make(chan error)
+	go func() { done <- a.watch(ctx, dir, engine.SyncOptions{IfChanged: true}, 20*time.Millisecond) }()
+	wait := func(what string, ok func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for !ok() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s; stderr:\n%s", what, errs.String())
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	wait("watch to start", func() bool { return strings.Contains(errs.String(), "watching") })
+	time.Sleep(100 * time.Millisecond) // the first sync is done
+	if n := failures.Load(); n != 0 {
+		t.Fatalf("%d failed recordings before a commit", n)
+	}
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	git("commit", "-q", "--allow-empty", "-m", "empty")
+	commit := git("rev-parse", "HEAD")
+	wait("the failed recording", func() bool { return strings.Contains(errs.String(), "injected failure") })
+	// Twenty intervals: HEAD still differs from what was recorded, but
+	// watch doesn't sync again for it.
+	time.Sleep(400 * time.Millisecond)
+	if n := failures.Load(); n != 1 {
+		t.Errorf("%d failed recordings of the same HEAD", n)
+	}
+	if strings.Count(errs.String(), "injected failure") != 1 {
+		t.Errorf("stderr:\n%s", errs.String())
+	}
+	// A change syncs again, and this time the commit is recorded.
+	failing.Store(false)
+	os.WriteFile(filepath.Join(dir, "new.txt"), []byte("new\n"), 0o644)
+	wait("the commit record", func() bool { return slices.Equal(commits(t, wt), []string{commit}) })
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Error(err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("watch didn't stop")
 	}
 }
 

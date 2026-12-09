@@ -42,13 +42,16 @@ derived from that identity, so every `worktree create` from a clone of the
 same `origin`, or from the same folder, finds the same project.
 `project.json` keeps the folder and remotes of the latest completed create.
 
-PairDB never stores credentials from a remote URL. Before a URL becomes the
+PairDB never stores the userinfo of a remote URL, where credentials are
+usually written (credentials in a URL's path or query are kept as they
+are). Before a URL becomes the
 identity or is written to `project.json`, its userinfo is removed: in
 `scheme://user:password@host/path` and `scheme://token@host/path`, all of
 the text before the host (to the last `@` before the first `/`, `?` or
-`#`). A user name alone is removed too, outside ssh: Git sends a token
-written in the user name's place as a password, and the two can't be told
-apart. An `ssh://` (or `git+ssh://`, `ssh+git://`) URL keeps its user
+`#`). A user name alone is removed too, outside ssh: Git sends it as the
+user name, but a token is often written there (`https://TOKEN@host/…`)
+and a server can take it as the secret, so a user name and a token can't
+be told apart. An `ssh://` (or `git+ssh://`, `ssh+git://`) URL keeps its user
 name, a login rather than a secret, and loses only a password. An
 scp-style address (`git@host:path`), a local path and a URL without
 userinfo are kept byte for byte, so their identities are the ones recorded
@@ -1049,7 +1052,9 @@ a merge stopped between the two again finishes it.
 The preview, `worktree diff DEST --merge SRC`, takes no locks, syncs
 nothing and writes nothing but blobs: it merges the recorded heads as the
 merge would and shows `DEST`'s head against the result, conflicts in
-their disk form, and lists the conflicts and the base.
+their disk form, and lists the conflicts and the base. Like the merge, it
+checks ancestry before conflicts: an `SRC` already in `DEST`'s history
+previews as nothing to merge, whatever conflicts are open.
 
 ### Merge base
 
@@ -1164,8 +1169,10 @@ a line diff (`internal/difftext`).
   batch that made the conflict, and the merge's source, are searched
   too; a conflict a revert restored or a fork copied into its start is
   followed to where it was made). When the resolution took one side's
-  file whole (`--ours`, `--theirs`, or the same bytes), that side's
-  attribution comes first, ahead of the disk form's.
+  entry whole (`--ours`, `--theirs`, or the same type and bytes), that
+  side's attribution comes first, ahead of the disk form's. Sides are
+  matched by their entry at the path, so a file and a symlink with the
+  same bytes are told apart.
 * **Reverts**: a `revert` edit restores the state its `src` names. The
   lines it brings back are blamed as they were there, so they stay
   credited to the edits that first wrote them; only lines found nowhere

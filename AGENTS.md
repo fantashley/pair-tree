@@ -215,7 +215,7 @@ untracked non-ignored paths with none; sorted), `ReadBlobs` (one
   `worktree.json`, which publishes it (every reader, `Head` included,
   treats a folder without it as missing); only then is an existing
   project's root and remotes updated (a failure there is a `Warnings`
-  entry, not an error). No `edits.jsonl` until the first edit. A repository with no commits needs `FromWorkingCopy`; its
+  entry, not an error, and `Created.Project` stays what is on disk). No `edits.jsonl` until the first edit. A repository with no commits needs `FromWorkingCopy`; its
   `BaseCommit` is then empty. The working copy is read through `os.Root`
   folder by folder, checking each is the folder `Lstat` saw, so no link
   is followed even if one is swapped in; a path that can't be read fails
@@ -589,7 +589,9 @@ Fork, diff and merge (issue 8), `internal/difftext`,
   `WorktreeDiff{Worktree, From, To DiffSide, Files []FileDiff{Path, From,
   Status, Old, New, Binary, Hunks, Conflict}, Conflicts, Merge}`;
   `WorktreeDiff.WriteText` writes Git's format (renames, modes, type
-  changes as delete + add, quoted paths).
+  changes as delete + add, quoted paths). With `Merge` it checks
+  ancestry first, as the merge does: a source already in the head's
+  history is `Merge.UpToDate`, conflicts or not.
 
 Blame and commit tracking (issue 9), `internal/engine/blame.go`,
 `commits.go`; `internal/gitx/history.go`; CLI `internal/cli/blame.go`:
@@ -608,7 +610,9 @@ Blame and commit tracking (issue 9), `internal/engine/blame.go`,
   attribution for the lines a line diff matches; `source` gives a
   merge's `Src`, a merge conflict's record `Src`, a revert's `Src` (the
   state it restores: revert writes now carry it), or a resolution's
-  conflict sides (`worktreeLog.resolved`, `creator`, `sides`); disk blame
+  conflict sides (`worktreeLog.resolved`, `creator`, `sides`; a side
+  the resolution took whole, matched by its entry through
+  `blamer.entryAt`, comes first); disk blame
   starts from `Synced.View()` (`conflictFile` for a side's subtree). Git-only lines get their commit from `git blame --contents`
   of the worktree's base commit.
 * `CommitRecord{Seq, Batch, Kind: "commit", Time, Commit, Checkout,
@@ -617,7 +621,10 @@ Blame and commit tracking (issue 9), `internal/engine/blame.go`,
   `commits-save`); `Checkout.Commit` (omitted when empty) is the HEAD
   last looked at; `SyncResult.Commits`, `CommitsFailed` (the HEAD
   whose recording failed, so `watch` doesn't retry it alone); `maxNewCommits` (1000, a var
-  for tests).
+  for tests). `Engine.Fail` (exported, for tests in other packages
+  too) injects a plain failure, handled as a real one, unlike
+  `Engine.step`'s crashes; its one point is `commits` in
+  `recordCommits`.
 * `e.CommitIndex(ctx, project)` → `CommitIndex{Project, Commits
   map[sha][]CommitEntry{Commit, Worktree, Seq, Paths}, Added, Rebuilt,
   Warnings}` catches `projects/<id>/commits.jsonl` and
@@ -641,8 +648,10 @@ Blame and commit tracking (issue 9), `internal/engine/blame.go`,
 * **Version control:** the repo is colocated with jj; use `jj`, not `git`.
   New files are not auto-tracked: `jj file track` them.
 * **Landing changes:** one issue per change, reviewed through agent-bus
-  (`request_review`) before it lands. After approval, push straight to
-  `main` and put `Closes #N` in the commit message.
+  (`request_review`) before it lands; several small issues may share one
+  reviewed change (`Closes #A`, `Closes #B`, …), but a large or risky
+  issue still goes alone. After approval, push straight to `main` and put
+  `Closes #N` for each issue in the commit message.
 * **CI:** after pushing, wait for the CI run on `main`
   (`gh run watch <id> --exit-status`). It runs on Linux and macOS, and a
   change isn't done until both pass. Fix a failure at once, in a new

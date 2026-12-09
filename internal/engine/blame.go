@@ -144,6 +144,7 @@ type blamer struct {
 	lines    map[string][]string
 	starts   map[[3]string]*lineOrigin
 	events   map[string][]Event
+	entries  map[blameKey]*Entry
 	warnings []string
 }
 
@@ -153,7 +154,7 @@ func (e *Engine) newBlamer(ctx context.Context) *blamer {
 		logs: map[string]*worktreeLog{}, missing: map[string]bool{},
 		memo: map[blameKey]*fileBlame{}, busy: map[blameKey]bool{},
 		lines: map[string][]string{}, starts: map[[3]string]*lineOrigin{},
-		events: map[string][]Event{},
+		events: map[string][]Event{}, entries: map[blameKey]*Entry{},
 	}
 }
 
@@ -449,14 +450,19 @@ func (b *blamer) sources(lg *worktreeLog, seq int64, ed *Edit) ([]StateRef, bool
 			b.warn("finding the sides of the conflict at %s: %v", c, err)
 		}
 		// A resolution that took one side whole (--ours, --theirs, or
-		// the same bytes) keeps that side's attribution first.
-		hash, _, err := b.content(ed.Path, ed.After)
-		if err != nil || hash == "" {
+		// the same entry) keeps that side's attribution first. Sides
+		// are matched by their entry at the path, not by content alone,
+		// so a file and a symlink with the same bytes are told apart.
+		if ed.After == nil || ed.After.Type != TypeFile && ed.After.Type != TypeSymlink {
 			return sides, false
 		}
 		for i, side := range sides {
-			fb, err := b.at(side.Worktree, side.Seq, ed.Path)
-			if err == nil && fb != nil && fb.hash == hash {
+			ent, err := b.entryAt(side, ed.Path)
+			if err != nil {
+				b.warn("reading the side of the conflict at %s: %v", c, err)
+				continue
+			}
+			if ent != nil && ent.Type == ed.After.Type && ent.Mode == ed.After.Mode && ent.Hash == ed.After.Hash {
 				taken := append([]StateRef{side}, sides[:i]...)
 				return append(taken, sides[i+1:]...), true
 			}
@@ -464,6 +470,44 @@ func (b *blamer) sources(lg *worktreeLog, seq int64, ed *Edit) ([]StateRef, bool
 		return sides, false
 	}
 	return nil, false
+}
+
+// entryAt returns the entry at path in the state ref, nil if it has none
+// (or its worktree is gone): as a replay would find it, since an edit
+// changes only the entry at its path and a rename's source, from the
+// last such edit before the state, else from the worktree's start.
+func (b *blamer) entryAt(ref StateRef, path string) (*Entry, error) {
+	key := blameKey{ref.Worktree, ref.Seq, path}
+	if ent, ok := b.entries[key]; ok {
+		return ent, nil
+	}
+	lg, err := b.log(ref.Worktree)
+	if err != nil || lg == nil {
+		return nil, err
+	}
+	if ref.Seq < 0 || ref.Seq > int64(len(lg.recs)) {
+		return nil, fmt.Errorf("worktree %s has no record %d", ref.Worktree, ref.Seq)
+	}
+	ent := entryAt(lg.start, path)
+	for i := ref.Seq; i >= 1; i-- {
+		ed := lg.recs[i-1].edit
+		if ed == nil {
+			continue
+		}
+		if ed.Path == path {
+			ent = ed.After
+			if ed.Op == OpDelete {
+				ent = nil
+			}
+			break
+		}
+		if ed.Op == OpRename && ed.From == path {
+			ent = nil
+			break
+		}
+	}
+	b.entries[key] = ent
+	return ent, nil
 }
 
 // resolved returns the conflict a resolving edit resolves: the conflict

@@ -26,6 +26,20 @@ type Engine struct {
 	// operation, by name; an error stops the operation there, as a crash
 	// would. Tests use it.
 	step func(name string) error
+	// Fail, if set, is called at points where an operation can fail
+	// without stopping, by name; an error it returns is that failure,
+	// handled as the operation handles a real one (unlike step's, which
+	// stop it as a crash would). Tests set it. Names: "commits" (recording
+	// the commits made in a checkout, once HEAD has moved).
+	Fail func(name string) error
+}
+
+// failAt returns the failure Fail injects at name, if any.
+func (e *Engine) failAt(name string) error {
+	if e.Fail == nil {
+		return nil
+	}
+	return e.Fail(name)
 }
 
 func (e *Engine) atStep(name string) error {

@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -410,6 +411,35 @@ func TestCommitRecordsBounded(t *testing.T) {
 	}
 	if st := headOf(t, e, wt); st.Seq != again.Seq {
 		t.Errorf("head %d, synced %d", st.Seq, again.Seq)
+	}
+}
+
+// TestCommitsFailed: a failure to record the commits made in a checkout
+// is a warning naming the HEAD it was for, and the next sync records
+// them and clears it.
+func TestCommitsFailed(t *testing.T) {
+	e := newEngine(t)
+	r := gittest.Init(t)
+	r.Write("f.txt", "one\n", 0o644)
+	r.Commit("first")
+	_, _, dir := threadWith(t, e, r.Dir)
+	write(t, dir, "f.txt", "two\n", 0o644)
+	git(t, dir, "commit", "-qam", "two")
+	head := git(t, dir, "rev-parse", "HEAD")
+	e.Fail = func(name string) error {
+		if name == "commits" {
+			return errors.New("injected")
+		}
+		return nil
+	}
+	res := doSync(t, e, dir, SyncOptions{Author: "Bob"})
+	if res.CommitsFailed != head || len(res.Commits) != 0 || len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "injected") {
+		t.Errorf("failed sync: commits %+v, failed %q, warnings %q", res.Commits, res.CommitsFailed, res.Warnings)
+	}
+	e.Fail = nil
+	res = doSync(t, e, dir, SyncOptions{Author: "Bob"})
+	if res.CommitsFailed != "" || len(res.Commits) != 1 || res.Commits[0].Commit != head || len(res.Warnings) != 0 {
+		t.Errorf("next sync: commits %+v, failed %q, warnings %q", res.Commits, res.CommitsFailed, res.Warnings)
 	}
 }
 
@@ -886,4 +916,29 @@ func TestBlameRevisionAbsoluteThroughSymlink(t *testing.T) {
 	if res.Path != "sub/inner/f.txt" || texts(res) != "one\n" {
 		t.Errorf("through a symlink: %+v", res)
 	}
+}
+
+// A resolution that takes one side of a type conflict between a file and
+// a symlink with the same bytes credits the side it took, matched by its
+// entry, not by content alone.
+//
+// Each side replaces a folder b/ with b in one batch, whose edits are in
+// path order: b's write comes before b/x's delete.
+func TestBlameResolveTakesSideByType(t *testing.T) {
+	sc := newMergeScene(t, map[string]string{"a.txt": "1\n", "b/x": "x\n"})
+	e := sc.e
+	remove(t, sc.sideDir, "b")
+	symlink(t, sc.sideDir, "target", "b")
+	doSync(t, e, sc.sideDir, SyncOptions{Agent: "codex"})
+	side := fmt.Sprintf("codex %s@%d", sc.side, editOf(t, e, sc.side, "b"))
+	remove(t, sc.mainDir, "b")
+	write(t, sc.mainDir, "b", "target", 0o644)
+	doSync(t, e, sc.mainDir, SyncOptions{Agent: "claude-code"})
+	if res := merge(t, e, sc.side, sc.main); len(res.Conflicts) != 1 {
+		t.Fatalf("conflicts %+v", res.Conflicts)
+	}
+	if _, err := e.Resolve(context.Background(), sc.mainDir, map[string]string{"b": ResolveTheirs}, SyncOptions{Author: "Bob"}); err != nil {
+		t.Fatal(err)
+	}
+	wantWho(t, blameFile(t, e, filepath.Join(sc.mainDir, "b"), BlameOptions{}), side)
 }

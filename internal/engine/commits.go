@@ -146,6 +146,9 @@ func (e *Engine) recordCommits(ctx context.Context, held *store.Locks, co *Check
 	if head == co.Commit {
 		return head, nil, nil, nil
 	}
+	if err := e.failAt("commits"); err != nil {
+		return head, nil, nil, err
+	}
 	recs, warnings, err = e.recordNewCommits(ctx, held, co, w, repo, head)
 	return head, recs, warnings, err
 }

@@ -408,6 +408,10 @@ func TestMergeConflicts(t *testing.T) {
 	if again := merge(t, e, sc.side, sc.main); !again.UpToDate {
 		t.Errorf("again %+v", again)
 	}
+	// The preview agrees: nothing to merge, despite the conflicts.
+	if d, err := e.DiffWorktree(context.Background(), sc.main, DiffOptions{Merge: sc.side}); err != nil || !d.Merge.UpToDate || len(d.Files) != 0 || len(d.Conflicts) != 2 {
+		t.Errorf("preview of a merged source: %+v %v", d, err)
+	}
 	write(t, sc.sideDir, "more.txt", "more\n", 0o644)
 	doSync(t, e, sc.sideDir, SyncOptions{Author: "Ann"})
 	if _, err := e.MergeWorktrees(context.Background(), sc.side, sc.main, MergeOptions{}); !errors.Is(err, ErrMergeConflicted) {

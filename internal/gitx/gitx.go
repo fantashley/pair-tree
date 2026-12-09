@@ -241,12 +241,15 @@ func IsLocalPath(url string) bool {
 	return colon < 0 || slash >= 0 && slash < colon
 }
 
-// StripUserinfo returns a remote URL without the credentials it may carry.
+// StripUserinfo returns a remote URL without its userinfo, where the
+// credentials it may carry are usually written.
 // In a URL (scheme://…, also after a remote helper's "transport::"), the
 // userinfo before the host, the text up to the last "@" before the first
 // "/", "?" or "#", is removed: the user name and the password. A user name
-// alone is removed too, since Git sends a token written in its place
-// (https://TOKEN@host/…) like a password, and the two can't be told apart.
+// alone is removed too: Git sends it as the user name, but a token is often
+// written there (https://TOKEN@host/…) and a server can take it as the
+// secret, so the two can't be told apart. Credentials in the path or query
+// are kept.
 // The exception is an ssh URL (ssh, git+ssh, ssh+git), whose user name is a
 // login, not a secret: only a password is removed from it. Anything else
 // (an scp-style address such as git@host:path, a local path, or a URL

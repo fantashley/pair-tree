@@ -88,7 +88,8 @@ type WorktreeDiff struct {
 // opts.Since, or, with opts.Merge, with the result of merging that
 // worktree's head into it: a preview of MergeWorktrees that reads the
 // recorded states only (no sync) and writes nothing but blobs. The merge
-// preview refuses as the merge does while either side has a conflict.
+// preview refuses as the merge does while either side has a conflict,
+// unless the head already holds that worktree's head (UpToDate).
 func (e *Engine) DiffWorktree(ctx context.Context, ref string, opts DiffOptions) (*WorktreeDiff, error) {
 	w, err := e.ownableWorktree(ref)
 	if err != nil {
@@ -120,22 +121,26 @@ func (e *Engine) DiffWorktree(ctx context.Context, ref string, opts DiffOptions)
 		if err != nil {
 			return nil, err
 		}
-		for _, x := range []struct {
-			w string
-			m Manifest
-		}{{src.ID, sh.Manifest}, {ref, head.Manifest}} {
-			if c := conflictPaths(x.m); len(c) > 0 {
-				return nil, fmt.Errorf("worktree %s %w (%s): a merge would refuse; resolve them first", x.w, ErrMergeConflicted, joinPaths(c))
-			}
-		}
 		srcRef := StateRef{Worktree: src.ID, Seq: sh.Seq}
-		d.Merge = &WorktreeMerge{Src: srcRef, Dest: ref, Edits: []Edit{}}
-		d.From, d.To = DiffSide{Kind: DiffState, State: &headRef}, DiffSide{Kind: DiffMerge}
-		from = head.Manifest
+		// As in the merge, a source the head already holds is nothing
+		// to merge, conflicts or not.
 		up, err := e.newDAG().isAncestor(srcRef, headRef)
 		if err != nil {
 			return nil, err
 		}
+		if !up {
+			for _, x := range []struct {
+				w string
+				m Manifest
+			}{{src.ID, sh.Manifest}, {ref, head.Manifest}} {
+				if c := conflictPaths(x.m); len(c) > 0 {
+					return nil, fmt.Errorf("worktree %s %w (%s): a merge would refuse; resolve them first", x.w, ErrMergeConflicted, joinPaths(c))
+				}
+			}
+		}
+		d.Merge = &WorktreeMerge{Src: srcRef, Dest: ref, Edits: []Edit{}}
+		d.From, d.To = DiffSide{Kind: DiffState, State: &headRef}, DiffSide{Kind: DiffMerge}
+		from = head.Manifest
 		if up {
 			d.Merge.UpToDate = true
 			to = head.Manifest

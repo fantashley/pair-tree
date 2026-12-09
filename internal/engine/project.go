@@ -123,6 +123,9 @@ func (e *Engine) findProject(held *store.Locks, kind, ident, root string, remote
 }
 
 // updateProject sets p's root and remotes, if they differ, and saves it.
+// p always ends up showing what is on disk: the saved project, or after
+// a failed save the project as it reads then (unchanged if it can't be
+// read).
 // Remotes are compared as stored, so a document written with credentials
 // in a URL is rewritten without them. The caller holds the project's lock
 // in held.
@@ -134,8 +137,18 @@ func (e *Engine) updateProject(held *store.Locks, p *Project, root string, remot
 	if p.Root == root && slices.Equal(p.Remotes, remotes) {
 		return nil
 	}
-	p.Root, p.Remotes = root, remotes
-	return e.writeProject(p)
+	next := *p
+	next.Root, next.Remotes = root, remotes
+	if err := e.writeProject(&next); err != nil {
+		// The save may have replaced the document before it failed
+		// (its folder's fsync, say): p becomes what can be read now.
+		if q, rerr := e.Project(p.ID); rerr == nil {
+			*p = *q
+		}
+		return err
+	}
+	*p = next
+	return nil
 }
 
 func (e *Engine) writeProject(p *Project) error {

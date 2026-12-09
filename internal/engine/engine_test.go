@@ -921,6 +921,25 @@ func TestCreateInterrupted(t *testing.T) {
 	if p, _ := e.Project(orig.Project.ID); p.Root != first.Dir {
 		t.Errorf("project updated: %+v", p)
 	}
+	// A failed save of the update: the result shows the project as it is
+	// on disk, not the values that weren't saved.
+	if os.Getuid() != 0 {
+		dir, _ := e.s.ProjectDir(orig.Project.ID)
+		if err := os.Chmod(dir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		res, err := e.CreateWorktree(ctx, CreateOptions{Repo: second.Dir})
+		os.Chmod(dir, 0o755)
+		if err != nil || len(res.Warnings) != 1 {
+			t.Fatalf("failed project save: %+v %v", res, err)
+		}
+		if res.Project.Root != first.Dir || len(res.Project.Remotes) != 1 {
+			t.Errorf("result shows an unsaved project: %+v", res.Project)
+		}
+		if p, _ := e.Project(orig.Project.ID); p.Root != first.Dir {
+			t.Errorf("project updated: %+v", p)
+		}
+	}
 	create(t, e, CreateOptions{Repo: second.Dir})
 	if p, _ := e.Project(orig.Project.ID); p.Root != second.Dir || len(p.Remotes) != 2 {
 		t.Errorf("project not updated: %+v", p)
