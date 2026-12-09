@@ -613,7 +613,9 @@ Revert (issue 7), `internal/engine/revert.go`; CLI `thread revert`:
   `RevertResult{Thread, Op, Target, Resumed, Abandoned, Captured, Edits
   (per worktree), Written, Failed, Event, System, Heads, Detached, Left}`.
   `To` nil resumes (`ErrNoRevert` without a plan; another target while one
-  is unfinished is `ErrReverting`). Refusals: `ErrToolWindowOpen`,
+  is unfinished is `ErrReverting`). Refusals: `ErrToolWindowOpen`
+  (`openWindowsAdvice` explains an interrupted window: its limit or
+  `session release`, not interrupting again),
   `ErrUnrecordedConflictWork`. Steps for tests (`Engine.step`, which now
   wraps a stop so callers that carry on past a failed sync stop on it,
   `isStopped`): `revert-plan`, `revert-reserve`, `revert-revoke`,
@@ -798,7 +800,8 @@ Codex integration (#53), `internal/hooks/codex.go`; CLI `hook codex`;
   `startedLaunch`), and a `subagent.start` matching no turn takes one,
   credited to the turn the pending launches share, else to none
   (`engine.Subagent.NoTurn`; a report may then name no turn), else to
-  the open turn),
+  the open turn; a launch from a tool in no turn, a no-turn
+  subagent's, queues event -1, so its subagent is no-turn too),
   `CodexInput`, `CodexEvent(in)` (the mapping in DESIGN.md, "Codex
   integration"; `PermissionRequest` → nil), `RunCodex` (records
   `$PAIRTREE_HOOK_RECORD`; `{}` for `Stop`, `SubagentStop` and

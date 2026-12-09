@@ -63,9 +63,11 @@ type Adapter struct {
 	// ReplacesAny says a new session from the process that ran another
 	// takes over that one's lease whatever its source, but only when the
 	// process was found and the other is idle: no turn open, no
-	// subagent running, no tool window but abandoned or interrupted ones (Codex, whose sessions
+	// subagent running, no tool window open but abandoned ones (one left
+	// running after its turn was interrupted counts as open: its tool
+	// may still write). See sessionBusy. For Codex, whose sessions
 	// share one server process that doesn't say which session replaces
-	// which).
+	// which.
 	ReplacesAny bool
 	// Waits is how long an event waits for its locks, by contract
 	// event, for events the agent gives a short deadline; others wait
@@ -764,7 +766,13 @@ func (h *handler) toolStart() error {
 		turn.Windows[h.windowKey()] = w
 		if h.ad.SubagentOwnTurns && w.LaunchesSubagents {
 			// Its subagents' starts may come after its turn has ended.
-			turn.Launches = append(h.liveLaunches(turn, s), engine.Launch{Session: s.ID, Agent: s.Agent, Lease: s.Lease.ID, Event: w.Turn, Time: h.now()})
+			// A tool in no turn (a no-turn subagent's) queues -1, so
+			// what it launches is credited to no turn too.
+			ev := w.Turn
+			if ev <= 0 {
+				ev = -1
+			}
+			turn.Launches = append(h.liveLaunches(turn, s), engine.Launch{Session: s.ID, Agent: s.Agent, Lease: s.Lease.ID, Event: ev, Time: h.now()})
 			if n := len(turn.Launches); n > maxLaunches {
 				turn.Launches = turn.Launches[n-maxLaunches:]
 			}
@@ -962,7 +970,8 @@ func (h *handler) liveLaunches(turn *engine.Turn, s *engine.Session) []engine.La
 
 // launchTurn returns the turn the session's pending launches name, if
 // there are any: their prompt event if they all name the same one,
-// else -1 (the subagent's turn can't be told).
+// else -1 (the subagent's turn can't be told). A launch from a tool in
+// no turn names -1 itself.
 func launchTurn(launches []engine.Launch) (int64, bool) {
 	if len(launches) == 0 {
 		return 0, false

@@ -889,7 +889,10 @@ attaches and detaches change the set in between.
    owns, whose lock it takes too), so the events the plan reads are complete and none lands after the
    revert.
 2. **Check.** Refuse if a tool window is open and not abandoned: an agent may
-   be writing. Stop the agent (interrupt or exit it) and retry. An abandoned
+   be writing. Stop the agent (interrupt or exit it) and retry. A window
+   left running after its turn was interrupted (`interrupted`) isn't ended
+   that way: the refusal says so, and says it closes at its tool's end or
+   its limit, or when its session is released (`pair-tree session release`). An abandoned
    window is closed as described in [Attribution](#attribution). Also refuse
    (after finishing any interrupted sync of the checkout, whose writeback
    isn't the person's work) if a conflicted path has changes on disk that
@@ -1951,7 +1954,9 @@ its parent's), `cwd`, `hook_event_name` and, but for `SessionEnd`,
   which launch it came from can't be told, so it is credited to no turn
   (`no_turn`: its edits name event 0, its report no `turn`), and the
   launches left can't be told either (their event becomes -1); without
-  any, it is credited to the session's open turn. Its tools are then
+  any, it is credited to the session's open turn. A launch from a tool
+  in no turn (one a no-turn subagent runs) is queued with event -1, so
+  the subagent it starts is credited to no turn as well, not dropped. Its tools are then
   credited through the subagent's record. Subagents run no
   `SessionStart`, `Interrupt` or `SessionEnd` of their own.
 * `Stop` → `turn.end` with `turn` (`reply` = `last_assistant_message`).

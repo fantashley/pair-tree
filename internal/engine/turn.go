@@ -45,9 +45,10 @@ type Turn struct {
 }
 
 // Launch is a tool call that launches subagents: the session and lease
-// that ran it, the prompt event of its turn (-1 once it can't be told:
-// an earlier subagent's start was ambiguous, so it may have taken this
-// launch), and when it started.
+// that ran it, the prompt event of its turn (-1 if it ran in no turn, a
+// no-turn subagent's tool, or once its turn can't be told: an earlier
+// subagent's start was ambiguous, so it may have taken this launch), and
+// when it started.
 type Launch struct {
 	Session string    `json:"session"`
 	Agent   string    `json:"agent"`

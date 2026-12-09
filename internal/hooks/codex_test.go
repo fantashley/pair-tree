@@ -628,3 +628,65 @@ func TestCodexInterruptedCapture(t *testing.T) {
 		t.Fatalf("windows %+v", ws)
 	}
 }
+
+// TestCodexNestedLaunchNoTurn: a subagent credited to no turn spawns
+// one of its own; the child is credited to no turn as well, not dropped,
+// and its edits and report are recorded.
+func TestCodexNestedLaunchNoTurn(t *testing.T) {
+	e := newEnv(t)
+	e.repo.Git("config", "user.name", "Test Author")
+	e.mustCodex(map[string]any{"hook_event_name": SessionStart, "session_id": "s1", "source": "startup"})
+	spawn := func(turn, call string, sub string) {
+		pre := map[string]any{"hook_event_name": PreToolUse, "session_id": "s1", "turn_id": turn, "tool_name": "collaborationspawn_agent", "tool_use_id": call}
+		post := map[string]any{"hook_event_name": PostToolUse, "session_id": "s1", "turn_id": turn, "tool_name": "collaborationspawn_agent", "tool_use_id": call}
+		if sub != "" {
+			pre["agent_id"], pre["agent_type"] = sub, "default"
+			post["agent_id"], post["agent_type"] = sub, "default"
+		}
+		e.mustCodex(pre)
+		e.mustCodex(post)
+	}
+	// Two turns' spawns pending: sub-1 and sub-2 are credited to no turn.
+	e.mustCodex(map[string]any{"hook_event_name": UserPromptSubmit, "session_id": "s1", "turn_id": "ta", "prompt": "A"})
+	spawn("ta", "spawn-a", "")
+	e.mustCodex(map[string]any{"hook_event_name": Stop, "session_id": "s1", "turn_id": "ta", "last_assistant_message": "a"})
+	e.mustCodex(map[string]any{"hook_event_name": UserPromptSubmit, "session_id": "s1", "turn_id": "tb", "prompt": "B"})
+	spawn("tb", "spawn-b", "")
+	e.mustCodex(map[string]any{"hook_event_name": Stop, "session_id": "s1", "turn_id": "tb", "last_assistant_message": "b"})
+	thread := e.owner()
+	for _, sub := range []string{"sub-1", "sub-2"} {
+		e.mustCodex(map[string]any{"hook_event_name": SubagentStart, "session_id": "s1", "turn_id": "own-" + sub, "agent_id": sub, "agent_type": "default"})
+		if sa := e.turn(thread).Subagents[sub]; !sa.NoTurn {
+			t.Fatalf("%s: %+v", sub, sa)
+		}
+	}
+	// sub-1 spawns sub-3: its launch is the only one pending.
+	spawn("own-sub-1", "spawn-nested", "sub-1")
+	if ls := e.turn(thread).Launches; len(ls) != 1 || ls[0].Event != -1 {
+		t.Fatalf("launches %+v", ls)
+	}
+	e.mustCodex(map[string]any{"hook_event_name": SubagentStart, "session_id": "s1", "turn_id": "own-sub-3", "agent_id": "sub-3", "agent_type": "default"})
+	sa, ok := e.turn(thread).Subagents["sub-3"]
+	if !ok || !sa.NoTurn || sa.Event != 0 || !sa.Running() {
+		t.Fatalf("nested subagent %+v (recorded %v)", sa, ok)
+	}
+	if ls := e.turn(thread).Launches; len(ls) != 0 {
+		t.Fatalf("launches left %+v", ls)
+	}
+	e.mustCodex(map[string]any{"hook_event_name": PreToolUse, "session_id": "s1", "turn_id": "own-sub-3", "agent_id": "sub-3", "agent_type": "default", "tool_name": "apply_patch", "tool_use_id": "sub3-exec", "model": codexModel})
+	e.repo.Write("nested.txt", "nested\n", 0o644)
+	e.mustCodex(map[string]any{"hook_event_name": PostToolUse, "session_id": "s1", "turn_id": "own-sub-3", "agent_id": "sub-3", "agent_type": "default", "tool_name": "apply_patch", "tool_use_id": "sub3-exec", "model": codexModel})
+	if eds := e.edits()["nested.txt"]; len(eds) != 1 || eds[0].Author.Kind != engine.AuthorAgent || eds[0].Event == nil || *eds[0].Event != 0 {
+		t.Fatalf("nested.txt: %+v", eds)
+	}
+	e.mustCodex(map[string]any{"hook_event_name": SubagentStop, "session_id": "s1", "turn_id": "own-sub-3", "agent_id": "sub-3", "agent_type": "default", "last_assistant_message": "sub-3 done"})
+	var report *engine.Event
+	for _, ev := range e.events(thread) {
+		if ev.Subagent == "sub-3" {
+			report = &ev
+		}
+	}
+	if report == nil || report.Text != "sub-3 done" || report.Turn != 0 {
+		t.Fatalf("report %+v", report)
+	}
+}

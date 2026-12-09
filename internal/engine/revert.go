@@ -370,6 +370,50 @@ func (e *Engine) revertHeld(ctx context.Context, held *store.Locks, thread strin
 	return res, nil
 }
 
+// openWindowsAdvice describes the tool windows that keep a revert from
+// running and what ends them. A window left running after the person
+// interrupted its turn (Window.Interrupted) isn't ended by interrupting
+// again: it closes at its tool's end or its limit, or when its session's
+// lease is released.
+func openWindowsAdvice(open []WindowStatus) string {
+	var running, interrupted []string
+	sessions := map[string]bool{}
+	var release []string
+	var until time.Time
+	for _, ws := range open {
+		tool := ws.Tool
+		if tool == "" {
+			tool = "a tool"
+		}
+		d := fmt.Sprintf("%s (%s, %s, open since %s)", tool, ws.ToolUse, ws.Agent, ws.Opened.Local().Format(time.TimeOnly))
+		if !ws.Interrupted {
+			running = append(running, d)
+			continue
+		}
+		interrupted = append(interrupted, d)
+		if end := ws.Opened.Add(ws.LimitDuration()); end.After(until) {
+			until = end
+		}
+		if key := ws.Agent + " " + ws.Session; !sessions[key] {
+			sessions[key] = true
+			release = append(release, fmt.Sprintf("`pair-tree session release %s`", ws.Session))
+		}
+	}
+	var parts []string
+	if len(running) > 0 {
+		parts = append(parts, strings.Join(running, ", ")+
+			"; it may be writing: stop the agent (interrupt or exit it), then revert again")
+	}
+	if len(interrupted) > 0 {
+		parts = append(parts, strings.Join(interrupted, ", ")+
+			" left running after its turn was interrupted; it may still be writing, and interrupting or exiting the agent doesn't end it: "+
+			"revert again once it ends or passes its tool window limit (at "+until.Local().Format(time.TimeOnly)+
+			"), or release its session ("+strings.Join(release, ", ")+
+			") to close it as abandoned (stop the command first: what it writes later is recorded as unknown)")
+	}
+	return strings.Join(parts, "; ")
+}
+
 func nonNil(s []string) []string {
 	if s == nil {
 		return []string{}
@@ -387,16 +431,7 @@ func (e *Engine) checkRevertable(ctx context.Context, held *store.Locks, thread 
 		return nil, err
 	}
 	if len(open) > 0 {
-		var desc []string
-		for _, ws := range open {
-			tool := ws.Tool
-			if tool == "" {
-				tool = "a tool"
-			}
-			desc = append(desc, fmt.Sprintf("%s (%s, %s, open since %s)", tool, ws.ToolUse, ws.Agent, ws.Opened.Local().Format(time.TimeOnly)))
-		}
-		return c, fmt.Errorf("thread %s: %w: %s; it may be writing: stop the agent (interrupt or exit it), then revert again",
-			thread, ErrToolWindowOpen, strings.Join(desc, ", "))
+		return c, fmt.Errorf("thread %s: %w: %s", thread, ErrToolWindowOpen, openWindowsAdvice(open))
 	}
 	owned, err := e.ListWorktrees(thread)
 	if err != nil {

@@ -415,6 +415,54 @@ func must[T any](v T, err error) T {
 	return v
 }
 
+// TestRevertRefusesInterruptedWindow: a window left running after the
+// person interrupted its turn is explained as such, pointing at its limit
+// and at releasing its session, not at interrupting the agent again;
+// once the session is released, the revert goes on.
+func TestRevertRefusesInterruptedWindow(t *testing.T) {
+	sc := newRevertScene(t)
+	e, ctx := sc.e, context.Background()
+	sess := &Session{ID: "s1", Agent: "codex", Thread: sc.thread, Bound: e.now(), Lease: &Lease{ID: "l1", Seen: e.now()}, Started: e.now()}
+	if err := e.SaveSession(sess); err != nil {
+		t.Fatal(err)
+	}
+	saveTurn(t, e, sc.thread, &Turn{Windows: map[string]Window{
+		"exec-1": {Session: "s1", Agent: "codex", Tool: "Bash", Opened: e.now(), Lease: "l1", Interrupted: true},
+	}})
+	_, err := e.Revert(ctx, sc.thread, RevertOptions{To: &sc.target})
+	if !errors.Is(err, ErrToolWindowOpen) {
+		t.Fatalf("revert with an interrupted command running: %v", err)
+	}
+	msg := err.Error()
+	for _, want := range []string{"exec-1", "left running after its turn was interrupted", "tool window limit", "pair-tree session release s1"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("message %q lacks %q", msg, want)
+		}
+	}
+	if strings.Contains(msg, "stop the agent") {
+		t.Errorf("message %q tells the person to interrupt again", msg)
+	}
+	// A window still in its turn alongside: both are explained.
+	saveTurn(t, e, sc.thread, &Turn{Windows: map[string]Window{
+		"exec-1": {Session: "s1", Agent: "codex", Tool: "Bash", Opened: e.now(), Lease: "l1", Interrupted: true},
+		"exec-2": {Session: "s1", Agent: "codex", Tool: "Bash", Opened: e.now(), Lease: "l1"},
+	}})
+	_, err = e.Revert(ctx, sc.thread, RevertOptions{To: &sc.target})
+	if !errors.Is(err, ErrToolWindowOpen) || !strings.Contains(err.Error(), "stop the agent") || !strings.Contains(err.Error(), "session release s1") {
+		t.Fatalf("revert with both kinds open: %v", err)
+	}
+	saveTurn(t, e, sc.thread, &Turn{Windows: map[string]Window{
+		"exec-1": {Session: "s1", Agent: "codex", Tool: "Bash", Opened: e.now(), Lease: "l1", Interrupted: true},
+	}})
+	if _, _, err := e.ReleaseSession(ctx, "codex", "s1"); err != nil {
+		t.Fatal(err)
+	}
+	res := sc.revert(t, &sc.target)
+	if res.Abandoned == nil || len(res.Abandoned.Closed) != 1 {
+		t.Fatalf("abandoned %+v", res.Abandoned)
+	}
+}
+
 func TestRevertRefusesOpenToolWindow(t *testing.T) {
 	sc := newRevertScene(t)
 	e, ctx := sc.e, context.Background()
