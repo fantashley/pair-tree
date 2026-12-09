@@ -654,13 +654,29 @@ func listBelow(w *walker, p string) (files, dirs, special []string, err error) {
 // caseInsensitive reports whether the folder top, a checkout's top, is on
 // a file system that ignores letter case: its .git is found as .GIT too.
 func caseInsensitive(top string) bool {
+	return foundInOtherCase(filepath.Join(top, ".git"))
+}
+
+// foundInOtherCase reports whether the entry at path is found with its
+// name in upper case too (lower case, if it is upper case already): its
+// folder is on a file system that ignores letter case. A folder made in
+// it is too, so mount asks this of its staging folder.
+func foundInOtherCase(path string) bool {
 	if assumeCaseInsensitive {
 		return true
 	}
-	a, err := os.Lstat(filepath.Join(top, ".git"))
+	dir, name := filepath.Split(path)
+	other := strings.ToUpper(name)
+	if other == name {
+		other = strings.ToLower(name)
+	}
+	if other == name {
+		return false
+	}
+	a, err := os.Lstat(path)
 	if err != nil {
 		return false
 	}
-	b, err := os.Lstat(filepath.Join(top, ".GIT"))
+	b, err := os.Lstat(filepath.Join(dir, other))
 	return err == nil && os.SameFile(a, b)
 }

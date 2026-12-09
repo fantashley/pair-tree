@@ -1310,10 +1310,10 @@ func (e *Engine) planOnce(ctx context.Context, co *Checkout, head *State, sc *sc
 	// can't both be there, and an entry spelled another way is in the way
 	// of a new one.
 	if w.exact {
-		if err := checkCaseCollisions(want); err != nil {
+		if err := checkCaseCollisions(want, againSync); err != nil {
 			return nil, nil, nil, nil, err
 		}
-		if err := checkTheirsCollisions(want, next); err != nil {
+		if err := checkTheirsCollisions(want, next, againSync); err != nil {
 			return nil, nil, nil, nil, err
 		}
 		if err := checkOtherSpellings(w, ops, removed); err != nil {
@@ -2095,17 +2095,25 @@ func (wb *writeback) rescue(op PendingOp, held string, ent *Entry) error {
 	return nil
 }
 
+// What to do about a case collision: rename one path, then try again. A
+// sync is tried again where it failed; a mount, once a checkout whose file
+// system tells the paths apart has recorded the rename.
+const (
+	againSync  = "rename one, then sync again"
+	againMount = "rename one in a checkout whose file system tells them apart, sync it, then mount again"
+)
+
 // checkCaseCollisions refuses a result with two paths, or folders above
 // them, spelled alike but for letter case, which a file system that
-// ignores case can't hold.
-func checkCaseCollisions(next Manifest) error {
+// ignores case can't hold. again says how to fix it.
+func checkCaseCollisions(next Manifest, again string) error {
 	seen := map[string]string{}
 	for p := range next {
 		for a := p; a != ""; a = parentPath(a) {
 			k := strings.ToLower(a)
 			if prev, ok := seen[k]; ok {
 				if prev != a {
-					return fmt.Errorf("the worktree has both %s and %s, which this checkout's file system can't tell apart: %w; rename one, then sync again", prev, a, ErrCantSync)
+					return fmt.Errorf("the worktree has both %s and %s, which this checkout's file system can't tell apart: %w; %s", prev, a, ErrCantSync, again)
 				}
 				break
 			}
@@ -2117,15 +2125,16 @@ func checkCaseCollisions(next Manifest) error {
 
 // checkTheirsCollisions refuses a result whose conflicts' other sides,
 // in the conflicts folder, can't all be there, spelled alike but for
-// letter case, on a file system that ignores it.
-func checkTheirsCollisions(want, next Manifest) error {
+// letter case, on a file system that ignores it. want is what the
+// checkout shows of next (diskFiles), again as for checkCaseCollisions.
+func checkTheirsCollisions(want, next Manifest, again string) error {
 	theirs := conflictTheirs(next)
 	if len(theirs) == 0 {
 		return nil
 	}
 	all := want.Clone()
 	maps.Copy(all, theirs)
-	if err := checkCaseCollisions(all); err != nil {
+	if err := checkCaseCollisions(all, again); err != nil {
 		return fmt.Errorf("%w (%s holds the other sides of conflicts: resolve one of them in a checkout whose file system tells them apart)", err, ConflictsDir)
 	}
 	return nil

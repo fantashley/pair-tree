@@ -519,6 +519,15 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 		return nil, err
 	}
 	res := &Mounted{ID: co.ID, Worktree: w.ID, Kind: co.Kind, Seq: st.Seq}
+	// Conflicts in their disk form, every checkout alike. Paths spelled
+	// alike but for letter case, the conflicts' other sides included,
+	// refuse the mount once the staging folder shows the file system
+	// ignores case, as they refuse a sync.
+	files, _ := diskFiles(st.Manifest)
+	collision := checkCaseCollisions(files, againMount)
+	if collision == nil {
+		collision = checkTheirsCollisions(files, st.Manifest, againMount)
+	}
 
 	// Excluded before a checkout's folder appears below the project.
 	if _, err := EnsureExcluded(ctx, proj); err != nil {
@@ -567,6 +576,9 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 	if err != nil {
 		return nil, err
 	}
+	if collision != nil && foundInOtherCase(staging) {
+		return nil, fmt.Errorf("can't mount worktree %s at %s: %w", w.ID, co.Path, collision)
+	}
 	if err := os.Chmod(staging, 0o700); err != nil {
 		return nil, err
 	}
@@ -588,8 +600,6 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 	if err := e.atStep("materialize"); err != nil {
 		return nil, err
 	}
-	// Conflicts in their disk form, every checkout alike.
-	files, _ := diskFiles(st.Manifest)
 	res.Files, res.Symlinks, err = e.materialize(ctx, clone.Dir, files)
 	if err != nil {
 		return nil, err

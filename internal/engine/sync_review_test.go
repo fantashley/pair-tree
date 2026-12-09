@@ -386,22 +386,22 @@ func TestSyncRefusesRescuedFile(t *testing.T) {
 
 func TestCaseCollisions(t *testing.T) {
 	ent := Entry{Type: TypeFile, Mode: ModeFile, Hash: "x"}
-	if err := checkCaseCollisions(Manifest{"foo": ent, "Foo": ent}); !errors.Is(err, ErrCantSync) {
+	if err := checkCaseCollisions(Manifest{"foo": ent, "Foo": ent}, againSync); !errors.Is(err, ErrCantSync) {
 		t.Errorf("foo, Foo: %v", err)
 	}
-	if err := checkCaseCollisions(Manifest{"dir/a": ent, "Dir/b": ent}); !errors.Is(err, ErrCantSync) {
+	if err := checkCaseCollisions(Manifest{"dir/a": ent, "Dir/b": ent}, againSync); !errors.Is(err, ErrCantSync) {
 		t.Errorf("dir/a, Dir/b: %v", err)
 	}
-	if err := checkCaseCollisions(Manifest{"dir/a": ent, "dir/b": ent, "a": ent}); err != nil {
+	if err := checkCaseCollisions(Manifest{"dir/a": ent, "dir/b": ent, "a": ent}, againSync); err != nil {
 		t.Errorf("no collision: %v", err)
 	}
 	// The other sides of conflicts on Foo and foo, both deleted on
 	// one side, would collide in the conflicts folder.
 	md := Entry{Type: TypeConflict, Kind: ConflictModifyDelete, Base: &ent, Theirs: &ent}
-	if err := checkTheirsCollisions(Manifest{}, Manifest{"Foo": md, "foo": md}); !errors.Is(err, ErrCantSync) {
+	if err := checkTheirsCollisions(Manifest{}, Manifest{"Foo": md, "foo": md}, againSync); !errors.Is(err, ErrCantSync) {
 		t.Errorf("theirs: %v", err)
 	}
-	if err := checkTheirsCollisions(Manifest{}, Manifest{"Foo": md, "bar": md}); err != nil {
+	if err := checkTheirsCollisions(Manifest{}, Manifest{"Foo": md, "bar": md}, againSync); err != nil {
 		t.Errorf("theirs: %v", err)
 	}
 	// Another spelling on disk, seen as a file system that ignores case

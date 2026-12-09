@@ -681,9 +681,9 @@ form is a pure function of the conflict entry:
   `.pairtree/conflicts/<path>`, a folder when theirs is a subtree. No two
   conflicts' places there overlap, since a conflict's path is an entry with
   nothing below it, and no name is longer than the worktree's own. On a file
-  system that ignores letter case, a sync refuses a result whose other sides
-  would be spelled alike but for case, as it does for the worktree's own
-  paths.
+  system that ignores letter case, a sync (and a mount) refuses a result
+  whose other sides would be spelled alike but for case, as it does for the
+  worktree's own paths.
   `.pairtree/conflicts/` is excluded from scanning, and every sync rewrites the
   conflicts folder from the manifest (where it differs, so a sync with
   nothing else to do still repairs one an earlier sync left unfinished).
@@ -940,7 +940,12 @@ through a symlink. So `git status` in the checkout shows the worktree's
 changes against its base commit. A worktree without a base commit gets an
 unborn `HEAD` (on a branch named after the worktree, if the project has
 commits by now) and an empty index. The checkout's last-synced manifest is
-that head.
+that head. On a file system that ignores letter case, the mount refuses,
+with the message a sync gives and leaving nothing behind, a head whose
+paths, or whose conflicts' other sides in `.pairtree/conflicts/`, are
+spelled alike but for case: one is renamed in a checkout whose file system
+tells them apart, and the mount tried again. It asks the file system of
+its staging folder, before cloning into it.
 
 Pairtree adds a line for each of its generated folders
 (`/.pairtree/worktrees/`, `/.pairtree/staging/`, `/.pairtree/displaced/`,

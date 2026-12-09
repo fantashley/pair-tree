@@ -1066,6 +1066,106 @@ func TestMountRefusesSpecialFiles(t *testing.T) {
 	}
 }
 
+// On a file system that ignores letter case, a mount refuses a worktree
+// whose paths, or whose conflicts' other sides, are spelled alike but for
+// case, with sync's diagnostic, and leaves nothing behind.
+func TestMountRefusesCaseCollisions(t *testing.T) {
+	e := newEngine(t)
+	o := syncRepo(t)
+	// The fixtures need a file system that tells foo and Foo apart; the
+	// refusal is then tested by assuming one that doesn't.
+	if caseInsensitive(o.Dir) {
+		t.Skip("the test folder's file system ignores letter case")
+	}
+	o.Write("Mod.txt", "other\n", 0o644)
+	o.Write("dir/Sub/c", "c\n", 0o644)
+	o.Commit("collide")
+	own := create(t, e, CreateOptions{Repo: o.Dir}).Worktree
+
+	// Modify/delete conflicts at foo and Foo whose ours is absent: the
+	// worktree's own files don't collide, the other sides do.
+	r := syncRepo(t)
+	r.Write("foo", "foo\n", 0o644)
+	r.Write("Foo", "Foo\n", 0o644)
+	r.Commit("theirs")
+	w, a, b := twoCheckouts(t, e, r)
+	write(t, a, "foo", "foo from a\n", 0o644)
+	write(t, a, "Foo", "Foo from a\n", 0o644)
+	doSync(t, e, a, SyncOptions{})
+	os.Remove(filepath.Join(b, "foo"))
+	os.Remove(filepath.Join(b, "Foo"))
+	wantConflictsMade(t, doSync(t, e, b, SyncOptions{}), "Foo", "foo")
+
+	exactNames(t)
+	for _, c := range []struct {
+		name, wt, want string
+		r              *gittest.Repo
+	}{
+		{"own paths", own.ID, "the worktree has both ", o},
+		{"other sides", w.ID, ConflictsDir + " holds the other sides", r},
+	} {
+		for _, dir := range []string{"", filepath.Join(tempDir(t), "c")} {
+			before := names(t, c.r.Path(".pairtree/worktrees"))
+			_, err := e.Mount(context.Background(), MountOptions{Worktree: c.wt, Dir: dir})
+			if !errors.Is(err, ErrCantSync) || !strings.Contains(err.Error(), c.want) || !strings.Contains(err.Error(), "then mount again") {
+				t.Fatalf("%s, dir %q: %v", c.name, dir, err)
+			}
+			if after := names(t, c.r.Path(".pairtree/worktrees")); !slices.Equal(before, after) {
+				t.Errorf("%s: checkout folders %v, were %v", c.name, after, before)
+			}
+			if staging := names(t, c.r.Path(".pairtree/staging")); len(staging) != 0 {
+				t.Errorf("%s: staging left %v", c.name, staging)
+			}
+			if dir != "" {
+				if ents, err := os.ReadDir(filepath.Dir(dir)); err != nil || len(ents) != 0 {
+					t.Errorf("%s: left %v %v", c.name, ents, err)
+				}
+			}
+			if w2, _ := e.Worktree(c.wt); len(w2.Checkouts) != map[string]int{own.ID: 0, w.ID: 2}[c.wt] {
+				t.Errorf("%s: checkouts %+v", c.name, w2.Checkouts)
+			}
+		}
+	}
+
+	// A file system that tells them apart mounts them.
+	assumeCaseInsensitive = false
+	mount(t, e, MountOptions{Worktree: own.ID})
+	c := mount(t, e, MountOptions{Worktree: w.ID, Dir: filepath.Join(tempDir(t), "c")})
+	if !slices.Equal(c.Conflicts, []string{"Foo", "foo"}) {
+		t.Errorf("mounted %+v", c)
+	}
+}
+
+// names lists the folder dir, or nothing if it is missing.
+func names(t *testing.T, dir string) []string {
+	t.Helper()
+	ents, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, ent := range ents {
+		out = append(out, ent.Name())
+	}
+	return out
+}
+
+// A mount asks of its staging folder what a sync asks of a checkout's .git.
+func TestFoundInOtherCase(t *testing.T) {
+	dir := tempDir(t)
+	for _, p := range []string{".git", "co_x", "co_x/.git"} {
+		if err := os.Mkdir(filepath.Join(dir, p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := foundInOtherCase(filepath.Join(dir, "co_x")), caseInsensitive(dir); got != want {
+		t.Errorf("staging %v, .git %v", got, want)
+	}
+	if foundInOtherCase(filepath.Join(dir, "123")) || foundInOtherCase(filepath.Join(dir, "missing")) {
+		t.Error("found a name without letters, or a missing one")
+	}
+}
+
 func TestMountUnbornAfterFirstCommit(t *testing.T) {
 	e := newEngine(t)
 	r := gittest.Init(t)

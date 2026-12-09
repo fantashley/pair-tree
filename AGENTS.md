@@ -253,7 +253,12 @@ Checkouts (issue 3), `internal/engine/checkout.go`, `setup.go`,
   renamed onto `DIR` (fails unless empty); then published; then prepare,
   holding only the checkout's lock (`Locks.Retain`): its failure returns
   the result and an error wrapping `ErrSetup`. Steps for tests: `clone`,
-  `materialize`, `link`, `place`, `record`, `register`, `prepare`.
+  `materialize`, `link`, `place`, `record`, `register`, `prepare`. On a
+  file system that ignores case (`foundInOtherCase(staging)`), a managed
+  mount refuses the head's case collisions, conflicts' other sides
+  included, with `ErrCantSync` (sync's `checkCaseCollisions` and
+  `checkTheirsCollisions`, which take the fix-it hint: `againSync`,
+  `againMount`).
 * Record `checkouts/<id>.json` = `Checkout{ID, Worktree, Path, Kind,
   Synced{Seq, Manifest}, Pending, Stat}` (see Sync below).
   **`Worktree.Checkouts` (`[]CheckoutRef{ID, Path}`) is the source of
