@@ -1140,6 +1140,8 @@ inside the project and another ignore rule un-ignores it anyway (a later
    checkout exists and the command reports the error.
 
 A project folder can also be **adopted** as a checkout with
+`pair-tree adopt DIR` (a new worktree recorded from its working copy, see
+[Adopting a folder](#adopting-a-folder)), or of an existing worktree with
 `pair-tree worktree mount REF DIR --existing-checkout`. That is not isolated.
 `DIR` must be the top level of a Git repository of the same project (the
 same identity). Adopting never writes to `DIR`, not even its `.git`: the
@@ -1147,8 +1149,9 @@ checkout's last-synced manifest starts as the worktree head, so anything in
 `DIR` that differs becomes a local change on the first sync, attributed to
 the person. Every sync makes sure of the exclude lines before it creates
 anything in `.pairtree/`. With `"adopt": true` in
-`.pairtree/settings.json`, the Claude Code integration creates the worktree
-with `--from-working-copy`, so there is no difference to begin with.
+`.pairtree/settings.json`, the Claude Code integration adopts the folder
+as `pair-tree adopt` does, creating the worktree from the working copy,
+so there is no difference to begin with.
 
 ### Cloned files
 
@@ -1386,9 +1389,10 @@ version check and failures.
 
 ### Adopting a folder
 
-The Claude Code integration's adopt (`AdoptFolder`) is a create followed
-by a mount, and two sessions may start in one folder at once. It runs
-under the folder's lock, from start to end:
+An adopt (`AdoptFolder`: `pair-tree adopt`, and the agent integrations'
+SessionStart) is a create followed by a mount, and two sessions, or a
+session and a script, may adopt one folder at once. It runs under the
+folder's lock, from start to end:
 
 1. If the folder is a checkout already, another adopt won: it returns that
    checkout (removing a leftover intent, below).
@@ -1421,6 +1425,20 @@ of another worktree after an adopt was interrupted: then the intent's
 worktree, if it was never published, has its folder removed, and if it
 was, it is left as it is (settling neither checks nor changes it:
 something may have attached or mounted it since) with a warning.
+
+Scripts (a login script that adopts a list of folders, say) run `pair-tree
+adopt DIR` every time: once the folder is a checkout it changes nothing,
+says so, and exits 0. `pair-tree adopt --check DIR` (`AdoptStatus`) is
+the dry run: it reads `worktree.json` files and `adopt/` without a lock,
+creating nothing (not even PairDB), and exits 0 if `DIR` itself is a
+checkout and 3 if it isn't (1 if `DIR` isn't a folder), saying whether
+an adopt's intent is there (one is running, or was interrupted). An
+adopt of a folder that is a checkout already says so before it reads the
+repository, so it succeeds even while Git can't. It reads instead of asking `status`, which may release stale
+leases. Two separate steps, `worktree create --from-working-copy` then
+`worktree mount --existing-checkout`, aren't safe for this: interrupted
+between them, they leave a worktree no checkout has, and the next run
+records another; and two runs at once each record one.
 
 **Records.** `checkouts/<id>.json` holds the checkout's path (absolute,
 symlinks resolved), worktree, kind (`managed` or `adopted`), last-synced
@@ -1831,6 +1849,11 @@ machine-readable output; commands that stream print JSON Lines. IDs look like
 `thread_7k2m9q4x1c0p` and `wt_3f8h2n5r0b6d`.
 
 ```
+pair-tree adopt [DIR] [--check]          adopt DIR (default .), a repository's top
+                                        level, as a checkout of a worktree recorded
+                                        from its working copy; a checkout already
+                                        is a no-op; --check only says (exit 0: a
+                                        checkout, 3: not), writing nothing
 pair-tree worktree create [REPO] [REV] [--from-working-copy]
                                         record a worktree from REV (default HEAD);
                                         --from-working-copy records the folder as it
@@ -1886,6 +1909,13 @@ pair-tree hook event [--schema]         one contract event on stdin, its result 
 `status`, `sync`, `watch` and `add` work on the checkout at `DIR`, or the
 nearest folder above it that is a checkout (`DIR` defaults to the current
 folder).
+
+**Exit codes.** 0 on success; 3 when a command needs a folder in a
+checkout and it isn't in one (`status`, `sync`, `watch`, `add`,
+`resolve`, `blame` without `--revision`; `adopt --check` when the folder
+isn't a checkout), so scripts needn't match the message
+(`engine.ErrNotCheckout`); 1 for any other failure, a conflict a command
+made included. Hooks always exit 0.
 
 Inside a checkout, commands that take a thread default to the checkout's
 owner thread; `$PAIRTREE_THREAD` overrides it. `thread append --role user`
@@ -2280,9 +2310,8 @@ starting `pair-tree`. A bound session's hooks look up the agent's process,
 to check that they come from the lease's.
 
 SessionStart in a plain project folder with `"adopt": true` finds the Git
-top level above the session's folder, runs the equivalent of `worktree
-create --from-working-copy` and `worktree mount WT TOP --existing-checkout`,
-then binds as in a checkout, all under the folder's lock (see
+top level above the session's folder, adopts it as `pair-tree adopt TOP`
+does, then binds as in a checkout, all under the folder's lock (see
 [Adopting a folder](#adopting-a-folder)). If another session adopted the
 folder first, it binds to that checkout instead, and records no worktree. A revoked session's SessionStart adds
 context telling the agent it is revoked. A new session that binds to a

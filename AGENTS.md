@@ -100,8 +100,7 @@ to set it up.
    ```sh
    go install ./cmd/pair-tree       # into $GOBIN, else $(go env GOPATH)/bin
    PT="$(go env GOBIN)"; PT="${PT:-$(go env GOPATH)/bin}/pair-tree"
-   WT=$("$PT" worktree create --from-working-copy)
-   "$PT" worktree mount "$WT" . --existing-checkout
+   "$PT" adopt                      # a no-op (exit 0) if it is a checkout already
    "$PT" sync                       # records nothing: nothing differs yet
    ```
 
@@ -581,7 +580,17 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   (and create's and mount's own). The
   SessionStart hook calls it, and `SettleAdopt(ctx, dir)` in a
   checkout (removes an intent left after registration). Explicit
-  `Mount{Existing}` takes the folder lock too.
+  `Mount{Existing}` takes the folder lock too. CLI `adopt [DIR]` runs it
+  (`internal/cli/adopt.go`); `adopt --check` runs `e.AdoptStatus(dir)` →
+  `AdoptState{Path, Adopted, Checkout, Worktree, Pending}`, which
+  writes nothing (no lock; PairDB opened with `store.OpenExisting`, which
+  creates nothing: a command annotated `opensStore` opens PairDB itself).
+  `FindCheckout`'s error wraps `ErrNotCheckout` (and `ErrNotFound`);
+  `cli.Execute` exits `ExitNotCheckout` (3) for it, `ExitFailure` (1)
+  for anything else, and prints nothing for a `quietError` (a failure
+  the command reported itself). `ResolveFolder(dir)` (absolute, links
+  resolved, a folder or an error); `AdoptFolder` looks up an existing
+  checkout before it needs Git.
 * `proc`: `Lookup(pid)` → `Info{Process{PID, Start}, PPID, Exe, Args}`
   (`/proc/<pid>/stat` field 22 on Linux, `ps -o lstart=` on macOS),
   `Alive(Process)`, `FindAncestor`, `IsClaudeCode`.

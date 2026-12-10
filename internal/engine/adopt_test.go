@@ -3,6 +3,9 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -114,6 +117,19 @@ func TestAdoptFolderInterrupted(t *testing.T) {
 				t.Fatalf("adopt stopped at %s: %v", step, err)
 			}
 			e.step = nil
+			// The check sees the interrupted adopt and writes nothing.
+			registered := step == "adopt-done"
+			before := snapshot(t, e.s.Root())
+			st, err := e.AdoptStatus(r.Dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Path != r.Dir || st.Adopted != registered || st.Pending != (step != "adopt-intent") {
+				t.Errorf("status %+v", st)
+			}
+			if after := snapshot(t, e.s.Root()); !maps.Equal(before, after) {
+				t.Errorf("the check changed PairDB:\n%v\n%v", before, after)
+			}
 			a, err := e.AdoptFolder(ctx, r.Dir)
 			if err != nil {
 				t.Fatal(err)
@@ -134,10 +150,62 @@ func TestAdoptFolderInterrupted(t *testing.T) {
 			if want := published; a.Resumed != want {
 				t.Errorf("resumed %v", a.Resumed)
 			}
-			if want := step == "adopt-done"; a.Existing != want {
+			if a.Existing != registered {
 				t.Errorf("existing %v", a.Existing)
 			}
+			st, err = e.AdoptStatus(r.Dir)
+			if err != nil || !st.Adopted || st.Pending || *st.Checkout != a.Checkout || st.Worktree != w.ID {
+				t.Errorf("status %+v %v", st, err)
+			}
 		})
+	}
+}
+
+// snapshot returns every file and folder below root with its size,
+// mode and modification time.
+func snapshot(t *testing.T, root string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		out[p] = fmt.Sprintf("%d %v %v", fi.Size(), fi.Mode(), fi.ModTime().UnixNano())
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestAdoptStatus(t *testing.T) {
+	e := newEngine(t)
+	r := adoptRepo(t)
+	st, err := e.AdoptStatus(r.Dir)
+	if err != nil || st.Adopted || st.Pending || st.Checkout != nil {
+		t.Fatalf("status %+v %v", st, err)
+	}
+	// Below a checkout is not a checkout.
+	if _, err := e.AdoptFolder(context.Background(), r.Dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(r.Dir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := e.AdoptStatus(filepath.Join(r.Dir, "sub")); err != nil || st.Adopted {
+		t.Fatalf("status %+v %v", st, err)
+	}
+	if _, err := e.AdoptStatus(filepath.Join(r.Dir, "missing")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing folder: %v", err)
+	}
+	// FindCheckout's error says what it is.
+	if _, _, err := e.FindCheckout(t.TempDir()); !errors.Is(err, ErrNotCheckout) || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("FindCheckout: %v", err)
 	}
 }
 

@@ -69,6 +69,24 @@ func Open(root string) (*Store, error) {
 	return &Store{root: abs}, nil
 }
 
+// OpenExisting opens the PairDB folder at root without creating or
+// changing anything, for commands that only read. It returns an error
+// wrapping fs.ErrNotExist if root doesn't exist.
+func OpenExisting(root string) (*Store, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	st, err := os.Stat(abs)
+	if err != nil {
+		return nil, fmt.Errorf("opening PairDB at %s: %w", abs, err)
+	}
+	if !st.IsDir() {
+		return nil, fmt.Errorf("opening PairDB at %s: not a folder", abs)
+	}
+	return &Store{root: abs}, nil
+}
+
 // mkdirDurable creates dir and any missing parents, fsyncing each new
 // folder's parent. Then it fsyncs the parent of dir and of every ancestor
 // on the same file system: an earlier, interrupted call may have created

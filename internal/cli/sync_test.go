@@ -96,11 +96,14 @@ func TestDogfoodSetup(t *testing.T) {
 	r.Git("config", "user.name", "Dog Fooder")
 	t.Chdir(r.Dir)
 
-	wt, _ := mustRun(t, "worktree", "create", "--from-working-copy")
-	wt = strings.TrimSpace(wt)
-	out, _ := mustRun(t, "worktree", "mount", wt, ".", "--existing-checkout")
-	if strings.TrimSpace(out) != r.Dir {
-		t.Errorf("mount printed %q", out)
+	out, _ := mustRun(t, "--json", "adopt")
+	var a engine.Adopted
+	if err := json.Unmarshal([]byte(out), &a); err != nil {
+		t.Fatal(err)
+	}
+	wt := a.Worktree.ID
+	if a.Checkout.Path != r.Dir || a.Existing {
+		t.Errorf("adopt printed %s", out)
 	}
 	// Nothing differs yet: the first sync records nothing.
 	out, _ = mustRun(t, "sync")
@@ -151,6 +154,9 @@ func TestSyncCLI(t *testing.T) {
 	}
 	mustFail(t, "if any flags in the group [author agent] are set none of the others can be", "sync", dir, "--agent", "x", "--author", "y")
 	mustFail(t, "not in a checkout", "sync", r.Dir)
+	if code, _, _ := run(t, "sync", r.Dir); code != ExitNotCheckout {
+		t.Errorf("sync outside a checkout exited %d", code)
+	}
 
 	out, _ = mustRun(t, "--json", "status", dir)
 	var st engine.CheckoutStatus

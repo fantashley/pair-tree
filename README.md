@@ -137,14 +137,25 @@ it:
 
 ```console
 $ cd ~/src/greeter
-$ WT=$(pair-tree worktree create --from-working-copy)
-recorded 1 file and 0 symlinks from the working copy; new project proj_ehybwblaqm6d at ~/src/greeter
-$ pair-tree worktree mount $WT . --existing-checkout
-adopted ~/src/greeter as checkout co_efcndvbif2i5 of wt_ql6ed2i3mb5j; what differs from the worktree becomes a local change on the first sync
+$ pair-tree adopt
+adopted ~/src/greeter as checkout co_efcndvbif2i5 of worktree wt_ql6ed2i3mb5j
 ```
 
 Git keeps working as before. The first sync adds Pairtree's generated
 folders under `.pairtree/` to `.git/info/exclude`.
+
+`pair-tree adopt [DIR]` is safe to run from scripts: run again, it says
+the folder is a checkout already and exits 0; adopts of one folder
+running at once record one worktree between them; and an interrupted
+adopt is finished by the next. `pair-tree adopt --check [DIR]` only asks,
+writing nothing: it exits 0 if the folder is a checkout and 3 if it
+isn't. Every command exits 3 when the folder it needs to be in a
+checkout isn't, and 1 for any other failure.
+
+The same in two steps, choosing the worktree to adopt the folder as:
+`pair-tree worktree create --from-working-copy` prints a new worktree's
+ID, and `pair-tree worktree mount WT . --existing-checkout` adopts the
+folder as its checkout.
 
 ### Or make a separate checkout
 

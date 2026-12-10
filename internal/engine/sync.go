@@ -228,7 +228,22 @@ func (e *Engine) FindCheckout(dir string) (*Worktree, *CheckoutRef, error) {
 			break
 		}
 	}
-	return nil, nil, fmt.Errorf("%s is not in a checkout (pair-tree worktree mount makes one): %w", real, ErrNotFound)
+	return nil, nil, &notCheckoutError{path: real}
+}
+
+// ErrNotCheckout is wrapped by the error a command returns for a folder
+// that isn't in a checkout (FindCheckout) or isn't one (AdoptStatus). The
+// error wraps ErrNotFound too. The CLI exits 3 for it.
+var ErrNotCheckout = errors.New("not in a checkout")
+
+type notCheckoutError struct{ path string }
+
+func (e *notCheckoutError) Error() string {
+	return fmt.Sprintf("%s is not in a checkout (pair-tree adopt adopts a repository's folder as one; pair-tree worktree mount makes a new one)", e.path)
+}
+
+func (e *notCheckoutError) Is(target error) bool {
+	return target == ErrNotCheckout || target == ErrNotFound
 }
 
 // SyncLocks returns the locks a sync of the checkout needs: the

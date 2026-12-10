@@ -49,7 +49,20 @@ type Adopted struct {
 // worktree up meanwhile (then it is left as it is, and the adopt starts
 // afresh).
 func (e *Engine) AdoptFolder(ctx context.Context, dir string) (*Adopted, error) {
-	repo, err := gitx.Open(ctx, dir)
+	// A folder that is a checkout already needs nothing of Git: an adopt
+	// of it says so even if its repository can't be read just now.
+	real, err := ResolveFolder(dir)
+	if err != nil {
+		return nil, err
+	}
+	if _, _, err := e.CheckoutAt(real); err == nil {
+		if out, done, err := e.adoptedAt(ctx, real); err != nil || done {
+			return out, err
+		}
+	} else if !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+	repo, err := gitx.Open(ctx, real)
 	if err != nil {
 		return nil, err
 	}
@@ -183,6 +196,103 @@ func (e *Engine) SettleAdopt(ctx context.Context, dir string) error {
 		return err
 	}
 	return errors.Join(warningErrors(out.Warnings)...)
+}
+
+// AdoptState says whether a folder is a checkout, as AdoptStatus finds
+// it.
+type AdoptState struct {
+	// Path is the folder: absolute, symbolic links resolved.
+	Path string `json:"path"`
+	// Adopted is true if the folder is a checkout: Checkout and Worktree
+	// say which. An adopt of it would change nothing.
+	Adopted  bool         `json:"adopted"`
+	Checkout *CheckoutRef `json:"checkout,omitempty"`
+	Worktree string       `json:"worktree,omitempty"`
+	// Pending is true if an adopt of the folder left its intent: one is
+	// running, or one was interrupted, and the next adopt finishes it
+	// (or, if the folder is a checkout, settles it).
+	Pending bool `json:"pending,omitempty"`
+}
+
+// AdoptStatus says whether the folder dir is a checkout (the folder
+// itself, not one below a checkout's), without writing anything: it
+// takes no lock and runs no Git command, so it is safe to call anywhere,
+// any time, as a dry run of AdoptFolder. Its answer can be out of date
+// by the time it returns, if an adopt or a mount runs meanwhile.
+func (e *Engine) AdoptStatus(dir string) (*AdoptState, error) {
+	real, err := ResolveFolder(dir)
+	if err != nil {
+		return nil, err
+	}
+	st := &AdoptState{Path: real}
+	w, ref, err := e.CheckoutAt(real)
+	switch {
+	case err == nil:
+		st.Adopted, st.Checkout, st.Worktree = true, ref, w.ID
+	case errors.Is(err, ErrNotFound) || errors.Is(err, fs.ErrNotExist):
+		// Not a checkout (or a PairDB without a worktrees folder yet).
+	default:
+		return nil, err
+	}
+	intentPath, err := e.s.AdoptPath(store.FolderKey(real))
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Lstat(intentPath); err == nil {
+		st.Pending = true
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	return st, nil
+}
+
+// adoptedAt returns the checkout at the folder top, under the folder's
+// lock, settling an intent left there (see adoptedAlready); done is false
+// if it isn't a checkout (any more).
+func (e *Engine) adoptedAt(ctx context.Context, top string) (out *Adopted, done bool, err error) {
+	key := store.FolderKey(top)
+	intentPath, err := e.s.AdoptPath(key)
+	if err != nil {
+		return nil, false, err
+	}
+	held, err := e.s.Lock(ctx, store.FolderLock(key))
+	if err != nil {
+		return nil, false, err
+	}
+	defer held.Release()
+	intent, hasIntent, err := e.readAdoptIntent(intentPath, top)
+	if err != nil {
+		return nil, false, err
+	}
+	var pending *adoptIntent
+	if hasIntent {
+		pending = &intent
+	}
+	out = &Adopted{}
+	done, err = e.adoptedAlready(ctx, top, intentPath, pending, out)
+	if err != nil || !done {
+		return nil, done, err
+	}
+	return out, true, nil
+}
+
+// ResolveFolder returns the folder dir absolute, with symbolic links
+// resolved, or an error if it isn't a folder.
+func ResolveFolder(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", err
+	}
+	if st, err := os.Stat(real); err != nil {
+		return "", err
+	} else if !st.IsDir() {
+		return "", fmt.Errorf("%s is not a folder", abs)
+	}
+	return real, nil
 }
 
 func warningErrors(ws []string) []error {
