@@ -527,6 +527,10 @@ sessions whose process is gone.`,
 			} else if st.ReservedBy != "" {
 				fmt.Fprintf(&b, "the worktree is held by an unfinished revert (%s) until it finishes\n", st.ReservedBy)
 			}
+			if c := st.Claim; c != nil {
+				fmt.Fprintf(&b, "claimed for thread %s (a shared fork) until %s: the next agent session started here records it\n",
+					c.Thread, c.Expires.Local().Format(time.Kitchen))
+			}
 			writeThreadStatus(&b, st)
 			writeGuestStatus(&b, st)
 			fmt.Fprintf(&b, "last synced at seq %d; the worktree is at seq %d\n", st.SyncedSeq, st.HeadSeq)

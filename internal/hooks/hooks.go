@@ -486,7 +486,7 @@ func (h *handler) holdLease(held *store.Locks, s *engine.Session, t *engine.Thre
 }
 
 // checkoutOwned reports whether the session's checkout still belongs to
-// a worktree the thread owns. A session recorded without its checkout
+// a worktree the thread owns, or shares (a shared fork's). A session recorded without its checkout
 // counts as owned.
 func (h *handler) checkoutOwned(s *engine.Session, thread string) (bool, error) {
 	if s.Checkout == "" {
@@ -506,7 +506,21 @@ func (h *handler) checkoutOwned(s *engine.Session, thread string) (bool, error) 
 	if err != nil {
 		return false, err
 	}
-	return w.Owner == thread && !w.Tombstone, nil
+	if w.Tombstone {
+		return false, nil
+	}
+	if w.Owner == thread {
+		return true, nil
+	}
+	// A shared fork's checkout: the worktree it shares.
+	t, err := h.eng.Thread(thread)
+	if errors.Is(err, engine.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return h.eng.Shares(t, w.ID)
 }
 
 // unbind unbinds the session, saying why; the caller saves it.

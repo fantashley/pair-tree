@@ -54,7 +54,7 @@ $PAIRTREE_THREAD, else to the owner thread of the checkout that contains
 the current folder.`,
 	}
 	cmd.AddCommand(a.threadCreateCommand(), a.threadListCommand(), a.threadShowCommand(),
-		a.threadAppendCommand(), a.threadSearchCommand(), a.threadRevertCommand(), a.threadForkCommand(),
+		a.threadAppendCommand(), a.threadSearchCommand(), a.threadRevertCommand(), a.threadForkCommand(), a.threadClaimCommand(), a.threadUndoCommand(),
 		a.threadRenameCommand(), a.threadArchiveCommand(true), a.threadArchiveCommand(false), a.threadDeleteCommand())
 	return cmd
 }
@@ -294,6 +294,9 @@ as hidden.`,
 					b.WriteString(" (archived)")
 				}
 				b.WriteString("\n")
+				if len(t.Shares) > 0 {
+					fmt.Fprintf(&b, "a shared fork: it works in %s as a guest\n", strings.Join(t.Shares, ", "))
+				}
 			}
 			for i, s := range out {
 				hidden := ""
@@ -582,6 +585,9 @@ the thread can't change otherwise.`,
 			}
 			for _, w := range res.Guests {
 				fmt.Fprintf(&b, "left %s alone: the thread wrote there as a guest after #%d, and its edits stay\n", w, res.Target)
+			}
+			if len(res.Guests) > 0 {
+				fmt.Fprintf(&b, "`pair-tree thread undo %s --since %d` undoes those guest edits\n", id, res.Target)
 			}
 			b.WriteString("sessions started before the revert are revoked; start a new one to continue\n")
 			_, err = io.WriteString(a.stdout, b.String())

@@ -214,7 +214,19 @@ and model (see [Guest checkouts](#guest-checkouts)).
   session binds as it would without one, with a warning naming the
   reason. Any new session in that checkout can take the claim while it
   lasts, the owner's too: run the agent right after claiming. An
-  expired claim is removed by the next SessionStart that finds it.
+  expired claim is removed by the next SessionStart that finds it, and
+  a delete that unregisters a checkout removes its claim. A new session
+  that continues a live session of a shared fork in the same agent
+  process and checkout (a SessionStart from `/clear` or `/compact`: the
+  takeover [Session leases](#session-leases) describes) binds to that
+  fork, as it would to the owner, without a claim. A new session
+  (`startup`, `new`) never follows another this way, since an agent's
+  process may run unrelated sessions. Antigravity's session start
+  doesn't say why it starts, so there a session after `/clear` binds
+  to the owner: claim the checkout again first.
+* **Unbound sessions.** A session that was bound before but is unbound
+  now (another session took its thread) is bound afresh by a claim in
+  the checkout it starts in, rather than resumed on its old thread.
 * **Recording.** The session's checkout is a guest target of every tool
   of the session that runs in it (its `cwd`) or writes to it (its
   `paths`), as for any guest, with guest windows, attribution (`unknown`
@@ -1394,7 +1406,8 @@ pair-tree thread undo T [--since EVENT] [--worktree W] [--edit SEQ]... [--author
 ```
 
 * **Selection.** In each worktree with guest edits of `T` (`--worktree`
-  picks one), the edits with `thread` = `T` and `guest: true` recorded
+  picks one; without it, tombstoned worktrees are skipped: they are
+  history, with no checkout to write back), the edits with `thread` = `T` and `guest: true` recorded
   after event `EVENT` (an edit's batch time later than the event's, the
   rule revert uses for its `guests`; every one without `--since`), or
   only the sequences `--edit` names (with `--worktree`). Undo edits
@@ -1414,13 +1427,17 @@ pair-tree thread undo T [--since EVENT] [--worktree W] [--edit SEQ]... [--author
   and undoing would silently drop or entangle their change: the
   worktree's undo is refused, naming the path and the edit that
   stopped it. So is the undo of a rename one of whose ends is refused.
-  An undo that a later revert rewound (the walk meets the revert's edit
-  first) is refused the same way, not taken as done. The whole result
+  A selected edit before that point that an undo edit of `T`, also
+  before it, lists is undone already, and the later change built on
+  the undo, so it isn't refused; unless a `revert` edit of the path
+  that isn't an undo edit follows that undo edit: a revert may have
+  brought the edit back, so it is refused, not taken as done. The whole result
   is then checked as a checkout would have to hold it: a file where
   the result has paths below it (or a gitlink with paths below it),
   two paths spelled alike but for letter case that the head didn't
-  already have, and a restored path below a nested repository in one
-  of the worktree's checkouts are refused too. All or nothing per
+  already have, a path it would change (restored or deleted) below a
+  nested repository in one of the worktree's checkouts, and a path whose
+  head entry or result is a conflict are refused too. All or nothing per
   worktree: a refusal records nothing there; the command names the
   paths and why, carries on with the other worktrees, and exits 1. It
   never merges, so it never writes a conflict into another thread's
@@ -1430,8 +1447,10 @@ pair-tree thread undo T [--since EVENT] [--worktree W] [--edit SEQ]... [--author
   checkouts' and its owner thread's (what a merge into it holds) and
   `T`'s. First, as a merge into it does, it refuses while the worktree is
   reserved, its owner or `T` is reverting or being deleted, or a guest
-  window is open on one of its checkouts, and syncs every checkout (a
-  sync that fails is reported, as in a merge). Then it appends, for each
+  window is open on one of its checkouts, and syncs every checkout; a
+  sync that fails (an agent's tool is running there, say) refuses the
+  worktree's undo, since what is on disk could change what may be
+  undone. Then it appends, for each
   path whose result differs from its head entry, one `revert` edit
   (`thread` = `T`, `guest: true`, the person as author, event 0) naming
   the sequences of the edits it undid (`undo`) and, as `src`, the

@@ -15,14 +15,15 @@ import (
 
 // sessionStart binds the session. A session already bound keeps its
 // binding (on resume, /clear or /compact), unless it was revoked, which
-// it never recovers from; otherwise the session is bound to the owner
-// thread of the checkout it starts in (see bind).
+// it never recovers from; otherwise (and for an unbound session in a
+// claimed checkout) the session is bound to the owner thread of the
+// checkout it starts in, or the thread a claim names (see bind).
 func (h *handler) sessionStart() error {
 	s, err := h.session()
 	if err != nil {
 		return err
 	}
-	if s != nil && s.Thread != "" {
+	if s != nil && s.Thread != "" && (s.Unbound == "" || !h.claimedHere() || h.revokedQuietly(s)) {
 		done, err := h.resume(s.Thread)
 		if err != nil || done {
 			return err
@@ -393,6 +394,9 @@ func (h *handler) bind() error {
 		// the checkout; the next SessionStart tries again.
 		h.warn("finishing the adopt of %s: %v", ref.Path, err)
 	}
+	if done, err := h.bindShared(w, ref, cwd); err != nil || done {
+		return err
+	}
 	thread := w.Owner
 	for attempt := 0; thread == "" && attempt < 3; attempt++ {
 		res, err := h.eng.CreateThread(h.ctx, engine.ThreadOptions{Worktree: w.ID})
@@ -442,10 +446,10 @@ func (h *handler) bind() error {
 			s = &engine.Session{ID: h.ev.Session, Agent: h.agentName(), Started: h.now(), Model: h.ev.Model}
 		}
 		s.Dir = startDir(cwd)
-		if engine.Revoked(s, t) {
-			// It was bound to this thread before a revert: never again.
-			h.revokedContext(thread)
-			return nil
+		// A session a revert revoked (of this thread, or of the one it
+		// was bound to before, whose lock is held too) never binds again.
+		if revoked, err := h.revokedBefore(s); err != nil || revoked {
+			return err
 		}
 		if h.ev.Model != "" {
 			s.Model = h.ev.Model
@@ -535,6 +539,33 @@ const maxContext = 200 << 10
 // transcriptContext describes the thread's conversation as it stands,
 // for a session that starts after a revert.
 func (h *handler) transcriptContext(t *engine.Thread) (string, error) {
+	title := ""
+	if t.Title != "" {
+		title = fmt.Sprintf(" (%q)", t.Title)
+	}
+	return h.transcriptWith(t, fmt.Sprintf("Pairtree: this session continues thread %s%s, which was reverted to an earlier point. "+
+		"The files in this checkout are as they were then. Earlier sessions of this thread may remember "+
+		"more; this is the conversation as it stands now, and you continue from it.\n", t.ID, title))
+}
+
+// sharedContext describes the conversation of a shared fork, for a
+// session a claim binds to it.
+func (h *handler) sharedContext(t *engine.Thread) (string, error) {
+	title, parent := "", ""
+	if t.Title != "" {
+		title = fmt.Sprintf(" (%q)", t.Title)
+	}
+	if t.Parent != nil {
+		parent = " of thread " + t.Parent.Thread
+	}
+	return h.transcriptWith(t, fmt.Sprintf("Pairtree: this session continues thread %s%s, a shared fork%s: it works on the same files, "+
+		"as they are now, and Pairtree records its edits as this thread's. This is the conversation it was forked with; "+
+		"you continue from it.\n", t.ID, title, parent))
+}
+
+// transcriptWith describes the thread's conversation as it stands,
+// after intro.
+func (h *handler) transcriptWith(t *engine.Thread, intro string) (string, error) {
 	events, err := h.eng.Events(t.ID)
 	if err != nil {
 		return "", err
@@ -558,13 +589,7 @@ func (h *handler) transcriptContext(t *engine.Thread) (string, error) {
 		size += len(parts[keep]) + 2
 	}
 	var b strings.Builder
-	title := ""
-	if t.Title != "" {
-		title = fmt.Sprintf(" (%q)", t.Title)
-	}
-	fmt.Fprintf(&b, "Pairtree: this session continues thread %s%s, which was reverted to an earlier point. "+
-		"The files in this checkout are as they were then. Earlier sessions of this thread may remember "+
-		"more; this is the conversation as it stands now, and you continue from it.\n", t.ID, title)
+	b.WriteString(intro)
 	if keep > 0 {
 		fmt.Fprintf(&b, "(%d earlier entries are left out; `pair-tree thread show %s` shows them.)\n", keep, t.ID)
 	}

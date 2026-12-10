@@ -1224,6 +1224,39 @@ DESIGN.md, "Submodules":
   blob). Tests: `gitlink_test.go` (`submoduleProject`, `-c
   protocol.file.allow=always`).
 
+Shared worktrees (#12), `internal/engine/share.go`, `undo.go`;
+`internal/hooks/share.go`; CLI `internal/cli/share.go` (`thread claim`,
+`thread undo`), `thread fork --share`:
+
+* No co-ownership: a **shared fork** (`ForkOptions.Share`, now only) owns
+  no worktree; `Thread.Shares` (`shares`) lists the worktrees it works in
+  as a guest (the parent's owned and shared ones). Copied events go
+  through `forkEvents` with no forks, so they give it no claim on them.
+  `e.Shares(t, wt)` (a share that exists and isn't tombstoned),
+  `liveShares`.
+* **Claims**: `claims/<checkout>.json` (`store.ClaimPath`, top-level
+  `claims/`), `Claim{Thread, Checkout, Time, Expires}`, `ClaimTTL` (10m,
+  a var), `e.ClaimCheckout(ctx, F, dir)` (checkout + F locks;
+  `ErrNotShared`), `ClaimAt`, `RemoveClaimHeld` (checkout lock);
+  `CheckoutStatus.Claim`; `removeCheckoutRecords` removes claims too.
+  Hooks: `bind` calls `bindShared` first: an unexpired claim (or, for a
+  replacing session in the same process and checkout, the shared fork
+  its predecessor was bound to: `sharedThread`) binds the session to the
+  fork, removing the claim before saving the session, with
+  `sharedContext` as context; `checkoutOwned` accepts a shared worktree.
+  The fork's tools record through the guest machinery unchanged.
+* **Undo**: `e.UndoGuestEdits(ctx, T, UndoOptions{Since, Worktree,
+  Edits, Author})` → `UndoResult{Thread, Worktrees []WorktreeUndo{…,
+  Undone, Batch, Edits, Refused []UndoRefusal}}`, `Refused()`;
+  `ErrOwnWorktree`. Per worktree under `mergeLocks` + T's lock: guards
+  and syncs as a merge (a failed sync refuses that worktree), then a
+  backward walk per path (`undoHeld`,
+  `undoRefusal`), `checkUndoResult` (prefix, case, nested repos), one
+  batch of `origin: revert` edits with `Edit.Undo` (the sequences
+  compensated) and `src` = before the earliest; no intent file (a rerun
+  finds the pairs). Steps `undo-sync`, `undo-append`, `undo-writeback`.
+  Blame needs nothing new: an undo edit restores its `src` exactly.
+
 ## How to work
 
 * **Build and test:** `go vet ./... && go test -race ./...`. Tests build

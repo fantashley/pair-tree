@@ -445,6 +445,10 @@ type Edit struct {
 	Author Author    `json:"author"`
 	Origin string    `json:"origin"`
 	Src    *StateRef `json:"src,omitempty"`
+	// Undo lists the guest edits an undo edit (origin revert, by
+	// `thread undo`) compensates. See docs/DESIGN.md, "Undoing guest
+	// edits".
+	Undo []int64 `json:"undo,omitempty"`
 }
 
 // Apply applies e to m in place. It checks that the edit's Before matches

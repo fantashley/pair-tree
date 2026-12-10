@@ -339,8 +339,14 @@ changes there is recorded as `unknown` rather than credited to either;
 `pair-tree status` there lists the guest windows. `thread show` lists a
 thread's guest edits, `thread search repo:` finds them, and `blame`
 marks them `(guest)`. Reverting a thread leaves its guest edits where
-they are (the revert names those worktrees); reverting the owner
-rewinds them like any edit.
+they are (the revert names those worktrees, and the command that undoes
+them); reverting the owner rewinds them like any edit.
+
+`pair-tree thread undo [T] [--since EVENT] [--worktree W]` undoes a
+thread's guest edits, path by path, leaving what others wrote: each path
+goes back to what it was before the thread changed it. A path someone
+else changed afterwards isn't undone; the worktree's undo is then
+refused, naming the paths, and nothing is recorded there.
 
 ## Recording Codex
 
@@ -550,7 +556,7 @@ to the edits that first wrote them.
 
 ### Fork a thread
 
-`pair-tree thread fork [T] [--at EVENT] [--name N]` copies a thread's
+`pair-tree thread fork [T] [--at EVENT | --share] [--name N]` copies a thread's
 conversation up to an event (default: now) into a new thread, with a new
 worktree for each one it owned, starting from its state then. Mount the
 new worktree to work on it in parallel:
@@ -563,6 +569,22 @@ thread_sh54x1mfdw49
 $ pair-tree worktree mount wt_hv9t9dygjotz
 mounted wt_hv9t9dygjotz at ~/src/greeter/.pairtree/worktrees/wt_hv9t9dygjotz as checkout co_iyygxmwaqoy9: 1 file and 0 symlinks
 ~/src/greeter/.pairtree/worktrees/wt_hv9t9dygjotz
+```
+
+`--share` makes a **shared fork** instead: it copies the conversation but
+no worktree, and works on the same files as its parent, recording its
+edits there as its own guest edits. Run it in the parent's checkout: it
+claims that checkout for ten minutes, so the next agent session started
+there continues the fork (with its conversation as context) instead of
+the parent; `pair-tree thread claim F [DIR]` claims one again. A shared
+fork's edits are undone with `pair-tree thread undo F`.
+
+```console
+$ pair-tree thread fork --share --name "Ask about the tests"
+forked thread_qtbp5xngbksg at #6 as thread_k2bq0n8w3xd1: 6 events copied
+it shares wt_ql6ed2i3mb5j
+claimed the checkout at ~/src/greeter: the next agent session started there (until 3:04PM) records thread thread_k2bq0n8w3xd1
+thread_k2bq0n8w3xd1
 ```
 
 ### Diff and merge worktrees

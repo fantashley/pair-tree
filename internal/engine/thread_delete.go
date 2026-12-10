@@ -417,16 +417,18 @@ func (e *Engine) deleteHeld(p *DeletePlan) error {
 	return nil
 }
 
-// removeCheckoutRecords removes the records of the given checkouts. A
-// missing record is not an error.
+// removeCheckoutRecords removes the records of the given checkouts, and
+// their claims. A missing record is not an error.
 func (e *Engine) removeCheckoutRecords(refs []CheckoutRef) error {
 	for _, ref := range refs {
-		path, err := e.s.CheckoutPath(ref.ID)
-		if err != nil {
-			return err
-		}
-		if err := e.s.RemoveFile(path); err != nil {
-			return err
+		for _, pathOf := range []func(string) (string, error){e.s.ClaimPath, e.s.CheckoutPath} {
+			path, err := pathOf(ref.ID)
+			if err != nil {
+				return err
+			}
+			if err := e.s.RemoveFile(path); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

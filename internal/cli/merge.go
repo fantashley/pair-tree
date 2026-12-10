@@ -157,8 +157,9 @@ func mergeMark(ed engine.Edit) string {
 func (a *app) threadForkCommand() *cobra.Command {
 	var name, author string
 	var at int64
+	var share bool
 	cmd := &cobra.Command{
-		Use:   "fork [T] [--name N] [--at EVENT]",
+		Use:   "fork [T] [--name N] [--at EVENT | --share]",
 		Short: "Fork a thread and its worktrees",
 		Long: `Fork thread T: a new thread whose conversation is a copy of T's up to
 event EVENT (thread show numbers them; default: now), and, for each
@@ -174,6 +175,13 @@ keeps them out, with a warning.
 --name names the new thread (default: T's title, marked as a fork). A
 thread with an unfinished revert can't be forked.
 
+--share makes a shared fork, now: it copies the conversation but no
+worktree, and works in T's worktrees as a guest; its edits are its own
+guest edits there, and pair-tree thread undo undoes them. If the current
+folder is in a checkout of one of them, it is claimed: the next agent
+session started there is the fork's (pair-tree thread claim claims a
+checkout later).
+
 Prints the new thread's ID.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -185,7 +193,7 @@ Prints the new thread's ID.`,
 			if err != nil {
 				return err
 			}
-			opts := engine.ForkOptions{Name: name, Author: author}
+			opts := engine.ForkOptions{Name: name, Author: author, Share: share}
 			if cmd.Flags().Changed("at") {
 				opts.At = &at
 			}
@@ -201,11 +209,24 @@ Prints the new thread's ID.`,
 			if err != nil {
 				return err
 			}
+			var claimed *engine.Claimed
+			if share {
+				claimed = a.claimHere(cmd, res.Thread)
+			}
 			if a.json {
-				return a.printJSON(res)
+				return a.printJSON(struct {
+					*engine.Forked
+					Claimed *engine.Claimed `json:"claimed,omitempty"`
+				}{res, claimed})
 			}
 			a.diag("forked %s at #%d as %s: %d %s copied", id, res.Thread.Parent.Event, res.Thread.ID,
 				res.Events, plural(res.Events, "event", "events"))
+			if share {
+				a.diag("it shares %s", strings.Join(res.Thread.Shares, ", "))
+				if claimed != nil {
+					a.reportClaim(claimed)
+				}
+			}
 			for _, w := range res.Worktrees {
 				a.diag("forked %s (seq %d) as %s; pair-tree worktree mount %s makes a checkout",
 					w.From.Worktree, w.From.Seq, w.Worktree, w.Worktree)
@@ -216,6 +237,8 @@ Prints the new thread's ID.`,
 	}
 	cmd.Flags().StringVar(&name, "name", "", "the new thread's title")
 	cmd.Flags().Int64Var(&at, "at", 0, "the event to fork at (default: now)")
+	cmd.Flags().BoolVar(&share, "share", false, "share T's worktrees instead of copying them, and claim the current checkout")
+	cmd.MarkFlagsMutuallyExclusive("at", "share")
 	cmd.Flags().StringVar(&author, "author", "", "who the sync before forking attributes unsynced edits to (default: Git's user.name)")
 	return cmd
 }

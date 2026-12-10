@@ -21,6 +21,9 @@ type ForkOptions struct {
 	// Author names the person that sync attributes unsynced edits to;
 	// "" means Git's user.name.
 	Author string
+	// Share makes a shared fork: it forks no worktree, and works in the
+	// thread's worktrees as a guest (Thread.Shares). It forks now only.
+	Share bool
 }
 
 // ForkedWorktree is a worktree a fork made: Worktree, forked from the
@@ -85,6 +88,9 @@ func (e *Engine) ForkThread(ctx context.Context, thread string, opts ForkOptions
 	if _, err := e.Thread(thread); err != nil {
 		return nil, err
 	}
+	if opts.Share && opts.At != nil {
+		return nil, errors.New("a shared fork forks now: --share can't take --at (an earlier conversation would describe other files than the ones it shares)")
+	}
 	id := store.NewID(store.PrefixThread)
 	var res *Forked
 	err := e.s.WithLocks(ctx, func() ([]store.LockKey, error) {
@@ -119,6 +125,20 @@ func (e *Engine) forkHeld(ctx context.Context, held *store.Locks, thread, id str
 		if sources, err = e.headsHeld(held, owned); err != nil {
 			return nil, err
 		}
+	}
+	var shares []string
+	if opts.Share {
+		// It shares what the thread owns and what it shares, and forks
+		// none of it.
+		for w := range sources {
+			shares = append(shares, w)
+		}
+		live, err := e.liveShares(parent)
+		if err != nil {
+			return nil, err
+		}
+		shares = unionSorted(shares, live)
+		sources = Heads{}
 	}
 	events, err := e.Events(thread)
 	if err != nil {
@@ -199,7 +219,13 @@ func (e *Engine) forkHeld(ctx context.Context, held *store.Locks, thread, id str
 			title = parent.Title + " (fork)"
 		}
 	}
-	t := &Thread{ID: id, Title: title, Parent: &ThreadParent{Thread: thread, Event: at}, Created: e.now()}
+	if opts.Share && opts.Name == "" {
+		title = "shared fork of " + thread
+		if parent.Title != "" {
+			title = parent.Title + " (shared fork)"
+		}
+	}
+	t := &Thread{ID: id, Title: title, Parent: &ThreadParent{Thread: thread, Event: at}, Created: e.now(), Shares: shares}
 	if err := e.atStep("fork-thread"); err != nil {
 		return nil, err
 	}

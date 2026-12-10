@@ -57,6 +57,10 @@ type Thread struct {
 	// sessions bound at an older one. A new thread is at 0.
 	Epoch   int64     `json:"epoch"`
 	Created time.Time `json:"created"`
+	// Shares are the worktrees a shared fork works in as a guest: the
+	// worktrees its parent owned, and shared, when it was forked. They
+	// give no ownership (docs/DESIGN.md, "Sharing worktrees").
+	Shares []string `json:"shares,omitempty"`
 }
 
 // ThreadParent names the point a fork was taken from.

@@ -44,6 +44,9 @@ type CheckoutStatus struct {
 	// ReservedBy is the unfinished revert that holds the worktree, if
 	// any: see Worktree.ReservedBy.
 	ReservedBy string `json:"reserved_by,omitempty"`
+	// Claim is the unexpired claim on the checkout, if any: the shared
+	// fork the next session started there binds to.
+	Claim *Claim `json:"claim,omitempty"`
 	// SyncedSeq is the worktree record the checkout last synced at, and
 	// HeadSeq the worktree's latest.
 	SyncedSeq int64 `json:"synced_seq"`
@@ -183,6 +186,11 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 	}
 	if p := co.Pending; p != nil {
 		st.Pending = &PendingSummary{Batch: p.Batch, Ops: len(p.Ops)}
+	}
+	if c, err := e.ClaimAt(co.ID); err != nil {
+		return nil, err
+	} else if c != nil && !c.Expired(e.now()) {
+		st.Claim = c
 	}
 	if err := e.guestStatusOf(w, co.ID, st); err != nil {
 		return nil, err
