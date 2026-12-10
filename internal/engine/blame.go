@@ -829,6 +829,9 @@ func relPath(top, full string) (string, error) {
 	if err := CheckPath(rel); err != nil {
 		return "", err
 	}
+	if IsJJ(rel) {
+		return "", fmt.Errorf("%s is in jj's .jj folder, which Pairtree doesn't record", rel)
+	}
 	if IsGenerated(rel) {
 		return "", fmt.Errorf("%s is in a folder Pairtree generates, which it doesn't record", rel)
 	}

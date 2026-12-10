@@ -46,6 +46,7 @@ const (
 	SkipSpecial   = "special file"
 	SkipUnderLink = "under a symbolic link"
 	SkipGenerated = "in Pairtree's generated folders"
+	SkipJJ        = "in jj's .jj folder"
 )
 
 // Created is the result of CreateWorktree.
@@ -268,6 +269,10 @@ func recordCommit(ctx context.Context, repo *gitx.Repo, commit string, blobs *st
 		if err := CheckPath(te.Path); err != nil {
 			return nil, fmt.Errorf("commit %s: %w", commit, err)
 		}
+		if IsJJ(te.Path) {
+			out.Skipped = append(out.Skipped, Skipped{te.Path, SkipJJ})
+			continue
+		}
 		if IsGenerated(te.Path) {
 			out.Skipped = append(out.Skipped, Skipped{te.Path, SkipGenerated})
 			continue
@@ -332,6 +337,10 @@ func recordWorkingCopy(ctx context.Context, repo *gitx.Repo, blobs *store.BlobBa
 		}
 		if f.Mode == gitx.ModeGitlink {
 			out.Skipped = append(out.Skipped, Skipped{p, SkipSubmodule})
+			continue
+		}
+		if IsJJ(p) {
+			out.Skipped = append(out.Skipped, Skipped{p, SkipJJ})
 			continue
 		}
 		if IsGenerated(p) {

@@ -336,6 +336,9 @@ func (e *Engine) Include(ctx context.Context, dir string, paths []string, force 
 		if err := CheckPath(p); err != nil {
 			return nil, err
 		}
+		if IsJJ(p) {
+			return nil, fmt.Errorf("%s is in jj's .jj folder, which is never recorded", p)
+		}
 		if IsGenerated(p) {
 			return nil, fmt.Errorf("%s is in Pairtree's generated folders, which are never recorded", p)
 		}

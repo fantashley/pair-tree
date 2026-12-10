@@ -144,8 +144,8 @@ to set it up.
    setup steps there. `pair-tree status` shows the bound session and its
    lease; a second live session in the same checkout is told it isn't
    recorded. Agents without a plugin keep stage 1's manual sync, and so
-   do pi and Antigravity until the lead enables theirs, and Codex until
-   its hooks are trusted (below).
+   does pi until the lead enables its extension, and Codex until its
+   hooks are trusted (below).
 
    **Codex** (#53; status: **enabled on the lead's machine through
    Home Manager**). The lead's dotfiles do it: `home-manager/codex.nix`
@@ -184,20 +184,31 @@ to set it up.
    Check with `pair-tree status` in a pi session. Until then, pi keeps
    stage 1's manual sync with `--agent pi`.
 
-   **Antigravity** (#55; status: **built, not enabled**: enabling it on
-   the lead's machine needs the lead's approval). `~/.gemini` is managed
-   by Home Manager, so enable it there: link the package's
-   `share/pair-tree/antigravity` (or, to pick up edits in place,
-   `/home/ashley/src/pair-tree/integrations/antigravity`) as
-   `~/.gemini/config/plugins/pair-tree`, e.g. `home.file.".gemini/config/
-   plugins/pair-tree".source = …;`, the way agent-bus's plugin is
-   linked. A link to the clone needs the installed `pair-tree` to have
-   `hook antigravity` (`go install ./cmd/pair-tree`). Check with `agy
-   plugin list` (it lists `pair-tree`) and `pair-tree status` in an `agy`
-   session. Until then, Antigravity keeps stage 1's manual sync with
-   `--agent antigravity`. To try the plugin without touching `~/.gemini`,
-   use the live check in integrations/antigravity/README.md (a copy in a
-   temporary repository's `.agents/plugins/`, `--settings` to trust it).
+   **Antigravity** (#55; status: **enabled on the lead's machine
+   through Home Manager**). The lead's dotfiles do it:
+   `home-manager/antigravity.nix` has `local.antigravity.localPlugins`
+   (a list of local plugin folders, installed with `agy plugin install`
+   on every activation, which replaces the installed copy), and
+   `home-manager/machines/ashley-nuc.nix` sets it to `[
+   "/home/ashley/src/pair-tree/integrations/antigravity" ]`. So changes
+   to `integrations/antigravity/` reach Antigravity at the next rebuild.
+   Don't change the dotfiles or `~/.gemini` yourself. The hooks need the
+   installed `pair-tree` to have `hook antigravity` (`go install
+   ./cmd/pair-tree`). **An Antigravity agent skips stage 1's manual sync
+   once `pair-tree status` shows its `antigravity` session**; until then
+   it syncs by hand with `--agent antigravity`. Check the plugin with
+   `agy plugin list` (it lists `pair-tree`). To try a changed plugin
+   without touching `~/.gemini`, use the live check in
+   integrations/antigravity/README.md (a copy in a temporary
+   repository's `.agents/plugins/`, `--settings` to trust it).
+
+   **Garbage collection on real data.** `pair-tree gc` landed in
+   5095e5a8. A `pair-tree watch` or hook started from a binary older
+   than that doesn't take gc's blob guard, so before running `gc` on the
+   default `$PAIRTREE_HOME`, `go install ./cmd/pair-tree` and restart
+   every long-running `pair-tree watch` (and any agent session whose
+   hooks might still run an older binary). Never run `gc` there from a
+   test or an experiment.
 3. **Using the history** (needs 7, 8, 9; status: **active** since
    2026-12-09). Use Pairtree's history in real work instead of jj
    equivalents where they fit, and report what gets in the way as a
@@ -936,6 +947,33 @@ binary), packaged by the flake as `share/pair-tree/antigravity`:
   "lines": N}` lines, the scrubbed transcripts in
   `testdata/antigravity/transcripts/`, replayed by
   `env.replayAntigravity`; goldens in `testdata/golden/antigravity/`.
+
+jj checkouts (#18), `internal/engine/jj.go`; `internal/jjx`:
+
+* A managed mount of a project with a top-level `.jj` folder runs
+  `jjFor(ctx, proj, files, base)` (jj on PATH, `jjx.MinVersion` 0.38.0,
+  `jj git root` = the project's `gitx.CommonDir`, no `.jj` in the head
+  or the base commit's top level (`gitx.TopLevelNames`); else a warning
+  and plain Git), then after `link` (step `jj`) `e.setupJJ`: `/.jj/` in
+  the clone's info/exclude (`ensureExcluded`), `jj git init --colocate`
+  with `--config` overrides (project identity, `local` auto-tracked,
+  every other remote `"~*"`, `git.auto-local-bookmark=false`), and each
+  of `jjCarried` the project lists (`ConfigListed`, not defaults) set
+  with `config set --repo` (step `jj-config`; a `trunk()` that doesn't
+  resolve is unset with a warning). jj's init warnings are mount
+  warnings (`jjx.Warnings`). After the rename, `jj root` in the checkout
+  refreshes jj's config record. `Mounted.JJ`. Project-side jj calls
+  pass `--ignore-working-copy`; values go through `jjx.TOMLString`.
+  `findJJ` is a var for tests.
+* `.jj` is reserved: `IsJJ(p)` (top-level, any case) is part of
+  `IsGenerated`, so create, scan, writeback, status, include, blame and
+  rescues skip it; `SkipJJ`; `.pairtree/linked` refuses it.
+* Tests: `gittest.Setup` points `JJ_CONFIG` and `XDG_CONFIG_HOME` at a
+  temp folder; `gittest.RequireJJ(t)` (temp `HOME` too, a user config
+  `gittest.JJConfig`, returns its path) skips without jj unless
+  `PAIRTREE_TEST_JJ=1` (set in the flake's test check and CI, which
+  installs jj with Homebrew); `gittest.JJ(t, dir, args...)`. Stub-jj
+  tests use `onlyGitOnPath` in `jj_test.go`.
 
 Garbage collection (#14), `internal/engine/gc.go`; CLI `internal/cli/gc.go`
 (`gc [--dry-run] [--grace DUR] [--wait DUR] [--json]`):

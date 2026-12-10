@@ -40,10 +40,19 @@ var ExcludeLines = func() []string {
 // .pairtree/ folder, project files included. EnsureExcluded replaces it.
 const broadExcludeLine = "/" + PairtreeDir + "/"
 
+// JJDir is jj's metadata folder at a repository's top level. It is
+// reserved like the generated folders: never recorded or written.
+const JJDir = ".jj"
+
 // IsGenerated reports whether the slash-separated path p is one of
-// Pairtree's generated folders or inside one (see GeneratedDirs). Letter
-// case is ignored, as a case-insensitive file system would.
+// Pairtree's generated folders or inside one (see GeneratedDirs), or is
+// jj's top-level .jj or inside it (see IsJJ). Letter case is ignored, as
+// a case-insensitive file system would. Such paths are never recorded,
+// written or linked.
 func IsGenerated(p string) bool {
+	if IsJJ(p) {
+		return true
+	}
 	first, rest, ok := strings.Cut(p, "/")
 	if !ok || !strings.EqualFold(first, PairtreeDir) {
 		return false
@@ -57,6 +66,14 @@ func IsGenerated(p string) bool {
 	return false
 }
 
+// IsJJ reports whether the slash-separated path p is a top-level .jj (in
+// any letter case) or inside one: jj's metadata, which a colocated jj
+// repository keeps beside .git (docs/DESIGN.md, "jj checkouts").
+func IsJJ(p string) bool {
+	first, _, _ := strings.Cut(p, "/")
+	return strings.EqualFold(first, JJDir)
+}
+
 // EnsureExcluded makes the repository's info/exclude ignore Pairtree's
 // generated folders (ExcludeLines). A line /.pairtree/ (or /.pairtree),
 // which would also hide the project files in .pairtree/, is replaced in
@@ -66,6 +83,12 @@ func IsGenerated(p string) bool {
 // (a gitdir pointer): the file is wherever `git rev-parse --git-path`
 // puts it. It reports whether it changed the file.
 func EnsureExcluded(ctx context.Context, repo *gitx.Repo) (bool, error) {
+	return ensureExcluded(ctx, repo, ExcludeLines)
+}
+
+// ensureExcluded makes the repository's info/exclude hold each of want,
+// as EnsureExcluded describes.
+func ensureExcluded(ctx context.Context, repo *gitx.Repo, want []string) (bool, error) {
 	path, err := repo.GitPath(ctx, "info/exclude")
 	if err != nil {
 		return false, err
@@ -93,7 +116,7 @@ func EnsureExcluded(ctx context.Context, repo *gitx.Repo) (bool, error) {
 		}
 		out = append(out, line)
 	}
-	for _, want := range ExcludeLines {
+	for _, want := range want {
 		found := false
 		for _, line := range out {
 			switch t := strings.TrimRight(line, " "); {
@@ -220,6 +243,9 @@ func parseLinked(data []byte) ([]string, error) {
 		}
 		if first, _, _ := strings.Cut(p, "/"); strings.EqualFold(first, PairtreeDir) {
 			return nil, bad("Pairtree's own folder can't be linked")
+		}
+		if IsJJ(p) {
+			return nil, bad("jj's .jj folder can't be linked")
 		}
 		paths = append(paths, p)
 	}

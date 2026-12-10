@@ -1258,7 +1258,9 @@ the mount like any other step there: the staging folder is removed and
 nothing is published, so `worktree mount` can be run again. Right after
 the rename the mount runs `jj --ignore-working-copy root` in the
 checkout, which makes jj note the repository's new place in its config
-records; if that fails, the mount only warns. A crash leaves the staging
+records, and checks `trunk()` again as above (without a carried one to
+unset), since a user's rule scoped to the checkout's folder applies only
+there; a failure of either only warns. A crash leaves the staging
 folder, as for any mount, and possibly a repository config folder jj
 made for it (in the user's jj config folder), which jj 0.43 and later
 remove with `jj config gc`. A crash between the rename and that command
@@ -1272,9 +1274,12 @@ reserved like Pairtree's generated folders, in every project: creating a
 worktree (from a commit or the working copy), scanning, `add --force`,
 writeback, status, blame and rescues skip it, and `.pairtree/linked`
 refuses it, so jj's metadata is never recorded, even where Git would list
-it. When jj in the checkout moves Git's `HEAD` (`jj new`, `jj commit`),
-the next sync records the commit as it records any (see
-[Commits](#commits)).
+it. A sync interrupted before this rule existed is still finished as it
+was planned, `.jj` paths included: recovery completes the transaction an
+older Pairtree began, which displaced or rescued data depends on, and
+the rule holds from the next sync. When jj in the checkout moves Git's
+`HEAD` (`jj new`, `jj commit`), the next sync records the commit as it
+records any (see [Commits](#commits)).
 
 **Tests.** Tests that need jj skip without it unless
 `PAIRTREE_TEST_JJ=1`, which makes them fail instead; the flake's test

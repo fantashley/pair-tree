@@ -298,6 +298,9 @@ type Mounted struct {
 	// Conflicts are the worktree's unresolved conflicts, written in
 	// their disk form.
 	Conflicts []string `json:"conflicts,omitempty"`
+	// JJ says the checkout is a jj repository colocated with its Git
+	// repository, as the project is.
+	JJ bool `json:"jj,omitempty"`
 	// Prepare is the prepare script that ran, relative to the project.
 	Prepare string `json:"prepare,omitempty"`
 	// Warnings are problems that didn't stop the mount.
@@ -326,7 +329,9 @@ var ErrDirNotEmpty = errors.New("exists and is not empty; pass an empty or new f
 // (ExcludeLines) are added to .git/info/exclude in the project and the
 // clone (the clone's starts as a copy of the project's). The ignored files the project's
 // .pairtree/linked (else .agents/linked) lists are symlinked to the
-// project's copies. All this happens in a staging folder that is renamed
+// project's copies. A project that is a jj repository colocated with its
+// Git repository gets a jj checkout too (jjFor, setupJJ), if jj is on
+// PATH and new enough. All this happens in a staging folder that is renamed
 // into place, which fails if the folder isn't empty by then; a failure
 // before that removes only the staging folder. The record is then
 // published, and the project's .pairtree/prepare (else .agents/prepare)
@@ -550,6 +555,15 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 		collision = checkTheirsCollisions(files, st.Manifest, againMount)
 	}
 
+	// A jj project's checkout is a jj repository too, if it can be.
+	jj, jjWarn, err := jjFor(ctx, proj, files, w.BaseCommit)
+	if err != nil {
+		return nil, err
+	}
+	if jjWarn != "" {
+		res.Warnings = append(res.Warnings, jjWarn)
+	}
+
 	// Excluded before a checkout's folder appears below the project.
 	if _, err := EnsureExcluded(ctx, proj); err != nil {
 		return nil, fmt.Errorf("excluding Pairtree's generated folders in %s: %w", proj.Dir, err)
@@ -638,6 +652,17 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 	if err != nil {
 		return nil, fmt.Errorf("linking the files %s lists: %w", linkedFile, err)
 	}
+	if jj != nil {
+		if err := e.atStep("jj"); err != nil {
+			return nil, err
+		}
+		warn, err := e.setupJJ(ctx, jj, proj, clone, remotes)
+		if err != nil {
+			return nil, fmt.Errorf("making the checkout a jj repository: %w", err)
+		}
+		res.Warnings = append(res.Warnings, warn...)
+		res.JJ = true
+	}
 	if err := e.atStep("place"); err != nil {
 		return nil, err
 	}
@@ -656,6 +681,9 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 		return nil, &os.LinkError{Op: "rename", Old: staging, New: co.Path, Err: err}
 	}
 	placed = true
+	if jj != nil {
+		res.Warnings = append(res.Warnings, placedJJ(ctx, jj, co.Path)...)
+	}
 	if err := store.SyncDir(filepath.Dir(co.Path)); err != nil {
 		return nil, fmt.Errorf("%w; the checkout's files were left at %s, unregistered: remove them before mounting there again", err, co.Path)
 	}

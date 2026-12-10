@@ -172,6 +172,8 @@
               export HOME=$TMPDIR/home
               export PAIRTREE_HOME=$TMPDIR/pairtree-home
               export XDG_CONFIG_HOME=$HOME/.config XDG_DATA_HOME=$HOME/.local/share
+              # jj is here: tests that need it fail rather than skip.
+              export PAIRTREE_TEST_JJ=1
               mkdir -p $HOME
               unformatted=$(gofmt -l cmd internal)
               if [ -n "$unformatted" ]; then

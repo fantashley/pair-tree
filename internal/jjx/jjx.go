@@ -1,0 +1,276 @@
+// Package jjx is a thin wrapper over the jj command-line tool, for the
+// few commands a managed checkout of a jj project needs (see
+// docs/DESIGN.md, "jj checkouts"). Every command runs with --no-pager and
+// --color=never, in the folder it names, without the variables that would
+// point Git at another repository.
+package jjx
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"github.com/fantashley/pair-tree/internal/gitx"
+)
+
+// MinVersion is the oldest jj a managed checkout is set up with.
+var MinVersion = Version{0, 38, 0}
+
+// ErrNotFound is returned by Find when jj isn't on PATH.
+var ErrNotFound = errors.New("jj is not on PATH")
+
+// ErrTooOld is wrapped by Find's error for a jj older than MinVersion, or
+// one whose version can't be read.
+var ErrTooOld = errors.New("jj is too old")
+
+// Version is a jj release's version.
+type Version [3]int
+
+func (v Version) String() string { return fmt.Sprintf("%d.%d.%d", v[0], v[1], v[2]) }
+
+// Less reports whether v is older than w.
+func (v Version) Less(w Version) bool {
+	for i := range v {
+		if v[i] != w[i] {
+			return v[i] < w[i]
+		}
+	}
+	return false
+}
+
+var versionRE = regexp.MustCompile(`^jj (\d+)\.(\d+)\.(\d+)`)
+
+// ParseVersion reads the output of `jj --version` ("jj 0.47.1", maybe
+// followed by a build suffix).
+func ParseVersion(out string) (Version, bool) {
+	m := versionRE.FindStringSubmatch(strings.TrimSpace(out))
+	if m == nil {
+		return Version{}, false
+	}
+	var v Version
+	for i := range v {
+		n, err := strconv.Atoi(m[i+1])
+		if err != nil {
+			return Version{}, false
+		}
+		v[i] = n
+	}
+	return v, true
+}
+
+// JJ is a jj binary new enough to use.
+type JJ struct {
+	Path    string
+	Version Version
+}
+
+// Find looks jj up on PATH and checks its version.
+func Find(ctx context.Context) (*JJ, error) {
+	path, err := exec.LookPath("jj")
+	if err != nil {
+		return nil, ErrNotFound
+	}
+	j := &JJ{Path: path}
+	out, err := j.run(ctx, "", "--version")
+	if err != nil {
+		return nil, err
+	}
+	v, ok := ParseVersion(string(out))
+	if !ok {
+		return nil, fmt.Errorf("%w: can't read its version from %q; jj %s or later is needed", ErrTooOld, strings.TrimSpace(string(out)), MinVersion)
+	}
+	if v.Less(MinVersion) {
+		return nil, fmt.Errorf("%w: found %s, need %s or later", ErrTooOld, v, MinVersion)
+	}
+	j.Version = v
+	return j, nil
+}
+
+// Error is a jj command that failed.
+type Error struct {
+	Args   []string
+	Stderr string
+	Err    error
+}
+
+func (e *Error) Error() string {
+	msg := strings.TrimSpace(e.Stderr)
+	if msg == "" {
+		msg = e.Err.Error()
+	}
+	return fmt.Sprintf("jj %s: %s", strings.Join(e.Args, " "), msg)
+}
+
+func (e *Error) Unwrap() error { return e.Err }
+
+// run runs jj in dir (the process's folder when empty).
+func (j *JJ) run(ctx context.Context, dir string, args ...string) ([]byte, error) {
+	var stderr bytes.Buffer
+	return j.runErr(ctx, dir, &stderr, args...)
+}
+
+// runErr is run, leaving jj's stderr in stderr.
+func (j *JJ) runErr(ctx context.Context, dir string, stderr *bytes.Buffer, args ...string) ([]byte, error) {
+	all := append([]string{"--no-pager", "--color=never"}, args...)
+	cmd := exec.CommandContext(ctx, j.Path, all...)
+	cmd.Dir = dir
+	cmd.Env = gitx.Env()
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		return stdout.Bytes(), &Error{Args: args, Stderr: stderr.String(), Err: err}
+	}
+	return stdout.Bytes(), nil
+}
+
+// GitRoot returns the Git folder of the jj repository at dir, without
+// snapshotting its working copy.
+func (j *JJ) GitRoot(ctx context.Context, dir string) (string, error) {
+	out, err := j.run(ctx, dir, "--ignore-working-copy", "git", "root")
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(string(out), "\n"), nil
+}
+
+// ConfigGet returns the effective value of a config key in dir (every
+// layer jj reads there; outside any repository, the user's own), without
+// snapshotting a working copy. ok is false when the key isn't set.
+func (j *JJ) ConfigGet(ctx context.Context, dir, key string) (value string, ok bool, err error) {
+	out, err := j.run(ctx, dir, "--ignore-working-copy", "config", "get", "--", key)
+	if err != nil {
+		var je *Error
+		if errors.As(err, &je) && strings.Contains(je.Stderr, "Value not found") {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return strings.TrimSuffix(string(out), "\n"), true, nil
+}
+
+// ConfigListed reports whether jj lists a value for key in dir: one set
+// in a config file or the environment, not by jj's built-in defaults.
+func (j *JJ) ConfigListed(ctx context.Context, dir, key string) (bool, error) {
+	out, err := j.run(ctx, dir, "--ignore-working-copy", "config", "list", "--", key)
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) != "", nil
+}
+
+// ConfigUnsetRepo removes a key from the repository config of the jj
+// repository at dir.
+func (j *JJ) ConfigUnsetRepo(ctx context.Context, dir, key string) error {
+	_, err := j.run(ctx, dir, "--ignore-working-copy", "config", "unset", "--repo", "--", key)
+	return err
+}
+
+// ErrRevsetWarning is returned by Resolves for a revset jj evaluates
+// with a warning (an alias it can't resolve, which it replaces).
+var ErrRevsetWarning = errors.New("jj warns about it")
+
+// Resolves returns nil if revset evaluates in the jj repository at dir
+// without an error or a warning that mentions about (an alias's name),
+// else jj's error, or an error wrapping ErrRevsetWarning with those
+// warnings. Other warnings (about the user's config, say) don't count.
+func (j *JJ) Resolves(ctx context.Context, dir, revset, about string) error {
+	var stderr bytes.Buffer
+	if _, err := j.runErr(ctx, dir, &stderr, "--ignore-working-copy", "log", "--no-graph", "--limit", "1", "-T", "commit_id", "-r", revset); err != nil {
+		return err
+	}
+	var bad []string
+	for _, w := range Warnings(stderr.String()) {
+		if strings.Contains(w, about) {
+			bad = append(bad, w)
+		}
+	}
+	if len(bad) > 0 {
+		return fmt.Errorf("%w: %s", ErrRevsetWarning, strings.Join(bad, "; "))
+	}
+	return nil
+}
+
+// Root runs `jj root` in dir without snapshotting it, which makes jj
+// note where the repository is now.
+func (j *JJ) Root(ctx context.Context, dir string) error {
+	_, err := j.run(ctx, dir, "--ignore-working-copy", "root")
+	return err
+}
+
+// ConfigSetRepo sets a key to a string value in the repository config of
+// the jj repository at dir.
+func (j *JJ) ConfigSetRepo(ctx context.Context, dir, key, value string) error {
+	_, err := j.run(ctx, dir, "--ignore-working-copy", "config", "set", "--repo", "--", key, TOMLString(value))
+	return err
+}
+
+// Override is a config value given to one command with --config: a
+// string, or with Raw a TOML value written as it is (false, 1).
+type Override struct {
+	Key   string
+	Value string
+	Raw   bool
+}
+
+// InitColocate runs `jj git init --colocate` in dir, an existing Git
+// repository's top level, with config overrides for that command only.
+// It returns the warnings jj printed.
+func (j *JJ) InitColocate(ctx context.Context, dir string, overrides []Override) ([]string, error) {
+	var args []string
+	for _, o := range overrides {
+		v := o.Value
+		if !o.Raw {
+			v = TOMLString(v)
+		}
+		args = append(args, "--config", o.Key+"="+v)
+	}
+	args = append(args, "git", "init", "--colocate")
+	var stderr bytes.Buffer
+	if _, err := j.runErr(ctx, dir, &stderr, args...); err != nil {
+		return nil, err
+	}
+	return Warnings(stderr.String()), nil
+}
+
+// Warnings returns the warnings in jj's stderr output: each line that
+// starts with "Warning: ", with the indented lines after it.
+func Warnings(stderr string) []string {
+	var out []string
+	in := false
+	for _, line := range strings.Split(stderr, "\n") {
+		switch {
+		case strings.HasPrefix(line, "Warning: "):
+			out = append(out, strings.TrimSpace(strings.TrimPrefix(line, "Warning: ")))
+			in = true
+		case in && strings.HasPrefix(line, " ") && strings.TrimSpace(line) != "":
+			sep := "; "
+			if strings.HasSuffix(out[len(out)-1], ":") {
+				sep = " "
+			}
+			out[len(out)-1] += sep + strings.TrimSpace(line)
+		default:
+			in = false
+		}
+	}
+	return out
+}
+
+// TOMLString quotes s as a TOML basic string, which jj's config commands
+// take as a value: JSON's string syntax, without HTML escaping, is one.
+func TOMLString(s string) string {
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(s) // a string always encodes
+	return strings.TrimSuffix(b.String(), "\n")
+}

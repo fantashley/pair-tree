@@ -340,6 +340,22 @@ type TreeEntry struct {
 	Path string // slash-separated, relative to the top level
 }
 
+// TopLevelNames lists the names of the entries at the top of commit's
+// tree.
+func (r *Repo) TopLevelNames(ctx context.Context, commit string) ([]string, error) {
+	out, err := run(ctx, r.Dir, "ls-tree", "-z", "--name-only", "--full-tree", "--end-of-options", commit)
+	if err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, n := range strings.Split(string(out), "\x00") {
+		if n != "" {
+			names = append(names, n)
+		}
+	}
+	return names, nil
+}
+
 // LsTree lists every entry of commit's tree, recursively, without trees
 // themselves. Gitlinks are listed with type commit.
 func (r *Repo) LsTree(ctx context.Context, commit string) ([]TreeEntry, error) {
@@ -625,6 +641,24 @@ func (r *Repo) GitPath(ctx context.Context, p string) (string, error) {
 		gp = filepath.Join(r.Dir, gp)
 	}
 	return gp, nil
+}
+
+// CommonDir returns the absolute path of the repository's common Git
+// folder (`git rev-parse --git-common-dir`): its .git folder, or for a
+// linked worktree the main working tree's.
+func (r *Repo) CommonDir(ctx context.Context) (string, error) {
+	out, err := run(ctx, r.Dir, "rev-parse", "--git-common-dir")
+	if err != nil {
+		return "", err
+	}
+	d := strings.TrimSuffix(string(out), "\n")
+	if d == "" {
+		return "", errors.New("git rev-parse --git-common-dir: no path")
+	}
+	if !filepath.IsAbs(d) {
+		d = filepath.Join(r.Dir, d)
+	}
+	return d, nil
 }
 
 // Ignored returns the paths among paths (slash-separated, relative to the

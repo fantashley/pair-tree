@@ -16,9 +16,26 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      # jj, for the tests of jj checkouts (PAIRTREE_TEST_JJ=1 below makes
+      # them fail rather than skip without it). Homebrew is on both
+      # runners' images (on Linux, off PATH); only jj is put on PATH.
+      - name: Install jj
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          brew=brew
+          if [ "$RUNNER_OS" = Linux ]; then brew=/home/linuxbrew/.linuxbrew/bin/brew; fi
+          "$brew" install jj
+          mkdir -p "$RUNNER_TEMP/jj-bin"
+          ln -s "$("$brew" --prefix)/bin/jj" "$RUNNER_TEMP/jj-bin/jj"
+          echo "$RUNNER_TEMP/jj-bin" >> "$GITHUB_PATH"
+      - run: jj --version
       - run: test -z "$(gofmt -l .)"
       - run: go vet ./...
       - run: go test -race -timeout 20m ./...
+        env:
+          PAIRTREE_TEST_JJ: "1"
 
   nix:
     runs-on: ubuntu-latest

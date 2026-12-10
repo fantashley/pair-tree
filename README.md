@@ -153,7 +153,11 @@ commit (`HEAD` by default). `pair-tree worktree mount WT [DIR]` makes a
 checkout of any worktree: a Git clone of the project (with its remotes,
 plus one named `local` for the project folder), detached at the
 worktree's base commit, holding exactly the worktree's files. `DIR`
-defaults to `.pairtree/worktrees/<worktree>` inside the project. Two
+defaults to `.pairtree/worktrees/<worktree>` inside the project. If the
+project is a colocated jj repository (and jj 0.38 or later is on `PATH`),
+the checkout is one too: its working-copy commit sits on the base
+commit, the project's bookmarks are tracked through `local`, and it
+keeps the project's `user.name`, `user.email` and `trunk()`. Two
 optional project files set a new checkout up: `.pairtree/linked` lists
 ignored files (say `.env`) to symlink from the project, and
 `.pairtree/prepare` is a script run in the new checkout (say, to install
