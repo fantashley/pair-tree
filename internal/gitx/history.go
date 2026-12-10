@@ -218,6 +218,7 @@ type BlameLine struct {
 	Path       string
 	Author     string
 	AuthorTime time.Time
+	CommitTime time.Time
 	Summary    string
 }
 
@@ -280,6 +281,10 @@ func parseBlame(out []byte) ([]BlameLine, error) {
 			if s, err := strconv.ParseInt(val, 10, 64); err == nil {
 				cur.AuthorTime = time.Unix(s, 0).UTC()
 			}
+		case "committer-time":
+			if s, err := strconv.ParseInt(val, 10, 64); err == nil {
+				cur.CommitTime = time.Unix(s, 0).UTC()
+			}
 		case "summary":
 			cur.Summary = val
 		case "filename":
@@ -298,4 +303,131 @@ func parseBlame(out []byte) ([]BlameLine, error) {
 		return nil, fmt.Errorf("git blame: output ends inside a line's header")
 	}
 	return lines, nil
+}
+
+// CommitMeta is what CommitInfo says of a commit: its parents, first
+// parent first, and its committer time.
+type CommitMeta struct {
+	Parents    []string
+	CommitTime time.Time
+}
+
+// CommitInfo returns the parents and committer time of each of oids that
+// the repository holds as a commit, with one `git log --no-walk`. Names
+// it doesn't hold (see HasCommits) are left out.
+func (r *Repo) CommitInfo(ctx context.Context, oids []string) (map[string]CommitMeta, error) {
+	out := map[string]CommitMeta{}
+	have, err := r.HasCommits(ctx, oids)
+	if err != nil {
+		return nil, err
+	}
+	var in bytes.Buffer
+	for _, o := range oids {
+		if have[o] {
+			in.WriteString(o + "\n")
+			delete(have, o)
+		}
+	}
+	if in.Len() == 0 {
+		return out, nil
+	}
+	res, err := runInput(ctx, r.Dir, in.Bytes(), "log", "--no-walk=unsorted", "--stdin", "--format=%H %ct %P")
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range strings.Split(strings.TrimSpace(string(res)), "\n") {
+		f := strings.Fields(l)
+		if len(f) < 2 || !isOID(f[0]) {
+			continue
+		}
+		s, err := strconv.ParseInt(f[1], 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("git log: unexpected line %q", l)
+		}
+		out[f[0]] = CommitMeta{Parents: f[2:], CommitTime: time.Unix(s, 0).UTC()}
+	}
+	return out, nil
+}
+
+// RevListAll lists the commits reachable from any of tips but from none
+// of exclude, with their parents, in no particular order, stopping after
+// max commits (more reports that it stopped). Every name must be a
+// commit the repository holds.
+func (r *Repo) RevListAll(ctx context.Context, tips, exclude []string, max int) (commits []Commit, more bool, err error) {
+	var in bytes.Buffer
+	for _, t := range tips {
+		if !isOID(t) {
+			return nil, false, fmt.Errorf("bad commit name %q", t)
+		}
+		in.WriteString(t + "\n")
+	}
+	for _, x := range exclude {
+		if !isOID(x) {
+			return nil, false, fmt.Errorf("bad commit name %q", x)
+		}
+		in.WriteString("^" + x + "\n")
+	}
+	if len(tips) == 0 {
+		return nil, false, nil
+	}
+	out, err := runInput(ctx, r.Dir, in.Bytes(), "rev-list", "--parents", "--max-count="+strconv.Itoa(max+1), "--stdin")
+	if err != nil {
+		return nil, false, err
+	}
+	for _, l := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		f := strings.Fields(l)
+		if len(f) == 0 {
+			continue
+		}
+		commits = append(commits, Commit{ID: f[0], Parents: f[1:]})
+	}
+	if len(commits) > max {
+		commits, more = commits[:max], true
+	}
+	return commits, more, nil
+}
+
+// MergeBases returns every best common ancestor of commits a and b
+// (`git merge-base --all`); none if they share no history.
+func (r *Repo) MergeBases(ctx context.Context, a, b string) ([]string, error) {
+	out, err := run(ctx, r.Dir, "merge-base", "--all", "--end-of-options", a, b)
+	if err != nil {
+		if ctx.Err() == nil && exitCode(err) == 1 {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return strings.Fields(string(out)), nil
+}
+
+// TreeDiff returns the paths that differ between the trees of commits
+// from and to, as CommitChanges gives a commit's.
+func (r *Repo) TreeDiff(ctx context.Context, from, to string) ([]TreeChange, error) {
+	if !isOID(from) || !isOID(to) {
+		return nil, fmt.Errorf("bad commit names %q, %q", from, to)
+	}
+	res, err := run(ctx, r.Dir, "diff-tree", "-r", "-z", "--no-renames", from, to)
+	if err != nil {
+		return nil, err
+	}
+	var out []TreeChange
+	s := string(res)
+	for len(s) > 0 {
+		if s[0] == '\n' || s[0] == 0 {
+			s = s[1:]
+			continue
+		}
+		meta, rest, ok := strings.Cut(s, "\x00")
+		if !ok || meta == "" || meta[0] != ':' {
+			return nil, fmt.Errorf("git diff-tree: unexpected entry %q", meta)
+		}
+		path, rest, ok := strings.Cut(rest, "\x00")
+		f := strings.Fields(meta[1:])
+		if !ok || len(f) != 5 {
+			return nil, fmt.Errorf("git diff-tree: unexpected entry %q", meta)
+		}
+		out = append(out, TreeChange{OldMode: f[0], NewMode: f[1], OldOID: f[2], NewOID: f[3], Status: f[4], Path: path})
+		s = rest
+	}
+	return out, nil
 }

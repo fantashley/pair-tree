@@ -92,3 +92,74 @@ func TestBlameCLI(t *testing.T) {
 		t.Errorf("--revision %s", out)
 	}
 }
+
+func TestCommitAliasCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	r.Write("f.txt", "a\nb\nc\nd\ne\nf\ng\nh\n", 0o644)
+	r.Commit("first")
+	out, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt := strings.TrimSpace(out)
+	dir := filepath.Join(t.TempDir(), "co")
+	mustRun(t, "worktree", "mount", wt, dir)
+	mustRun(t, "thread", "create", "--title", "alias", "--worktree", wt)
+	if err := os.WriteFile(filepath.Join(dir, "f.txt"), []byte("a\nb\nc\nd\ne\nf\ng\nh\nagent\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, "sync", dir, "--agent", "claude-code")
+	gitIn := func(d string, args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", d}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	gitIn(dir, "commit", "-qam", "agent")
+	src := gitIn(dir, "rev-parse", "HEAD")
+	mustRun(t, "sync", dir, "--author", "Ann")
+	gitIn(dir, "push", "-q", "local", "HEAD:refs/heads/topic")
+	// An edited cherry-pick in the project's folder.
+	gitIn(r.Dir, "cherry-pick", "-n", src)
+	r.Write("f.txt", "A\nb\nc\nd\ne\nf\ng\nh\nagent\n", 0o644)
+	pick := r.Commit("picked")
+	t.Chdir(r.Dir)
+	blameLast := func() engine.BlameLine {
+		t.Helper()
+		out, _ := mustRun(t, "blame", "f.txt", "--revision", "HEAD", "--json")
+		var res engine.BlameResult
+		if err := json.Unmarshal([]byte(out), &res); err != nil || len(res.Lines) != 9 {
+			t.Fatalf("blame %s: %v", out, err)
+		}
+		return res.Lines[8]
+	}
+	if l := blameLast(); l.Status != engine.BlameGitOnly {
+		t.Errorf("before the alias: %+v", l)
+	}
+	out, _ = mustRun(t, "commit", "alias", "--from", src+"^.."+src, "--to", "HEAD")
+	if !strings.HasPrefix(out, "aliased "+pick[:12]+" to ") || !strings.Contains(out, "1 of 1 matched line lead") {
+		t.Errorf("alias: %q", out)
+	}
+	if l := blameLast(); l.Status != engine.BlameRecorded || l.Edit.Author.Name != "claude-code" ||
+		l.Commit == nil || l.Commit.Followed == nil || l.Commit.Followed.Commit != src || l.Commit.Followed.How != engine.FollowAlias {
+		t.Errorf("after the alias: %+v", l)
+	}
+	out, _ = mustRun(t, "commit", "alias", "list")
+	if !strings.HasPrefix(out, pick[:12]+"  ") || !strings.Contains(out, "1 line") || !strings.Contains(out, "f.txt") {
+		t.Errorf("list: %q", out)
+	}
+	out, _ = mustRun(t, "commit", "alias", "remove", "--to", "HEAD")
+	if out != "removed the alias of "+pick[:12]+"\n" {
+		t.Errorf("remove: %q", out)
+	}
+	if code, _, _ := run(t, "commit", "alias", "remove", "--to", "HEAD"); code == 0 {
+		t.Error("removed twice")
+	}
+	out, _ = mustRun(t, "commit", "alias", "list", "--json")
+	if strings.TrimSpace(out) != "[]" {
+		t.Errorf("list --json: %q", out)
+	}
+	if code, _, _ := run(t, "commit", "alias", "--to", "HEAD"); code == 0 {
+		t.Error("alias without --from")
+	}
+}

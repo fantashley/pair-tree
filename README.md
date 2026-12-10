@@ -534,6 +534,25 @@ claude-code  thread_qtbp5xngbksg#2  2026-12-09 07:18 4) def goodbye(name):
 Ashley       wt_ql6ed2i3mb5j@7      2026-12-09 07:19 5)     return f"Bye, {name}."
 ```
 
+Commits that copy recorded work under a new ID are followed to the
+commits they copied: a squash or rebase merge made on GitHub, or a
+cherry-pick, credits its lines to the edits that wrote them, when its
+changes match the recorded commits' exactly (found locally, from the
+commits a sync recorded and the repository; nothing is sent anywhere).
+For what that can't show, such as an edited cherry-pick, say so by hand:
+
+```console
+$ git cherry-pick -n 3f2a91c && $EDITOR greet.py && git commit -qm "Pick goodbye"
+$ pair-tree commit alias --from 3f2a91c^..3f2a91c --to HEAD
+aliased 9c41d07be2a8 to 1b7e0c33a9d4..3f2a91c5e8b0: 2 of 2 matched lines lead to recorded edits
+$ pair-tree commit alias list
+9c41d07be2a8  1b7e0c33a9d4..3f2a91c5e8b0  2 lines  by Ashley  greet.py
+```
+
+The lines the cherry-pick changed itself stay `git-only`, and the alias
+keeps working once the original commits are gone from the repository.
+`commit alias remove --to REV` drops one.
+
 ### Revert a thread
 
 `pair-tree thread revert [T] --to EVENT` rewinds a thread and its

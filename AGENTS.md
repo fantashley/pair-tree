@@ -983,6 +983,50 @@ binary), packaged by the flake as `share/pair-tree/antigravity`:
   `testdata/antigravity/transcripts/`, replayed by
   `env.replayAntigravity`; goldens in `testdata/golden/antigravity/`.
 
+Rewritten commits (#20), `internal/engine/rewrite.go`,
+`commit_alias.go`; CLI `internal/cli/commit.go` (`commit alias --from
+RANGE --to REV`, `commit alias list|remove`); DESIGN.md, "Rewritten
+commits":
+
+* `blamer.revision` now goes through `revLines(commit, path, depth)`
+  (git blame, memoized per commit and path, a loop gives nothing) and
+  `commitFile(commit, path, depth)`: the commit's alias (`aliasFile`,
+  decides alone), else its exact record (`commitVersion(…, true)`),
+  else `inferredFile` (`rewrites(c)` → `[]rewriteSource{tip, lines}`,
+  memoized, nothing stored) overlaid on the nearest snapshot
+  (`commitVersion(…, false)`). `BlameCommit.Followed`
+  (`BlameFollow{Commit, How}`: `FollowInferred` / `FollowAlias`).
+  `blamer.repo`/`idx`/`aliases` are set by `revision`.
+* Correspondence: `lineHunks` (`difftext.Diff` changes with 3 lines of
+  context, `rewriteContext`), `occursOnce` (a change's window must be
+  unique in its old version when the old blobs differ; same old blob:
+  same position), `blamer.correspond(repo, src, dst, strict)` →
+  per-path `lineMap` (dest line → source tip line); strict for
+  inference, partial (each change paired with its one match, in any
+  order) for aliases. Inference candidates: indexed commits the repo
+  holds (`rewriteFinder`), not ancestors of C's parent
+  (`RevListAll`), not newer than C plus `rewriteSlack`; rebase pairs
+  `(T^, T)`, squash pairs `(merge base, T)` when unique; more than
+  `maxRewriteChecks` (50) after the shortlist abstains; vars for tests:
+  `maxFollowDepth`, `maxRewriteUnique`.
+* `CommitAlias{Kind alias|unalias, Batch, To, From, Base, Time, Author,
+  Paths map[path][]AliasSpan{Line, N, Commit, Path, SrcLine, Hash,
+  Worktree, Seq}}` in `projects/<id>/commit-aliases.jsonl`
+  (`CommitAliasesLog`, appended under the project lock; not a cache,
+  untouched by index rebuilds; no GC roots). Spans are bound to the
+  record they were verified through (`bindLine`, earliest edit wins;
+  `spanLine` → `recordLine` checks the hash). `e.AddCommitAlias(ctx,
+  dir, CommitAliasOptions{From, To, Author})` → `CommitAliasAdded{…,
+  Lines, Resolved, Replaced}` (`ErrAliasNoMatch`,
+  `ErrAliasUnrecorded`), `e.CommitAliases(ctx, dir)` →
+  `[]CommitAliasStatus{Alias, Lines, Unresolved}`,
+  `e.RemoveCommitAlias(ctx, dir, to)` (`ErrNoAlias`); steps
+  `commit-alias-append`, `commit-unalias-append`. `projectOfRepo`
+  finds a folder's project as blame does.
+* gitx: `CommitInfo(oids)` → `CommitMeta{Parents, CommitTime}`,
+  `RevListAll(tips, exclude, max)`, `MergeBases`, `TreeDiff(from, to)`;
+  `BlameLine.CommitTime`.
+
 jj checkouts (#18), `internal/engine/jj.go`; `internal/jjx`:
 
 * A managed mount of a project with a top-level `.jj` folder runs

@@ -31,8 +31,11 @@ gives them; lines on disk that no sync has recorded are unrecorded.
 
 --revision REV blames the file as Git commit REV has it, in any folder of
 the project: git blame gives each line's commit, and a commit a sync
-recorded leads to the edit that wrote the line. Lines of commits no sync
-recorded are git-only.
+recorded leads to the edit that wrote the line. A commit that rewrote
+recorded ones (a squash or rebase merge, a cherry-pick) is followed to
+them when its changes match theirs exactly, or through its alias (see
+"commit alias"); --json names the commit followed. Lines of other
+commits no sync recorded are git-only.
 
 -L A,B shows lines A to B only (A, alone or with a trailing comma, shows
 from A to the end).`,

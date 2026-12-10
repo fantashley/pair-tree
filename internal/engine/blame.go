@@ -96,6 +96,9 @@ type BlameCommit struct {
 	Author  string    `json:"author,omitempty"`
 	Time    time.Time `json:"time,omitzero"`
 	Summary string    `json:"summary,omitempty"`
+	// Followed says the line's edit was found by following this commit
+	// to a commit it rewrote (see docs/DESIGN.md, "Rewritten commits").
+	Followed *BlameFollow `json:"followed,omitempty"`
 }
 
 // ErrBinary is returned for blame of a binary file.
@@ -151,6 +154,20 @@ type blamer struct {
 	events   map[string][]Event
 	entries  map[blameKey]*Entry
 	warnings []string
+
+	// For --revision: the repository, the project's commit index and
+	// aliases, and what following rewritten commits found.
+	repo      *gitx.Repo
+	idx       *CommitIndex
+	aliases   map[string]*CommitAlias
+	rf        *rewriteFinder
+	rewritten map[string][]rewriteSource
+	gitBlobs  map[string]gitBlob
+	revs      map[[2]string][]revLine
+	revBusy   map[[2]string]bool
+	files     map[[2]string]*commitFile
+	// commitTimes are committer times git blame reported.
+	commitTimes map[string]time.Time
 }
 
 func (e *Engine) newBlamer(ctx context.Context) *blamer {
@@ -160,6 +177,9 @@ func (e *Engine) newBlamer(ctx context.Context) *blamer {
 		memo: map[blameKey]*fileBlame{}, busy: map[blameKey]bool{},
 		lines: map[string][]string{}, starts: map[[3]string]*lineOrigin{},
 		events: map[string][]Event{}, entries: map[blameKey]*Entry{},
+		rewritten: map[string][]rewriteSource{}, gitBlobs: map[string]gitBlob{},
+		revs: map[[2]string][]revLine{}, revBusy: map[[2]string]bool{}, files: map[[2]string]*commitFile{},
+		commitTimes: map[string]time.Time{},
 	}
 }
 
@@ -917,6 +937,25 @@ func (b *blamer) disk(full string) (*BlameResult, []lineAttr, *gitx.Repo, error)
 	return res, fb.attrs, repo, nil
 }
 
+// projectOfRepo returns the project of the repository at top: its
+// checkout's worktree's, if top is a checkout (with them), else the one
+// its identity names, as worktree create finds it.
+func (e *Engine) projectOfRepo(ctx context.Context, top string, repo *gitx.Repo) (string, *Worktree, *CheckoutRef, error) {
+	if w, ref, err := e.FindCheckout(top); err == nil && ref.Path == top {
+		return w.Project, w, ref, nil
+	}
+	remotes, err := repo.Remotes(ctx)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	root, err := ProjectRoot(ctx, repo)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	kind, ident := ProjectIdentity(root, remotes)
+	return ProjectID(kind, ident), nil, nil, nil
+}
+
 // revision blames the file as it is in a commit: git blame says which
 // commit each line comes from; a commit a sync recorded, with an edit
 // that wrote the file's content there, gives the line's edit.
@@ -935,20 +974,12 @@ func (b *blamer) revision(file, rev string) (*BlameResult, []lineAttr, *gitx.Rep
 		return nil, nil, nil, err
 	}
 	res := &BlameResult{Path: rel, Dir: top, Revision: commit}
-	project := ""
-	if w, ref, err := b.e.FindCheckout(top); err == nil && ref.Path == top {
-		project, res.Checkout, res.Worktree = w.Project, ref.ID, w.ID
-	} else {
-		remotes, err := repo.Remotes(ctx)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		root, err := ProjectRoot(ctx, repo)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		kind, ident := ProjectIdentity(root, remotes)
-		project = ProjectID(kind, ident)
+	project, w, ref, err := b.e.projectOfRepo(ctx, top, repo)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if w != nil {
+		res.Checkout, res.Worktree = ref.ID, w.ID
 	}
 	ent, err := repo.FileAt(ctx, commit, rel)
 	if err != nil {
@@ -970,88 +1001,258 @@ func (b *blamer) revision(file, rev string) (*BlameResult, []lineAttr, *gitx.Rep
 	if difftext.IsBinary(data) {
 		return nil, nil, nil, fmt.Errorf("%s %w", rel, ErrBinary)
 	}
-	gb, err := repo.Blame(ctx, commit, rel, nil)
-	if err != nil {
-		return nil, nil, nil, err
-	}
 	lines := difftext.Lines(data)
-	if len(gb) != len(lines) {
-		return nil, nil, nil, fmt.Errorf("git blame gave %d lines for %s, which has %d", len(gb), rel, len(lines))
-	}
-	var idx *CommitIndex
 	if _, err := b.e.Project(project); err == nil {
-		if idx, err = b.e.CommitIndex(ctx, project); err != nil {
+		if b.idx, err = b.e.CommitIndex(ctx, project); err != nil {
 			return nil, nil, nil, err
 		}
-		b.warnings = append(b.warnings, idx.Warnings...)
+		b.warnings = append(b.warnings, b.idx.Warnings...)
+		if b.aliases, err = b.e.liveAliases(project); err != nil {
+			return nil, nil, nil, err
+		}
 	} else if !errors.Is(err, ErrNotFound) {
 		return nil, nil, nil, err
 	}
-	// Each commit's version of its file, blamed once.
-	type version struct{ commit, path string }
-	blamed := map[version]*fileBlame{}
+	b.repo = repo
+	rl, err := b.revLines(commit, rel, 0)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if len(rl) != len(lines) {
+		return nil, nil, nil, fmt.Errorf("git blame gave %d lines for %s, which has %d", len(rl), rel, len(lines))
+	}
 	res.Lines = make([]BlameLine, len(lines))
 	attrs := make([]lineAttr, len(lines))
-	for i, g := range gb {
-		bc := &BlameCommit{Commit: g.Commit, Path: g.Path, Line: g.OrigLine, Author: g.Author, Time: g.AuthorTime, Summary: g.Summary}
-		res.Lines[i] = BlameLine{Line: i + 1, Text: strings.TrimSuffix(lines[i], "\n")}
-		if g.Commit != "" {
-			res.Lines[i].Commit = bc
+	for i, l := range rl {
+		res.Lines[i] = BlameLine{Line: i + 1, Text: strings.TrimSuffix(lines[i], "\n"), Commit: l.commit}
+		if l.follow != nil && l.commit != nil {
+			c := *l.commit
+			c.Followed = l.follow
+			res.Lines[i].Commit = &c
 		}
-		v := version{g.Commit, g.Path}
-		fb, ok := blamed[v]
-		if !ok {
-			if fb, err = b.commitVersion(repo, idx, g.Commit, g.Path); err != nil {
-				return nil, nil, nil, err
-			}
-			blamed[v] = fb
-		}
-		if fb != nil && g.OrigLine >= 1 && g.OrigLine <= len(fb.attrs) && fb.attrs[g.OrigLine-1].o.status != BlameGitOnly {
-			attrs[i] = fb.attrs[g.OrigLine-1]
-			continue
-		}
-		if fb != nil && g.OrigLine >= 1 && g.OrigLine <= len(fb.attrs) && fb.attrs[g.OrigLine-1].o.commit == nil {
-			// From before Pairtree's history: git blame's commit
-			// says where it comes from.
-			attrs[i] = fb.attrs[g.OrigLine-1]
-			attrs[i].o = &lineOrigin{status: BlameGitOnly, commit: bc}
-			continue
-		}
-		attrs[i] = lineAttr{&lineOrigin{status: BlameGitOnly, commit: bc}, i}
+		attrs[i] = l.attr
 	}
 	return res, attrs, repo, nil
 }
 
-// commitVersion blames path as commit has it, through the commit index:
-// replayed up to the edit a commit record matched with it; else the
-// version the worktree had recorded when its sync saw the commit,
-// diffed against the committed file. Lines it can't place are git-only
-// with the commit. It returns nil for a commit no sync recorded.
-func (b *blamer) commitVersion(repo *gitx.Repo, idx *CommitIndex, commit, path string) (*fileBlame, error) {
-	if idx == nil || commit == "" || len(idx.Commits[commit]) == 0 {
+// revLine is a line of a commit's file: where it comes from, the commit
+// git blame gives it, and the commit it was followed to, if any.
+type revLine struct {
+	attr   lineAttr
+	commit *BlameCommit
+	follow *BlameFollow
+}
+
+// revLines blames path as commit has it: git blame says which commit
+// each line comes from, and that commit's version of its file (see
+// commitFile) which edit. Memoized; a commit already being blamed (a
+// rewrite leading back to itself) gives nothing.
+func (b *blamer) revLines(commit, path string, depth int) ([]revLine, error) {
+	key := [2]string{commit, path}
+	if rl, ok := b.revs[key]; ok {
+		return rl, nil
+	}
+	if b.revBusy[key] {
 		return nil, nil
 	}
-	ents := idx.Commits[commit]
-	var rec *fileBlame
-	for _, exact := range []bool{true, false} {
-		for _, ent := range ents {
-			seq, ok := ent.Paths[path]
-			if !exact {
-				seq, ok = ent.Seq, true
+	b.revBusy[key] = true
+	defer delete(b.revBusy, key)
+	gb, err := b.repo.Blame(b.ctx, commit, path, nil)
+	if err != nil {
+		return nil, err
+	}
+	rl := make([]revLine, len(gb))
+	for i, g := range gb {
+		bc := &BlameCommit{Commit: g.Commit, Path: g.Path, Line: g.OrigLine, Author: g.Author, Time: g.AuthorTime, Summary: g.Summary}
+		if g.Commit != "" {
+			rl[i].commit = bc
+			if !g.CommitTime.IsZero() {
+				b.commitTimes[g.Commit] = g.CommitTime
 			}
-			if !ok {
-				continue
+		}
+		cf, err := b.commitFile(g.Commit, g.Path, depth)
+		if err != nil {
+			return nil, err
+		}
+		var a lineAttr
+		var fol *BlameFollow
+		if j := g.OrigLine - 1; cf != nil && j >= 0 && j < len(cf.attrs) {
+			a, fol = cf.attrs[j], cf.follow[j]
+		}
+		switch {
+		case a.o != nil && a.o.status != BlameGitOnly:
+			rl[i].attr, rl[i].follow = a, fol
+		case a.o != nil && a.o.commit == nil:
+			// From before Pairtree's history: git blame's commit
+			// says where it comes from.
+			rl[i].attr = lineAttr{&lineOrigin{status: BlameGitOnly, commit: bc}, a.line}
+		default:
+			rl[i].attr = lineAttr{&lineOrigin{status: BlameGitOnly, commit: bc}, i}
+		}
+	}
+	b.revs[key] = rl
+	return rl, nil
+}
+
+// commitFile is a commit's file, line by line: where each line comes
+// from (o nil: nowhere known), and the commit it was followed to.
+type commitFile struct {
+	attrs  []lineAttr
+	follow []*BlameFollow
+	// blocked marks lines inference decided can't be placed (its
+	// sources disagree, or one doesn't lead to an edit): no fallback
+	// places them.
+	blocked []bool
+}
+
+// commitFile attributes the lines of path as commit has it, by the
+// first rule that applies (docs/DESIGN.md, "Rewritten commits"): the
+// commit's alias; its commit record's exact match for the path; the
+// commits it rewrote, inferred; the version its commit record found
+// nearest. It returns nil for a commit nothing places.
+func (b *blamer) commitFile(commit, path string, depth int) (*commitFile, error) {
+	if commit == "" {
+		return nil, nil
+	}
+	key := [2]string{commit, path}
+	if cf, ok := b.files[key]; ok {
+		return cf, nil
+	}
+	cf, err := b.placeCommitFile(commit, path, depth)
+	if err != nil {
+		return nil, err
+	}
+	b.files[key] = cf
+	return cf, nil
+}
+
+func (b *blamer) placeCommitFile(commit, path string, depth int) (*commitFile, error) {
+	if al := b.aliases[commit]; al != nil {
+		return b.aliasFile(al, path)
+	}
+	fb, err := b.commitVersion(commit, path, true)
+	if err != nil {
+		return nil, err
+	}
+	if fb != nil {
+		return &commitFile{attrs: fb.attrs, follow: make([]*BlameFollow, len(fb.attrs))}, nil
+	}
+	var cf *commitFile
+	if depth < maxFollowDepth && b.idx != nil {
+		if cf, err = b.inferredFile(commit, path, depth); err != nil {
+			return nil, err
+		}
+	}
+	if fb, err = b.commitVersion(commit, path, false); err != nil {
+		return nil, err
+	}
+	if fb == nil {
+		return cf, nil
+	}
+	if cf == nil {
+		return &commitFile{attrs: fb.attrs, follow: make([]*BlameFollow, len(fb.attrs))}, nil
+	}
+	for i := range cf.attrs {
+		if cf.attrs[i].o == nil && !cf.blocked[i] && i < len(fb.attrs) {
+			cf.attrs[i] = fb.attrs[i]
+		}
+	}
+	return cf, nil
+}
+
+// inferredFile maps the lines commit inserted at path through the
+// verified sources it rewrote, each to the edit its source tip's line
+// is credited to; a line whose sources disagree, or that one of them
+// doesn't credit to an edit, is blocked.
+func (b *blamer) inferredFile(commit, path string, depth int) (*commitFile, error) {
+	srcs, err := b.rewrites(commit)
+	if err != nil || len(srcs) == 0 {
+		return nil, err
+	}
+	var cf *commitFile
+	for _, src := range srcs {
+		m := src.lines[path]
+		if len(m) == 0 {
+			continue
+		}
+		tl, err := b.revLines(src.tip, path, depth+1)
+		if err != nil {
+			return nil, err
+		}
+		if cf == nil {
+			n := 0
+			for d := range m {
+				n = max(n, d+1)
 			}
-			fb, err := b.at(ent.Worktree, seq, path)
+			te, err := b.repo.FileAt(b.ctx, commit, path)
 			if err != nil {
 				return nil, err
 			}
-			if fb != nil {
-				rec = fb
-				break
+			if te != nil {
+				lines, _, err := b.gitText(b.repo, te.OID)
+				if err != nil {
+					return nil, err
+				}
+				n = max(n, len(lines))
 			}
+			cf = &commitFile{attrs: make([]lineAttr, n), follow: make([]*BlameFollow, n), blocked: make([]bool, n)}
 		}
-		if rec != nil {
+		for d, s := range m {
+			if d < 0 || d >= len(cf.attrs) || cf.blocked[d] {
+				continue
+			}
+			var a lineAttr
+			if s >= 0 && s < len(tl) {
+				a = tl[s].attr
+			}
+			if a.o == nil || a.o.edit == nil {
+				cf.blocked[d] = true
+				cf.attrs[d], cf.follow[d] = lineAttr{}, nil
+				continue
+			}
+			if have := cf.attrs[d]; have.o != nil {
+				if have.o.wt != a.o.wt || have.o.edit.Seq != a.o.edit.Seq || have.line != a.line {
+					cf.blocked[d] = true
+					cf.attrs[d], cf.follow[d] = lineAttr{}, nil
+				}
+				continue
+			}
+			fol := tl[s].follow
+			if fol == nil {
+				fol = &BlameFollow{Commit: src.tip, How: FollowInferred}
+			}
+			cf.attrs[d], cf.follow[d] = a, fol
+		}
+	}
+	return cf, nil
+}
+
+// commitVersion blames path as commit has it, through the commit index:
+// exact, replayed up to the edit a commit record matched with it; else
+// the version the worktree had recorded when its sync saw the commit,
+// diffed against the committed file. Lines it can't place are git-only
+// with the commit. It returns nil for a commit no sync recorded (or,
+// exact, matched with path).
+func (b *blamer) commitVersion(commit, path string, exact bool) (*fileBlame, error) {
+	idx, repo := b.idx, b.repo
+	if idx == nil || commit == "" || len(idx.Commits[commit]) == 0 {
+		return nil, nil
+	}
+	var rec *fileBlame
+	for _, ent := range idx.Commits[commit] {
+		seq, ok := ent.Paths[path]
+		if !exact {
+			seq, ok = ent.Seq, true
+		}
+		if !ok {
+			continue
+		}
+		fb, err := b.at(ent.Worktree, seq, path)
+		if err != nil {
+			return nil, err
+		}
+		if fb != nil {
+			rec = fb
 			break
 		}
 	}
