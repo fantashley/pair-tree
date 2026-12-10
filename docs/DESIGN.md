@@ -309,6 +309,9 @@ $PAIRTREE_HOME/
                             `--fork` keeps its fork's plan and events here
   locks/                    advisory lock files; locks/gc/gc.lock is the blob
                             guard (see Garbage collection)
+  remotes/<name>/           a remote's configuration and receipt;
+                            remotes/pull-pending.json is an unfinished
+                            pull's journal (see Remotes)
 ```
 
 JSON documents are always replaced whole: written to a temporary file,
@@ -724,6 +727,14 @@ hold is counted, so a set taken while the process already holds the guard
 file again, and can't queue behind a waiting gc while holding it.
 Releasing part of a set (`Retain`) drops the guard unless it is kept, so a
 mount's prepare command doesn't hold it.
+
+`pair-tree remote pull` takes the guard exclusive too, to apply what it
+pulled, and `remote push` for a moment, to read a consistent snapshot (see
+[Remotes](#remotes)); unlike gc, pull then takes lock sets while it holds
+it, which is safe since no other process can hold any. While an
+interrupted pull's journal exists, taking the guard fails, except in the
+pull that finishes it. A remote's own lock (`locks/remote/<name>.lock`) is
+taken before the guard, by remote commands only.
 
 ## Sync
 
@@ -2930,6 +2941,369 @@ blobs, warnings, and how long it held the guard. `--dry-run` runs step 1
 and lists `blobs/`: it takes no exclusive lock and deletes nothing, so its
 numbers are an estimate. gc exits 1 on a refusal or when busy.
 
+## Remotes
+
+A **remote** is a place outside PairDB that holds a copy of its history,
+so the same person can carry their threads and worktrees between machines,
+and so that a later service can share them. `pair-tree remote push`
+publishes local history to a remote; `pair-tree remote pull` brings the
+remote's history into the local PairDB. A remote is a PairDB remote, not a
+Git remote: it holds threads, worktrees and blobs, never commits.
+
+The first kind of remote is a **folder** (`pair-tree remote add NAME DIR`):
+any folder, on this machine or on a shared or network file system. Later
+kinds (an object store, an artifact repository, the project's Git host)
+implement the same small [storage interface](#remote-storage-interface), so
+the replication model below doesn't depend on the backend.
+
+### What replicates
+
+A remote holds what history needs, in a form that names no local folder:
+
+* **Blobs**, by their SHA-256.
+* **Worktrees**: `start.json`; every complete batch of `edits.jsonl`
+  (edits, merge records, commit records); and the portable fields `project`,
+  `source`, `rev`, `base_commit`, `fork_origin`, `gitlinks`, `created`,
+  `owner` and `included`.
+* **Threads**: every complete batch of `events.jsonl`, and the portable
+  fields `title`, `parent`, `archived`, `epoch`, `created` and `shares`.
+* **Projects**: every complete batch of `commit-aliases.jsonl` (it can't be
+  rebuilt), and `identity_kind` and `identity`, from which the project ID
+  is derived, so two machines that record clones of one Git remote agree
+  on both from the start. The identity is published only when it names a
+  network location (a URL with a host, other than `file:`, or
+  `host:path`); a project identified by its folder, or by a Git remote that
+  is a local path (`origin` set to `../mirror.git` is stored as an absolute
+  path), publishes its `identity_kind` only.
+
+Nothing else leaves the machine: checkout records and a worktree's list of
+checkouts, `guests.json`, a project's `root`, `remotes` and `created`, a
+worktree's `repo`, sessions and leases, claims, `turn.json`, locks, stat
+caches, `head.json`, `commits.jsonl` and `commits-index.json` (rebuilt from
+the logs), intents (`revert.json`, `delete.json`, `rename.json`, adopt and
+workspace records), a worktree's `pending_event` and `reserved_by`, and
+what a local delete did: `tombstone`, and the owner a delete cleared (a
+tombstoned worktree publishes and takes no `owner`; see Pull). A checkout
+ID inside a commit record is kept as it is: on another machine it names no
+checkout, and nothing reads it there.
+
+Ownership and revert epochs replicate as fields of the worktree and the
+thread, published together with the history they belong to (below), so
+another machine never sees a revert's events without its edits, its epoch
+or its detaches.
+
+### Objects
+
+A remote is a set of **objects**, each written once and never changed or
+removed (keys are slash-separated segments of `[a-z0-9_.-]`):
+
+```
+format.json                   {"format":1}
+blobs/<sha256>                a blob, zlib-compressed as PairDB stores it
+w/<worktree-id>/start         the worktree's start.json
+w/<worktree-id>/b/<batch-id>  one batch of edits.jsonl
+t/<thread-id>/b/<batch-id>    one batch of events.jsonl
+p/<project-id>/aliases/b/<batch-id>   one batch of commit-aliases.jsonl
+gen/<000000000001>            generation 1, 2, 3…: the commit points
+```
+
+A **batch object** is `{"batch":ID,"records":[…]}`: the batch's record
+lines, byte for byte, without the closing `batch_end` line (its `start` is an
+offset in one machine's file). Batch IDs are random, so two machines
+uploading batches never collide. A batch object is named by its ID, not its
+position: a log's order lives in the generations.
+
+A **generation** says what changed on the remote, and is the only object
+whose name two writers compete for:
+
+```json
+{"format":1,"gen":7,"prev":"<sha256 of generation 6's bytes>","time":"…",
+ "logs":{"w/wt_…":{"from":12,"batches":[{"id":"b_…","sha256":"…"}]},
+         "t/thread_…":{"from":30,"batches":[…]}},
+ "docs":{"w/wt_…":{…portable fields…},"t/thread_…":{…},"p/proj_…":{…}},
+ "starts":{"wt_…":"<sha256 of the start object>"}}
+```
+
+* `logs` extends each named log: `from` is the number of batches it had
+  before this generation (0 for a new log), and `batches` the ones it
+  appends, in order, with the SHA-256 of each batch object. A log's batches
+  are counted, not its records' `seq`, since a sync with nothing to record
+  appends an empty batch.
+* `docs` gives the new portable fields of each thread, worktree and project
+  that changed, whole. A worktree appears in `docs` and `starts` the first
+  time it is published.
+* The **remote's state at generation n** is generations 1 to n applied in
+  order: for each log, its list of batch IDs (and their digests), and the
+  latest document of each object. Heads are derived from it: nothing on
+  the remote is a mutable head.
+
+A writer uploads everything a generation names (blobs before the batches
+and start objects that name them) and then **creates** the next generation's
+object, which only succeeds if no one has. That one create-if-absent makes
+the whole change visible at once, however many logs it touches, and orders
+any two writers. Objects a writer uploaded and no generation names (it
+lost the race, or stopped) are harmless: nothing reads them.
+
+### The receipt
+
+Each machine keeps, per remote, a **receipt**: the generation it has pulled
+to (number and digest) and, for every object it has exchanged, each
+portable field's **agreed value**, the one both sides last held. The
+remote's generations say what the remote holds, not what this machine
+accepted, so the receipt is saved (whole replacement) after every push and
+pull, last. Portable fields merge three ways against it: a field changed on
+one side only takes that side's value; changed on both to different values,
+it is a conflict. Losing the receipt costs no history: pull then starts
+from generation 1, logs compare as usual, and a field that differs is a
+conflict until one side is changed to match.
+
+### Push
+
+`pair-tree remote push [NAME] --all` publishes every thread, worktree and
+project (later slices add finer selections, which need closure over the
+operations that changed what they select).
+
+1. **Read the remote**: the generations after the receipt's, checking each
+   one's `prev` against the previous one's bytes (a mismatch means the
+   remote's history changed, and push refuses). If there is any, push
+   refuses: "the remote has generations this machine hasn't pulled: run
+   `pair-tree remote pull` first". So everything on the remote is already
+   in the local PairDB, or was deleted here.
+2. **Snapshot**, holding the blob guard exclusive (gc's lock: no lock set
+   is held anywhere, so no operation is half done): every published
+   thread, worktree and project document and every complete batch of every
+   log, read into memory. It refuses, naming them, when a thread has an
+   unfinished revert, delete or rename, or a worktree a pending owner event
+   or a reservation: finish those first. Then it releases the guard and
+   takes it shared, so gc can't delete the blobs it reads; a delete and a
+   gc may have run between the two holds, so a blob it can't read refuses
+   push, writing nothing, and says to run it again.
+3. **Compare** each log with the remote's: the same batch IDs with the same
+   digests in the same order up to the remote's end, else push refuses (the
+   remote can't be ahead after step 1; a log that doesn't extend the
+   remote's is damage). The batches after the remote's end are the ones to
+   publish. A document whose portable fields differ from the remote's is
+   published whole.
+4. **Upload** the blobs the new batches and start objects name (skipping
+   those the remote has), then the start objects and the batch objects.
+5. **Create** the next generation. If another machine created it first,
+   push refuses as in step 1: pull, then push again.
+6. **Save the receipt**: the new generation, and each published field's
+   value as agreed.
+
+An interrupted push changed nothing locally. Running it again compares
+afresh: objects already uploaded are not sent again; if its generation was
+created but the receipt not saved, step 1 sees a generation it hasn't
+pulled, and the pull that follows finds this machine's own batches already
+there.
+
+### Pull
+
+`pair-tree remote pull [NAME]` brings in every generation after the
+receipt's, as one transaction:
+
+1. **Download**, holding no PairDB lock: the new generations (checking
+   their `prev`), then the batch objects, start objects and blobs they name
+   that PairDB lacks, verifying each digest and blob hash. This slice keeps
+   them in memory.
+2. **Plan**, holding the blob guard **exclusive**: no lock set, hook, sync,
+   watch iteration or gc runs meanwhile, and commands that read blobs wait.
+   * **Logs.** For each log the generations touch, the local log must be a
+     prefix of the remote's (same batch IDs and digests): the remote's
+     batches after it are appended. A local log that is longer but agrees
+     up to the remote's end has batches to push, and is left. Anything else
+     is a divergence.
+   * **Fields** merge three ways against the receipt.
+   * **Local deletes.** An object the receipt lists but that is gone locally
+     (`thread delete` removed it) is skipped, its later changes too, unless
+     something pulled refers to it: a worktree's owner, fork origin, merge
+     source or merge base. Then it is imported again whole, as a new object,
+     from the remote's state (not only the new generations): its start
+     object, every batch and the blobs they name, and, transitively, what
+     it refers to that is missing too. Pull downloads those (step 1 again,
+     with the guard released) and plans afresh.
+     A worktree tombstoned here takes its log but keeps `tombstone` and no
+     owner. Deletes don't propagate to the remote.
+   * **Busy.** Pull refuses when a thread it affects (one whose log or
+     fields change, or the current or new owner of a worktree whose log or
+     fields change) has an open turn, tool windows, running subagents or a
+     capture in progress (`turn.json`), a session holding a live lease, or
+     an unfinished revert, delete or rename; when any session's tool window
+     or joined guest checkout names a checkout of a worktree it changes;
+     and when such a worktree has a pending owner event, a reservation, or
+     a checkout with an unfinished sync. Hooks' syncs and recorded heads
+     never move under a running tool.
+   * **Checks.** Every blob the new records and start objects name is now
+     in PairDB or downloaded (a blob found locally at download time may
+     have been collected since: then pull stops, writing nothing, and says
+     to run it again). The result replays: each changed worktree's edits
+     apply to its state, and every owner, fork origin, merge source and
+     merge base it holds names a thread or worktree PairDB will have, at a
+     sequence it has.
+
+   Any divergence, conflict, busy object or failed check refuses the whole
+   pull, writing nothing, and names the IDs (and fields).
+3. **Store the blobs** downloaded (durable before the journal names
+   records that need them).
+4. **Write the journal**, `remotes/pull-pending.json`: the remote, the
+   generation it pulls to, and the whole plan, the new batches' records and
+   start objects included, so finishing it needs neither the remote nor
+   anything but PairDB. It is written and fsynced like any document.
+5. **Apply**: write `start.json` of each new worktree; append each log's
+   new batches in order, each with its own batch ID and records; write the
+   merged fields, a new worktree's `worktree.json` and a new thread's
+   `thread.json` last, as a create does (a new project gets a `project.json`
+   with no `root`).
+6. **Make it durable**: fsync every log it appended to and its folder
+   (`Log.Sync`), as sync's recovery does for a batch it finds; then save
+   the receipt and remove the journal.
+
+**An interrupted pull** leaves the journal. While it exists, every command
+that takes PairDB's locks or the blob guard (every lock set, hook, sync,
+watch, gc, blame, diff, push) refuses with "an interrupted remote pull: run
+`pair-tree remote pull`" (hooks deny the tool and say so). The next `remote
+pull`, whichever remote it names, finishes it first, holding the guard
+exclusive: for each log, the local batches from the planned starting
+position must be a prefix of the planned ones (same IDs and digests),
+which it completes; anything else is damage, and it stops. Then steps 5
+and 6. So no local writer ever appends to a half-pulled log, and no reader
+that takes locks sees half a pull; commands that read without locks
+(`status`, `thread show`, `thread list`) may, as they may see a revert half
+done.
+
+What else pull leaves alone:
+
+* **Checkout files.** A pulled edit raises its worktree's head; the next
+  sync of each checkout writes it back, as for any edit another checkout
+  made, merging with what is on disk.
+* **Project folders.** A project new to this machine has no `root`, so its
+  worktrees can't be mounted yet: `pair-tree adopt` or `worktree create` in
+  a clone of the project (same identity, so the same project ID) records the
+  folder, then `worktree mount W` works. A project identified by a folder
+  path has another ID on each machine, so its pulled worktrees can't be
+  mounted in this slice.
+* **Sessions.** A pulled revert raises the thread's `epoch`, which revokes
+  the sessions bound to it on this machine at the next hook (see [Revert and
+  agent sessions](#revert-and-agent-sessions)); pull refuses while one holds
+  a live lease, so none is cut off mid-turn.
+
+### Divergence
+
+Two machines that both record in the same thread or worktree between a push
+and a pull **diverge**: both logs extend a common prefix differently. In
+this first slice pull refuses, naming the logs, and both histories stay
+intact: the local one in PairDB, the remote one in its generations; until
+it is resolved, push refuses too (the remote has generations this machine
+hasn't pulled). Local work goes on as usual. Taking the remote's side as a
+fork (its batches under new IDs, forked from the common prefix) is a
+follow-up. Single ownership keeps divergence rare: a worktree has one
+owning thread, and a thread one live session at a time, so one person
+working on one machine at a time, pulling before and pushing after, never
+diverges.
+
+### Configuration and locks
+
+```
+$PAIRTREE_HOME/remotes/
+  <name>/remote.json      kind ("folder") and its folder
+  <name>/receipt.json     the generation pulled to, and the agreed fields
+  <name>/view.json        the remote's state at that generation (a cache,
+                          rebuilt from the generations when missing)
+  pull-pending.json       an unfinished pull's journal
+$PAIRTREE_HOME/locks/remote/<name>.lock
+```
+
+A remote's lock serializes everything that reads or writes its
+configuration, receipt and view: `remote add`, `remove`, `push`, `pull`.
+It is taken first, before the blob guard, and nothing holds another lock
+while taking it; like every lock file it is never deleted. A pull that
+finds a journal for another remote takes that remote's lock to finish it,
+then releases it before taking its own. `remote remove` refuses the remote
+a journal names.
+
+### Remote storage interface
+
+`internal/remote`:
+
+```go
+type Remote interface {
+	// PutIfAbsent stores r's bytes as key unless key exists. It returns
+	// created false, and leaves the object as it was, when it does.
+	PutIfAbsent(ctx context.Context, key string, r io.Reader) (created bool, err error)
+	// Get returns the object's bytes, or ErrNotFound.
+	Get(ctx context.Context, key string) (io.ReadCloser, error)
+	// Exists says whether key exists, without reading it.
+	Exists(ctx context.Context, key string) (bool, error)
+	// List returns every key under prefix (whole segments), sorted.
+	List(ctx context.Context, prefix string) ([]string, error)
+}
+```
+
+No overwrite, delete or append: an object store with conditional writes, an
+artifact repository that refuses redeploys, or a Git host's refs can each
+provide create-if-absent. **Durability**: an object `PutIfAbsent` created,
+or reported existing (created false), and one `Get` or `Exists` reports,
+is complete and durable when the call returns, so nothing ever depends on
+an object a crash could take back. `List` promises neither, and push and
+pull don't use it: generations are found by trying the next number.
+`remote.CheckKey` validates keys; no key is a segment prefix of another
+(`a` and `a/b`), which a folder can't hold.
+
+* **Folder backend**: objects at `DIR/o/<key>`. A put writes a temporary
+  file in `DIR/tmp/`, fsyncs it, creates the missing folders on the way
+  (fsyncing each one's parent), links it into place without replacing
+  (`EEXIST` is "exists") and fsyncs the folder. Before reporting an object
+  that exists, it fsyncs the file and every folder from it up to `DIR/o`,
+  since the put that linked it may have stopped before its own fsyncs.
+  Folders are `0700` and files `0600`: threads hold conversations.
+* **Memory backend**, for tests.
+* **Conformance suite** (`remote/remotetest.Run(t, newRemote)`), which every
+  backend runs: a put then a get returns the bytes; a second put of the
+  key, with other bytes, returns created false and changes nothing; racing
+  puts of one key, exactly one created; `Exists` and `ErrNotFound`; `List`
+  sorted and by whole segments (`w/a` doesn't list `w/ab/…`); a cancelled
+  context; a put retried after it succeeded (a lost answer) sees created
+  false and the first bytes; invalid keys refused; a large object.
+
+### Garbage collection and remotes
+
+Pulled history is ordinary history: gc's roots are unchanged, and gc
+refuses while a pull's journal exists. Local gc never needs a remote. The
+remote is append-only: nothing is deleted from it, and deleting a thread
+locally doesn't remove it there. Remote garbage collection, retention and
+delete propagation are follow-ups.
+
+### Commands
+
+```
+pair-tree remote add NAME DIR      a folder remote: creates DIR and its
+                                   format.json if missing or empty, refuses
+                                   a folder that isn't a remote
+pair-tree remote list
+pair-tree remote remove NAME       forgets the remote here; the remote keeps
+                                   everything
+pair-tree remote push [NAME] --all [--dry-run]
+pair-tree remote pull [NAME] [--dry-run]
+pair-tree remote status [NAME]     per thread, worktree and project: in sync,
+                                   ahead (to push), behind (to pull) or
+                                   diverged; reads the remote, writes nothing
+```
+
+`NAME` may be left out when there is one remote. `--json` gives
+machine-readable output. Push and pull exit 1 on a refusal.
+
+### Later
+
+What this slice leaves room for: other backends behind the same interface;
+pushing a selection (a thread, a worktree, a project) closed over the
+operations that changed it; sharing threads with other people (a remote per
+audience, so a generation chain never names what its readers can't read,
+with the backend's own access control); claims that stop two people writing
+one worktree before they diverge; resolving a divergence as a fork; streaming
+large pulls through a staging folder; remote garbage collection; and live
+collaboration, which needs notifications that a generation chain alone
+doesn't give.
+
 ## Agent blame
 
 `pair-tree blame FILE` attributes each line to the thread, person or agent,
@@ -3277,6 +3651,13 @@ pair-tree commit alias remove --to REV
 pair-tree gc [--dry-run] [--grace DUR] [--wait DUR] [--json]
                                         delete the blobs nothing references;
                                         --dry-run reports what would go
+
+pair-tree remote add NAME DIR           a folder remote (see Remotes)
+pair-tree remote list
+pair-tree remote remove NAME
+pair-tree remote push [NAME] --all [--dry-run]
+pair-tree remote pull [NAME] [--dry-run]
+pair-tree remote status [NAME]
 
 pair-tree hook claude-code|codex|antigravity   an agent's native hook entry point (stdin JSON)
 pair-tree hook event [--schema]         one contract event on stdin, its result on stdout
@@ -4086,6 +4467,8 @@ internal/engine/      worktrees, checkouts, sync, merge, revert, fork, blame
 internal/cli/         commands (cobra)
 internal/hooks/       the hook core (contract events, session binding) and native adapters
 internal/proc/        process start times and parents, for session leases
+internal/remote/      the remote storage interface, its folder and memory
+                      backends, and the conformance suite (remotetest)
 integrations/claude-code/   plugin manifest and hooks.json
 integrations/codex/   Codex plugin: marketplace, manifest and hooks.json
 integrations/pi/      pi extension (TypeScript), its tests and live check
@@ -4100,9 +4483,10 @@ leases, and a revoked session trying to run a tool.
 
 ## Design choices
 
-* **Local-first.** PairDB is a single-machine store with no hosted service,
-  so sharing and cross-machine sync are roadmap items, and a Git remote is
-  optional.
+* **Local-first.** PairDB is a single-machine store with no hosted service.
+  A [remote](#remotes) carries its history between machines through
+  immutable objects and numbered generations; hosted backends and sharing
+  are roadmap items, and a Git remote is optional.
 * **One owning thread per worktree.** Other threads share it as guests (a
   shared fork, a session's guest checkout), and undo their own edits there
   with `thread undo`.
@@ -4117,6 +4501,7 @@ leases, and a revoked session trying to run a tool.
 
 ## Out of scope for now
 
-Hosted sync between machines, sharing and organizations, co-owned worktrees,
+Remote backends other than a folder, sharing and organizations, resolving
+a diverged remote as a fork, remote garbage collection, co-owned worktrees,
 what [Submodules](#submodules) leaves out, cloud runners, review threads and LLM-backed
 commands (`thread ask`, summaries) are tracked as roadmap issues on GitHub.
