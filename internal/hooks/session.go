@@ -104,7 +104,7 @@ func (h *handler) resume(thread string) (done bool, err error) {
 			return err
 		}
 		if other != nil && !takeover {
-			return h.refuse(s, t, other)
+			return h.refuse(s, t, other, s.Checkout)
 		}
 		s.Lease, s.Unbound = h.eng.NewLease(p), ""
 		return h.eng.SaveSession(s)
@@ -215,19 +215,147 @@ func (h *handler) sessionBusy(thread string, o *engine.Session) (bool, error) {
 }
 
 // refuse leaves the session unbound because another live session holds
-// the thread, and warns. A session bound before keeps its thread and
-// epoch, so a revert of that thread still revokes it.
-func (h *handler) refuse(s *engine.Session, t *engine.Thread, other *engine.Session) error {
+// the thread, and warns, naming `pair-tree workspace add`. It marks the
+// session shared (in strict mode its tools are then denied), unless
+// it runs in the holder's process while the holder has a tool open that
+// launches subagents: a subagent's conversation, which that window
+// covers. A session bound before keeps its thread and epoch, so a
+// revert of that thread still revokes it.
+func (h *handler) refuse(s *engine.Session, t *engine.Thread, other *engine.Session, checkout string) error {
 	s.Lease = nil
 	s.Unbound = fmt.Sprintf("session %s holds thread %s", other.ID, t.ID)
+	launching, err := h.launchingInProcess(t.ID, other)
+	if err != nil {
+		return err
+	}
+	if launching {
+		s.Shared = nil
+		if err := h.eng.SaveSession(s); err != nil {
+			return err
+		}
+		msg := fmt.Sprintf("Pairtree: session %s, in the same process, is recording thread %s and has a subagent launch open, "+
+			"so this session isn't recorded on its own: what it writes is recorded through that session's window.", other.ID, t.ID)
+		h.warn("%s", msg)
+		h.res.Warning = msg
+		return nil
+	}
+	s.Shared = h.shared(t.ID, other)
+	if checkout != "" {
+		// The checkout it would record decides, wherever the hook runs.
+		s.Shared.Checkout = checkout
+	}
 	if err := h.eng.SaveSession(s); err != nil {
 		return err
 	}
-	msg := fmt.Sprintf("Pairtree: another live session (%s) is recording thread %s, so this session isn't recorded. "+
-		"Use `pair-tree thread fork` for a parallel agent, or end the other session and start this one again.", other.ID, t.ID)
+	msg := h.sharedReason(s.Shared)
 	h.warn("%s", msg)
 	h.res.Warning = msg
+	if h.sharedDenied(s.Shared) {
+		h.res.Context = msg + " Pairtree blocks this session's tools (the project's .pairtree/settings.json sets \"shared_checkout\": \"deny\"). Tell the user this before doing anything else."
+	}
 	return nil
+}
+
+// shared returns the mark of a session this hook's process runs,
+// refused because other holds the thread, in the checkout around the
+// event's folder (if any).
+func (h *handler) shared(thread string, other *engine.Session) *engine.Shared {
+	sh := &engine.Shared{With: other.ID, Agent: other.Agent, Thread: thread, Time: h.now()}
+	if w, ref := h.checkoutAround(); w != nil {
+		sh.Checkout = ref.ID
+	}
+	if p := h.findAgent(); p != nil {
+		sh.PID, sh.Start = p.PID, p.Start
+	}
+	return sh
+}
+
+// launchingInProcess reports whether the session other runs in this
+// hook's process and has a tool window open on the thread that launches
+// subagents.
+func (h *handler) launchingInProcess(thread string, other *engine.Session) (bool, error) {
+	p := h.findAgent()
+	if p == nil || other.Lease == nil || other.Lease.PID != p.PID || other.Lease.Start != p.Start {
+		return false, nil
+	}
+	turn, err := h.eng.Turn(thread)
+	if err != nil {
+		return false, err
+	}
+	for _, w := range turn.Windows {
+		if w.Session == other.ID && w.Agent == other.Agent && w.LaunchesSubagents {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// sharedReason is the warning of a session marked sh: it names the way
+// to a recorded folder of its own.
+func (h *handler) sharedReason(sh *engine.Shared) string {
+	where := "this checkout"
+	if sh.Checkout != "" {
+		if co, err := h.eng.Checkout(sh.Checkout); err == nil {
+			where = co.Path
+		}
+	}
+	return fmt.Sprintf("Pairtree: another live session (%s, %s) is recording thread %s, so this session isn't recorded. "+
+		"For a recorded folder of its own, run `pair-tree workspace add` in %s and start %s in the folder it prints; "+
+		"or end the other session and start this one again.", sh.With, sh.Agent, sh.Thread, where, h.displayName())
+}
+
+// sharedDenied reports whether strict mode denies the tools of a
+// session marked sh in this hook's process: the settings of the
+// checkout it was refused in say "shared_checkout": "deny", and this is
+// the refused process (or neither can be found).
+func (h *handler) sharedDenied(sh *engine.Shared) bool {
+	if sh == nil || sh.Checkout == "" {
+		return false
+	}
+	p := h.findAgent()
+	if p == nil && sh.PID != 0 || p != nil && (p.PID != sh.PID || p.Start != sh.Start) {
+		return false
+	}
+	return h.strictIn(sh.Checkout)
+}
+
+// strictIn reports whether the settings of the checkout co say
+// "shared_checkout": "deny".
+func (h *handler) strictIn(checkout string) bool {
+	if checkout == "" {
+		return false
+	}
+	co, err := h.eng.Checkout(checkout)
+	if err != nil {
+		return false
+	}
+	st, err := engine.ReadSettings(co.Path)
+	if err != nil {
+		h.warn("%v", err)
+		return false
+	}
+	deny, err := st.DenyShared()
+	if err != nil {
+		h.warn("%v", err)
+	}
+	return deny
+}
+
+// checkoutAround returns the checkout around the event's folder, or
+// nils.
+func (h *handler) checkoutAround() (*engine.Worktree, *engine.CheckoutRef) {
+	cwd := h.ev.Cwd
+	if cwd == "" {
+		var err error
+		if cwd, err = os.Getwd(); err != nil {
+			return nil, nil
+		}
+	}
+	w, ref, err := h.eng.FindCheckout(cwd)
+	if err != nil {
+		return nil, nil
+	}
+	return w, ref
 }
 
 func (h *handler) revokedContext(thread string) {
@@ -325,7 +453,7 @@ func (h *handler) bind() error {
 			return err
 		}
 		if other != nil {
-			return h.refuse(s, t, other)
+			return h.refuse(s, t, other, ref.ID)
 		}
 		s.Thread, s.Epoch, s.Checkout, s.Bound = thread, t.Epoch, ref.ID, h.now()
 		s.Lease, s.Unbound = h.eng.NewLease(p), ""
@@ -416,4 +544,32 @@ func (h *handler) transcriptContext(t *engine.Thread) (string, error) {
 		b.WriteString("\n")
 	}
 	return b.String(), nil
+}
+
+// holderLease returns the lease of the session that holds the thread a
+// session marked sh shares, or nil.
+func (h *handler) holderLease(sh *engine.Shared) *engine.Lease {
+	o, err := h.eng.Session(sh.Agent, sh.With)
+	if err != nil {
+		return nil
+	}
+	return o.Lease
+}
+
+// displacedDenied reports whether strict mode denies this hook's
+// process the tools of session s: its live lease names another process
+// (the session was resumed there), and the settings of its checkout
+// say "shared_checkout": "deny".
+func (h *handler) displacedDenied(s *engine.Session) bool {
+	if s.Lease == nil || h.ownsLease(s.Lease) || s.Thread == "" {
+		return false
+	}
+	t, err := h.eng.Thread(s.Thread)
+	if err != nil {
+		return false
+	}
+	if state, err := h.eng.LeaseState(s, t); err != nil || state != engine.LeaseLive {
+		return false
+	}
+	return h.strictIn(s.Checkout)
 }

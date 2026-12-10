@@ -94,12 +94,27 @@ func samePath(a, b, dir string) bool {
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(dir, p)
 		}
-		if r, err := filepath.EvalSymlinks(p); err == nil {
-			p = r
-		}
-		return filepath.Clean(p)
+		return resolveExisting(p)
 	}
 	return norm(a) == norm(b)
+}
+
+// resolveExisting returns the absolute path p cleaned, with the symbolic
+// links of its longest existing part resolved: what it names, even when
+// its last parts don't exist (a folder gone, a .git file in it).
+func resolveExisting(p string) string {
+	p = filepath.Clean(p)
+	var rest []string
+	for q := p; ; q = filepath.Dir(q) {
+		if r, err := filepath.EvalSymlinks(q); err == nil {
+			slices.Reverse(rest)
+			return filepath.Join(append([]string{r}, rest...)...)
+		}
+		if filepath.Dir(q) == q {
+			return p
+		}
+		rest = append(rest, filepath.Base(q))
+	}
 }
 
 // setupJJ makes the managed clone at clone (in its staging folder) a jj

@@ -174,6 +174,35 @@ ignored files (say `.env`) to symlink from the project, and
 `.pairtree/prepare` is a script run in the new checkout (say, to install
 dependencies).
 
+### A folder per agent: workspaces
+
+A thread records one live agent session at a time, so a second agent
+started in the same folder isn't recorded. Give each parallel agent a
+folder of its own:
+
+```sh
+cd "$(pair-tree workspace add)"   # ../<repo>-2, adopted as a checkout
+claude                            # recorded in a thread of its own
+```
+
+`pair-tree workspace add [NAME]` makes another working copy of the
+repository beside the main one (`<parent>/<repo>-NAME`, or `--dir DIR`):
+a jj workspace in a colocated jj repository (jj 0.46 or later), else a
+Git worktree (`--git` forces one). It starts at jj's `@-` or Git's
+`HEAD` (`--revision REV` picks another); uncommitted changes stay
+behind. It prints only the folder's path on stdout. When the agent is
+done, run `pair-tree workspace remove NAME` from another folder: it
+removes the folder and its jj or Git registration and keeps everything
+recorded. It refuses while a session runs there, or while there is work
+nothing keeps (changes not synced or not committed, conflicts, ignored
+files) unless `--force`. Both commands finish an interrupted run when
+run again.
+
+A session refused for sharing a checkout says which command to run, and
+`pair-tree status` lists such sessions. To have their tools blocked
+instead of running unrecorded, put `"shared_checkout": "deny"` in
+`.pairtree/settings.json`.
+
 ### Sync, watch and status
 
 Edits on disk are recorded when a checkout syncs:
@@ -245,12 +274,15 @@ committed:
 `tool_window_limit` is how long a tool may run before Pairtree treats it as
 abandoned and records what it changed as `unknown` (default `10m`); raise
 it if you let commands run longer.
+`"shared_checkout": "deny"` blocks the tools of a second session the
+checkout's thread can't record (default `"warn"`: it runs unrecorded).
 
 A session binds to the checkout's owner thread (creating one if the
 worktree has none) and holds a **lease** on it, tied to the Claude Code
 process. One live session records a thread at a time: a second session in
-the same checkout is told it isn't recorded (fork the thread to run
-another agent in parallel). While a tool runs, a manual `sync` records
+the same checkout is told it isn't recorded, and to run `pair-tree
+workspace add` for a folder of its own (see
+[workspaces](#a-folder-per-agent-workspaces)). While a tool runs, a manual `sync` records
 nothing and `watch` waits; the hooks record the tool's changes when it
 finishes.
 

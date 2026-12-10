@@ -169,7 +169,11 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 		}
 	}
 
-	kind, ident := ProjectIdentity(repo.Dir, remotes)
+	root, err := ProjectRoot(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	kind, ident := ProjectIdentity(root, remotes)
 	held, err := e.s.Lock(ctx, store.WorktreeLock(w.ID), store.ProjectLock(ProjectID(kind, ident)))
 	if err != nil {
 		return nil, err
@@ -193,7 +197,7 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 			return nil, err
 		}
 	}
-	p, created, err := e.findProject(held, kind, ident, repo.Dir, remotes)
+	p, created, err := e.findProject(held, kind, ident, root, remotes)
 	if err != nil {
 		return nil, err
 	}
@@ -235,7 +239,7 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 		// previous root and remotes, which still work, and is a warning.
 		err := e.atStep("update-project")
 		if err == nil {
-			err = e.updateProject(held, p, repo.Dir, remotes)
+			err = e.updateProject(held, p, root, remotes)
 		}
 		if err != nil {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("updating project %s's folder and remotes: %v", p.ID, err))

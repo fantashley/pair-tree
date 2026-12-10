@@ -757,11 +757,13 @@ func TestMountFromLinkedWorktree(t *testing.T) {
 	w := create(t, e, CreateOptions{Repo: linked, FromWorkingCopy: true}).Worktree
 	head, _ := e.Head(w.ID)
 	res := mount(t, e, MountOptions{Worktree: w.ID})
-	if want := filepath.Join(linked, ".pairtree", "worktrees", w.ID); res.Path != want {
+	// In the main working copy, never in a linked one (which `workspace
+	// remove` deletes).
+	if want := filepath.Join(r.Dir, ".pairtree", "worktrees", w.ID); res.Path != want {
 		t.Errorf("path %s, want %s", res.Path, want)
 	}
 	wantTree(t, e, res.Path, head.Manifest)
-	if got := git(t, res.Path, "remote", "get-url", "local"); got != linked {
+	if got := git(t, res.Path, "remote", "get-url", "local"); got != r.Dir {
 		t.Errorf("local: %s", got)
 	}
 	if n := excludeCount(t, r.Path(".git")); n != 1 {

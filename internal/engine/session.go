@@ -47,6 +47,33 @@ type Session struct {
 	// Model is the last model an event of the session's own (not a
 	// subagent's, not the person's tool) reported, if any.
 	Model string `json:"model,omitempty"`
+	// Shared is set while the session isn't recorded because another
+	// session's live lease holds the thread: in strict mode its tools
+	// are denied. Taking a lease clears it.
+	Shared *Shared `json:"shared,omitempty"`
+}
+
+// Shared says why a session isn't recorded when another live session
+// holds its thread (see docs/DESIGN.md, "Session leases"): the holder
+// (With, Agent), the thread, the checkout the session was refused in,
+// and the refused process (PID and Start as a lease names one; none if
+// it couldn't be found).
+type Shared struct {
+	With     string `json:"with"`
+	Agent    string `json:"agent"`
+	Thread   string `json:"thread"`
+	Checkout string `json:"checkout,omitempty"`
+	PID      int    `json:"pid,omitempty"`
+	Start    string `json:"start,omitempty"`
+	// Time is when it was refused.
+	Time time.Time `json:"time"`
+}
+
+// SharedLive reports whether the shared session's refused process is
+// still running (for one that couldn't be found, whether it was refused
+// less than LeaseFallback ago).
+func (e *Engine) SharedLive(sh *Shared) (bool, error) {
+	return e.leaseLive(&Lease{PID: sh.PID, Start: sh.Start, Seen: sh.Time})
 }
 
 // Lease names the agent's process: its PID and start time. A lease
@@ -116,6 +143,9 @@ func (e *Engine) Session(agent, id string) (*Session, error) {
 // is written holding that thread's lock; an unbound one by its own
 // session's hooks.
 func (e *Engine) SaveSession(s *Session) error {
+	if s.Lease != nil {
+		s.Shared = nil
+	}
 	p, err := e.sessionPath(s.Agent, s.ID)
 	if err != nil {
 		return err

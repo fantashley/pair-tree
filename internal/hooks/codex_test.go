@@ -375,7 +375,7 @@ func TestCodexTakeoverNeedsProcess(t *testing.T) {
 	e.repo.Git("config", "user.name", "Test Author")
 	e.codexHook(map[string]any{"hook_event_name": SessionStart, "session_id": "s1", "source": "startup"})
 	out, _ := e.codexHook(map[string]any{"hook_event_name": SessionStart, "session_id": "s2", "source": "clear"})
-	if !strings.Contains(out, "another live session (s1)") {
+	if !strings.Contains(out, "another live session (s1,") {
 		t.Fatalf("SessionStart: %q", out)
 	}
 	if s := e.codexSession("s1"); s.Lease == nil {
@@ -494,7 +494,7 @@ func TestCodexBusyNotReplaced(t *testing.T) {
 	e.mustCodex(map[string]any{"hook_event_name": SessionStart, "session_id": "s1", "source": "startup"})
 	e.mustCodex(map[string]any{"hook_event_name": UserPromptSubmit, "session_id": "s1", "turn_id": "t1", "prompt": "work"})
 	out, _ := e.codexHook(map[string]any{"hook_event_name": SessionStart, "session_id": "s2", "source": "startup"})
-	if !strings.Contains(out, "another live session (s1)") {
+	if !strings.Contains(out, "another live session (s1,") {
 		t.Fatalf("a busy session was replaced: %q", out)
 	}
 	if s := e.codexSession("s1"); s.Lease == nil {
@@ -529,7 +529,7 @@ func TestCodexBusySubagent(t *testing.T) {
 	}
 	e.mustCodex(map[string]any{"hook_event_name": PostToolUse, "session_id": "s1", "turn_id": "ts", "agent_id": "sub-1", "agent_type": "default", "tool_name": "Bash", "tool_use_id": "sub-exec"})
 	out, _ := e.codexHook(map[string]any{"hook_event_name": SessionStart, "session_id": "s2", "source": "startup"})
-	if !strings.Contains(out, "another live session (s1)") {
+	if !strings.Contains(out, "another live session (s1,") {
 		t.Fatalf("a session with a running subagent was replaced: %q", out)
 	}
 	if s := e.codexSession("s1"); s.Lease == nil {
@@ -593,7 +593,7 @@ func TestCodexInterruptedBusy(t *testing.T) {
 	e.mustCodex(map[string]any{"hook_event_name": PreToolUse, "session_id": "s1", "turn_id": "t1", "tool_name": "Bash", "tool_use_id": "exec-1"})
 	e.mustCodex(map[string]any{"hook_event_name": Interrupt, "session_id": "s1", "turn_id": "t1"})
 	out, _ := e.codexHook(map[string]any{"hook_event_name": SessionStart, "session_id": "s2", "source": "startup"})
-	if !strings.Contains(out, "another live session (s1)") {
+	if !strings.Contains(out, "another live session (s1,") {
 		t.Fatalf("a session with an interrupted command running was replaced: %q", out)
 	}
 	e.advance(engine.DefaultToolWindowLimit + time.Minute)

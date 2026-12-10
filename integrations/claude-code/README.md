@@ -57,7 +57,7 @@ To remove it: `claude plugin uninstall pair-tree@pair-tree`, then
 
 | Hook | What Pairtree does |
 |---|---|
-| `SessionStart` | Binds the session to the checkout's owner thread (making one for a detached worktree), with a lease on the Claude Code process. A second live session on the same thread isn't recorded, and says so. |
+| `SessionStart` | Binds the session to the checkout's owner thread (making one for a detached worktree), with a lease on the Claude Code process. A second live session on the same thread isn't recorded, and says so, naming `pair-tree workspace add` for a folder of its own (with `"shared_checkout": "deny"` in `.pairtree/settings.json`, its tools are denied instead). |
 | `UserPromptSubmit` | Syncs your edits, then records the prompt. A background task's notification, which Claude Code submits as a prompt, is recorded as a system message, not as yours. |
 | `PreToolUse` | Opens a tool window (syncing your edits first). Denies the tool if a revert of the thread revoked this session, or while the thread is being reverted. |
 | `PostToolUse`, `PostToolUseFailure` | Records the tool's changes as Claude's and closes its window. |
@@ -94,6 +94,10 @@ in the thread as a system message, and exit 0.
 * `tool_window_limit`: how long a tool may run before its window is
   treated as abandoned (default `10m`). Raise it if you let Bash commands
   run longer.
+* `shared_checkout`: `"warn"` (default) lets a session refused because
+  another live session records the checkout's thread run unrecorded;
+  `"deny"` blocks all of its tools, so it can't change files no one
+  records. `pair-tree workspace add` gives it a folder of its own.
 
 `PAIRTREE_AGENT_PID` overrides the process the session's lease names,
 should Pairtree fail to find Claude Code among the hook's parent

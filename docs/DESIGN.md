@@ -1601,7 +1601,8 @@ then finds the checkout. Its steps:
 1. Read the folder's record, `workspaces/<folder-key>.json`. Without
    one, resolve the base and write it (`op: add`, the folder, the main
    working copy, `name`, `vcs`, `base`, `time`); the folder must not
-   exist then.
+   exist then, nor be registered with jj or Git, as listed again under
+   the lock. A new add never cleans up a registration.
 2. Unless it is there already: save `phase: creating`, create the
    workspace with jj or Git, write a new token to the file
    `pairtree-workspace` in the Git registration they made (the
@@ -1622,13 +1623,22 @@ since), and an explicit `NAME`, `--revision` or `--git`, or a run from
 another repository, that contradicts it is refused. Then it goes by
 what is there:
 
-* nothing at the folder: what jj or Git still lists for it (a
-  registration made before the creation stopped) is removed, only while
-  nothing is at the path: `jj --ignore-working-copy workspace forget
-  NAME` only if jj lists `NAME` with that root (NAME is the add's own:
-  jj names are unique), and every Git administrative folder whose
-  `gitdir` names the path (or one left aside by a cleanup that stopped):
-  each is renamed aside as remove's step 4 does, then deleted only if
+* nothing at the folder: what jj or Git still lists for it is removed
+  only if the add can prove it made it, and only while nothing is at
+  the path. In `phase: created` that is the Git registration it
+  recorded, holding its token (or left aside by a cleanup that
+  stopped), and `jj --ignore-working-copy workspace forget NAME` if jj
+  lists `NAME` with that root while that Git registration, which jj
+  made with the workspace and removes when it forgets it, still holds
+  the token (a workspace made again under the name has another); never
+  a registration Git has locked. In `phase: creating`
+  jj or Git may have registered the folder before the add stopped, but
+  so may anyone since, and nothing tells them apart: if anything
+  registers the path, the retry is refused, naming it and how to drop
+  it (`git worktree prune`, `jj workspace forget NAME`), and a cancel
+  (`workspace remove --force`) leaves it, with a warning. Before
+  `creating` the add made nothing. A registration it removes is
+  renamed aside as remove's step 4 does, then deleted only if
   nothing is at the path still (a registration of a folder that is
   there is that folder's, and is moved back); it never touches a working
   tree. Then step 2 runs;
@@ -1656,7 +1666,10 @@ SessionStart) is refused, naming the cancel; in `phase: created` the
 folder is whole, and the add's lock keeps a SessionStart waiting until
 the add has adopted it.
 
-A folder that exists, or is a checkout, without a record is refused: it
+A folder that exists, or is a checkout (even one whose folder is
+gone), or a path Git registers a worktree at, without a record is
+refused: only an add's own leftovers are cleaned up, and a registration
+Git has locked never is. A folder that exists without a record is refused: it
 may be another session's folder (an existing workspace made by hand is
 adopted with `pair-tree adopt DIR`). A failed add leaves the folder as it
 is; nothing removes it but `workspace remove`. A repository whose main
@@ -1664,9 +1677,10 @@ working copy is bare is refused (there is no main folder to put
 workspaces beside, nor a stable project folder: see
 [Project](#project-what-you-give-the-agent)).
 
-**Remove.** `workspace remove` takes the workspace's `NAME` (the folder
-`workspace add NAME` makes, else, in a jj repository, the root of the jj
-workspace of that name) or its folder. It removes the folder and its
+**Remove.** `workspace remove` takes the workspace's `NAME` (in a jj
+repository, the root of the jj workspace of that name; else the folder
+`workspace add NAME` makes by default) or its folder (`add` names the
+folder in its hint when the name wouldn't find it). It removes the folder and its
 jj or Git registration and unregisters the checkout, keeping the
 recorded history: the worktree, its owner thread, blame and `thread
 show` are unchanged, and gc keeps marking them (deleting the thread
@@ -1705,8 +1719,11 @@ and, unless `--force`:
 * changes the repository hasn't committed (`git status --porcelain
   --untracked-files=all` isn't empty; in a jj workspace that is a
   non-empty `@` too, or a file jj didn't snapshot; files in a nested
-  repository show as its folder), and in a Git worktree a detached
-  `HEAD` that no ref contains (commits only that worktree reaches);
+  repository show as its folder), and a `HEAD` that nothing outside the
+  folder keeps: no ref of the main working copy (a `refs/worktree/` ref
+  of the workspace goes with it) contains it, nor, in a jj workspace,
+  jj's history (an ancestor of its visible heads: a commit made with
+  Git there and not imported isn't);
 * files Git ignores (`git status --ignored=matching`: local settings
   such as `.env`, build output), which neither Pairtree nor jj or Git
   keeps: they are listed, and `--force` deletes them;
@@ -1730,7 +1747,11 @@ its `phase` in the record before the next begins:
 1. Pick `token`, a new ID; write and fsync the token file
    `.pairtree/staging/remove-<token>` in the folder (a generated folder,
    never recorded), which tells the folder from any made at its path
-   later; then write the record `workspaces/<folder-key>.json` (`op:
+   later. No symbolic link is followed, here or wherever the token is
+   looked for or `staged` deleted: a `.pairtree` or
+   `.pairtree/staging` that isn't a folder refuses the remove, a token
+   reached through a link (or past a file) doesn't count, and deleting
+   removes links, never what they point at. Then write the record `workspaces/<folder-key>.json` (`op:
    remove`, the folder, the main working copy, `name`, `vcs`,
    `checkout`, `worktree`, `token`, `git_dir` (the Git administrative
    folder the folder's `.git` file names, into which the token is first
@@ -1758,8 +1779,11 @@ its `phase` in the record before the next begins:
    `worktrees/.pairtree-forget-<name>` (a place derived from its name, so
    a retry finds it and knows where it came from), so the folder it
    checks can't change under it; then deletes it if it holds
-   `git_dir_id` and still registers the path, as `git worktree prune`
-   would for a worktree that is gone, and else moves it back with a
+   `git_dir_id` and still registers the path (compared with the
+   symbolic links of both resolved, as far as they exist), as `git worktree prune`
+   would for a worktree that is gone (unless Git has locked it since:
+   then the remove stops, refused, until it is unlocked), and else
+   moves it back with a
    rename that never replaces (if a registration took its name
    meanwhile, it stays aside and a warning names it). A registration
    made at the path later, even under the same name, lacks the token, so
@@ -1773,25 +1797,58 @@ its `phase` in the record before the next begins:
    folder and `.git` link), never its files. Each part is skipped if
    already done, so a retry in `forgetting` finishes it. Phase
    `forgotten`.
-5. Rename the folder to `staged`. Phase `staged`: from here `staged`, a
-   name nothing else uses, is the remove's alone. (A retry before the
-   phase is saved that finds `staged` there knows the rename ran:
+5. Rename the folder to `staged`, with a rename that never replaces,
+   then check the token is in `staged` (else the folder was replaced
+   between the check and the rename: it is moved back, and the remove
+   ends with a warning). Phase `staged`. (A retry before the phase is
+   saved that finds `staged` holding the token knows the rename ran:
    whatever is at the folder's path now is someone else's.)
-6. Delete `staged`.
+6. Check, holding every worktree's lock, that no checkout is
+   registered inside the folder's path or `staged` (a mount or an
+   adopt registers under its worktree's lock and refuses a folder
+   inside one whose remove record exists, so whichever comes second
+   refuses; registering inside a folder named as a staged one,
+   `.<base>.pairtree-removed-<token>`, is always refused). Then delete
+   `staged` through folder descriptors opened
+   without following links, from its parent down: the token is checked
+   in the very folders being emptied, and deleted last, so a retry
+   after a stop still knows it. A folder at the staging path without the
+   token is someone else's and is left, with a warning, unless it is
+   only the empty folders a deletion stopped after the token left.
 7. Remove the record.
 
 A remove interrupted after step 1 is finished by running `workspace
-remove` again, which goes by the phase. While the checkout is still
-registered it checks everything again, with its own `--force`, before
-step 2. Before `staged`, it goes on only if `staged` is there or the
-token is still in the folder (before `forgetting` it checks again what
-jj or Git hasn't committed, and ignored files, with its own `--force`;
-from `forgetting` on, jj and Git may not know the folder any more, so it
-only finishes step 4); a
+remove` again, which goes by the phase. Before phase `unlisted`, it
+first checks again, as a new remove does and with its own `--force`,
+everything above (Git's lock included), before step 2 changes anything, if the folder still
+holds the token; a folder at the path without it is someone else's,
+and the remove ends with a warning, its checkout left registered; a
+folder deleted meanwhile has nothing left to check, so its checkout is
+unregistered (refused only while a session, a tool or a sync is
+live there) and the record removed with a warning naming what jj or Git
+may still register. A remove that began with `--force`, or that a
+retry continued with `--force`, is finished only with `--force`. Every run checks again that no registered checkout is inside
+the folder (or `staged`). Before `staged`, it goes on only if `staged`
+holds the token or the token is still in the folder; it checks again
+what jj or Git hasn't committed, and ignored files, with its own
+`--force`, while Git can still open the folder; once jj and Git no
+longer know it (after step 4's forget), that can't be checked, so only
+`--force` finishes it (stderr says what was dropped); a
 folder at the path without the token (or none, and no `staged`) is
 someone else's, or gone: it is left alone, with any registration, and
-the record removed with a warning. From `staged`, it deletes `staged`
-whatever is left in it.
+the record removed with a warning. `workspace remove NAME` finds the
+folder by jj's registration first (even when the folder is staged or
+gone), then the default folder, then an unfinished record of that name
+for the repository (a `--dir` workspace jj no longer lists). From `staged`, it deletes `staged`
+whatever is left in it, if it holds the token.
+
+It also refuses a jj workspace (a folder with `.jj`) when jj can't
+list the repository's workspaces (jj missing, too old, or failing):
+jj's registration would be left behind. And it refuses, even with
+`--force`, a workspace whose worktree's project is the workspace
+folder's own (a linked worktree of a repository without remotes
+recorded before linked worktrees shared their main's project): the
+project would be left without a folder to mount from.
 While a remove's record exists, adopting the folder (`pair-tree adopt`,
 `worktree mount --existing-checkout`, an agent's SessionStart) and
 `workspace add` of it are refused, naming `workspace remove`; sync,

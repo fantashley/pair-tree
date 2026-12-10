@@ -56,7 +56,7 @@ It was built and checked against Antigravity CLI 1.5.21.
 
 | Hook | What Pairtree does |
 |---|---|
-| `SessionStart` | Runs with a conversation's first message. Binds the session to the checkout's owner thread (making one for a detached worktree), with a lease on the `agy` process. A new conversation from the same process (`/clear`) takes the lease over if the one before is idle; a conversation from another process, or while the one before is still working (a subagent's), isn't recorded, and says so. |
+| `SessionStart` | Runs with a conversation's first message. Binds the session to the checkout's owner thread (making one for a detached worktree), with a lease on the `agy` process. A new conversation from the same process (`/clear`) takes the lease over if the one before is idle; a conversation from another process, or while the one before is still working (a subagent's), isn't recorded, and says so (naming `pair-tree workspace add` for a folder of its own, except for a subagent's conversation). |
 | `PreInvocation` | On the first model call after your message (Antigravity has no prompt hook: the transcript says whether a message is yours), syncs your edits, then records the prompt. |
 | `PreToolUse` | Opens a tool window (syncing your edits first). Denies the tool if a revert of the thread revoked this session, or while the thread is being reverted; otherwise answers `allow`, which leaves Antigravity's own permission prompts as they are. |
 | `PostToolUse` | Records the tool's changes as Antigravity's, with its model, and closes its window. `invoke_subagent`'s window stays open while the subagent works (see below). |
@@ -105,6 +105,10 @@ answer Antigravity as if nothing happened. Check `pair-tree status`
 * `tool_window_limit`: how long a tool may run before its window is
   treated as abandoned (default `10m`). Raise it if you let commands or
   subagents run longer.
+* `shared_checkout`: `"warn"` (default) lets a session refused because
+  another live session records the checkout's thread run unrecorded;
+  `"deny"` blocks all of its tools, so it can't change files no one
+  records. `pair-tree workspace add` gives it a folder of its own.
 
 `PAIRTREE_AGENT_PID` overrides the process the session's lease names,
 should Pairtree fail to find `agy` among the hook's parent processes;

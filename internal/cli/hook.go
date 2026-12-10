@@ -291,6 +291,16 @@ func writeThreadStatus(b *strings.Builder, st *engine.CheckoutStatus) {
 		}
 		b.WriteString("\n")
 	}
+	live := false
+	for _, s := range st.Sessions {
+		live = live || s.State == engine.LeaseLive
+	}
+	for _, s := range st.Shared {
+		fmt.Fprintf(b, "session %s (%s): not recorded, as session %s (%s) holds the thread\n", s.ID, s.Agent, s.Shared.With, s.Shared.Agent)
+	}
+	if live {
+		fmt.Fprintf(b, "a second agent session here wouldn't be recorded: `pair-tree workspace add` makes it a recorded folder of its own\n")
+	}
 	for _, id := range st.Released {
 		fmt.Fprintf(b, "released the stale lease of session %s\n", id)
 	}

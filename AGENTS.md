@@ -142,7 +142,13 @@ to set it up.
    (recording a new worktree from its working copy), replacing stage 1's
    setup steps there. `pair-tree status` shows the bound session and its
    lease; a second live session in the same checkout is told it isn't
-   recorded. Agents without a plugin keep stage 1's manual sync, and so
+   recorded. **Agents working in parallel** each start in a workspace
+   of their own: from the lead's clone, `cd "$("$PT" workspace add
+   NAME)"` (a jj workspace `../pair-tree-NAME`, adopted), start the
+   agent there; it binds a thread of its own. Land its changes with jj
+   as usual (the workspace shares the repository), then, from another
+   folder, `"$PT" workspace remove NAME` (it refuses unsynced or
+   uncommitted work; `--force` drops it). Agents without a plugin keep stage 1's manual sync, and so
    does pi until the lead enables its extension, and Codex until its
    hooks are trusted (below).
 
@@ -229,6 +235,8 @@ to set it up.
      DEST` to bring it back; `worktree diff REF [--since SEQ]` shows what
      a worktree changed.
    * jj stays the tool for commits, bookmarks and pushing.
+   * `"$PT" workspace add NAME` / `workspace remove NAME` for a parallel
+     agent (stage 2 above), not `jj workspace add` by hand.
 
 Anything that breaks, loses an edit or gets in the way while dog-fooding
 is a bug: open an issue labelled `dogfood` with what you ran and what
@@ -1033,6 +1041,45 @@ Cloned files (#17), `internal/engine/clone.go`, `clone_linux.go`,
   unless `PAIRTREE_TEST_COW=1` (macOS CI sets it), with
   `PAIRTREE_TEST_COW_DIR` for a local reflink folder (a ZFS dataset with
   block cloning works).
+
+Workspaces (#68), `internal/engine/workspace.go`; `gitx/worktree.go`;
+`jjx` (workspaces); CLI `internal/cli/workspace.go` (`workspace
+add|remove`); hooks' `refuse`, `sharedDenied`, `displacedDenied`
+(`internal/hooks/session.go`):
+
+* `e.WorkspaceAdd(ctx, WorkspaceAddOptions{Dir, Name, Target, Revision,
+  Git, OnPath})` → `WorkspaceAdded`; `e.ResolveWorkspace(ctx, target,
+  cwd)`, `e.WorkspaceRemove(ctx, path, WorkspaceRemoveOptions{Force,
+  Cwd})` → `WorkspaceRemoved{…, Dropped}`. A record
+  `workspaces/<folder-key>.json` (`workspaceRecord`, `store.WorkspacePath`)
+  with `op` add (phases "", `creating`, `created`) or remove (token file
+  `.pairtree/staging/remove-<token>` first, then phases `unlisted`,
+  `staged`, `forgotten`) makes each retryable. Steps: `workspace-record`,
+  `-create`, `-created`, `-adopt`, `-done`; `workspace-token`,
+  `-remove-record`, `-unlist`, `-unrecord`, `-stage`, `-staged`,
+  `-forget`, `-delete`, `-removed`. `checkNotRemoving` (adopt, mount
+  `--existing-checkout`) refuses a folder being removed
+  (`ErrWorkspaceRemoving`) or half made (`ErrWorkspaceHalfMade`);
+  `register` refuses a checkout inside a folder being removed
+  (`checkNoRemoveAbove`), and remove checks for nested checkouts last
+  under every worktree's lock (`checkNoNestedLocked`). `hasRemoveToken`
+  and `deleteStaged` follow no symbolic link (folder descriptors).
+  `AdoptFolder` = folder lock + `adoptHeld`; `settleHeld`.
+* `ProjectRoot(ctx, repo)`: a linked worktree's project folder and
+  identity are its main working copy's (`gitx.MainWorkTree`), and
+  `projectFolder` mounts managed checkouts there. `localStatus` is
+  `Status`'s per-checkout part.
+* gitx: `Worktrees`, `MainWorkTree`, `AddWorktree`, `RemoveWorktree`,
+  `StatusPorcelain`, `IgnoredFiles` (`--ignored=matching`),
+  `ReachableFromRef`, `GitDirFile`. jjx: `MinWorkspaceVersion` (0.46),
+  `Commits`, `Empty`, `Workspaces`, `AddWorkspace` (`--colocate`),
+  `ForgetWorkspace`.
+* `Session.Shared` (`with`, `agent`, `thread`, `checkout`, `pid`,
+  `start`, `time`), cleared by `SaveSession` whenever a lease is set;
+  `SharedLive`; `CheckoutStatus.Shared`. `Settings.SharedCheckout`
+  (`DenyShared`: `warn` | `deny`). The refusal names `pair-tree
+  workspace add`; a same-process session while the holder has a
+  `LaunchesSubagents` window open (Antigravity's subagents) isn't marked.
 
 ## How to work
 

@@ -935,7 +935,11 @@ func (b *blamer) revision(file, rev string) (*BlameResult, []lineAttr, *gitx.Rep
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		kind, ident := ProjectIdentity(top, remotes)
+		root, err := ProjectRoot(ctx, repo)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		kind, ident := ProjectIdentity(root, remotes)
 		project = ProjectID(kind, ident)
 	}
 	ent, err := repo.FileAt(ctx, commit, rel)

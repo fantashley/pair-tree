@@ -25,6 +25,30 @@ type Settings struct {
 	// duration ("10m", "1h30m"); a tool window open longer is
 	// abandoned. "" means DefaultToolWindowLimit.
 	ToolWindowLimit string `json:"tool_window_limit,omitempty"`
+	// SharedCheckout is what a session refused because another live
+	// session holds the checkout's thread may do: "warn" (or ""), run
+	// unrecorded; "deny", have every agent tool denied (see
+	// docs/DESIGN.md, "Session leases").
+	SharedCheckout string `json:"shared_checkout,omitempty"`
+}
+
+// The values of shared_checkout.
+const (
+	SharedWarn = "warn"
+	SharedDeny = "deny"
+)
+
+// DenyShared reports whether the settings deny a shared session's
+// tools. Any value but "warn", "deny" or "" is an error, and counts as
+// "warn".
+func (s *Settings) DenyShared() (bool, error) {
+	switch s.SharedCheckout {
+	case "", SharedWarn:
+		return false, nil
+	case SharedDeny:
+		return true, nil
+	}
+	return false, fmt.Errorf("%s: shared_checkout %q is neither \"warn\" nor \"deny\"", SettingsFile, s.SharedCheckout)
 }
 
 // DefaultToolWindowLimit is how long a tool window may stay open before

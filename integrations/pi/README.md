@@ -118,7 +118,8 @@ The lease names pi's own process (`process.pid`), so the session holds
 the thread for as long as pi runs it. `/new` and `/resume` end the
 session before (pi sends `session_shutdown` first), and the new one binds
 afresh. A second pi in the same checkout is told it isn't recorded while
-the first one's session is live.
+the first one's session is live, and to start it in a folder of its own
+made by `pair-tree workspace add`.
 
 ## Settings
 
@@ -134,6 +135,10 @@ the first one's session is live.
 * `adopt`: adopt the project folder when a session starts in it.
 * `tool_window_limit`: how long a tool may run before its window is
   treated as abandoned (default `10m`).
+* `shared_checkout`: `"warn"` (default) lets a session refused because
+  another live session records the checkout's thread run unrecorded;
+  `"deny"` blocks all of its tools, so it can't change files no one
+  records. `pair-tree workspace add` gives it a folder of its own.
 
 ## Development
 

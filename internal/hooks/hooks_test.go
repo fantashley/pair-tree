@@ -477,7 +477,7 @@ func TestLeaseTakeoverAndSecondSession(t *testing.T) {
 	p := proc2
 	e.agent = &p
 	out, errs := e.start("s3")
-	if out == nil || !strings.Contains(out.SystemMessage, "another live session (s2)") || !strings.Contains(errs, "s2") ||
+	if out == nil || !strings.Contains(out.SystemMessage, "another live session (s2,") || !strings.Contains(errs, "s2") ||
 		out.HookSpecificOutput != nil {
 		t.Fatalf("SessionStart s3: %+v %q", out, errs)
 	}
@@ -853,7 +853,7 @@ func TestLeaseArbitration(t *testing.T) {
 		t.Fatal("s1 recorded while s2 holds the thread")
 	}
 	out, _ := e.hook(map[string]any{"hook_event_name": SessionStart, "session_id": "s1", "source": "resume"})
-	if out == nil || !strings.Contains(out.SystemMessage, "another live session (s2)") {
+	if out == nil || !strings.Contains(out.SystemMessage, "another live session (s2,") {
 		t.Fatalf("SessionStart s1: %+v", out)
 	}
 }
@@ -988,7 +988,7 @@ func TestRefusedSessionStillRevoked(t *testing.T) {
 	p1 := proc1
 	e.agent = &p1
 	out, _ := e.hook(map[string]any{"hook_event_name": SessionStart, "session_id": "s1", "source": "resume"})
-	if out == nil || !strings.Contains(out.SystemMessage, "another live session (s2)") {
+	if out == nil || !strings.Contains(out.SystemMessage, "another live session (s2,") {
 		t.Fatalf("SessionStart s1: %+v", out)
 	}
 	if s := e.session("s1"); s.Thread != thread || s.Lease != nil || s.Unbound == "" {

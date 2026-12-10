@@ -46,7 +46,7 @@ func DefaultHome() (string, error) {
 }
 
 // topDirs are PairDB's top-level folders.
-var topDirs = []string{"blobs", "projects", "threads", "worktrees", "checkouts", "sessions", "adopt", "locks"}
+var topDirs = []string{"blobs", "projects", "threads", "worktrees", "checkouts", "sessions", "adopt", "workspaces", "locks"}
 
 // Open opens the PairDB folder at root, creating it and its top-level
 // folders durably if they don't exist.
@@ -279,6 +279,13 @@ func FolderKey(path string) string {
 // of the folder whose FolderKey is key.
 func (s *Store) AdoptPath(key string) (string, error) {
 	return s.objectPath(key, "adopt", key+".json")
+}
+
+// WorkspacePath returns workspaces/<key>.json, the record of an
+// unfinished `workspace add` or `workspace remove` of the folder whose
+// FolderKey is key.
+func (s *Store) WorkspacePath(key string) (string, error) {
+	return s.objectPath(key, "workspaces", key+".json")
 }
 
 // SessionPath returns sessions/<agent>/<id>.json.

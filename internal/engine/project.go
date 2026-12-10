@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -55,6 +56,23 @@ func ProjectIdentity(root string, remotes []gitx.Remote) (kind, identity string)
 		return IdentityRemote, gitx.StripUserinfo(remotes[0].URL)
 	}
 	return IdentityPath, root
+}
+
+// ProjectRoot returns the folder that stands for repo's project: the
+// repository's main working tree, so a linked Git worktree (or jj
+// workspace) and its main working copy are one project when the path
+// is the identity, and project.json never names a workspace that may
+// be removed; repo's own folder if the main one is bare. See
+// docs/DESIGN.md, "Project: what you give the agent".
+func ProjectRoot(ctx context.Context, repo *gitx.Repo) (string, error) {
+	main, ok, err := repo.MainWorkTree(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return repo.Dir, nil
+	}
+	return main, nil
 }
 
 // storedRemotes returns remotes as project.json stores them: never nil,

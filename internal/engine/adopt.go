@@ -66,18 +66,26 @@ func (e *Engine) AdoptFolder(ctx context.Context, dir string) (*Adopted, error) 
 	if err != nil {
 		return nil, err
 	}
+	held, err := e.s.Lock(ctx, store.FolderLock(store.FolderKey(repo.Dir)))
+	if err != nil {
+		return nil, err
+	}
+	defer held.Release()
+	return e.adoptHeld(ctx, repo)
+}
+
+// adoptHeld is AdoptFolder once the folder's lock is held: workspace
+// add calls it under the lock it holds already.
+func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo) (*Adopted, error) {
 	top := repo.Dir
 	key := store.FolderKey(top)
 	intentPath, err := e.s.AdoptPath(key)
 	if err != nil {
 		return nil, err
 	}
-	held, err := e.s.Lock(ctx, store.FolderLock(key))
-	if err != nil {
+	if err := e.checkNotRemoving(top); err != nil {
 		return nil, err
 	}
-	defer held.Release()
-
 	intent, hasIntent, err := e.readAdoptIntent(intentPath, top)
 	if err != nil {
 		return nil, err
@@ -250,16 +258,20 @@ func (e *Engine) AdoptStatus(dir string) (*AdoptState, error) {
 // lock, settling an intent left there (see adoptedAlready); done is false
 // if it isn't a checkout (any more).
 func (e *Engine) adoptedAt(ctx context.Context, top string) (out *Adopted, done bool, err error) {
-	key := store.FolderKey(top)
-	intentPath, err := e.s.AdoptPath(key)
-	if err != nil {
-		return nil, false, err
-	}
-	held, err := e.s.Lock(ctx, store.FolderLock(key))
+	held, err := e.s.Lock(ctx, store.FolderLock(store.FolderKey(top)))
 	if err != nil {
 		return nil, false, err
 	}
 	defer held.Release()
+	return e.settleHeld(ctx, top)
+}
+
+// settleHeld is adoptedAt once the folder's lock is held.
+func (e *Engine) settleHeld(ctx context.Context, top string) (out *Adopted, done bool, err error) {
+	intentPath, err := e.s.AdoptPath(store.FolderKey(top))
+	if err != nil {
+		return nil, false, err
+	}
 	intent, hasIntent, err := e.readAdoptIntent(intentPath, top)
 	if err != nil {
 		return nil, false, err
@@ -384,7 +396,11 @@ func (e *Engine) resumeAdopt(ctx context.Context, repo *gitx.Repo, intent adoptI
 	if err != nil {
 		return false, "", err
 	}
-	kind, ident := ProjectIdentity(repo.Dir, remotes)
+	root, err := ProjectRoot(ctx, repo)
+	if err != nil {
+		return false, "", err
+	}
+	kind, ident := ProjectIdentity(root, remotes)
 	switch {
 	case w.Tombstone || w.Owner != "" || len(w.Checkouts) > 0 || w.PendingEvent != nil || w.ReservedBy != "":
 		return false, fmt.Sprintf("worktree %s, from an interrupted adopt of %s, is in use elsewhere now; left as it is", w.ID, repo.Dir), nil

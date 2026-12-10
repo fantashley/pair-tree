@@ -310,6 +310,11 @@ func TestAntigravitySession(t *testing.T) {
 			}
 		}
 	})
+	// The subagent's conversation isn't marked shared: strict mode
+	// doesn't deny its tools.
+	if s, err := e.eng.Session(AntigravityAgent, sub); err != nil || s.Shared != nil || !strings.Contains(s.Unbound, parent) {
+		t.Fatalf("subagent session %+v %v", s, err)
+	}
 	for _, p := range []string{"a.txt", "b.txt", "bg.txt", "sub.txt"} {
 		if a := e.author(p); a != antigravityAuthor() {
 			t.Fatalf("%s by %+v", p, a)

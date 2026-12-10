@@ -404,7 +404,11 @@ func (e *Engine) adopt(ctx context.Context, w *Worktree, dir string, fresh bool)
 	if err != nil {
 		return nil, err
 	}
-	kind, ident := ProjectIdentity(repo.Dir, remotes)
+	root, err := ProjectRoot(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+	kind, ident := ProjectIdentity(root, remotes)
 	if id := ProjectID(kind, ident); id != w.Project {
 		return nil, fmt.Errorf("%s belongs to project %s (%s %s), not to worktree %s's project %s",
 			repo.Dir, id, kind, ident, w.ID, w.Project)
@@ -425,6 +429,12 @@ func (e *Engine) adopt(ctx context.Context, w *Worktree, dir string, fresh bool)
 	}
 	if err := e.checkPathFree(co.Path); err != nil {
 		return nil, err
+	}
+	if !fresh {
+		// AdoptFolder checked it under the same folder lock.
+		if err := e.checkNotRemoving(co.Path); err != nil {
+			return nil, err
+		}
 	}
 	if fresh && (w.Owner != "" || len(w.Checkouts) > 0 || w.PendingEvent != nil || w.ReservedBy != "" || st.Seq != 0) {
 		return nil, fmt.Errorf("worktree %s %w", w.ID, errAdoptTaken)
@@ -489,6 +499,9 @@ func (e *Engine) register(ctx context.Context, w *Worktree, co *Checkout) error 
 	if err := e.atStep("register"); err != nil {
 		return err
 	}
+	if err := e.checkNoRemoveAbove(co.Path); err != nil {
+		return err
+	}
 	listed := *w
 	listed.Checkouts = append(slices.Clone(w.Checkouts), CheckoutRef{ID: co.ID, Path: co.Path})
 	if err := e.s.WriteJSON(wtPath, &listed); err != nil {
@@ -517,9 +530,31 @@ func (e *Engine) projectFolder(ctx context.Context, w *Worktree, p *Project) (*g
 			errs = append(errs, err)
 			continue
 		}
-		if ProjectID(ProjectIdentity(repo.Dir, remotes)) != w.Project {
+		root, err := ProjectRoot(ctx, repo)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		// A worktree recorded in a linked worktree of a repository
+		// without remotes before linked worktrees shared their main's
+		// project has the linked folder's identity.
+		if ProjectID(ProjectIdentity(root, remotes)) != w.Project && ProjectID(ProjectIdentity(repo.Dir, remotes)) != w.Project {
 			errs = append(errs, fmt.Errorf("%s is no longer a repository of project %s", repo.Dir, w.Project))
 			continue
+		}
+		if root != repo.Dir {
+			// Managed checkouts go in the main working copy, never in a
+			// workspace, which `workspace remove` deletes.
+			main, err := gitx.Open(ctx, root)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			if remotes, err = main.Remotes(ctx); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			repo = main
 		}
 		return repo, remotes, nil
 	}

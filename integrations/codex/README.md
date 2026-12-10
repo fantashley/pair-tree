@@ -65,7 +65,7 @@ To remove it: `codex plugin remove pair-tree@pair-tree`, then
 
 | Hook | What Pairtree does |
 |---|---|
-| `SessionStart` | Binds the session to the checkout's owner thread (making one for a detached worktree), with a lease on the Codex process that runs it. A new session from the same process (`/new`, `/clear`, `/resume`) takes the lease over if the one before is idle (no turn open, no subagent or tool running); a session from another process, or while the one before is still working, isn't recorded, and says so. |
+| `SessionStart` | Binds the session to the checkout's owner thread (making one for a detached worktree), with a lease on the Codex process that runs it. A new session from the same process (`/new`, `/clear`, `/resume`) takes the lease over if the one before is idle (no turn open, no subagent or tool running); a session from another process, or while the one before is still working, isn't recorded, and says so, naming `pair-tree workspace add` for a folder of its own. |
 | `UserPromptSubmit` | Syncs your edits, then records the prompt. |
 | `PreToolUse` | Opens a tool window (syncing your edits first). Denies the tool if a revert of the thread revoked this session, or while the thread is being reverted. |
 | `PostToolUse` | Records the tool's changes as Codex's, with its model, and closes its window. |
@@ -129,6 +129,10 @@ So:
 * `tool_window_limit`: how long a tool may run before its window is
   treated as abandoned (default `10m`). Raise it if you let shell
   commands run longer.
+* `shared_checkout`: `"warn"` (default) lets a session refused because
+  another live session records the checkout's thread run unrecorded;
+  `"deny"` blocks all of its tools, so it can't change files no one
+  records. `pair-tree workspace add` gives it a folder of its own.
 
 `PAIRTREE_AGENT_PID` overrides the process the session's lease names,
 should Pairtree fail to find Codex among the hook's parent processes;

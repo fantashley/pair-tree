@@ -275,3 +275,82 @@ func TOMLString(s string) string {
 	_ = enc.Encode(s) // a string always encodes
 	return strings.ReplaceAll(strings.TrimSuffix(b.String(), "\n"), "\x7f", `\u007f`)
 }
+
+// MinWorkspaceVersion is the oldest jj whose `workspace add --colocate`
+// gives a new workspace a Git worktree, which Pairtree needs to adopt it
+// (see docs/DESIGN.md, "Workspaces: a folder per agent session").
+var MinWorkspaceVersion = Version{0, 46, 0}
+
+// Commits resolves revset in the jj repository at dir to its commits'
+// IDs. It snapshots dir's working copy first, as jj does by default, so
+// @ and @- mean what they do for the person there.
+func (j *JJ) Commits(ctx context.Context, dir, revset string) ([]string, error) {
+	out, err := j.run(ctx, dir, "log", "--no-graph", "-T", `commit_id ++ "\n"`, "-r", revset)
+	if err != nil {
+		return nil, err
+	}
+	return strings.Fields(string(out)), nil
+}
+
+// Empty reports whether the commit revset (one commit) changes nothing
+// against its parents, without snapshotting a working copy.
+func (j *JJ) Empty(ctx context.Context, dir, revset string) (bool, error) {
+	out, err := j.run(ctx, dir, "--ignore-working-copy", "log", "--no-graph", "-T", `if(empty, "empty", "changed") ++ "\n"`, "-r", revset)
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) == "empty", nil
+}
+
+// Workspace is a jj workspace: its name and root folder.
+type Workspace struct {
+	Name string
+	Root string
+}
+
+// Workspaces lists the workspaces of the jj repository at dir, without
+// snapshotting a working copy.
+func (j *JJ) Workspaces(ctx context.Context, dir string) ([]Workspace, error) {
+	out, err := j.run(ctx, dir, "--ignore-working-copy", "workspace", "list", "-T", `name ++ "\t" ++ root ++ "\n"`)
+	if err != nil {
+		return nil, err
+	}
+	var list []Workspace
+	for _, line := range strings.Split(string(out), "\n") {
+		name, root, ok := strings.Cut(line, "\t")
+		if ok {
+			list = append(list, Workspace{Name: name, Root: root})
+		}
+	}
+	return list, nil
+}
+
+// AddWorkspace runs `jj workspace add --colocate --name name -r commit
+// target` in dir, a workspace of the repository. jj snapshots dir's
+// working copy first. It returns jj's warnings.
+func (j *JJ) AddWorkspace(ctx context.Context, dir, name, commit, target string) ([]string, error) {
+	var stderr bytes.Buffer
+	if _, err := j.runErr(ctx, dir, &stderr, "workspace", "add", "--colocate", "--name", name, "-r", commit, "--", target); err != nil {
+		return nil, err
+	}
+	return Warnings(stderr.String()), nil
+}
+
+// ForgetWorkspace runs `jj workspace forget name` in dir without
+// snapshotting dir's working copy; jj removes the workspace's Git
+// worktree too.
+func (j *JJ) ForgetWorkspace(ctx context.Context, dir, name string) error {
+	_, err := j.run(ctx, dir, "--ignore-working-copy", "workspace", "forget", "--", name)
+	return err
+}
+
+// Keeps reports whether jj's history keeps commit: it is an ancestor of
+// one of the repository's visible heads. It snapshots no working copy.
+func (j *JJ) Keeps(ctx context.Context, dir, commit string) (bool, error) {
+	out, err := j.run(ctx, dir, "--ignore-working-copy", "log", "--no-graph", "-T", `commit_id ++ "\n"`,
+		"-r", "present("+commit+") & ::visible_heads()")
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) != "", nil
+}

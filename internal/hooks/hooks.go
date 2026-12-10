@@ -443,8 +443,20 @@ func (h *handler) holdLease(held *store.Locks, s *engine.Session, t *engine.Thre
 		return false, err
 	}
 	if other != nil {
-		if s.Lease != nil {
+		if s.Shared == nil || s.Shared.With != other.ID || s.Shared.Agent != other.Agent {
+			// Another session took the thread while this one's lease
+			// ended (or another holds it now): it shares the thread.
 			s.Lease = nil
+			if launching, err := h.launchingInProcess(t.ID, other); err != nil {
+				return false, err
+			} else if !launching {
+				s.Shared = h.shared(t.ID, other)
+				if s.Checkout != "" {
+					// Its own checkout's settings decide, wherever
+					// this tool runs.
+					s.Shared.Checkout = s.Checkout
+				}
+			}
 			return false, h.eng.SaveSession(s)
 		}
 		return false, nil
@@ -767,6 +779,17 @@ func (h *handler) toolStart() error {
 	if err != nil {
 		return err
 	}
+	if s != nil && (s.Thread == "" || s.Unbound != "") {
+		// Strict mode: a session refused for sharing a thread runs no
+		// tool. (A bound one that lost its lease is decided once its
+		// lease is arbitrated, below: the thread may be free again.)
+		if denied, err := h.denyShared(s); denied || err != nil {
+			return err
+		}
+	}
+	if s != nil && h.denyDisplaced(s) {
+		return nil
+	}
 	if s == nil || s.Thread == "" {
 		h.denyIfCheckoutReverting()
 		return nil
@@ -851,9 +874,55 @@ func (h *handler) toolStart() error {
 	case h.reverting != "":
 		h.deny(h.revertingReason(h.reverting))
 	case !h.recording:
+		if cur, serr := h.session(); serr == nil && cur != nil {
+			if denied, derr := h.denyShared(cur); denied || derr != nil {
+				return errors.Join(err, derr)
+			}
+			if h.denyDisplaced(cur) {
+				// Resumed in another process meanwhile.
+				return err
+			}
+		}
 		h.denyIfCheckoutReverting()
 	}
 	return err
+}
+
+// denyDisplaced denies the tool in strict mode to a process running the
+// session s whose lease names another process, and reports whether it
+// did.
+func (h *handler) denyDisplaced(s *engine.Session) bool {
+	if h.ev.human() || !h.displacedDenied(s) {
+		return false
+	}
+	h.deny(fmt.Sprintf("Pairtree: session %s now runs in another process (%d), which Pairtree records; this one isn't recorded, and its tools are blocked (\"shared_checkout\": \"deny\"). "+
+		"For a recorded folder of its own, run `pair-tree workspace add` and start %s in the folder it prints.", s.ID, s.Lease.PID, h.displayName()))
+	return true
+}
+
+// sharedHere reports whether the shared mark sh was made by this hook's
+// process (or by one Pairtree couldn't find).
+func (h *handler) sharedHere(sh *engine.Shared) bool {
+	if sh.PID == 0 {
+		return true
+	}
+	p := h.findAgent()
+	return p != nil && p.PID == sh.PID && p.Start == sh.Start
+}
+
+// denyShared denies the tool in strict mode to the session s, marked
+// shared, unless it has become a subagent's conversation its holder's
+// launch covers, or the tool is a human's.
+func (h *handler) denyShared(s *engine.Session) (bool, error) {
+	if s.Shared == nil || h.ev.human() || !h.sharedDenied(s.Shared) {
+		return false, nil
+	}
+	launching, err := h.launchingInProcess(s.Shared.Thread, &engine.Session{ID: s.Shared.With, Agent: s.Shared.Agent, Lease: h.holderLease(s.Shared)})
+	if err != nil || launching {
+		return false, err
+	}
+	h.deny(h.sharedReason(s.Shared) + " Its tools are blocked (\"shared_checkout\": \"deny\").")
+	return true, nil
 }
 
 // denyIfCheckoutReverting denies the tool while the owner thread of the
@@ -1683,6 +1752,19 @@ func (h *handler) abortedRunning(held *store.Locks, s *engine.Session, t *engine
 // nothing.
 func (h *handler) sessionEnd() error {
 	s, err := h.session()
+	if err == nil && s != nil && s.Lease == nil && s.Shared != nil && h.sharedHere(s.Shared) {
+		// A refused session ended: it no longer shares the checkout,
+		// though its process (a daemon) may live on.
+		thread := s.Shared.Thread
+		return h.withThreadLocks(thread, func(held *store.Locks) error {
+			s, err := h.session()
+			if err != nil || s == nil || s.Lease != nil || s.Shared == nil || s.Shared.Thread != thread || !h.sharedHere(s.Shared) {
+				return err
+			}
+			s.Shared = nil
+			return h.eng.SaveSession(s)
+		})
+	}
 	if err != nil || s == nil || s.Thread == "" || s.Lease == nil || !h.ownsLease(s.Lease) {
 		return err
 	}

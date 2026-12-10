@@ -427,7 +427,7 @@ func TestEventProcess(t *testing.T) {
 func TestEventTakeover(t *testing.T) {
 	e := newEnv(t)
 	e.bindContract("s1")
-	if res, _ := e.event(map[string]any{"event": EventSessionStart, "session": "s2", "source": "startup"}); !strings.Contains(res.Warning, "another live session (s1)") {
+	if res, _ := e.event(map[string]any{"event": EventSessionStart, "session": "s2", "source": "startup"}); !strings.Contains(res.Warning, "another live session (s1,") {
 		t.Fatalf("startup: %+v", res)
 	}
 	e.mustEvent(map[string]any{"event": EventSessionStart, "session": "s3", "source": "new"})
@@ -652,7 +652,7 @@ func TestEventTakeoverOtherAgent(t *testing.T) {
 	e.agent = nil
 	e.bindContract("p1")
 	out, _ := e.hook(map[string]any{"hook_event_name": SessionStart, "session_id": "c1", "source": "clear"})
-	if out == nil || !strings.Contains(out.SystemMessage, "another live session (p1)") {
+	if out == nil || !strings.Contains(out.SystemMessage, "another live session (p1,") {
 		t.Fatalf("SessionStart: %+v", out)
 	}
 	if l := e.contractSession("p1").Lease; l == nil {

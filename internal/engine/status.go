@@ -81,6 +81,9 @@ type CheckoutStatus struct {
 	// next sync finishes it.
 	Closing  bool            `json:"closing,omitempty"`
 	Sessions []SessionStatus `json:"sessions,omitempty"`
+	// Shared are the sessions not recorded because one of Sessions
+	// holds the thread (see Session.Shared).
+	Shared []Session `json:"shared,omitempty"`
 	// Released are sessions whose stale leases status released.
 	Released []string `json:"released,omitempty"`
 	Warnings []string `json:"warnings,omitempty"`
@@ -159,6 +162,17 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 	if p := co.Pending; p != nil {
 		st.Pending = &PendingSummary{Batch: p.Batch, Ops: len(p.Ops)}
 	}
+	if err := e.localStatus(ctx, co, w, head, repo, st); err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// localStatus fills in st what the checkout co of w holds that its last
+// sync didn't see, against the worktree's head: the commit HEAD is at,
+// the local and remote changes, rescued saves, conflicts and the work
+// on them no sync records. It writes nothing.
+func (e *Engine) localStatus(ctx context.Context, co *Checkout, w *Worktree, head *State, repo *gitx.Repo, st *CheckoutStatus) error {
 	var headWarning string
 	switch commit, err := repo.Head(ctx); {
 	case err == nil:
@@ -175,7 +189,7 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 		included: w.Included, cache: co.Stat, consumed: consumedSlots(co),
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	st.Warnings = sc.warnings
 	if headWarning != "" {
@@ -191,7 +205,7 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 	}
 	paths, unrecorded, err := classifyLocal(co, head.Manifest, sc)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	st.Unrecorded = unrecorded
 	st.Local = diffManifests(co.Synced.View(), sc.disk, paths)
@@ -204,7 +218,7 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 	}
 	slices.Sort(all)
 	st.Remote = diffManifests(co.Synced.Manifest, head.Manifest, slices.Compact(all))
-	return st, nil
+	return nil
 }
 
 // classifyLocal sorts the paths a scan of the checkout looked at into
@@ -459,6 +473,20 @@ func (e *Engine) threadStatus(ctx context.Context, thread string, st *CheckoutSt
 			return err
 		}
 		st.Sessions = append(st.Sessions, SessionStatus{s, state})
+	}
+	all, err := e.Sessions()
+	if err != nil {
+		return err
+	}
+	for _, s := range all {
+		if s.Shared == nil || s.Shared.Thread != thread {
+			continue
+		}
+		if live, err := e.SharedLive(s.Shared); err != nil {
+			return err
+		} else if live {
+			st.Shared = append(st.Shared, s)
+		}
 	}
 	turn, err := e.Turn(thread)
 	if err != nil {
