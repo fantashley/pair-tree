@@ -4,16 +4,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fantashley/pair-tree/internal/gittest"
 	"github.com/fantashley/pair-tree/internal/gitx"
 	"github.com/fantashley/pair-tree/internal/jjx"
+	"github.com/fantashley/pair-tree/internal/store"
 )
 
 // jjProject builds a Git repository with one commit, a remote-tracking
@@ -465,6 +468,89 @@ func TestJJForRecordedJJ(t *testing.T) {
 	j, warn, err = jjFor(context.Background(), proj, Manifest{}, base)
 	if j != nil || err != nil || !strings.Contains(warn, "jj's folder, in its tree") {
 		t.Errorf("%v %q %v", j, warn, err)
+	}
+}
+
+// A head whose conflict on a .jj path has no ours side (nothing of it
+// on disk) mounts without jj too, and the warning names the first such
+// path in sorted order.
+func TestMountJJRecordedConflict(t *testing.T) {
+	e := newEngine(t)
+	r := fakeJJProject(t)
+	w := create(t, e, CreateOptions{Repo: r.Dir}).Worktree
+	hash, err := testPutBlob(e, []byte("theirs\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ent := File(ModeFile, hash)
+	held, err := e.s.Lock(context.Background(), store.WorktreeLock(w.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := e.s.WorktreeLog(w.ID, EditsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recs []any
+	for i, p := range []string{".jj/z", ".jj/b", ".JJ/c"} {
+		md := Entry{Type: TypeConflict, Kind: ConflictModifyDelete, Base: &ent, Theirs: &ent}
+		recs = append(recs, &Edit{Seq: int64(i + 1), Time: time.Now().UTC(), Op: OpWrite, Path: p, After: &md,
+			Author: Author{Kind: AuthorHuman, Name: "test"}, Origin: OriginConflict})
+	}
+	if _, err := log.Append(held, store.NewID(store.PrefixBatch), recs); err != nil {
+		t.Fatal(err)
+	}
+	held.Release()
+	// Their disk form has nothing in .jj.
+	if files, _ := diskFiles(headOf(t, e, w.ID).Manifest); slices.ContainsFunc(slices.Collect(maps.Keys(files)), IsJJ) {
+		t.Fatalf("disk form holds a .jj path: %v", files)
+	}
+	findJJ = func(context.Context) (*jjx.JJ, error) { return &jjx.JJ{Path: "/nonexistent/jj"}, nil }
+	t.Cleanup(func() { findJJ = jjx.Find })
+	for range 3 {
+		res := mount(t, e, MountOptions{Worktree: w.ID, Dir: tempDir(t)})
+		if res.JJ || !hasWarning(res, "records .JJ/c, in jj's folder") {
+			t.Fatalf("mount: %+v", res)
+		}
+	}
+}
+
+// fixTrunk sets trunk() to root() once: if even that doesn't resolve,
+// it fails rather than setting it again.
+func TestFixTrunkRootFails(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "log")
+	t.Setenv("STUB_LOG", log)
+	stub := filepath.Join(t.TempDir(), "jj")
+	script := "#!/bin/sh\n" + `echo "$*" >> "$STUB_LOG"
+case "$*" in
+*"config set"*|*"config unset"*) ;;
+*) echo "Config error: broken" >&2; exit 1 ;;
+esac
+`
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	j := &jjx.JJ{Path: stub}
+	for _, carried := range []bool{false, true} {
+		os.Remove(log)
+		warnings, err := fixTrunk(context.Background(), j, t.TempDir(), carried)
+		if err == nil || !strings.Contains(err.Error(), "trunk() doesn't resolve in the checkout") {
+			t.Errorf("carried %v: %v", carried, err)
+		}
+		want := 1
+		if carried {
+			want = 2
+		}
+		if len(warnings) != 0 {
+			t.Errorf("carried %v: warnings %q returned with an error", carried, warnings)
+		}
+		data, _ := os.ReadFile(log)
+		if n := strings.Count(string(data), "config set"); n != 1 {
+			t.Errorf("carried %v: root() set %d times:\n%s", carried, n, data)
+		}
+		if n := strings.Count(string(data), " log "); n != want+1 {
+			t.Errorf("carried %v: trunk() checked %d times:\n%s", carried, n, data)
+		}
 	}
 }
 

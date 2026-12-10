@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,11 +28,14 @@ var findJJ = jjx.Find
 // jjFor decides whether a managed checkout of the project at proj is a
 // jj checkout: the project has a .jj folder at its top level, jj is on
 // PATH and new enough, and the project's jj repository is colocated with
-// its Git repository. files is the head the checkout will hold, base its
-// base commit ("" for none); neither may hold a top-level .jj. It
+// its Git repository. head is the worktree's head manifest, conflicts
+// as entries (a conflict's sides are at or below its path, so its path
+// stands for them all), base its base commit ("" for none); neither may
+// hold a top-level .jj, and the warning names the first such path in
+// sorted order. It
 // returns nil and a warning when the project is a jj project but the
 // checkout can't be one, and nil and no warning when the project isn't.
-func jjFor(ctx context.Context, proj *gitx.Repo, files Manifest, base string) (*jjx.JJ, string, error) {
+func jjFor(ctx context.Context, proj *gitx.Repo, head Manifest, base string) (*jjx.JJ, string, error) {
 	fi, err := os.Lstat(filepath.Join(proj.Dir, JJDir))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, "", nil
@@ -50,7 +54,7 @@ func jjFor(ctx context.Context, proj *gitx.Repo, files Manifest, base string) (*
 		}
 		return nil, fmt.Sprintf("the project is a jj repository, but %v; %s", err, plain), nil
 	}
-	for p := range files {
+	for _, p := range slices.Sorted(maps.Keys(head)) {
 		if IsJJ(p) {
 			return nil, fmt.Sprintf("the project is a jj repository, but the worktree records %s, in jj's folder; %s", p, plain), nil
 		}
@@ -182,7 +186,8 @@ func (e *Engine) setupJJ(ctx context.Context, j *jjx.JJ, proj, clone *gitx.Repo,
 // as root(). It returns a warning for each step taken.
 func fixTrunk(ctx context.Context, j *jjx.JJ, dir string, carried bool) ([]string, error) {
 	var warnings []string
-	for attempt := 0; ; attempt++ {
+	setRoot := false
+	for {
 		rerr := j.Resolves(ctx, dir, "trunk()", "trunk()")
 		if rerr == nil {
 			return warnings, nil
@@ -195,15 +200,17 @@ func fixTrunk(ctx context.Context, j *jjx.JJ, dir string, carried bool) ([]strin
 			return nil, rerr
 		}
 		switch {
-		case carried && attempt == 0:
+		case carried:
 			if err := j.ConfigUnsetRepo(ctx, dir, jjTrunk); err != nil {
 				return nil, err
 			}
+			carried = false
 			warnings = append(warnings, fmt.Sprintf("the project's trunk() doesn't resolve in the checkout, so it isn't carried: %v", rerr))
-		case attempt <= 1:
+		case !setRoot:
 			if err := j.ConfigSetRepo(ctx, dir, jjTrunk, "root()"); err != nil {
 				return nil, err
 			}
+			setRoot = true
 			warnings = append(warnings, fmt.Sprintf("trunk() doesn't resolve in the checkout, so it is root() there: %v", rerr))
 		default:
 			return nil, fmt.Errorf("trunk() doesn't resolve in the checkout: %w", rerr)

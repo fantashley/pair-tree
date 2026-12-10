@@ -266,11 +266,12 @@ func Warnings(stderr string) []string {
 }
 
 // TOMLString quotes s as a TOML basic string, which jj's config commands
-// take as a value: JSON's string syntax, without HTML escaping, is one.
+// take as a value: JSON's string syntax, without HTML escaping, is one,
+// once DEL, which JSON leaves alone and TOML forbids, is escaped too.
 func TOMLString(s string) string {
 	var b bytes.Buffer
 	enc := json.NewEncoder(&b)
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(s) // a string always encodes
-	return strings.TrimSuffix(b.String(), "\n")
+	return strings.ReplaceAll(strings.TrimSuffix(b.String(), "\n"), "\x7f", `\u007f`)
 }

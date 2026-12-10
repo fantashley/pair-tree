@@ -373,18 +373,21 @@ export function pairtree(pi: ExtensionAPI, opts: Options = {}) {
 			}
 			state.seen.add(m);
 			// A queued message delivered after the agent replied: that
-			// reply ends the turn before. The new turn is set before
-			// anything is awaited, so the state stays consistent should
-			// events ever overlap; the earlier turn's end is still sent
-			// first.
+			// reply ends the turn before. The new turn is set, and the
+			// earlier turn's end and the prompt are both queued, before
+			// anything is awaited: should events ever overlap, a tool
+			// call in between names the new turn and is sent after its
+			// prompt.
 			const { turn: before, reply } = state;
 			const turn = randomUUID();
 			state.turn = turn;
 			state.reply = undefined;
-			if (before !== undefined && reply !== undefined) {
-				await send(ctx, { event: "turn.end", turn: before, reply: reply.text, model: reply.model ?? state.model });
-			}
-			const res = await send(ctx, { event: "prompt", text: textOf(m.content), turn });
+			const end =
+				before !== undefined && reply !== undefined
+					? send(ctx, { event: "turn.end", turn: before, reply: reply.text, model: reply.model ?? state.model })
+					: undefined;
+			const prompt = send(ctx, { event: "prompt", text: textOf(m.content), turn });
+			const [, res] = await Promise.all([end, prompt]);
 			if (res.context) {
 				state.context = res.context;
 			}

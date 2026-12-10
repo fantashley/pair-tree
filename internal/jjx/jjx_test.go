@@ -32,6 +32,7 @@ func TestTOMLString(t *testing.T) {
 		"latest(main@origin)": `"latest(main@origin)"`,
 		"true":                `"true"`,
 		"a<b>&c\\d\n":         `"a<b>&c\\d\n"`,
+		"del\x7f\x01":         `"del\u007f\u0001"`,
 	} {
 		if got := TOMLString(in); got != want {
 			t.Errorf("%q: %s, want %s", in, got, want)

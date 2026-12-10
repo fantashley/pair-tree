@@ -297,7 +297,7 @@ describe("a turn", () => {
 		assert.equal(evs[3].turn, evs[2].turn);
 	});
 
-	it("starts the new turn before the earlier one's end is sent", async () => {
+	it("sends the earlier turn's end and the new prompt before an overlapping tool call", async () => {
 		const { pi, ctx, stub } = setup();
 		await pi.emit("session_start", { reason: "startup" }, ctx);
 		await pi.emit("message_end", { message: user("Slow") }, ctx);
@@ -309,11 +309,12 @@ describe("a turn", () => {
 		const evs = stub.events().slice(1);
 		assert.deepEqual(
 			evs.map((e) => e.event),
-			["prompt", "turn.end", "tool.start", "prompt"],
+			["prompt", "turn.end", "prompt", "tool.start"],
 		);
 		assert.equal(evs[1].turn, evs[0].turn);
 		assert.equal(evs[1].reply, "Slow done.");
-		assert.equal(evs[2].turn, evs[3].turn);
+		assert.equal(evs[2].text, "And then this");
+		assert.equal(evs[3].turn, evs[2].turn);
 		assert.notEqual(evs[2].turn, evs[0].turn);
 	});
 

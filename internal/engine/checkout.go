@@ -556,7 +556,7 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 	}
 
 	// A jj project's checkout is a jj repository too, if it can be.
-	jj, jjWarn, err := jjFor(ctx, proj, files, w.BaseCommit)
+	jj, jjWarn, err := jjFor(ctx, proj, st.Manifest, w.BaseCommit)
 	if err != nil {
 		return nil, err
 	}
