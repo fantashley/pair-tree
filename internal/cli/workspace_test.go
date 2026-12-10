@@ -49,3 +49,35 @@ func TestWorkspaceCLI(t *testing.T) {
 		t.Fatalf("remove agent: exit %d\nstdout: %s\nstderr: %s", code, out, errs)
 	}
 }
+
+func TestWorkspaceForkCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	t.Chdir(r.Dir)
+	if code, _, errs := run(t, "workspace", "add", "--fork"); code != 3 || !strings.Contains(errs, "not in a checkout") {
+		t.Fatalf("add --fork outside a checkout: exit %d: %s", code, errs)
+	}
+	code, out, errs := run(t, "adopt", "--json")
+	var adopted struct {
+		Worktree struct{ ID string }
+	}
+	if code != 0 || json.Unmarshal([]byte(out), &adopted) != nil || adopted.Worktree.ID == "" {
+		t.Fatalf("adopt: exit %d\nstdout: %s\nstderr: %s", code, out, errs)
+	}
+	if code, out, errs := run(t, "thread", "create", "--prompt", "first prompt", "--worktree", adopted.Worktree.ID); code != 0 {
+		t.Fatalf("thread create: exit %d\nstdout: %s\nstderr: %s", code, out, errs)
+	}
+	code, out, errs = run(t, "workspace", "add", "f", "--fork")
+	path := strings.TrimSpace(out)
+	if code != 0 || path != r.Dir+"-f" || !strings.Contains(errs, "a fork of thread") {
+		t.Fatalf("add --fork: exit %d\nstdout: %s\nstderr: %s", code, out, errs)
+	}
+	code, out, errs = run(t, "workspace", "add", "g", "--fork", "--json")
+	var added struct {
+		Thread     string
+		ForkedFrom struct{ Thread string } `json:"forked_from"`
+	}
+	if code != 0 || json.Unmarshal([]byte(out), &added) != nil || added.Thread == "" || added.ForkedFrom.Thread == "" {
+		t.Fatalf("add --fork --json: exit %d\nstdout: %s\nstderr: %s", code, out, errs)
+	}
+}

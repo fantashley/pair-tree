@@ -269,6 +269,10 @@ func (e *Engine) DeleteThread(ctx context.Context, thread string, force bool) (*
 		if err := e.CheckNotReverting(thread); err != nil {
 			return err
 		}
+		// A `workspace add --fork` still making it.
+		if err := e.checkNoForkAdd(thread); err != nil {
+			return err
+		}
 		for _, ref := range p.Checkouts {
 			if err := e.checkSettled(ref); err != nil {
 				return err

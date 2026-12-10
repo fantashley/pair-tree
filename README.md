@@ -198,6 +198,17 @@ nothing keeps (changes not synced or not committed, conflicts, ignored
 files) unless `--force`. Both commands finish an interrupted run when
 run again.
 
+To start the parallel agent from the current conversation, add
+`--fork`: the new folder's worktree belongs to a fork of the current
+checkout's thread, and the first agent session started there continues
+it, with its conversation as context (the folder still starts at `@-`
+or `HEAD`, and a note at the end of the fork's conversation lists the
+uncommitted changes left behind):
+
+```sh
+cd "$(pair-tree workspace add --fork)" && claude
+```
+
 A session refused for sharing a checkout says which command to run, and
 `pair-tree status` lists such sessions. To have their tools blocked
 instead of running unrecorded, put `"shared_checkout": "deny"` in

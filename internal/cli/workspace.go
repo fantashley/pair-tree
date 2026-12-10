@@ -27,7 +27,7 @@ recorded in a thread of its own.`,
 func (a *app) workspaceAddCommand() *cobra.Command {
 	var opts engine.WorkspaceAddOptions
 	cmd := &cobra.Command{
-		Use:   "add [NAME] [--dir DIR] [--revision REV] [--git]",
+		Use:   "add [NAME] [--dir DIR] [--revision REV] [--git] [--fork]",
 		Short: "Make a workspace of the repository here and adopt it",
 		Long: `Make a workspace of the repository around the current folder and adopt
 it as a checkout. It prints the new folder's path on stdout and nothing
@@ -41,6 +41,14 @@ starts at the parent of jj's working-copy commit (@-), or Git's HEAD, or
 --revision REV; uncommitted changes stay where they are. A colocated jj
 repository gets a jj workspace (jj 0.46 or later); --git makes a Git
 worktree instead, where jj doesn't work.
+
+With --fork, the new folder's worktree belongs to a fork of the thread
+of the checkout here: a new thread with a copy of its conversation. The
+first agent session started in the folder continues that thread, and is
+given the conversation as context. Uncommitted changes here still stay
+here: a message at the end of the fork's conversation lists them.
+
+    cd "$(pair-tree workspace add --fork)" && claude
 
 An add that was interrupted is finished by running the same command
 again; pair-tree workspace remove --force DIR cancels it.`,
@@ -67,6 +75,10 @@ again; pair-tree workspace remove --force DIR cancels it.`,
 				what = "finished adding"
 			}
 			a.diag("%s %s workspace %q at %s: checkout %s of worktree %s.", what, res.VCS, res.Name, shortID(res.Base), res.Checkout, res.Worktree)
+			if res.ForkedFrom != nil {
+				a.diag("Its worktree belongs to thread %s, a fork of thread %s at #%d: the first agent session started there continues it, with its conversation.",
+					res.Thread, res.ForkedFrom.Thread, res.ForkedFrom.Event)
+			}
 			ref := res.Path
 			if cwd, err := os.Getwd(); err == nil {
 				if p, err := a.eng.ResolveWorkspace(cmd.Context(), res.Name, cwd); err == nil && p == res.Path {
@@ -81,6 +93,7 @@ again; pair-tree workspace remove --force DIR cancels it.`,
 	cmd.Flags().StringVar(&opts.Target, "dir", "", "the new folder (default: <parent>/<repo>-NAME beside the main working copy)")
 	cmd.Flags().StringVar(&opts.Revision, "revision", "", "the commit to start at (default: @- in jj, else HEAD)")
 	cmd.Flags().BoolVar(&opts.Git, "git", false, "make a Git worktree, even in a jj repository")
+	cmd.Flags().BoolVar(&opts.Fork, "fork", false, "make the folder's worktree a fork's: a new thread copying this checkout's thread's conversation")
 	return cmd
 }
 

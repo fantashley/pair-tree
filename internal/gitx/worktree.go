@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -210,5 +211,36 @@ func (r *Repo) IgnoredFiles(ctx context.Context) ([]string, error) {
 			paths = append(paths, p)
 		}
 	}
+	return paths, nil
+}
+
+// ChangedSince returns, sorted, the paths where the working tree
+// differs from commit: tracked files changed (staged or not) or deleted
+// since commit, and untracked files Git doesn't ignore.
+func (r *Repo) ChangedSince(ctx context.Context, commit string) ([]string, error) {
+	out, err := run(ctx, r.Dir, "diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", commit, "--")
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, p := range splitZ(out) {
+		if p != "" {
+			seen[p] = true
+		}
+	}
+	out, err = run(ctx, r.Dir, "ls-files", "-z", "--others", "--exclude-standard")
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range splitZ(out) {
+		if p != "" {
+			seen[p] = true
+		}
+	}
+	paths := make([]string, 0, len(seen))
+	for p := range seen {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
 	return paths, nil
 }

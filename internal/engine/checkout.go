@@ -313,8 +313,10 @@ type MountOptions struct {
 	// Output receives the prepare script's output. nil discards it.
 	Output io.Writer
 	// fresh is set by AdoptFolder, which holds Dir's folder lock: the
-	// worktree must be as its create left it (see errAdoptTaken).
+	// worktree must be as its create left it (see errAdoptTaken), owned
+	// by owner (a `workspace add --fork`'s fork), else by no one.
 	fresh bool
+	owner string
 }
 
 // Mounted is the result of Mount.
@@ -399,7 +401,7 @@ func (e *Engine) Mount(ctx context.Context, opts MountOptions) (*Mounted, error)
 		if opts.Dir == "" {
 			return nil, errors.New("--existing-checkout needs the folder to adopt")
 		}
-		return e.adopt(ctx, w, opts.Dir, opts.fresh)
+		return e.adopt(ctx, w, opts.Dir, opts.fresh, opts.owner)
 	}
 	return e.mountManaged(ctx, w, p, opts)
 }
@@ -429,7 +431,7 @@ var errAdoptTaken = errors.New("was taken up since the adopt created it")
 // adopt adopts dir as a checkout of w. Unless fresh (an AdoptFolder,
 // which holds it already), it takes dir's folder lock with the others,
 // so it never races an adopt of the same folder.
-func (e *Engine) adopt(ctx context.Context, w *Worktree, dir string, fresh bool) (*Mounted, error) {
+func (e *Engine) adopt(ctx context.Context, w *Worktree, dir string, fresh bool, owner string) (*Mounted, error) {
 	repo, err := gitx.Open(ctx, dir)
 	if err != nil {
 		return nil, fmt.Errorf("adopting %s: %w", dir, err)
@@ -466,11 +468,11 @@ func (e *Engine) adopt(ctx context.Context, w *Worktree, dir string, fresh bool)
 	}
 	if !fresh {
 		// AdoptFolder checked it under the same folder lock.
-		if err := e.checkNotRemoving(co.Path); err != nil {
+		if err := e.checkNotRemoving(co.Path, false); err != nil {
 			return nil, err
 		}
 	}
-	if fresh && (w.Owner != "" || len(w.Checkouts) > 0 || w.PendingEvent != nil || w.ReservedBy != "" || st.Seq != 0) {
+	if fresh && (w.Owner != owner || len(w.Checkouts) > 0 || w.PendingEvent != nil || w.ReservedBy != "" || st.Seq != 0) {
 		return nil, fmt.Errorf("worktree %s %w", w.ID, errAdoptTaken)
 	}
 	// Nothing is written, so no conflict's disk form is on disk yet: the

@@ -2360,9 +2360,17 @@ folder; `--json` adds `thread` (F) and `forked_from` (T and the event).
   only if missing, else its `parent` must be the record's). An adopt's
   intent reuses W's ID (a W left unpublished is
   created again with that ID, owned by F; a published one must be owned
-  by F, with no checkout and no records, as the add left it). A retry
-  without `--fork` of an add that began with it, or with `--fork` of one
-  that didn't, is refused, like a contradicting `--revision`.
+  by F, with no checkout and no records, as the add left it), and a
+  checkout found at the folder must be W's (only the add adopts it);
+  while the record exists, attaching or detaching W and reverting F are
+  refused too, so W stays F's (and a retry checks it is). F's `thread.json`, found there, and its log are made
+  durable before W is created. A retry without `--fork` of an add that
+  began with it, or with `--fork` of one that didn't, is refused, like a
+  contradicting `--revision`; so is an unnamed `workspace add --fork`
+  while an add with a fork of the repository is unfinished, naming the
+  command that finishes it. An add with a fork that can't remove its
+  record fails (the record would keep the folder's sessions waiting),
+  so it is run again.
 * **Cancel.** `workspace remove --force` of an unfinished add with a
   fork removes F's folder, under the folder's and F's locks, only while
   F is unpublished (no `thread.json`): nothing but the add has seen or

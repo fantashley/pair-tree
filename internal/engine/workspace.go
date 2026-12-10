@@ -84,6 +84,9 @@ type workspaceRecord struct {
 	// add once Git made the folder.
 	GitDir   string `json:"git_dir,omitempty"`
 	GitDirID string `json:"git_dir_id,omitempty"`
+	// Fork is an add's fork of the current thread (--fork), planned
+	// before the workspace is made.
+	Fork *workspaceFork `json:"fork,omitempty"`
 	// Force says a remove began with --force: its retries need it too.
 	Force bool      `json:"force,omitempty"`
 	Time  time.Time `json:"time"`
@@ -133,8 +136,10 @@ func (e *Engine) readWorkspaceRecord(path string) (rec *workspaceRecord, recPath
 
 // checkNotRemoving refuses the folder path while a workspace remove of
 // it is unfinished, or while an add's jj or Git command may have left it
-// half made. The caller holds the folder's lock.
-func (e *Engine) checkNotRemoving(path string) error {
+// half made, or, unless forking (the add itself adopting it), while an
+// add with a fork is unfinished: adopting it otherwise would publish
+// its worktree without its owner. The caller holds the folder's lock.
+func (e *Engine) checkNotRemoving(path string, forking bool) error {
 	rec, _, err := e.readWorkspaceRecord(path)
 	if err != nil {
 		return err
@@ -144,6 +149,9 @@ func (e *Engine) checkNotRemoving(path string) error {
 		return fmt.Errorf("%s: %w: run `pair-tree workspace remove %s` to finish it", path, ErrWorkspaceRemoving, path)
 	case rec != nil && rec.Phase == phaseCreating:
 		return fmt.Errorf("%s: %w: `pair-tree workspace remove --force %s` cancels it", path, ErrWorkspaceHalfMade, path)
+	case rec != nil && rec.Fork != nil && !forking:
+		return fmt.Errorf("%s: %w: run `pair-tree workspace add %s --fork` in %s again to finish it, or `pair-tree workspace remove --force %s` to cancel it",
+			path, ErrWorkspaceForking, rec.Name, rec.Main, path)
 	}
 	return nil
 }
@@ -162,6 +170,10 @@ type WorkspaceAddOptions struct {
 	Revision string
 	// Git makes a Git worktree even in a jj repository.
 	Git bool
+	// Fork makes the workspace's worktree a fork's: a new thread that
+	// copies the conversation of the thread owning the checkout around
+	// Dir, and owns the worktree from the start.
+	Fork bool
 	// OnPath, if set, is told the folder before anything is written.
 	OnPath func(path string)
 }
@@ -174,6 +186,10 @@ type WorkspaceAdded struct {
 	Base     string `json:"base"`
 	Worktree string `json:"worktree"`
 	Checkout string `json:"checkout"`
+	// Thread is the fork's thread, with --fork, and ForkedFrom the
+	// thread and event it copies.
+	Thread     string        `json:"thread,omitempty"`
+	ForkedFrom *ThreadParent `json:"forked_from,omitempty"`
 	// Resumed says it finished an add that was interrupted.
 	Resumed  bool     `json:"resumed,omitempty"`
 	Warnings []string `json:"warnings,omitempty"`
@@ -314,6 +330,22 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 	case name != "":
 		target = workspaceFolder(main, name)
 	default:
+		if opts.Fork {
+			// An interrupted add with a fork isn't left behind for a
+			// new number: it would keep its folder's sessions waiting.
+			rec, err := e.findForkAdd(func(r *workspaceRecord) bool { return samePath(r.Main, main, src.Dir) })
+			if err != nil {
+				return nil, err
+			}
+			if rec != nil {
+				again := "pair-tree workspace add " + rec.Name + " --fork"
+				if rec.Path != workspaceFolder(main, rec.Name) {
+					again = fmt.Sprintf("pair-tree workspace add %s --dir %s --fork", rec.Name, rec.Path)
+				}
+				return nil, fmt.Errorf("an interrupted `workspace add --fork` of %s is unfinished: run `%s` to finish it (or `pair-tree workspace remove --force %s` to cancel it) first",
+					rec.Path, again, rec.Path)
+			}
+		}
 		for n := 2; ; n++ {
 			if n > 1000 {
 				return nil, errors.New("no free workspace name; name one")
@@ -342,6 +374,17 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 		return nil, fmt.Errorf("%s is the repository's own folder", target)
 	}
 
+	if opts.Fork {
+		// Refused before anything is said or written, unless finishing
+		// an add that planned its fork already (its thread may be gone).
+		if rec, _, err := e.readWorkspaceRecord(target); err != nil {
+			return nil, err
+		} else if rec == nil || rec.Fork == nil {
+			if _, _, err := e.forkSource(dir); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if opts.OnPath != nil {
 		opts.OnPath(target)
 	}
@@ -369,7 +412,7 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 	case rec != nil:
 		// Finish it as it began: its kind and base, unless the command
 		// asks for others explicitly.
-		conflict := rec.Name != name || rec.Main != main || opts.Git && rec.VCS != WorkspaceGit
+		conflict := rec.Name != name || rec.Main != main || opts.Git && rec.VCS != WorkspaceGit || opts.Fork != (rec.Fork != nil)
 		if !conflict {
 			// Its kind first: a revision is resolved as the add
 			// resolved its base (jj's revsets or Git's revisions).
@@ -392,8 +435,12 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 			conflict = base != rec.Base
 		}
 		if conflict {
-			return nil, fmt.Errorf("an interrupted add of %s began workspace %q (%s, at %s): run it again with those, or cancel it with `pair-tree workspace remove --force %s`",
-				target, rec.Name, rec.VCS, shortCommit(rec.Base), target)
+			fork := ""
+			if rec.Fork != nil {
+				fork = ", with --fork"
+			}
+			return nil, fmt.Errorf("an interrupted add of %s began workspace %q (%s, at %s%s): run it again with those, or cancel it with `pair-tree workspace remove --force %s`",
+				target, rec.Name, rec.VCS, shortCommit(rec.Base), fork, target)
 		}
 		out.VCS, out.Base, out.Resumed = rec.VCS, rec.Base, true
 	default:
@@ -436,12 +483,30 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 		}
 		out.Base = base
 		rec = &workspaceRecord{Op: workspaceAdd, Path: target, Main: main, Name: name, VCS: out.VCS, Base: base, Time: e.now()}
-		if err := e.atStep("workspace-record"); err != nil {
+		writeRecord := func() error {
+			if err := e.atStep("workspace-record"); err != nil {
+				return err
+			}
+			return e.s.WriteJSON(recPath, rec)
+		}
+		if opts.Fork {
+			// The fork is planned, and the record written, holding the
+			// forked thread's locks.
+			warnings, err := e.planWorkspaceFork(ctx, dir, target, base, func(f *workspaceFork) error {
+				rec.Fork = f
+				return writeRecord()
+			})
+			out.Warnings = append(out.Warnings, warnings...)
+			if err != nil {
+				return nil, err
+			}
+		} else if err := writeRecord(); err != nil {
 			return nil, err
 		}
-		if err := e.s.WriteJSON(recPath, rec); err != nil {
-			return nil, err
-		}
+	}
+	if rec.Fork != nil {
+		out.Thread = rec.Fork.Thread
+		out.ForkedFrom = &ThreadParent{Thread: rec.Fork.From, Event: rec.Fork.At}
 	}
 
 	// The workspace.
@@ -453,6 +518,18 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 		}
 	}
 	if w, ref, err := e.CheckoutAt(target); err == nil {
+		if rec.Fork != nil && w.ID != rec.Fork.Worktree {
+			// Only the add adopts a folder it forks into: this checkout
+			// is someone else's doing.
+			return nil, fmt.Errorf("%s is checkout %s of worktree %s, not of the worktree %s the add planned for its fork: `pair-tree workspace remove --force %s` cancels the add",
+				target, ref.ID, w.ID, rec.Fork.Worktree, target)
+		}
+		if rec.Fork != nil && w.Owner != rec.Fork.Thread {
+			// Owner changes are refused while the record exists, so
+			// this is a change the add can't account for.
+			return nil, fmt.Errorf("worktree %s at %s isn't owned by the fork %s the add planned (its owner is %q): `pair-tree workspace remove --force %s` cancels the add",
+				w.ID, target, rec.Fork.Thread, w.Owner, target)
+		}
 		// Adopted (by this add, interrupted, or by an agent session
 		// started there): settle the adopt's intent, if left.
 		settled, _, err := e.settleHeld(ctx, target)
@@ -519,6 +596,15 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 				return nil, err
 			}
 		}
+		var as adoptAs
+		if rec.Fork != nil {
+			// The fork's thread, then its worktree, owned by it from
+			// the start, recorded from the base commit.
+			if err := e.writeWorkspaceFork(ctx, rec.Fork); err != nil {
+				return nil, err
+			}
+			as = adoptAs{worktree: rec.Fork.Worktree, owner: rec.Fork.Thread, rev: rec.Base}
+		}
 		if err := e.atStep("workspace-adopt"); err != nil {
 			return nil, err
 		}
@@ -526,7 +612,7 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 		if err != nil {
 			return nil, err
 		}
-		adopted, err := e.adoptHeld(ctx, repo)
+		adopted, err := e.adoptHeld(ctx, repo, as)
 		if err != nil {
 			return nil, err
 		}
@@ -537,6 +623,10 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 		return nil, err
 	}
 	if err := e.s.RemoveFile(recPath); err != nil {
+		if rec.Fork != nil {
+			// The record would keep the folder's sessions waiting.
+			return nil, fmt.Errorf("removing %s: %w; run the add again to finish it", recPath, err)
+		}
 		out.Warnings = append(out.Warnings, fmt.Sprintf("removing %s: %v", recPath, err))
 	}
 	return out, nil
@@ -1203,6 +1293,10 @@ func (e *Engine) WorkspaceRemove(ctx context.Context, path string, opts Workspac
 		} else if rec != nil && rec.Checkout != "" {
 			keys = append(keys, store.CheckoutLock(rec.Checkout))
 		}
+		if rec != nil && rec.Op == workspaceAdd && rec.Fork != nil {
+			// A cancel removes the fork's folder while unpublished.
+			keys = append(keys, store.ThreadLock(rec.Fork.Thread))
+		}
 		w, _, err := e.CheckoutAt(path)
 		if errors.Is(err, ErrNotFound) {
 			// Unregistered by a remove that stopped: its project still
@@ -1284,13 +1378,27 @@ func (e *Engine) WorkspaceRemove(ctx context.Context, path string, opts Workspac
 				}
 			}
 		case rec != nil && !registered:
-			// An interrupted add: cancel it.
+			// An interrupted add: cancel it, and its fork while no one
+			// but the add has seen it.
 			out.Resumed = true
+			dropFork := func() error {
+				if rec.Fork == nil {
+					return nil
+				}
+				warning, err := e.dropDraftFork(rec.Fork)
+				if warning != "" {
+					out.Warnings = append(out.Warnings, warning)
+				}
+				return err
+			}
 			there, err := exists(path)
 			if err != nil {
 				return err
 			}
 			if !there {
+				if err := dropFork(); err != nil {
+					return err
+				}
 				out.Name, out.VCS = rec.Name, rec.VCS
 				unproved, err := e.forgetRegistrations(ctx, rec, nil)
 				if err != nil {
@@ -1303,6 +1411,9 @@ func (e *Engine) WorkspaceRemove(ctx context.Context, path string, opts Workspac
 			}
 			if !opts.Force {
 				return fmt.Errorf("%s: %w: an interrupted add left it; pass --force to remove it", path, ErrWorkspaceRefused)
+			}
+			if err := dropFork(); err != nil {
+				return err
 			}
 			made, err := e.madeByAdd(ctx, rec)
 			if err != nil {

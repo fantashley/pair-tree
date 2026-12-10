@@ -145,7 +145,10 @@ to set it up.
    recorded. **Agents working in parallel** each start in a workspace
    of their own: from the lead's clone, `cd "$("$PT" workspace add
    NAME)"` (a jj workspace `../pair-tree-NAME`, adopted), start the
-   agent there; it binds a thread of its own. Land its changes with jj
+   agent there; it binds a thread of its own. To hand it the current
+   conversation, `cd "$("$PT" workspace add NAME --fork)"` instead: its
+   first session continues a fork of the current thread, given the
+   conversation as context (uncommitted changes stay behind). Land its changes with jj
    as usual (the workspace shares the repository), then, from another
    folder, `"$PT" workspace remove NAME` (it refuses unsynced or
    uncommitted work; `--force` drops it). Agents without a plugin keep stage 1's manual sync, and so
@@ -1223,6 +1226,36 @@ DESIGN.md, "Submodules":
   (`ErrSubmodule`), commit records (gitlinks matched by OID), gc (no
   blob). Tests: `gitlink_test.go` (`submoduleProject`, `-c
   protocol.file.allow=always`).
+
+Workspace forks (#70), `internal/engine/workspace_fork.go`; hooks'
+`waitForForkAdd`, `forkContext` (`internal/hooks/session.go`); CLI
+`workspace add --fork`; DESIGN.md, "Workspaces", Fork:
+
+* `WorkspaceAddOptions.Fork`; `WorkspaceAdded.Thread`/`ForkedFrom`.
+  The add record's `Fork` (`workspaceFork{From, FromWorktree, At,
+  Thread, Worktree, Batch, Title, Created, Events}`) is planned under
+  the source thread's `ThreadLocks` (`planWorkspaceFork`: rechecks the
+  source checkout, syncs, `forkEvents` with WT mapped to W, the
+  `forkNote` system event from `gitx.ChangedSince`) and written with
+  it. After the workspace is made, `writeWorkspaceFork` writes F under
+  its lock, log first (`EventRecordedHeld` on retry), then
+  `thread.json`; then `adoptHeld(…, adoptAs{worktree, owner, rev})`
+  creates W from the base commit (`CreateOptions.owner`, `.id`) owned
+  by F and mounts it (`MountOptions.owner`). Steps
+  `workspace-fork-plan`, `workspace-fork-events`,
+  `workspace-fork-thread`.
+* While the record exists: `checkNotRemoving(path, forking)` refuses
+  adopt and `mount --existing-checkout` (`ErrWorkspaceForking`),
+  `DeleteThread` and a fresh `Revert` refuse F (`checkNoForkAdd`,
+  `forkAddOf`), `setOwnerHeld` refuses W (`checkNotForking`; both scan
+  with `findForkAdd`), and
+  SessionStart in or below the folder waits for the add
+  (`PendingForkAdd`, `WaitForAdd`). A cancel (`workspace remove --force`)
+  removes F only while unpublished (`dropDraftFork`).
+* The first session bound to a fork as its checkout's owner (no session
+  record names the thread) gets `forkContext` (workspace or forked
+  worktree wording, by `ForkOrigin`); after a revert,
+  `transcriptContext` wins.
 
 Shared worktrees (#12), `internal/engine/share.go`, `undo.go`;
 `internal/hooks/share.go`; CLI `internal/cli/share.go` (`thread claim`,

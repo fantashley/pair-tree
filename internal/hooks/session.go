@@ -1,6 +1,7 @@
 package hooks
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -382,6 +383,12 @@ func (h *handler) bind() error {
 			return err
 		}
 	}
+	// An unfinished `workspace add --fork` of this folder (or one above
+	// it): wait for it, so the session neither binds to a checkout
+	// around the new folder nor adopts it before the fork owns it.
+	if waiting, err := h.waitForForkAdd(cwd); err != nil || waiting {
+		return err
+	}
 	w, ref, err := h.eng.FindCheckout(cwd)
 	if errors.Is(err, engine.ErrNotFound) {
 		if w, ref, err = h.adopt(cwd); err != nil || w == nil {
@@ -464,13 +471,30 @@ func (h *handler) bind() error {
 		if other != nil {
 			return h.refuse(s, t, other, ref.ID)
 		}
+		// The first session bound to a fork gets its conversation: no
+		// session record names the thread yet (they are never deleted).
+		firstOfFork := false
+		if t.Parent != nil && s.Thread != thread {
+			named, err := h.eng.ThreadSessions(thread)
+			if err != nil {
+				return err
+			}
+			firstOfFork = len(named) == 0
+		}
 		s.Thread, s.Epoch, s.Checkout, s.Bound = thread, t.Epoch, ref.ID, h.now()
 		s.Lease, s.Unbound = h.eng.NewLease(p), ""
 		if err := h.eng.SaveSession(s); err != nil {
 			return err
 		}
-		if t.Epoch > 0 {
+		switch {
+		case t.Epoch > 0:
 			ctxText, err := h.transcriptContext(t)
+			if err != nil {
+				return err
+			}
+			h.res.Context = ctxText
+		case firstOfFork:
+			ctxText, err := h.forkContext(t, cur)
 			if err != nil {
 				return err
 			}
@@ -478,6 +502,32 @@ func (h *handler) bind() error {
 		}
 		return nil
 	})
+}
+
+// waitForForkAdd waits for an unfinished `workspace add --fork` of the
+// folder dir is in, if any. waiting says the add is still unfinished
+// once it could wait (it stopped): the session isn't recorded, and its
+// warning says so.
+func (h *handler) waitForForkAdd(dir string) (waiting bool, err error) {
+	pending, err := h.eng.PendingForkAdd(dir)
+	if err != nil || pending == "" {
+		return false, err
+	}
+	lctx, cancel := context.WithTimeout(h.ctx, h.lockWait())
+	err = h.eng.WaitForAdd(lctx, pending)
+	cancel()
+	if err != nil && h.ctx.Err() == nil && lctx.Err() != nil {
+		h.res.Warning = fmt.Sprintf("Pairtree: this session isn't recorded: `pair-tree workspace add --fork` of %s is still running after %s; start a new session there once it has finished", pending, h.lockWait())
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if pending, err = h.eng.PendingForkAdd(dir); err != nil || pending == "" {
+		return false, err
+	}
+	h.res.Warning = fmt.Sprintf("Pairtree: this session isn't recorded: the `pair-tree workspace add --fork` that makes %s was interrupted; run it again to finish it, then start a new session there", pending)
+	return true, nil
 }
 
 // startCwd is the folder the event runs in, as a session record keeps
@@ -546,6 +596,26 @@ func (h *handler) transcriptContext(t *engine.Thread) (string, error) {
 	return h.transcriptWith(t, fmt.Sprintf("Pairtree: this session continues thread %s%s, which was reverted to an earlier point. "+
 		"The files in this checkout are as they were then. Earlier sessions of this thread may remember "+
 		"more; this is the conversation as it stands now, and you continue from it.\n", t.ID, title))
+}
+
+// forkContext describes the conversation of a fork, for the first
+// session bound to it as the owner of w, the worktree of the checkout it
+// starts in: a forked worktree holds the parent's files at the fork
+// point; a workspace fork's starts at its base commit, without the
+// parent's uncommitted changes (its system message lists them).
+func (h *handler) forkContext(t *engine.Thread, w *engine.Worktree) (string, error) {
+	title := ""
+	if t.Title != "" {
+		title = fmt.Sprintf(" (%q)", t.Title)
+	}
+	files := "Its files are as thread %s's were at the fork point, uncommitted edits included."
+	if w.ForkOrigin == nil {
+		files = "This folder starts at commit " + w.BaseCommit + ", without thread %s's uncommitted changes at the fork point " +
+			"(a system message at the end of the conversation lists them)."
+	}
+	return h.transcriptWith(t, fmt.Sprintf("Pairtree: this session continues thread %s%s, a fork of thread %s at #%d. "+files+
+		" Earlier sessions of thread %s may remember more; this is the conversation it was forked with, and you continue from it.\n",
+		t.ID, title, t.Parent.Thread, t.Parent.Event, t.Parent.Thread, t.Parent.Thread))
 }
 
 // sharedContext describes the conversation of a shared fork, for a

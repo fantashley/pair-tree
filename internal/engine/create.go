@@ -30,6 +30,10 @@ type CreateOptions struct {
 	// (see AdoptFolder), which records it in its intent first. A create
 	// refuses an ID that is already published.
 	id string
+	// owner, if set, is the thread that owns the worktree from its first
+	// worktree.json: a `workspace add --fork`'s fork, whose events
+	// record the attach already.
+	owner string
 }
 
 // Skipped is a path a create didn't record, and why.
@@ -111,7 +115,7 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 		}
 	}
 
-	w := Worktree{ID: opts.id, Repo: repo.Dir, Gitlinks: true}
+	w := Worktree{ID: opts.id, Repo: repo.Dir, Gitlinks: true, Owner: opts.owner}
 	if w.ID == "" {
 		w.ID = store.NewID(store.PrefixWorktree)
 	} else if !store.HasPrefix(w.ID, store.PrefixWorktree) {

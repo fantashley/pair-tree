@@ -294,6 +294,11 @@ func (e *Engine) revertHeld(ctx context.Context, held *store.Locks, thread strin
 		if err := e.CheckThreadSettled(thread); err != nil {
 			return nil, err
 		}
+		// A fork an unfinished `workspace add --fork` is making owns its
+		// worktree only once the add finishes.
+		if err := e.checkNoForkAdd(thread); err != nil {
+			return nil, err
+		}
 		// Record the owner events still pending, so the events the plan
 		// reads are complete, and none is appended after the revert.
 		owned, err := e.ListWorktrees(thread)

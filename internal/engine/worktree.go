@@ -336,6 +336,11 @@ func (e *Engine) setOwnerHeld(held *store.Locks, w *Worktree, thread string, att
 	if err := e.finishOwnerEvent(held, w); err != nil {
 		return nil, false, err
 	}
+	// A `workspace add --fork` publishes it owned by its fork, and
+	// finishes only once its checkout is there.
+	if err := e.checkNotForking(w.ID); err != nil {
+		return nil, false, err
+	}
 	path, err := e.worktreePath(w.ID, WorktreeFile)
 	if err != nil {
 		return nil, false, err

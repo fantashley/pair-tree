@@ -71,19 +71,27 @@ func (e *Engine) AdoptFolder(ctx context.Context, dir string) (*Adopted, error) 
 		return nil, err
 	}
 	defer held.Release()
-	return e.adoptHeld(ctx, repo)
+	return e.adoptHeld(ctx, repo, adoptAs{})
+}
+
+// adoptAs is how a `workspace add --fork` adopts its folder: as the
+// worktree it planned (worktree), owned by its fork (owner) from its
+// first worktree.json, recorded from the commit rev. The zero value is
+// an ordinary adopt: a new detached worktree from the working copy.
+type adoptAs struct {
+	worktree, owner, rev string
 }
 
 // adoptHeld is AdoptFolder once the folder's lock is held: workspace
 // add calls it under the lock it holds already.
-func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo) (*Adopted, error) {
+func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo, as adoptAs) (*Adopted, error) {
 	top := repo.Dir
 	key := store.FolderKey(top)
 	intentPath, err := e.s.AdoptPath(key)
 	if err != nil {
 		return nil, err
 	}
-	if err := e.checkNotRemoving(top); err != nil {
+	if err := e.checkNotRemoving(top, as.worktree != ""); err != nil {
 		return nil, err
 	}
 	intent, hasIntent, err := e.readAdoptIntent(intentPath, top)
@@ -102,6 +110,9 @@ func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo) (*Adopted, erro
 	}
 
 	reuse := false
+	if as.worktree != "" && hasIntent && intent.Worktree != as.worktree {
+		return nil, fmt.Errorf("%s: an adopt of it planned worktree %s, not the fork's %s; `pair-tree workspace remove --force %s` cancels the add", top, intent.Worktree, as.worktree, top)
+	}
 	if hasIntent {
 		// The interrupted adopt may have stopped before its intent was
 		// durable: make it so before anything relies on it.
@@ -109,11 +120,15 @@ func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo) (*Adopted, erro
 			return nil, err
 		}
 		var warning string
-		reuse, warning, err = e.resumeAdopt(ctx, repo, intent)
+		reuse, warning, err = e.resumeAdopt(ctx, repo, intent, as.owner)
 		if err != nil {
 			return nil, err
 		}
 		if warning != "" {
+			if as.worktree != "" {
+				// The fork's events name this worktree: never another.
+				return nil, fmt.Errorf("%s; `pair-tree workspace remove --force %s` cancels the add", warning, top)
+			}
 			out.Warnings = append(out.Warnings, warning)
 		}
 		out.Resumed = reuse
@@ -121,13 +136,20 @@ func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo) (*Adopted, erro
 	for attempt := 0; ; attempt++ {
 		if !reuse {
 			intent = adoptIntent{Path: top, Worktree: store.NewID(store.PrefixWorktree), Time: e.now()}
+			if as.worktree != "" {
+				intent.Worktree = as.worktree
+			}
 			if err := e.atStep("adopt-intent"); err != nil {
 				return nil, err
 			}
 			if err := e.s.WriteJSON(intentPath, &intent); err != nil {
 				return nil, err
 			}
-			created, err := e.CreateWorktree(ctx, CreateOptions{Repo: top, FromWorkingCopy: true, id: intent.Worktree})
+			copts := CreateOptions{Repo: top, FromWorkingCopy: true, id: intent.Worktree}
+			if as.worktree != "" {
+				copts = CreateOptions{Repo: top, Rev: as.rev, id: intent.Worktree, owner: as.owner}
+			}
+			created, err := e.CreateWorktree(ctx, copts)
 			if err != nil {
 				return nil, err
 			}
@@ -136,8 +158,8 @@ func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo) (*Adopted, erro
 		if err := e.atStep("adopt-mount"); err != nil {
 			return nil, err
 		}
-		m, err := e.Mount(ctx, MountOptions{Worktree: intent.Worktree, Dir: top, Existing: true, fresh: true})
-		if (errors.Is(err, errAdoptTaken) || errors.Is(err, ErrNotFound)) && attempt < 2 {
+		m, err := e.Mount(ctx, MountOptions{Worktree: intent.Worktree, Dir: top, Existing: true, fresh: true, owner: as.owner})
+		if (errors.Is(err, errAdoptTaken) || errors.Is(err, ErrNotFound)) && attempt < 2 && as.worktree == "" {
 			// Taken up (or tombstoned, or deleted) between its create (or
 			// the check above) and this mount: leave it, and start afresh.
 			out.Warnings = append(out.Warnings, fmt.Sprintf("worktree %s, from an adopt of %s, %v; left as it is", intent.Worktree, top, errAdoptTaken))
@@ -384,7 +406,7 @@ func (e *Engine) adoptedAlready(ctx context.Context, top, intentPath string, int
 // took the worktree up since (an owner, a checkout, a revert holding
 // it), or it belongs to another project now, it is left alone: warning
 // says so, and the adopt starts afresh too.
-func (e *Engine) resumeAdopt(ctx context.Context, repo *gitx.Repo, intent adoptIntent) (reuse bool, warning string, err error) {
+func (e *Engine) resumeAdopt(ctx context.Context, repo *gitx.Repo, intent adoptIntent, owner string) (reuse bool, warning string, err error) {
 	w, err := e.Worktree(intent.Worktree)
 	if errors.Is(err, ErrNotFound) {
 		return false, "", e.removeUnpublished(ctx, intent.Worktree)
@@ -402,7 +424,7 @@ func (e *Engine) resumeAdopt(ctx context.Context, repo *gitx.Repo, intent adoptI
 	}
 	kind, ident := ProjectIdentity(root, remotes)
 	switch {
-	case w.Tombstone || w.Owner != "" || len(w.Checkouts) > 0 || w.PendingEvent != nil || w.ReservedBy != "":
+	case w.Tombstone || w.Owner != owner || len(w.Checkouts) > 0 || w.PendingEvent != nil || w.ReservedBy != "":
 		return false, fmt.Sprintf("worktree %s, from an interrupted adopt of %s, is in use elsewhere now; left as it is", w.ID, repo.Dir), nil
 	case w.Project != ProjectID(kind, ident):
 		return false, fmt.Sprintf("worktree %s, from an interrupted adopt of %s, belongs to another project now; left as it is", w.ID, repo.Dir), nil
