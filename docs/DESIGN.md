@@ -183,14 +183,16 @@ $PAIRTREE_HOME/
     worktree.json           project, source folder, source (commit or working
                             copy), base commit, fork origin, owner,
                             included paths, checkouts (ID and path), tombstone,
-                            pending owner event, the revert that reserves it
+                            pending owner event, the revert that reserves it,
+                            whether it records gitlinks
     start.json              the starting manifest (self-contained)
     edits.jsonl             edits, merge records, commit records (append-only)
     head.json               cache of the manifest at the latest record, with
                             its sequence and log offset
   checkouts/<checkout-id>.json   path, worktree, kind, last-synced sequence and
                                  manifest, pending sync, stat cache, the
-                                 commit HEAD was at when a sync last looked
+                                 commit HEAD was at when a sync last looked,
+                                 submodules awaiting the worktree's commit
   sessions/<agent>/<session-id>.json   binding, epoch, lease, current model
   adopt/<folder-key>.json   an unfinished adopt: the folder and its worktree's id
   workspaces/<folder-key>.json   an unfinished `workspace add` or `remove`
@@ -236,6 +238,7 @@ A worktree's state is a **manifest**: a map from path to entry.
 {"type":"file","mode":"100644","hash":"9c1d…"}
 {"type":"file","mode":"100755","hash":"77ab…"}
 {"type":"symlink","hash":"e3b0…"}
+{"type":"gitlink","oid":"5f2a…"}
 {"type":"conflict","kind":"binary","base":{…},"ours":{…},"theirs":{…}}
 ```
 
@@ -243,17 +246,24 @@ A worktree's state is a **manifest**: a map from path to entry.
   disk. `mode` is `100644` or `100755`, as in Git.
 * `symlink` entries hold the link target as the blob. Pairtree never follows
   symlinks when scanning, hashing or writing.
+* `gitlink` entries record a submodule: `oid` is the commit its
+  repository has checked out (lowercase hex, 40 or 64 digits), a Git
+  object id, not a blob. The path is a leaf: nothing below it is
+  recorded, and `.gitmodules` is an ordinary file. Only worktrees that
+  record gitlinks have them: see [Submodules](#submodules).
 * `conflict` entries record an unresolved conflict: its `kind` (`text`,
-  `binary`, `modify-delete`, `type` or `symlink`) and the three sides, any
-  of which may be `null` (absent). A side is a file or symlink entry, or,
+  `binary`, `modify-delete`, `type`, `symlink` or `gitlink`) and the three
+  sides, any of which may be `null` (absent). A side is a file, symlink or
+  gitlink entry, or,
   for a `type` conflict folded from a prefix collision, a whole subtree:
   `{"type":"tree","tree":{"a":{…},"sub/b":{…}}}`, paths relative to the
   conflict's path. A `text` conflict also has `merged`, the blob of its
   file with conflict markers. A subtree is never a manifest entry itself,
   and a side is never a conflict. See [Conflicts](#conflicts).
-* Submodules (gitlinks) and other special files are **not recorded**. The
-  submodule's folder is left alone in every checkout. A roadmap issue covers
-  submodules.
+* Special files (devices, sockets, FIFOs) and nested repositories that
+  aren't submodules are **not recorded**. In a worktree created before
+  gitlinks were recorded, submodules aren't either (see
+  [Submodules](#submodules)).
 * Paths are valid UTF-8 (so JSON keeps them exactly), relative and
   slash-separated, with no empty, `.` or `..`
   component and no component that is `.git` in any letter case, so writing
@@ -261,7 +271,9 @@ A worktree's state is a **manifest**: a map from path to entry.
   `worktree create` fails on a commit or folder that holds any other path.
 * Recording the working copy never follows a symlink: a path under a
   symlinked folder is not recorded (the link itself is). A path the index
-  holds as a gitlink is skipped whatever is on disk.
+  holds as a gitlink is recorded as a gitlink whatever is on disk (the
+  submodule's checked-out commit, else the index's), and nothing below
+  it is.
 
 ### Edits
 
@@ -617,7 +629,9 @@ abandoned windows syncs all of them (see [Attribution](#attribution)).
    just as Git keeps tracking a tracked file. It is deleted only when it is
    gone from disk. The head's paths mean an ignored file where the
    worktree has a change is seen, not overwritten. Paths are read with
-   `lstat`, never following symlinks. Submodules and nested repositories
+   `lstat`, never following symlinks. A submodule's own path is read as a
+   gitlink (see [Submodules](#submodules)), in a worktree that records
+   them. What is below a submodule, and nested repositories,
    are skipped from every source (an included folder, the last-synced and
    head manifests, rescued saves, and files Git lists because the outer
    repository tracks them): Pairtree looks for a `.git` in each folder
@@ -1052,8 +1066,9 @@ separately. For each path:
 | Both changed a text file, including add/add (base absent) | `git merge-file`; overlapping changes become a `text` conflict. |
 | Both changed a binary file | `binary` conflict. |
 | Modified on one side, deleted on the other | `modify-delete` conflict. |
-| Different types: file, symlink, or folder | `type` conflict. |
+| Different types: file, symlink, gitlink or folder | `type` conflict. |
 | Both changed a symlink's target | `symlink` conflict. |
+| Both changed a gitlink's commit, differently | `gitlink` conflict (no fast-forward: see [Submodules](#submodules)). |
 | Both changed the mode, differently | Keep ours, warn. |
 | A file at `p` on one side, paths under `p/` on the other | `type` conflict on `p`, holding both subtrees. |
 
@@ -1089,7 +1104,11 @@ form is a pure function of the conflict entry:
   as `merged`; its mode is the merged mode (ours, if the modes diverged).
 * The other kinds: ours at the path (nothing, if ours is absent; every file
   of it, if ours is a subtree), and theirs at
-  `.pairtree/conflicts/<path>`, a folder when theirs is a subtree. No two
+  `.pairtree/conflicts/<path>`, a folder when theirs is a subtree. A
+  gitlink side is never written: a gitlink ours is the submodule as the
+  checkout has it (see [Submodules](#submodules)), and a gitlink theirs
+  puts nothing under `.pairtree/conflicts/`; `status` shows the sides'
+  commits. No two
   conflicts' places there overlap, since a conflict's path is an entry with
   nothing below it, and no name is longer than the worktree's own. On a file
   system that ignores letter case, a sync (and a mount) refuses a result
@@ -1403,7 +1422,9 @@ The clone's `HEAD` is detached at the worktree's base commit, with that
 commit's tree as its index, and its files are exactly the worktree head's
 manifest: file bytes and modes, symlinks as symlinks, nothing written
 through a symlink (large files may be reflinked from another checkout:
-see [Cloned files](#cloned-files)). So `git status` in the checkout shows the worktree's
+see [Cloned files](#cloned-files)), and its submodules initialized
+at their recorded commits where a local copy has them (see
+[Submodules](#submodules)). So `git status` in the checkout shows the worktree's
 changes against its base commit. A worktree without a base commit gets an
 unborn `HEAD` (on a branch named after the worktree, if the project has
 commits by now) and an empty index. The checkout's last-synced manifest is
@@ -1436,7 +1457,7 @@ inside the project and another ignore rule un-ignores it anyway (a later
    `.pairtree` or a top-level `.jj` (any letter case; see [jj
    checkouts](#jj-checkouts)), fails the whole mount before anything is written. A path
    that the project doesn't have, that the checkout already has (a
-   recorded file, say), that is below something in the checkout that isn't
+   recorded file, say, or a submodule's folder or a path below it), that is below something in the checkout that isn't
    a folder, or that Git doesn't ignore in the checkout once it is a link
    (a pattern ending in `/` matches folders, not links to them), is
    skipped with a warning, since a sync would otherwise record it.
@@ -1583,7 +1604,10 @@ level (`lstat`; a link doesn't count); without one jj is never run. Then
 `jj` must be on `PATH` and `jj --version` at least **0.38.0** (from then
 on a repository's config lives outside it, `remotes.<name>.auto-track-bookmarks`
 takes revset string patterns, and `jj git init --colocate` refuses a
-Git worktree), and `jj git root` run in the project must name the
+Git worktree), the worktree must not be one that records gitlinks with a
+gitlink in the files its head gives a checkout or in its base commit
+(see [Submodules](#submodules)),
+and `jj git root` run in the project must name the
 project's Git common folder (symlinks resolved), so a stray or
 non-colocated `.jj` doesn't count. Nor does a project whose worktree
 head holds a top-level `.jj` path (possible only in a PairDB written
@@ -1708,6 +1732,206 @@ records any (see [Commits](#commits)).
 check and CI's test jobs set it and have jj. Tests isolate jj's config
 (`JJ_CONFIG`, `HOME`, `XDG_CONFIG_HOME`), and a stub `jj` covers the
 version check and failures.
+
+### Submodules
+
+A submodule is recorded as a **gitlink** entry at its path: the commit
+its repository has checked out (see [Manifest entries](#manifest-entries)).
+Its files are the submodule's own history, never the worktree's: nothing
+below the path is recorded, written or displaced, and its uncommitted,
+untracked and ignored files stay out of PairDB (a submodule's folder can
+be adopted as a checkout of its own project for that). Only a project's
+direct submodules are recorded; a submodule's own submodules are pinned
+by its commit and left to Git.
+
+**Which worktrees.** `worktree.json` says whether a worktree records
+gitlinks (`gitlinks: true`). Every worktree created by `worktree create`
+or an adopt records them, and a fork records them if its parent does. A
+worktree created before gitlinks were recorded keeps the old rule for
+good: its submodules are skipped, as nested repositories are, so its logs
+replay unchanged and the first sync after an upgrade records nothing new
+(nothing is credited to an agent for pointers that were always there). To
+record a project's submodules, create a new worktree. A merge between a
+worktree that records gitlinks and one that doesn't is refused, and so is
+`worktree diff --merge` between them, since one side's missing gitlinks
+would read as deletions; a merge base or diff side read from a commit has
+its gitlinks only for a worktree that records them.
+
+**Recording.** A worktree created from a commit takes the gitlinks of
+its tree. One created from a working copy takes, for each gitlink in the
+index, the commit checked out in the submodule's folder if it is
+initialized, else the index's commit. A sync looks at the **candidate**
+paths: those the checkout's index holds as gitlinks (stage 0, or
+unmerged), and those where its last-synced view, or the files the
+worktree head gives a checkout (conflicts in their disk form, so a
+conflict's gitlink side and gitlinks in a subtree side count), have a
+gitlink. It reads each:
+
+* **Initialized:** the path is a folder holding `.git` (a folder or a
+  file), and Git, run there with discovery stopped at its parent
+  (`GIT_CEILING_DIRECTORIES`), resolves `HEAD` to a commit whose id has
+  the length of the checkout's own object format (a SHA-256 submodule in
+  a SHA-1 project can't be a gitlink there: it is obstructed, below). Its
+  entry is that commit. So a commit made in the submodule, a `git
+  checkout` there, or `git submodule update` is an edit of the path
+  (`op: write`, gitlink before and after), attributed like any other,
+  before anyone runs `git add`. Reading `HEAD` is the only command
+  Pairtree runs in a submodule.
+* **Uninitialized:** the path is absent or an empty folder, or its `.git`
+  doesn't resolve `HEAD` (with a warning), and the index still holds a
+  gitlink there. That is never a change: `git submodule deinit`, `rm -rf`
+  of the folder, or a submodule never initialized records nothing. The
+  entry read is the view's (the last observation), or the worktree's
+  where the index holds the worktree's commit at stage 0 (see Awaiting,
+  below). A gitlink only staged, never initialized, isn't recorded until
+  it is.
+* **Removed:** the path is absent or an empty folder, and the index holds
+  no gitlink there (`git rm`): a gitlink the view had is deleted.
+* Anything else at the path (a file, a link, a folder of files without
+  `.git`) is read as ordinary paths when the index holds no gitlink
+  there, so a submodule replaced by files is a type change; with a
+  gitlink in the index it is **obstructed**: the view's entry is kept,
+  with a warning, and so is it for an initialized submodule of the wrong
+  object format. An unmerged gitlink in the index (a Git merge in
+  progress) is read from the submodule's `HEAD` if it is initialized,
+  and is otherwise obstructed.
+
+Nested repositories that are none of these candidates are skipped as
+before. Paths below a candidate read as a submodule (initialized,
+uninitialized or obstructed) are never scanned or written; a candidate
+read as ordinary paths (no gitlink in the index, and no submodule there)
+is scanned like any folder, files below it included.
+
+**Awaiting.** A sync never switches, stages, moves or deletes a
+submodule in an existing checkout: a live repository and its
+uncommitted work stay outside displacement. Where the files the result
+gives the checkout (a conflict's in its disk form) have a gitlink the
+checkout doesn't show (another checkout's commit in the submodule, a
+merge, a revert), or have none, or something else, where the checkout
+has an initialized submodule, the sync records everything else as usual
+and leaves the path **awaiting**: `synced.manifest` takes the worktree's
+entry, and `synced.awaiting` maps the path to the commit the checkout
+was last observed to have (`""` for no submodule). The view (`View`)
+shows the observation instead of what the result gives, so the stale
+submodule is not taken for a local change. The sync's warnings (which
+hooks pass on) and `status` name the path, what the checkout has (a
+commit, or uninitialized with the index's commit), the commit the
+worktree has, or its removal, and the Git commands that reconcile it:
+`git -C PATH fetch …` and `git -C PATH checkout --detach OID`, `git
+submodule update --init PATH` once the index holds `OID`, or removing
+the submodule. Every sync looks again. While a path awaits, **any**
+local change there (a third commit, `git rm`, files in its place) is
+merged three ways, with the observation as the base, the disk as ours
+and the worktree's entry as theirs, never recorded over the worktree's
+entry as if the checkout had it:
+
+* the checkout now has what the result gives (the wanted commit, or, for
+  a removal, no submodule): the merge takes it, nothing is recorded, and
+  the path stops awaiting;
+* it moved to a third commit: a `gitlink` conflict; removed or replaced
+  by files: a `modify-delete` or `type` conflict;
+* uninitialized or obstructed: no change, so it stays awaiting, unless
+  the index holds the wanted commit at stage 0 (only then is an
+  uninitialized submodule reconciled: `git submodule update --init` would
+  otherwise bring back the old one).
+
+A sync whose only change is to what the checkout awaits (it reconciled)
+saves the checkout record without appending a batch, as a sync with
+nothing to do saves its stat cache. `status` counts a submodule that
+moved away from its observation as a local change, so `watch` syncs for
+a reconciliation too; a path still awaiting with the same observation is
+nothing to do.
+
+A writeback that would put a file, a link or paths at or below a
+candidate's folder that is initialized, obstructed or held as a gitlink
+by the index is refused (`ErrCantSync`) as one below a nested repository
+is: move or deinit and remove the submodule, then sync. An ordinary file
+where the result has a gitlink is removed as any other entry is, and
+the path then awaits the submodule. The writeback also checks, before
+each operation and when recovery runs one again, that no folder on the
+way to its path (below the checkout's top) holds `.git`: a repository
+that appeared since the plan (a submodule initialized while the sync
+ran, or before an interrupted one is recovered) is never written into
+or displaced from. Such an operation is skipped, with a warning, leaving
+what is there, and the transaction finishes, with the checkout's
+last-synced state at that path (`synced.manifest`, or `synced.disk` for
+a conflict's file) set to what the path holds when the operation is
+skipped, read without following links: its `from` if the operation
+hadn't run, nothing if an interrupted run had already displaced it
+(the displaced entry is the recorded `from`, which the store keeps, so
+nothing is lost, and the absence is Pairtree's, not a deletion to
+record). The worktree's entry there stays a change the checkout
+hasn't written, so the next sync refuses it, as a write below a nested
+repository, until the repository goes, and then writes it.
+
+`resolve PATH` records a gitlink conflict as the checkout has it: its
+submodule's commit, refused while the submodule is uninitialized or
+obstructed (initialize it, or use `--ours` or `--theirs`). `--ours` and
+`--theirs` record that side, which the path then awaits if the checkout
+has another. A revert restores gitlinks as it restores files, and lists
+the checkouts its syncs left awaiting.
+
+**Mount.** A managed mount sets up submodules in the staging folder
+(step `submodules`), after the files are materialized and before linked
+files are linked. It works from the files the head gives a checkout,
+conflicts in their disk form, so a gitlink conflict's ours side is set
+up (its theirs side is not), as are gitlinks in a subtree side:
+
+* The clone's index is the base commit's tree with each of those
+  gitlinks staged at its commit (replacing a file or the files of a
+  folder there), and each of the base's gitlinks they don't have
+  removed, so Git's own submodule commands in the checkout aim at the
+  recorded commits. A gitlink whose commit id doesn't fit the clone's
+  object format refuses the mount before anything is published: no
+  checkout could show it.
+* Each gitlink's folder is made, empty. Its name is the one the
+  checkout's `.gitmodules` gives the path (`submodule.NAME.path`). The
+  sources are the project folder's submodule at that path, then the
+  worktree's other registered checkouts' (each one an initialized
+  submodule there); the first that has the commit is cloned into the
+  folder (`git clone --no-checkout`, a local clone: no network), the
+  commit fetched from it by id if the clone lacks it, and checked out
+  detached. Then `git submodule init` sets its URL in the clone's config
+  from `.gitmodules`, the submodule's `origin` is set to that URL, and
+  `git submodule absorbgitdirs` moves its repository into the clone's
+  `.git/modules/NAME` with relative links, so the rename onto `DIR` keeps
+  it working. Its own submodules aren't initialized.
+* A gitlink without a `.gitmodules` entry, whose commit no source has,
+  or whose setup fails, is left uninitialized, with a warning naming the
+  path and the commit (`git submodule update --init PATH` sets it up
+  once the commit is available, since the index holds it). A failed
+  setup's leftovers are removed first: the folder is emptied, and
+  `.git/modules/NAME` and the `submodule.NAME` section of the clone's
+  config are removed if the setup made them. A failure to remove them
+  fails the mount, as any failure in staging does (the staging folder
+  is removed and nothing is published). The mount goes on otherwise. An
+  uninitialized submodule whose index entry is the recorded commit is
+  in step with the worktree, so the new checkout awaits nothing.
+* A path in `.pairtree/linked` at or below one of those gitlinks is
+  skipped with a warning, as a path the checkout already has is.
+
+Adopting still writes nothing. A managed mount of a worktree that records
+gitlinks, where the files its head gives a checkout or its base commit
+have one, is plain Git with a warning, not a jj checkout: jj doesn't
+support submodules. An adopted jj checkout's submodules are read through
+Git like any.
+
+**Elsewhere.** `worktree diff` shows a gitlink as Git does (mode
+`160000`, `-Subproject commit OLD` and `+Subproject commit NEW`). `blame`
+of a submodule's path is refused; paths below it are not recorded. A
+`commit` record maps a gitlink the commit changed to the newest edit that
+wrote that commit there (see [Commits](#commits)). Garbage collection
+reads gitlink entries without marking anything: their commits are Git's
+objects, kept by the submodule's repositories. `workspace remove` still
+refuses a folder with initialized submodules, whose commits and work may
+exist only there.
+
+**Not covered:** files and uncommitted work inside a submodule;
+recording or initializing nested submodules; any network fetch;
+fast-forwarding a gitlink (two different commits always conflict, even
+if one contains the other); jj's own handling of submodules; nested
+repositories that aren't submodules; recording the submodules of a
+worktree created before gitlinks were recorded.
 
 ### Adopting a folder
 
@@ -2270,7 +2494,8 @@ them, and gc never touches a checkout's folder.
   until it is resolved).
 
 A conflict entry names its `merged` blob and every side, a `tree` side
-every entry in it. Nothing else names a blob: `head.json` is derived from
+every entry in it. A gitlink entry (or side) names no blob: its commit
+is a Git object, and `synced.awaiting` holds only commit ids. Nothing else names a blob: `head.json` is derived from
 `start.json` and the log, and events, `turn.json`, `revert.json`,
 `delete.json`, `rename.json`, sessions, adopt intents and the commit files
 hold none. Rescue, displacement and conflict slots are files in a
@@ -2483,7 +2708,8 @@ commits to the next sync.
 For every path a commit added or changed (against its first parent),
 where the worktree has written that path, the sync hashes the committed
 blob and looks for the newest edit to that path with the same content
-(type and bytes). This works for partial staging, several commits seen at
+(type and bytes; for a gitlink, the newest edit that wrote the same
+commit there, in a worktree that records gitlinks). This works for partial staging, several commits seen at
 once, and amended or rebased commits whose content was recorded before.
 Commits that bring nothing the worktree wrote (an upstream pull) are
 recorded too, with no paths, so they aren't walked again.
@@ -3435,5 +3661,5 @@ leases, and a revoked session trying to run a tool.
 ## Out of scope for now
 
 Hosted sync between machines, sharing and organizations, shared worktrees,
-submodules, cloud runners, review threads and LLM-backed
+what [Submodules](#submodules) leaves out, cloud runners, review threads and LLM-backed
 commands (`thread ask`, summaries) are tracked as roadmap issues on GitHub.
