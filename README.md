@@ -293,12 +293,24 @@ finishes.
 
 ```console
 $ pair-tree session list
-SESSION  AGENT        THREAD               STATE  PROCESS     STARTED
-sess-1   claude-code  thread_qtbp5xngbksg  live   pid 176258  2026-12-09 07:18
+SESSION   AGENT        THREAD               STATE     PROCESS     STARTED           FOLDER          TITLE
+4c1f9a2e  claude-code  thread_qtbp5xngbksg  live      pid 176258  2026-12-09 07:18  ~/greeter       Add a goodbye function
+9d03b7c1  codex        -                    unbound   -           2026-12-09 07:20  ~/greeter       -
+e57a0d44  claude-code  thread_8wd2k4ms0x1n  released  -           2026-12-09 08:02  ~/greeter-docs  (greeter-docs)
 ```
 
+FOLDER is the checkout the session is bound in, or for one that isn't
+bound (here a second session in a checkout another live session
+records), the folder it started in; TITLE is its thread's, or the
+folder's name in parentheses until a prompt titles it. Session IDs are
+shortened to the shortest prefix of 8 characters or more no other ID
+shares (`--json` has them whole). By default the list shows sessions
+holding a lease and those that ended in the last day; `--all` shows
+every one, and `--here` only those in the current checkout's project.
+
 A lease whose process is gone is released by the next hook, sync or
-status; `pair-tree session release SESSION` frees a thread by hand.
+status; `pair-tree session release SESSION` frees a thread by hand
+(`SESSION` may be any prefix of the ID no other session's starts with).
 
 ### Editing another repository: guest checkouts
 
@@ -412,7 +424,7 @@ at any point of the conversation are known.
 | Command | What it does |
 |---|---|
 | `thread create [--title T] [--prompt P] [--worktree WT]` | Make a thread, optionally owning a worktree and starting with a prompt. |
-| `thread list [--archived]` | List threads, most recently updated first. |
+| `thread list [--archived]` | List threads, most recently updated first, with their checkouts' folders (`--json` and `thread show` name the worktrees). A thread with no title yet shows its folder's name, as `(greeter)`. |
 | `thread show [T] [--format transcript\|messages\|prose\|json] [--messages A-B] [--all]` | Show the conversation; `--all` includes events a revert hid. |
 | `thread append [T] --role user\|agent [TEXT]` | Add a message (a `user` message syncs first). |
 | `thread rename`, `thread archive`, `thread unarchive` | Retitle a thread, or hide it from list and search. |
@@ -430,8 +442,8 @@ edits changed a file, or those lines of it:
 
 ```console
 $ pair-tree thread search 'wrote:greet.py#L5-5'
-THREAD               UPDATED           WORKTREES        TITLE
-thread_qtbp5xngbksg  2026-12-09 07:18  wt_ql6ed2i3mb5j  Add a goodbye function
+THREAD               UPDATED           FOLDER       TITLE
+thread_qtbp5xngbksg  2026-12-09 07:18  ~/greeter    Add a goodbye function
 ```
 
 ## Conflicts

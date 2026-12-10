@@ -187,6 +187,7 @@ func TestCodexExec(t *testing.T) {
 	if s := e.codexSession(session); s.Lease != nil {
 		t.Fatalf("SessionEnd kept the lease %+v", s.Lease)
 	}
+	e.checkSessionDirs(CodexAgent, map[string]string{session: engine.LeaseReleased})
 	if tr := e.turn(thread); tr.Open != nil || len(tr.Windows) != 0 {
 		t.Fatalf("turn %+v", tr)
 	}

@@ -144,11 +144,19 @@ func (a *app) sessionCommand() *cobra.Command {
 		Long: `An agent session (a Claude Code session, say) is bound to a thread with a
 lease on the agent's process. At most one live session records a thread.`,
 	}
+	var all, here bool
 	list := &cobra.Command{
-		Use:   "list",
-		Short: "List sessions, their threads and leases",
-		Long: `List every agent session Pairtree knows, oldest first, with the thread
-it is bound to and its lease's state:
+		Use:   "list [--all] [--here]",
+		Short: "List sessions, their folders, threads and leases",
+		Long: `List agent sessions, oldest first: by default the ones that hold a lease
+(live or stale) and the ones that ended in the last day; --all lists
+every session Pairtree knows. --here lists only the sessions in the
+project of the checkout around the current folder.
+
+FOLDER is the checkout the session is bound in, or the folder it started
+in if it isn't bound; TITLE is its thread's title. SESSION is the shortest
+prefix (8 characters at least) no other session's ID starts with:
+session release takes it. STATE is its lease's:
 
   live      its process is running: it records the thread
   stale     its process is gone; the next hook, sync or status releases it
@@ -161,6 +169,21 @@ it is bound to and its lease's state:
 			if err != nil {
 				return err
 			}
+			ids := make([]string, len(ss))
+			for i, s := range ss {
+				ids[i] = s.ID
+			}
+			short := shortIDs(ids)
+			project := ""
+			if here {
+				if project, err = a.eng.ProjectAt("."); err != nil {
+					return err
+				}
+			}
+			since := time.Now().Add(-recentSessions)
+			ss = slices.DeleteFunc(ss, func(s engine.SessionStatus) bool {
+				return here && s.Project != project || !all && s.Ended() && s.Updated.Before(since)
+			})
 			if a.json {
 				if ss == nil {
 					ss = []engine.SessionStatus{}
@@ -171,18 +194,27 @@ it is bound to and its lease's state:
 				return nil
 			}
 			tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "SESSION\tAGENT\tTHREAD\tSTATE\tPROCESS\tSTARTED")
+			fmt.Fprintln(tw, "SESSION\tAGENT\tTHREAD\tSTATE\tPROCESS\tSTARTED\tFOLDER\tTITLE")
 			for _, s := range ss {
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", s.ID, s.Agent, orDash(s.Thread), s.State,
-					orDash(leaseProcess(s.Lease)), s.Started.Local().Format("2006-01-02 15:04"))
+				title := cut(s.Title, maxTitle)
+				if title == "" && s.Thread != "" && s.Folder != "" {
+					title = printable(untitled([]string{s.Folder}))
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", short[s.ID], s.Agent, orDash(s.Thread), s.State,
+					orDash(leaseProcess(s.Lease)), s.Started.Local().Format("2006-01-02 15:04"),
+					orDash(printable(homePath(s.Folder))), orDash(title))
 			}
 			return tw.Flush()
 		},
 	}
+	list.Flags().BoolVar(&all, "all", false, "list every session, however long ago it ended")
+	list.Flags().BoolVar(&here, "here", false, "list only the sessions in the current checkout's project")
 	release := &cobra.Command{
 		Use:   "release SESSION",
 		Short: "Release a session's lease by hand",
 		Long: `Release a session's lease, so another session can record its thread.
+SESSION is its ID, or a prefix of it no other session's ID starts with
+(as session list shows it).
 The session's record stays (a revert can still revoke it), and its open
 tool windows are abandoned: the next sync records what they changed as
 unknown.`,
@@ -285,6 +317,10 @@ session joined with pair-tree session join, from its next tool call.`
 	cmd.Flags().StringVar(&session, "session", "", "the session (default: the one running this command)")
 	return cmd
 }
+
+// recentSessions is how long ago a session may have ended for session
+// list to show it without --all.
+const recentSessions = 24 * time.Hour
 
 func leaseProcess(l *engine.Lease) string {
 	switch {

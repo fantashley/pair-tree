@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1332,5 +1333,33 @@ func TestInterruptedTurnEvents(t *testing.T) {
 		if ev := eds[len(eds)-1].Event; ev == nil || *ev != want || first == 0 {
 			t.Errorf("%s: event %v, want %d", path, ev, want)
 		}
+	}
+}
+
+// checkSessionDirs checks that the agent's sessions are the ones given,
+// in those states, and that each recorded the repository's folder as
+// the one it started in, which ListSessions shows as its folder.
+func (e *env) checkSessionDirs(agent string, want map[string]string) {
+	e.t.Helper()
+	dir, err := filepath.EvalSymlinks(e.repo.Dir)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	ss, err := e.eng.ListSessions()
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, s := range ss {
+		if s.Agent != agent {
+			continue
+		}
+		got[s.ID] = s.State
+		if s.Dir != dir || s.Folder != dir || s.Project == "" {
+			e.t.Errorf("session %s: dir %q, folder %q, project %q; want %q", s.ID, s.Dir, s.Folder, s.Project, dir)
+		}
+	}
+	if !maps.Equal(got, want) {
+		e.t.Errorf("sessions %v, want %v", got, want)
 	}
 }

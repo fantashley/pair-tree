@@ -193,7 +193,7 @@ $PAIRTREE_HOME/
                                  manifest, pending sync, stat cache, the
                                  commit HEAD was at when a sync last looked,
                                  submodules awaiting the worktree's commit
-  sessions/<agent>/<session-id>.json   binding, epoch, lease, current model
+  sessions/<agent>/<session-id>.json   binding, epoch, lease, current model, start folder
   adopt/<folder-key>.json   an unfinished adopt: the folder and its worktree's id
   workspaces/<folder-key>.json   an unfinished `workspace add` or `remove`
                             of the folder (see Workspaces)
@@ -2812,8 +2812,10 @@ pair-tree thread rename T TITLE
 pair-tree thread archive|unarchive T
 pair-tree thread delete T [--force]      without --force, print what would go
 
-pair-tree session list
-pair-tree session release SESSION
+pair-tree session list [--all] [--here] sessions holding a lease and those that
+                                        ended in the last day (--all: every
+                                        one; --here: the current project's)
+pair-tree session release SESSION       SESSION: the ID or a unique prefix
 pair-tree session join [DIR] [--adopt] [--session ID]
                                         record the session's shell commands in
                                         DIR's checkout too, as a guest

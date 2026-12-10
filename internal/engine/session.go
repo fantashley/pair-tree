@@ -44,6 +44,14 @@ type Session struct {
 	// Transcript is the agent's own transcript file, if it said.
 	Transcript string    `json:"transcript,omitempty"`
 	Started    time.Time `json:"started"`
+	// Dir is the folder the session last started in (symlinks
+	// resolved), as its SessionStart said; "" in records written before
+	// it existed.
+	Dir string `json:"dir,omitempty"`
+	// Updated is when the record was last saved (a revert that revokes
+	// the session saves it too). Records written before it existed read
+	// it from their file's modification time.
+	Updated time.Time `json:"updated,omitempty"`
 	// Model is the last model an event of the session's own (not a
 	// subagent's, not the person's tool) reported, if any.
 	Model string `json:"model,omitempty"`
@@ -176,6 +184,7 @@ func (e *Engine) SaveSession(s *Session) error {
 	if s.Lease != nil {
 		s.Shared = nil
 	}
+	s.Updated = e.now()
 	p, err := e.sessionPath(s.Agent, s.ID)
 	if err != nil {
 		return err
@@ -210,6 +219,11 @@ func (e *Engine) Sessions() ([]Session, error) {
 			}
 			if err != nil {
 				return nil, err
+			}
+			if s.Updated.IsZero() {
+				if info, err := ent.Info(); err == nil {
+					s.Updated = info.ModTime()
+				}
 			}
 			out = append(out, *s)
 		}
@@ -378,7 +392,13 @@ func (e *Engine) ReleaseSession(ctx context.Context, agent, id string) (s *Sessi
 // maxReleaseAttempts bounds ReleaseSession's plans.
 const maxReleaseAttempts = 16
 
-// FindSession finds a session by ID among every agent's sessions.
+// ErrAmbiguous is wrapped by FindSession's error for a prefix several
+// sessions' IDs start with.
+var ErrAmbiguous = errors.New("is ambiguous")
+
+// FindSession finds a session by ID among every agent's sessions, or by
+// a prefix of its ID that only one session's ID starts with (an ID that
+// matches exactly wins over longer ones it is a prefix of).
 func (e *Engine) FindSession(id string) (*Session, error) {
 	if err := store.CheckID(id); err != nil {
 		return nil, err
@@ -387,31 +407,63 @@ func (e *Engine) FindSession(id string) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
-	var found []Session
+	var exact, prefixed []Session
 	for _, s := range all {
-		if s.ID == id {
-			found = append(found, s)
+		switch {
+		case s.ID == id:
+			exact = append(exact, s)
+		case strings.HasPrefix(s.ID, id):
+			prefixed = append(prefixed, s)
 		}
 	}
-	switch len(found) {
-	case 0:
-		return nil, fmt.Errorf("session %s: %w", id, ErrNotFound)
-	case 1:
-		return &found[0], nil
+	found := exact
+	if len(found) == 0 {
+		found = prefixed
 	}
-	return nil, fmt.Errorf("session %s exists for several agents", id)
+	switch {
+	case len(found) == 1:
+		return &found[0], nil
+	case len(found) == 0:
+		return nil, fmt.Errorf("session %s: %w", id, ErrNotFound)
+	case len(exact) > 1:
+		return nil, fmt.Errorf("session %s exists for several agents", id)
+	}
+	var names []string
+	for _, s := range found {
+		names = append(names, s.ID+" ("+s.Agent+")")
+	}
+	return nil, fmt.Errorf("session %s %w: it starts %d sessions' IDs: %s; give more of the ID", id, ErrAmbiguous, len(found), strings.Join(names, ", "))
 }
 
-// SessionStatus is a session with its lease's state.
+// SessionStatus is a session with its lease's state, and where it is.
 type SessionStatus struct {
 	Session
 	State string `json:"state"`
+	// Folder is the path of the checkout the session is bound in, or for
+	// a session that isn't bound (or whose checkout is gone), the folder
+	// it started in, if known (for a record from before Dir, the
+	// checkout it was refused in, if it says).
+	Folder string `json:"folder,omitempty"`
+	// Project is the project of the checkout at or above Folder, if any.
+	Project string `json:"project,omitempty"`
+	// Title is its thread's title.
+	Title string `json:"title,omitempty"`
+}
+
+// Ended reports whether the session no longer holds a lease: its state
+// is released, revoked or unbound.
+func (s *SessionStatus) Ended() bool {
+	return s.State != LeaseLive && s.State != LeaseStale
 }
 
 // ListSessions returns every session with its lease's state, oldest
 // first.
 func (e *Engine) ListSessions() ([]SessionStatus, error) {
 	all, err := e.Sessions()
+	if err != nil {
+		return nil, err
+	}
+	places, err := e.checkoutPlaces()
 	if err != nil {
 		return nil, err
 	}
@@ -429,7 +481,81 @@ func (e *Engine) ListSessions() ([]SessionStatus, error) {
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, SessionStatus{s, state})
+		st := SessionStatus{Session: s, State: state}
+		if t != nil {
+			st.Title = t.Title
+		}
+		pl, bound := places.byID[s.Checkout]
+		if bound && (state != LeaseUnbound || s.Dir == "") {
+			st.Folder, st.Project = pl.path, pl.project
+		} else if s.Dir != "" {
+			st.Folder = s.Dir
+			st.Project = places.projectAt(s.Dir)
+		} else if pl, ok := places.byID[sharedCheckout(&s)]; ok {
+			// A record from before Dir, refused in this checkout.
+			st.Folder, st.Project = pl.path, pl.project
+		}
+		out = append(out, st)
 	}
 	return out, nil
+}
+
+func sharedCheckout(s *Session) string {
+	if s.Shared == nil {
+		return ""
+	}
+	return s.Shared.Checkout
+}
+
+// checkoutPlace is a registered checkout's folder and project.
+type checkoutPlace struct {
+	path, project string
+}
+
+// checkoutPlaces maps the registered checkouts of every worktree that
+// isn't tombstoned.
+type checkoutPlaces struct {
+	byID map[string]checkoutPlace
+}
+
+func (e *Engine) checkoutPlaces() (*checkoutPlaces, error) {
+	wts, err := e.listWorktrees("", false)
+	if err != nil {
+		return nil, err
+	}
+	p := &checkoutPlaces{byID: map[string]checkoutPlace{}}
+	for _, w := range wts {
+		for _, ref := range w.Checkouts {
+			p.byID[ref.ID] = checkoutPlace{ref.Path, w.Project}
+		}
+	}
+	return p, nil
+}
+
+// projectAt returns the project of the checkout at or above dir (the
+// deepest one), or "".
+func (p *checkoutPlaces) projectAt(dir string) string {
+	best, project := -1, ""
+	for _, pl := range p.byID {
+		if within(dir, pl.path) && len(pl.path) > best {
+			best, project = len(pl.path), pl.project
+		}
+	}
+	return project
+}
+
+// within reports whether path is dir or below it.
+func within(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
+}
+
+// ProjectAt returns the project of the checkout at or above dir, or
+// wraps ErrNotCheckout.
+func (e *Engine) ProjectAt(dir string) (string, error) {
+	w, _, err := e.FindCheckout(dir)
+	if err != nil {
+		return "", err
+	}
+	return w.Project, nil
 }

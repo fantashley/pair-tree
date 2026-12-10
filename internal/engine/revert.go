@@ -681,6 +681,7 @@ func (e *Engine) runRevert(ctx context.Context, held *store.Locks, p *RevertPlan
 		if err := e.atStep("revert-revoke"); err != nil {
 			return err
 		}
+		e.touchRevoked(t)
 		t.Epoch = p.Epoch
 		if err := e.saveThread(t); err != nil {
 			return err
@@ -914,4 +915,23 @@ func (e *Engine) revertDetach(held *store.Locks, p *RevertPlan, id string) error
 		return err
 	}
 	return e.s.WriteJSON(path, w)
+}
+
+// touchRevoked saves again the records of the sessions bound to thread t
+// at its current epoch, which the revert is about to revoke, so their
+// Updated says when they ended (session list shows sessions that ended
+// lately). Sessions revoked by an earlier revert are left alone. It is
+// best effort: a session record it can't read or write (another
+// session's, damaged) never stops the revert. The caller holds the
+// thread's lock.
+func (e *Engine) touchRevoked(t *Thread) {
+	sessions, err := e.ThreadSessions(t.ID)
+	if err != nil {
+		return
+	}
+	for _, s := range sessions {
+		if s.Epoch >= t.Epoch {
+			_ = e.SaveSession(&s)
+		}
+	}
 }

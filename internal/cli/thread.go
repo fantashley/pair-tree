@@ -111,14 +111,18 @@ func (a *app) printThreads(ts []engine.ThreadSummary) error {
 		return nil
 	}
 	tw := tabwriter.NewWriter(a.stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "THREAD\tUPDATED\tWORKTREES\tTITLE")
+	fmt.Fprintln(tw, "THREAD\tUPDATED\tFOLDER\tTITLE")
 	for _, t := range ts {
 		title := t.Title
+		if title == "" {
+			title = untitled(t.Folders)
+		}
+		title = printable(title)
 		if t.Reverting {
-			title += " (reverting)"
+			title = strings.TrimSpace(title + " (reverting)")
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", t.ID, t.Updated.Local().Format("2006-01-02 15:04"),
-			orDash(strings.Join(t.Worktrees, ", ")), orDash(title))
+			orDash(printable(folders(t.Folders))), orDash(title))
 	}
 	return tw.Flush()
 }

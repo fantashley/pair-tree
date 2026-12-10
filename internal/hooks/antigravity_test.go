@@ -316,6 +316,9 @@ func TestAntigravitySession(t *testing.T) {
 	if s, err := e.eng.Session(AntigravityAgent, sub); err != nil || s.Shared != nil || !strings.Contains(s.Unbound, parent) {
 		t.Fatalf("subagent session %+v %v", s, err)
 	}
+	// Unbound, it keeps the folder it started in, which session list
+	// shows.
+	e.checkSessionDirs(AntigravityAgent, map[string]string{parent: engine.LeaseLive, sub: engine.LeaseUnbound})
 	for _, p := range []string{"a.txt", "b.txt", "bg.txt", "sub.txt"} {
 		if a := e.author(p); a != antigravityAuthor() {
 			t.Fatalf("%s by %+v", p, a)

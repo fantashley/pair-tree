@@ -490,7 +490,9 @@ Threads (issue 6), `internal/engine/thread.go`, `thread_delete.go`,
 * `CreateThread(ctx, ThreadOptions{Title, Prompt, Author, Worktree})`
   (attach + first user message; the title defaults to the prompt's first
   line), `ListThreads(archived)` → `[]ThreadSummary{Thread, Worktrees,
-  Updated, Reverting}` (newest first), `SetArchived`.
+  Folders, Updated, Reverting}` (newest first; `Folders` = the owned
+  worktrees' checkout paths, which `thread list` shows, `~`-abbreviated,
+  with an untitled thread's folder name as its title), `SetArchived`.
 * `DeleteThread(ctx, id, force)` → `DeletePlan{Deleted, Tombstoned,
   Removed, Checkouts, Done}`: reachability from surviving worktrees over
   `fork_origin` and the `src` of records in `edits.jsonl`; checkouts are
@@ -565,10 +567,16 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   `TitleFromPromptHeld` (ThreadLocks; finishes a pending `rename.json`
   instead of titling).
 * Sessions: `Session{ID, Agent, Thread, Epoch, Checkout, Bound, Lease,
-  Unbound, Transcript, Started}` in `sessions/<agent>/<id>.json`
+  Unbound, Transcript, Started, Dir, Updated}` in
+  `sessions/<agent>/<id>.json` (`Dir`: the folder SessionStart ran in,
+  set by `bind` and `resume`; `Updated`: set by
+  `SaveSession`, else the file's time; the revert's revoke step saves
+  the sessions it revokes, `touchRevoked`)
   (`Session`, `SaveSession` under the thread's lock, `Sessions`,
-  `ThreadSessions`, `FindSession`, `ListSessions` →
-  `SessionStatus{Session, State}`, `ReleaseSession`, which plans again
+  `ThreadSessions`, `FindSession` (an ID or a unique prefix;
+  `ErrAmbiguous`), `ListSessions` →
+  `SessionStatus{Session, State, Folder, Project, Title}` (`Ended()`;
+  `ProjectAt(dir)` for `--here`), `ReleaseSession`, which plans again
   when the record names a thread whose lock it doesn't hold; step
   `release-read`). `Lease{ID, PID,
   Start, Seen}` (`NewLease(p)`); `LeaseState` → live/stale/released/revoked/unbound;
@@ -630,7 +638,9 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   2.1.337 (folders as `@CWD@`), replayed by `subagent_test.go` and
   `notification_test.go`.
 * `gitx.TopLevel(ctx, dir)`. CLI: `hook claude-code` (opens the store
-  itself so it never fails), `session list|release`, `status` shows the
+  itself so it never fails), `session list [--all] [--here]|release`
+  (`internal/cli/listing.go`: `shortIDs`, `homePath`, `cut`, `printable`; ended
+  sessions older than `recentSessions`, 24h, hidden), `status` shows the
   turn, windows and sessions, `watch` waits while a window is open.
 
 Merge policy and conflicts (issue 5), `internal/engine/merge.go`,

@@ -500,7 +500,7 @@ func (e *Engine) threadStatus(ctx context.Context, thread string, st *CheckoutSt
 		if err != nil {
 			return err
 		}
-		st.Sessions = append(st.Sessions, SessionStatus{s, state})
+		st.Sessions = append(st.Sessions, SessionStatus{Session: s, State: state})
 	}
 	all, err := e.Sessions()
 	if err != nil {

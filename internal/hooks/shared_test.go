@@ -2,6 +2,7 @@ package hooks
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -171,6 +172,11 @@ func TestSharedResumedElsewhere(t *testing.T) {
 	}
 	if s := e.session("s1"); s.Shared == nil || s.Shared.Checkout != e.co {
 		t.Fatalf("s1 %+v", s)
+	}
+	// It keeps the folder this start ran in, not its first one's.
+	real, _ := filepath.EvalSymlinks(elsewhere)
+	if ss, err := e.eng.ListSessions(); err != nil || len(ss) != 2 || ss[0].ID != "s1" || ss[0].Dir != real || ss[0].Folder != real || ss[0].Project != "" {
+		t.Fatalf("sessions %+v %v", ss, err)
 	}
 	out, _ = e.hook(map[string]any{"hook_event_name": PreToolUse, "session_id": "s1", "tool_use_id": "toolu_1",
 		"tool_name": "Bash", "tool_input": map[string]any{}, "cwd": elsewhere})

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -170,8 +171,15 @@ func TestThreadCLI(t *testing.T) {
 	// list, search, archive.
 	out, _ = mustRun(t, "thread", "list")
 	if lines := strings.Split(strings.TrimSpace(out), "\n"); len(lines) != 3 || !strings.HasPrefix(lines[0], "THREAD") ||
-		!strings.Contains(lines[1], th) || !strings.Contains(lines[1], wt) {
+		!strings.HasPrefix(lines[0], "THREAD  ") || !strings.Contains(lines[0], "FOLDER") ||
+		!strings.Contains(lines[1], th) || !strings.Contains(lines[1], homePath(dir)) || strings.Contains(lines[1], wt) {
 		t.Errorf("list:\n%s", out)
+	}
+	out, _ = mustRun(t, "--json", "thread", "list")
+	var listed []engine.ThreadSummary
+	if err := json.Unmarshal([]byte(out), &listed); err != nil || len(listed) != 2 || listed[0].ID != th ||
+		!slices.Equal(listed[0].Worktrees, []string{wt}) || !slices.Equal(listed[0].Folders, []string{dir}) || listed[1].Folders != nil {
+		t.Errorf("list --json: %v\n%s", err, out)
 	}
 	out, _ = mustRun(t, "thread", "search", "title:speed", "wrote:run.sh")
 	if !strings.Contains(out, th) || strings.Contains(out, other) {

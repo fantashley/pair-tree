@@ -535,6 +535,9 @@ type ThreadSummary struct {
 	Thread
 	// Worktrees are the worktrees it owns, oldest first.
 	Worktrees []string `json:"worktrees"`
+	// Folders are the paths of those worktrees' checkouts, in the same
+	// order.
+	Folders []string `json:"folders,omitempty"`
 	// Updated is the time of its latest event, or its creation.
 	Updated time.Time `json:"updated"`
 	// Reverting says it has an unfinished revert.
@@ -572,14 +575,18 @@ func (e *Engine) summaries(threads []Thread) ([]ThreadSummary, error) {
 		return nil, err
 	}
 	owned := map[string][]string{}
+	folders := map[string][]string{}
 	for _, w := range wts {
 		if w.Owner != "" {
 			owned[w.Owner] = append(owned[w.Owner], w.ID)
+			for _, ref := range w.Checkouts {
+				folders[w.Owner] = append(folders[w.Owner], ref.Path)
+			}
 		}
 	}
 	out := make([]ThreadSummary, 0, len(threads))
 	for _, t := range threads {
-		s := ThreadSummary{Thread: t, Worktrees: owned[t.ID], Updated: t.Created}
+		s := ThreadSummary{Thread: t, Worktrees: owned[t.ID], Folders: folders[t.ID], Updated: t.Created}
 		if s.Worktrees == nil {
 			s.Worktrees = []string{}
 		}

@@ -16,6 +16,18 @@ func TestEventPiRecorded(t *testing.T) {
 	e := newEnv(t)
 	e.repo.Git("config", "user.name", "Test Author")
 	e.replayEvents("pi-1.8.0-rpc", nil)
+	var pis = map[string]string{}
+	if ss, err := e.eng.ListSessions(); err == nil {
+		for _, s := range ss {
+			if s.Agent == "pi" {
+				pis[s.ID] = s.State
+			}
+		}
+	}
+	if len(pis) == 0 {
+		t.Fatal("no pi session")
+	}
+	e.checkSessionDirs("pi", pis)
 	thread := e.owner()
 	faux := piAuthor("faux/faux-1")
 	for path, want := range map[string]engine.Author{

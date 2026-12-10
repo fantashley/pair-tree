@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/fantashley/pair-tree/internal/engine"
@@ -77,6 +78,9 @@ func (h *handler) resume(thread string) (done bool, err error) {
 		}
 		if h.ev.Transcript != "" {
 			s.Transcript = h.ev.Transcript
+		}
+		if dir := h.startCwd(); dir != "" {
+			s.Dir = dir // where this SessionStart runs, bound or refused
 		}
 		state, err := h.eng.LeaseState(s, t)
 		if err != nil {
@@ -437,6 +441,7 @@ func (h *handler) bind() error {
 		if s == nil {
 			s = &engine.Session{ID: h.ev.Session, Agent: h.agentName(), Started: h.now(), Model: h.ev.Model}
 		}
+		s.Dir = startDir(cwd)
 		if engine.Revoked(s, t) {
 			// It was bound to this thread before a revert: never again.
 			h.revokedContext(thread)
@@ -469,6 +474,31 @@ func (h *handler) bind() error {
 		}
 		return nil
 	})
+}
+
+// startCwd is the folder the event runs in, as a session record keeps
+// it, or "" if it can't be told.
+func (h *handler) startCwd() string {
+	cwd := h.ev.Cwd
+	if cwd == "" {
+		var err error
+		if cwd, err = os.Getwd(); err != nil {
+			return ""
+		}
+	}
+	return startDir(cwd)
+}
+
+// startDir is the folder a session starts in, as its record keeps it:
+// absolute, with symlinks resolved when they can be.
+func startDir(dir string) string {
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		dir = real
+	}
+	return dir
 }
 
 // adopt adopts the project folder around dir as a checkout, if its
