@@ -2013,7 +2013,9 @@ entry as if the checkout had it:
 
 A sync whose only change is to what the checkout awaits (it reconciled)
 saves the checkout record without appending a batch, as a sync with
-nothing to do saves its stat cache. `status` counts a submodule that
+nothing to do saves its stat cache; a plain `pair-tree sync`, which
+otherwise appends an empty batch when it has nothing to record, does
+the same. `status` counts a submodule that
 moved away from its observation as a local change, so `watch` syncs for
 a reconciliation too; a path still awaiting with the same observation is
 nothing to do.

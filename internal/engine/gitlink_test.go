@@ -305,13 +305,32 @@ func TestGitlinkMountAndAwaiting(t *testing.T) {
 	if cs := st; len(cs.Local) != 1 {
 		t.Errorf("status doesn't show the reconciliation: %+v", cs.Local)
 	}
+	// A plain sync (not IfChanged) appends no batch for it either.
 	n := len(allEdits(t, e, ad.Worktree.ID))
-	doSync(t, e, b, SyncOptions{IfChanged: true})
+	logEnd := func() int64 {
+		t.Helper()
+		l, err := e.Store().WorktreeLog(ad.Worktree.ID, "edits.jsonl")
+		if err != nil {
+			t.Fatal(err)
+		}
+		end, err := l.End()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return end
+	}
+	end := logEnd()
+	if res := doSync(t, e, b, SyncOptions{}); len(res.Batches) != 0 || !res.UpToDate {
+		t.Errorf("the reconciliation ran a transaction: %+v", res)
+	}
 	if co := checkoutAt(t, e, b); len(co.Synced.Awaiting) != 0 {
 		t.Errorf("still awaiting: %v", co.Synced.Awaiting)
 	}
 	if got := len(allEdits(t, e, ad.Worktree.ID)); got != n {
 		t.Errorf("the reconciliation recorded %d edits", got-n)
+	}
+	if got := logEnd(); got != end {
+		t.Errorf("the reconciliation appended to the log: %d bytes, then %d", end, got)
 	}
 
 	// A third commit while awaiting: a gitlink conflict, resolved as it
@@ -585,8 +604,13 @@ func TestWritebackGuardsEachMutation(t *testing.T) {
 		t.Run(at, func(t *testing.T) {
 			e := newEngine(t)
 			w, a, b := twoCheckouts(t, e, syncRepo(t))
-			write(t, a, "dir/a", "changed in a\n", 0o644)
-			write(t, a, "dir/new", "new in a\n", 0o644)
+			// install-folders: the deep path is the only change, so the
+			// repository appears right before its folders are made, and
+			// only the guard on each of them can stop it.
+			if at != "install-folders" {
+				write(t, a, "dir/a", "changed in a\n", 0o644)
+				write(t, a, "dir/new", "new in a\n", 0o644)
+			}
 			write(t, a, "dir/deep/er/f", "deep in a\n", 0o644)
 			doSync(t, e, a, SyncOptions{})
 			done := false

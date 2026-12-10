@@ -102,7 +102,8 @@ type SyncResult struct {
 	// Batches are the transactions run: the sync's own, then one for
 	// each round of saves rescued during the one before.
 	Batches []BatchResult `json:"batches"`
-	// UpToDate says IfChanged found nothing to do.
+	// UpToDate says the sync appended no batch: IfChanged found nothing
+	// to do, or the only change was a submodule that reconciled.
 	UpToDate bool `json:"up_to_date,omitempty"`
 	// Abandoned is what closing the owner thread's abandoned tool
 	// windows did first, if there were any.
@@ -660,7 +661,12 @@ func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, 
 			res.NewlyAwaiting = append(res.NewlyAwaiting, a.Path)
 		}
 	}
-	if ifChanged && len(edits) == 0 && len(pending.Ops) == 0 && len(pending.Rescued) == 0 && len(pending.Kept) == 0 &&
+	// A submodule that reconciled (or moved on while awaiting) without
+	// a change to record only updates the checkout record, even for a
+	// sync that would otherwise append an empty batch: see
+	// docs/DESIGN.md, "Submodules".
+	awaitingChanged := !maps.Equal(pending.Synced.Awaiting, co.Synced.Awaiting)
+	if (ifChanged || awaitingChanged) && len(edits) == 0 && len(pending.Ops) == 0 && len(pending.Rescued) == 0 && len(pending.Kept) == 0 &&
 		head.Seq == co.Synced.Seq && maps.EqualFunc(pending.Synced.Disk, co.Synced.Disk, func(a, b DiskEntry) bool {
 		return a.Conflict == b.Conflict && a.Entry.Equal(&b.Entry)
 	}) && maps.EqualFunc(pending.Synced.Manifest, co.Synced.Manifest, func(a, b Entry) bool { return a.Equal(&b) }) {
@@ -668,7 +674,6 @@ func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, 
 		// reread every file, a cleanup done, and a submodule that
 		// reconciled (or moved on while awaiting) without a change to
 		// record.
-		awaitingChanged := !maps.Equal(pending.Synced.Awaiting, co.Synced.Awaiting)
 		// What the scan stored (or a cache hit reused) is durable
 		// before a stat cache names it, and before a later sync's
 		// cache hit takes it as stored.
