@@ -149,7 +149,9 @@ Every worktree has exactly **one owning thread** at a time, or none while
 detached. `worktree attach` refuses a worktree that another thread owns;
 detach it first. Because of this, a checkout always resolves to a single
 thread, and reverting or deleting a thread can only touch worktrees that
-thread owns. Sharing one worktree between threads is a roadmap item; it needs
+thread owns. A session can still record what its agent writes in another
+thread's checkout, as a guest, without owning it (see [Guest
+checkouts](#guest-checkouts)). Sharing one worktree between threads is a roadmap item; it needs
 per-thread revert rules that the single-owner model avoids.
 
 Ownership is stored in one place, the `owner` field of `worktree.json`.
@@ -280,6 +282,11 @@ Every change to a worktree is a record in `edits.jsonl`.
 * `author.kind` is `human`, `agent` or `unknown` (see
   [Attribution](#attribution)). An agent's edit can name its model
   (`author.model`, omitted when unknown; see [Models](#models)).
+* `guest: true` marks an edit a session recorded in a worktree its
+  thread doesn't own (see [Guest checkouts](#guest-checkouts)): `thread`
+  is the session's thread, not the owner, and `event` is always set.
+  An edit no one can be credited with (sessions of two threads writing
+  in the checkout at once) has no `thread`.
 * `origin` says how the edit was captured: `import`, `sync`, `merge`,
   `revert`, `resolve` or `conflict`. A `merge` edit also names its source
   state (`src`: worktree and sequence), and a `revert` edit that writes a
@@ -357,7 +364,8 @@ revert exact: the files at any point in the conversation are known.
   with no event, so it can be attached to a real thread.
 * `revert` names its operation (`op`), the event it went back to
   (`target`), the heads it left, and the worktrees it detached or left
-  alone. The transcript after a revert is the one that stood right after
+  alone, and (`guests`) the worktrees where the thread has guest edits
+  after the target that it neither restores nor detaches. The transcript after a revert is the one that stood right after
   `target`, followed by the revert: it hides the events in between, and
   undoes the hiding of any revert among them. They stay in the log.
 * `author` is a person's name for a `user` message (default: Git's
@@ -571,6 +579,10 @@ then a mount's, one after the other, which keeps the order since nothing
 takes a folder lock while it holds another lock; `worktree mount
 --existing-checkout` takes it in its own set.
 
+A hook of a session with [guest checkouts](#guest-checkouts) adds to its
+thread's set the lock of each guest checkout its event targets or its
+windows list, that checkout's worktree and its owner thread.
+
 `pair-tree session release` plans its locks from the session record and
 re-reads the record under them: if it names a thread whose lock isn't held
 (a SessionStart bound it in between, for the first time or to another
@@ -783,6 +795,241 @@ A background subagent resumed after it stopped (the agent sends it a
 new message) is still recorded while its session's lease lasts, so its
 edits are credited to the turn that first launched it. A foreground one
 resumed is recorded afresh by its start.
+
+### Guest checkouts
+
+A session records the checkouts of the worktrees its thread owns. An
+agent often edits another repository in the same sitting (a change to
+the person's dotfiles beside a change to the project). Attaching that
+worktree to the session's thread would make the thread its owner, and an
+agent started in that repository would then bind to the same thread and
+not be recorded. Instead, a session records what it writes in another
+checkout (another thread's, or a detached worktree's) as a **guest**:
+the edits go in that worktree's log, credited to the session's thread,
+turn, agent and model, and the worktree keeps its owner. A session
+started in that checkout still binds to the owner thread.
+
+**Targets.** The checkouts a tool may write in as a guest are decided
+from its own event, never by scanning every checkout on the machine or
+by reading a shell command:
+
+* A **scoped** tool (`scoped: true`) writes only to its `paths`: Claude
+  Code's `Write`, `Edit`, `MultiEdit` and `NotebookEdit`, Codex's
+  `apply_patch` (the files its patch names), pi's `write` and `edit`,
+  Antigravity's file-writing tools. Its targets are the checkouts its
+  paths are in: each path resolves to the checkout at or above its
+  nearest existing folder. A read-only tool is scoped with no paths, so
+  it targets nothing.
+* Any other tool (a shell, an MCP tool) may write anywhere: its targets
+  are the checkout of the event's `cwd` and the checkouts the session
+  has **joined**.
+* `pair-tree session join [DIR] [--adopt] [--session ID]` joins the
+  checkout around `DIR` (default: the current folder), so the session's
+  shell commands are recorded there, from its next tool call; `session
+  leave [DIR]` leaves it. The session is `--session`, else the one whose
+  live lease names an ancestor of the command's process (the agent
+  running it through its own shell); if several live sessions share
+  that process (an agent's daemon), it refuses and asks for `--session`.
+  It holds the session's thread lock, and works while the session's
+  tools run. A join is kept in the session record (`guests`: checkout,
+  worktree, lease) and lasts as long as that lease. A folder that isn't
+  a checkout exits 3 unless `--adopt` adopts it first (as `pair-tree
+  adopt` does: a detached worktree).
+* A checkout of a worktree the session's thread owns is never a guest:
+  its edits are recorded as usual. A path in no checkout is ignored,
+  except in a Git repository whose `.pairtree/settings.json` has
+  `"adopt": true`, where a recording session's `tool.start` adopts it
+  first, as a detached worktree (holding its folder lock before any
+  other lock), so the tool's edit is the worktree's first. Elsewhere in
+  a Git repository it warns once per session and repository, naming
+  `pair-tree adopt` and `pair-tree session join --adopt`.
+* `tool.end` carries `paths`, `scoped` and the tool's `cwd` too. Its
+  targets are the ones its `tool.start` recorded (its window's
+  `guests`, below), or, when no window of it is open, its suspect's
+  (below), else, unless the call already settled (below), the ones its
+  own `paths` and `cwd` resolve to (not the joined checkouts, which may
+  have changed since): a checkout joined during the call is a target
+  from the next call.
+
+**Revert guard.** Whatever the session (bound, unbound, revoked or
+none), `tool.start` denies the tool while a checkout it may write in is
+held by a revert (its worktree reserved, or its owner being reverted):
+the checkout of `cwd`, as before, every checkout its `paths` resolve to,
+and for a tool that isn't scoped, the checkouts its session joined.
+
+**Guest windows.** For each target, the session's `tool.start` records
+a **guest window** in the target worktree's `guests.json`
+(`worktrees/<id>/guests.json`, written only under that worktree's lock,
+removed when empty), keyed `checkout/agent/session/call`: the checkout,
+the guest thread, the session, the lease it opened under with that
+lease's process (PID and start time), the actor (`agent` or `human`),
+the agent, the model, the turn its work is credited to, and when it
+opened. The session's own window (in its thread's `turn.json`) lists the
+targets (`guests`: worktree and checkout), and is written first, so
+every guest window has one. A guest window follows that window: it is
+**abandoned** when that window is gone without having closed it, or is
+abandoned (its lease, its limit), and counts as interrupted while that
+window is interrupted.
+
+* Wherever the session's own window closes cleanly (its `tool.end`, or a
+  `turn.end` that settles a background window), the hook first syncs each
+  of its targets and removes its guest windows, in the same lock set;
+  then it closes its own window. With `running`, the guest windows stay
+  open with the background window. `skipped` removes them without a sync.
+* Where the session's own hooks capture its window as abandoned (they
+  hold its targets' locks), they remove its guest windows in the same
+  lock set, with the reason the window was abandoned for (below), and
+  sync each target. Guest windows anyone else finds abandoned (their
+  session's window is gone) are removed by the sync that finds them.
+* A `human` guest window (a shell command the person ran through the
+  agent) is a window like any other for `sync` and `watch`, which wait
+  for it, but never a writer: its `tool.end` syncs as a human tool's
+  does.
+
+**Locks.** A hook of the guest session takes, in the one set it takes
+with its thread's (`ThreadLocks`), the lock of each checkout its event
+targets or its windows or suspects list, that checkout's worktree lock
+and its owner thread's lock (not the owner's other worktrees or
+checkouts): one set, in the global order. Anything else that syncs the
+checkout holds the checkout's and the worktree's locks, so it reads and
+changes `guests.json` with no other lock, and judges a guest window
+from the guest thread's `turn.json`, read without its lock (it is
+replaced whole). Attach and detach don't hold a worktree's checkout
+locks: they refuse while its `guests.json` has a guest window, abandoned
+or not, and ask for a sync first. A stale lease of the guest session is
+released by the guest's own hooks, not by the owner's.
+
+**Writers and suspects.** The **writers** in a checkout are the sessions
+with an agent window open there that isn't abandoned: the owner thread's
+(a window of the owner covers every checkout of its worktrees) and the
+guest windows on that checkout. A **suspect** is a tool that may still
+be writing although no window of it is open:
+
+* An agent window captured as abandoned while the process of the lease
+  it opened under still runs, unless the agent said its tools had
+  stopped (a `turn.end` without `running`, or a `turn.aborted` with
+  `stopped`; not a next prompt closing a turn that never ended): abandoned at
+  its limit, its session revoked, released or holding another lease, or
+  a guest window found with its session's window gone (the reason can't
+  be told). A window records its lease's process when it opens (older
+  windows: the session's lease when captured), and the suspect keeps it.
+  The owner's suspects are kept in its `turn.json` (`suspects`) and
+  cover its checkouts; a guest window's in `guests.json`, for its
+  checkout. The guest session's own suspect (in its `turn.json`) also
+  lists the window's targets, so its late `tool.end` finds them.
+* An owner window that is abandoned but not yet captured, or a capture
+  of the owner's that hasn't finished (`closing`): a guest's hook can't
+  capture them (it doesn't hold the owner's other checkouts), so they
+  count as the owner's suspects until the owner's next capture.
+
+A suspect lasts until there is evidence its tool stopped: its late
+`tool.end` (`completed` or `failed`, without `running`; it syncs its
+targets as `unknown` and removes it), or the recorded process gone (for
+a lease without a process, its fallback time, 12 hours after the window
+opened). Releasing or replacing the session's lease, a limit, a turn's
+end, another tool's clean end, or a `tool.end` with `running` or
+`unknown` shows nothing about it. What it wrote before it stopped may
+not be synced yet: a guest suspect is retired by replacing it with the
+checkout's `dirty` mark (one write of `guests.json`), and an owner's
+suspect whose process is gone is dropped only after a sync of every
+checkout of the owner's worktrees succeeds (the owner's hooks sync them
+all).
+
+**Attribution.** Every sync of a checkout first removes the abandoned
+guest windows on it (hooks' syncs included). Every window that opens
+syncs the checkouts it covers first, and every window that closes syncs
+them, so what a sync finds was written while one set of writers was
+writing. A sync of a checkout where a guest window, guest suspect or
+`dirty` mark is in play, or by a guest, credits what it finds:
+
+* to `unknown`, with no thread and no turn, when more than one session
+  writes, or one of their windows is interrupted, or the checkout is
+  **dirty** (below), or a suspect may be writing that isn't the credited
+  writer's own (the same session, under a lease its windows were opened
+  under: a session that took over the thread, or the same session in a
+  new process, is another writer), or, crediting the person, a guest's
+  suspect (whichever session syncs, the guest's own included), or, for
+  a guest's sync, any suspect;
+* else to the one writer: its agent and model, its thread (a guest's
+  edits also carry `guest: true`) and its turn, as that thread's own
+  syncs credit it;
+* else (no writer) to the person, naming the owner thread and event 0,
+  as any sync with no window open.
+
+A sync that was already `unknown` (a capture of abandoned windows) stays
+`unknown`. A window that opens while another session writes in the
+checkout first syncs it crediting that session. A checkout is **dirty**
+(`dirty` in `guests.json`) when what is on disk there can't be credited
+to the next writer: removing an abandoned guest window marks it, in the
+same write of `guests.json`, and so does any sync with guests in play
+that fails (a guest's start or end included), since what it didn't
+record is still there. The next sync that succeeds records as `unknown`
+and clears it. Without a guest window, guest suspect or dirty mark in
+play, a checkout's syncs attribute as they always have, so a thread
+with no guests sees no change. So a guest's agent is never credited with
+the owner's agent's writes, or the reverse, as long as both tools'
+starts recorded their windows: what both may have written is no one's.
+
+**Failed starts.** Hooks fail open: a `tool.start` that can't take its
+locks or save its records lets the tool run anyway. Its own window is
+written before its guest windows, so a `tool.end` whose target has no
+guest window of it under the session's current lease (a partial start,
+or none: a lock timeout) may have written there unseen: it syncs that
+target as `unknown`, crediting nothing there. A call whose guest windows
+were settled is remembered (the guest thread's `turn.json` keeps its
+last 64 settled calls, `settled`, each `agent/session/call`), so a repeated `tool.end` syncs none
+of its guest targets (its own thread's checkouts sync again, as at any
+repeated end). What such a tool wrote
+before another writer's sync of that checkout can still be credited to
+that writer; the guarantee covers tools whose starts were recorded. In
+strict mode (below) a guest `tool.start` that can't record every guest
+window denies the tool instead.
+
+* `sync`, `watch`, a merge into the worktree, a revert of its owner, a
+  delete of its owner (with `--force`; without, it only checks) and
+  `workspace remove` treat a guest window on one of its checkouts like a
+  window of the owner: they first remove the abandoned ones (the sync
+  that finds them records what it finds as `unknown`), then refuse while
+  one is still open (`watch` waits).
+* **Strict mode.** With `"shared_checkout": "deny"` in a target
+  checkout's `.pairtree/settings.json`, an agent's guest `tool.start` is
+  denied while another session writes in that checkout, or when it
+  can't record its guest window there; and with it in the owner's
+  checkout, the owner's agent `tool.start` is denied while another
+  session's agent guest window that isn't abandoned is open on one of
+  its checkouts. Human tools are never denied for this, and suspects
+  deny nothing: they only make syncs `unknown`.
+
+**History.**
+
+* `thread show T` lists the guest edits of T's turns (worktree, turn,
+  how many edits), read from every worktree's log; `thread search`'s
+  `wrote:` finds them like any edit, and `repo:` matches a thread whose
+  guest edits are in that project. Each is counted once, where it was
+  recorded.
+* Blame credits a guest edit's lines to its thread and turn (the edit
+  names its `event`), and says it is a guest's (`guest` in `--json`).
+* Reverting the guest thread rewinds only what its own rules rewind (the
+  worktrees its events' `heads` name). Its plan (`revert.json`) also
+  lists, as `guests`, the worktrees with guest edits of the thread
+  recorded after the target event (by time: an edit's batch time later
+  than the target's; every guest edit for target 0), that the revert
+  neither restores nor detaches; the result and the `revert` event name
+  them, left as they are. A worktree the thread attached after
+  guest-editing it is handled as any attached worktree. The revert
+  revokes the session, so its guest windows are abandoned.
+* Reverting the owner rewinds the guest edits like any other edit of its
+  worktree; it refuses while a guest window is open on one of its
+  checkouts.
+* Forking the guest thread forks only the worktrees it owns. Forking the
+  owner starts the new worktree from a manifest (`start.json`), as any
+  fork: it copies no edit records, and blame of lines a guest wrote
+  follows `fork_origin` back to the guest edit, as for any line from
+  before a fork.
+* Deleting the guest thread leaves its guest edits where they are (they
+  add no reachability edge); their `thread` then names a thread that no
+  longer exists. Deleting the owner deletes the worktree as usual.
+* `guests.json` holds no blobs: garbage collection ignores it.
 
 ### Merge policy
 
@@ -998,6 +1245,9 @@ Ownership can change between `EVENT` and now:
   files alone.
 * A worktree the thread owned at `EVENT` but has **since detached** belongs to
   no one or to another thread. Revert leaves it alone.
+* A worktree the thread only wrote in as a guest (see [Guest
+  checkouts](#guest-checkouts)) was never its own: revert leaves it
+  alone and names it in the event's `guests`.
 
 ### Revert and agent sessions
 
@@ -1968,6 +2218,9 @@ nothing references any more (see [Garbage collection](#garbage-collection)).
   renaming it to a temporary name next to it and then deleting that, and a
   removal of the same name finishes a leftover first.
 * Without `--force` it prints what would go and changes nothing.
+* The thread's guest edits in other threads' worktrees stay there (see
+  [Guest checkouts](#guest-checkouts)). It refuses while a guest window
+  of another session is open on a checkout of a worktree it deletes.
 
 ## Garbage collection
 
@@ -2170,6 +2423,10 @@ a line diff (`internal/difftext`).
   agent message or a revert (either of which ends a turn), or the
   worktree's detach or attach, came between them; a revert's own edits
   have none.
+* A guest edit (see [Guest checkouts](#guest-checkouts)) names the
+  guest session's thread and turn, and blame shows them, marking it a
+  guest's (`guest` in `--json`); an `unknown` edit with no thread shows
+  its worktree and sequence.
 * `-L A,B` shows lines `A` to `B`; `--json` gives the lines with their
   status (`recorded`, `git-only` or `unrecorded`), edit and commit. Binary
   files are refused.
@@ -2301,6 +2558,10 @@ pair-tree thread delete T [--force]      without --force, print what would go
 
 pair-tree session list
 pair-tree session release SESSION
+pair-tree session join [DIR] [--adopt] [--session ID]
+                                        record the session's shell commands in
+                                        DIR's checkout too, as a guest
+pair-tree session leave [DIR] [--session ID]
 
 pair-tree blame FILE [-L A,B] [--revision REV] [--json]
 
@@ -2413,7 +2674,7 @@ Every event is one JSON object with these fields:
 | `event` | One of the events below. |
 | `agent` | The agent's name (lowercase, as any Pairtree ID). |
 | `session` | The agent's session ID, opaque to Pairtree but usable as one file name (`store.CheckID`: letters, digits, `.`, `_` and `-`, starting with a letter or digit, at most 128 characters); an integration whose agent uses other IDs sends a stable encoding of them. |
-| `cwd` | The folder the agent works in (absolute); for `tool.start`, the folder the tool runs in when the agent says. |
+| `cwd` | The folder the agent works in (absolute); for `tool.start` and `tool.end`, the folder the tool runs in when the agent says. |
 | `pid` | Optional: the agent's process (see [Processes](#processes)). |
 | `turn` | Optional: the agent's ID for the prompt the event's turn answers (Claude Code's `prompt_id`, Codex's `turn_id`). A subagent's events carry the prompt that launched it, where the agent gives it (Codex gives each subagent a turn of its own: see [Codex integration](#codex-integration)). |
 | `subagent` | Optional: the subagent the event comes from, or is about. |
@@ -2425,8 +2686,8 @@ Every event is one JSON object with these fields:
 | `session.end` | `reason` | Release the lease, close the session's turn, forget its subagents. |
 | `prompt` | `text` | Sync as the person, append a `user` message, open a turn (`UserPromptSubmit`). |
 | `notification` | `text`; optional `task`, `status`, `summary`; `opens_turn` | A message the agent generated (a background task finished): a `system` message by the agent. With `opens_turn` it is handled as a prompt that doesn't title the thread (Claude Code's task notifications); without, it is appended with no sync and no turn. When `task` names a background subagent of the session whose report is already recorded, the core records a short note naming the task, `status`, `summary` and the report's event instead of `text`, deciding under the thread's locks so a concurrent `subagent.end` can't record the report twice. |
-| `tool.start` | `call`, `tool`; optional `parent_call` (kept on the window, shown by `status`); `actor`: `agent` (default) or `human`; `launches_subagents` | Deny the tool to a revoked session, while a thread is being reverted, or in strict mode to a session refused for sharing a thread (see [Results](#results)); else open a window for `call`, recording its actor, model and whether it launches subagents, syncing as the person first if no other window is open (`PreToolUse`). |
-| `tool.end` | `call`, `tool`, `outcome`: `completed`, `failed`, `skipped` or `unknown`; `actor` as for `tool.start`; optional `launched` `{subagent, background}`, `running` | `completed` and `failed` sync as the agent, whether or not `call`'s window is still open (its `tool.start` may have found the locks busy, or the window been abandoned meanwhile), then close the window if it is; a failed tool can still have written files (`PostToolUse`, `PostToolUseFailure`). With `running` (the tool returned, but what it started runs on, as a subagent the integration can't follow), the window isn't closed but kept as a **background** window (see `turn.end`). `skipped` (the tool never ran) closes the window without a sync (`PermissionDenied`); `unknown` leaves it to be abandoned. `launched` says which subagent a tool launched and whether in the background, when the agent says so at the tool's end: `background: true` marks it running in the background (recording it if `subagent.start` didn't); `background: false` means it ran in the foreground and has finished, its report being the tool's result, so it is forgotten. |
+| `tool.start` | `call`, `tool`; optional `parent_call` (kept on the window, shown by `status`); `actor`: `agent` (default) or `human`; `launches_subagents`; `paths` (files the tool writes, absolute or relative to `cwd`) and `scoped` (the tool writes nothing but `paths`) | Deny the tool to a revoked session, while a thread is being reverted, or in strict mode to a session refused for sharing a thread (see [Results](#results)); else open a window for `call`, recording its actor, model and whether it launches subagents, syncing as the person first if no other window is open (`PreToolUse`), and a guest window on each other checkout it targets (see [Guest checkouts](#guest-checkouts)). |
+| `tool.end` | `call`, `tool`, `outcome`: `completed`, `failed`, `skipped` or `unknown`; `actor`, `paths` and `scoped` as for `tool.start`; optional `launched` `{subagent, background}`, `running` | `completed` and `failed` sync as the agent, whether or not `call`'s window is still open (its `tool.start` may have found the locks busy, or the window been abandoned meanwhile), then close the window if it is; a failed tool can still have written files (`PostToolUse`, `PostToolUseFailure`). With `running` (the tool returned, but what it started runs on, as a subagent the integration can't follow), the window isn't closed but kept as a **background** window (see `turn.end`). `skipped` (the tool never ran) closes the window without a sync (`PermissionDenied`); `unknown` leaves it to be abandoned. `launched` says which subagent a tool launched and whether in the background, when the agent says so at the tool's end: `background: true` marks it running in the background (recording it if `subagent.start` didn't); `background: false` means it ran in the foreground and has finished, its report being the tool's result, so it is forgotten. |
 | `turn.end` | optional `reply`, `running` | Close windows still open as abandoned (but running background subagents' and background windows), sync, append the reply as an `agent` message, close the turn (`Stop`). The adapter resolves the reply (a transcript fallback) before the core sees it. With `running` (the agent says tools of the turn run on in the background past its end, as a command it backgrounded), the session's open windows become background windows first. A background window outlives its turn and the next prompt: what changes while it is open is the agent's, as for any open window. Any sync as the agent while one is open credits the turn every open agent window shares (a background window's is the turn it opened in, a running subagent's its launching turn, any other's the open turn), else no turn: a batch tools of different turns may have written belongs to none. It closes at its `tool.end`, at its limit, when its session's lease ends (both captured as abandoned windows, first), or at the session's next `turn.end` without `running`, which syncs as the agent first: the agent says nothing runs any more. A `turn.end` that names a turn settles only the background windows opened in that turn, even a late one (naming a turn already closed); one naming none settles all the session's. |
 | `turn.aborted` | optional `reason`; `stopped` or `running` | The person interrupted the turn. With `stopped` (the agent says its tools have stopped), close the turn's windows now as abandoned, keeping running background subagents' windows, forget its foreground subagents, and close the turn without a reply. With `running` (the agent says its tools run on), close the turn without a reply and mark the session's open windows `interrupted`: they outlive the turn (a later prompt or `turn.end` doesn't capture them), and close only at their `tool.end`, their limit, or when the session's lease ends. A running subagent's windows are left as they are. While an interrupted window is open, a hook's sync can't tell its writes from anyone else's, so it records what it finds as `unknown`, credited to no turn, and so does the capture that closes it, or any capture while one is open. With neither, nothing changes: the next prompt, `turn.end` or a stale lease captures them. |
 | `subagent.start` | `type`; optional `background`, `launch_call` (the tool call that launched it) | Record the subagent (`subagent`), credited to `turn`'s turn, else to the turn of `launch_call`'s window (`SubagentStart`, see [Subagents](#subagents)); `background` marks it running in the background from the start. |
@@ -2452,7 +2713,10 @@ integration sends tool events only for an agent that gives call IDs (see
 [Building order](#building-order)). A `tool.start` that lacks one anyway
 opens a window no `tool.end` can close, abandoned at the turn's end (what
 Claude Code's hooks do today when `tool_use_id` is missing). A second
-`tool.end` for a call syncs again like the first.
+`tool.end` for a call syncs again like the first. A `tool.end` sends the same
+`paths` and `scoped` as its `tool.start` (an integration whose agent
+doesn't repeat the tool's input at its end keeps them from the start, by
+`call`).
 
 **The person's tools.** A `human` tool (a shell command the person ran
 through the agent, pi's `!`) opens a window that records its actor and no
@@ -2504,7 +2768,11 @@ record of it. In strict mode (`"shared_checkout": "deny"`, see
 session refused for sharing a thread, from the refused process, going
 by the settings of the checkout it was refused in, not the tool's
 `cwd`. Adapters send the tool's own working folder as `cwd` when
-the agent gives one.
+the agent gives one. It also denies a tool whose `paths` (or, unscoped, its
+session's joined checkouts) name a checkout held by a revert, and, in
+strict mode, an agent's tool that would write as a guest where another
+session writes, or the owner's while another session's guest window is
+open (see [Guest checkouts](#guest-checkouts)).
 
 **A hook never blocks the agent by failing.** Only a deliberate `deny`
 blocks a tool. Every other
@@ -2662,7 +2930,10 @@ contract event: `SessionStart` → `session.start` (`transcript` =
 `transcript_path`); `UserPromptSubmit` → `prompt`, or, for a task
 notification the adapter recognizes by its text, `notification` with
 `opens_turn` and the parsed `task`, `status` and `summary`; `PreToolUse`
-→ `tool.start` (`launches_subagents` for the `Agent` and `Task` tools);
+→ `tool.start` (`launches_subagents` for the `Agent` and `Task` tools;
+`scoped` with `paths` = `tool_input.file_path` or `notebook_path` for
+`Write`, `Edit`, `MultiEdit` and `NotebookEdit`, and with none for
+`Read`, `Glob`, `Grep`, `LS`, `WebFetch`, `WebSearch` and `TodoWrite`);
 `PostToolUse` → `tool.end` `completed`, with `launched` when an `Agent`
 tool's `tool_response` names the subagent it ran (`background` when its
 status is `async_launched`); `PostToolUseFailure` → `tool.end` `failed`;
@@ -2760,7 +3031,10 @@ its parent's), `cwd`, `hook_event_name` and, but for `SessionEnd`,
 * `PreToolUse` → `tool.start` (`call` = `tool_use_id`, `tool` =
   `tool_name`: `Bash`, `apply_patch`, MCP and other function tools;
   `launches_subagents` for the spawn tool, which hooks name
-  `collaborationspawn_agent`).
+  `collaborationspawn_agent`; `scoped` for `apply_patch`, with `paths`
+  the files its patch adds, updates, deletes or moves to, read from the
+  `*** Add File:`, `*** Update File:`, `*** Delete File:` and `*** Move
+  to:` lines of `tool_input.command`).
 * `PostToolUse` → `tool.end` `completed`. Codex runs it after a shell
   command that exits non-zero too, and has no failure hook: a tool that
   fails before it runs (an `apply_patch` that doesn't apply) runs no
@@ -2926,7 +3200,9 @@ which `ctx.model` doesn't show), and a nested call its parent's):
   before without one.
 * `tool_call` → `tool.start` (`call` = `toolCallId`, `tool` =
   `toolName`, `parent_call` = `parentToolCallId` for a call another tool
-  made, `turn`), returning `{block: true, reason}` on `deny`. pi emits it
+  made, `turn`; `scoped` with `paths` = `input.path` for `write` and
+  `edit`, with none for `read`, `grep`, `find` and `ls`), returning
+  `{block: true, reason}` on `deny`. pi emits it
   after `tool_execution_start`, and skips it for an unknown tool or
   invalid arguments.
 * `tool_execution_end` → `tool.end`: `skipped` when `durationMs` is
@@ -3013,7 +3289,12 @@ The mapping:
   0), map to nothing.
 * `PreToolUse` → `tool.start` (`call` = `toolCall.id`, `tool` =
   `toolCall.name`: `write_file`, `run_command`, `read_file`, …;
-  `launches_subagents` for `invoke_subagent`).
+  `launches_subagents` for `invoke_subagent`; `PostToolUse` carries
+  the same `cwd`, `paths` and `scoped`; `scoped` with `paths` =
+  `args.Path` or `args.TargetFile` for `write_file`, `write_to_file`,
+  `replace_file_content` and `multi_replace_file_content`, with none for
+  `read_file`; `cwd` =
+  `args.Cwd` for `run_command` when set).
 * `PostToolUse` → `tool.end`: `failed` when `error` is set (a
   `read_file` of a missing file says `file does not exist`), else
   `completed`. A tool the person declines at a permission prompt, and a
