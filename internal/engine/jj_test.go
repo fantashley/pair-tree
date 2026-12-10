@@ -492,7 +492,9 @@ func TestMountJJRecordedConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	var recs []any
-	for i, p := range []string{".jj/z", ".jj/b", ".JJ/c"} {
+	// One spelling only: a file system that ignores case would refuse
+	// .jj and .JJ side by side before the .jj check runs.
+	for i, p := range []string{".JJ/z", ".JJ/c", ".JJ/d"} {
 		md := Entry{Type: TypeConflict, Kind: ConflictModifyDelete, Base: &ent, Theirs: &ent}
 		recs = append(recs, &Edit{Seq: int64(i + 1), Time: time.Now().UTC(), Op: OpWrite, Path: p, After: &md,
 			Author: Author{Kind: AuthorHuman, Name: "test"}, Origin: OriginConflict})
