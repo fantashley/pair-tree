@@ -105,7 +105,8 @@ while T is reverting or being deleted.
   included, so the fork replays without its parent; `fork_origin` names
   the parent worktree and sequence; the project, source folder, base
   commit and `included` list are the parent's. It has no checkouts until
-  `worktree mount` makes one.
+  `worktree mount` makes one, which clones the parent's large files where
+  the file system can (see [Cloned files](#cloned-files)).
 * **Conversation.** The new thread's log starts with a copy of T's events
   up to `EVENT`, hidden ones included, numbered as they were, so
   `thread show` gives the transcript as it stood at `EVENT` and event
@@ -1079,7 +1080,8 @@ project folder, not a `git worktree`:
 The clone's `HEAD` is detached at the worktree's base commit, with that
 commit's tree as its index, and its files are exactly the worktree head's
 manifest: file bytes and modes, symlinks as symlinks, nothing written
-through a symlink. So `git status` in the checkout shows the worktree's
+through a symlink (large files may be reflinked from another checkout:
+see [Cloned files](#cloned-files)). So `git status` in the checkout shows the worktree's
 changes against its base commit. A worktree without a base commit gets an
 unborn `HEAD` (on a branch named after the worktree, if the project has
 commits by now) and an empty index. The checkout's last-synced manifest is
@@ -1147,6 +1149,106 @@ the person. Every sync makes sure of the exclude lines before it creates
 anything in `.pairtree/`. With `"adopt": true` in
 `.pairtree/settings.json`, the Claude Code integration creates the worktree
 with `--from-working-copy`, so there is no difference to begin with.
+
+### Cloned files
+
+On a file system with reflinks (Btrfs, XFS, ZFS with block cloning, APFS),
+a managed mount clones large files from existing checkouts instead of
+inflating each blob and writing it, so a fork of a project with big files
+takes little time and no extra space until either copy changes. It is a
+best-effort fast path inside the mount's materializing: what the mount
+produces is the same either way, and any doubt falls back to writing the
+blob. Links, conflicts' files (in `.pairtree/conflicts/` and conflicted
+paths' disk forms), adopting, and the writeback of sync, merge and revert
+always write. Measured on ZFS, 4 MiB files clone 5.5 times faster than
+they are written, while below about 128 KiB a file's fsync costs the same
+either way.
+
+* **Sources.** The registered checkouts (those `Worktree.Checkouts`
+  lists) of, in order: the worktree being mounted, its `fork_origin`
+  chain, the worktree whose checkout is the project folder, and the
+  project's other worktrees. Checkouts with an unfinished sync
+  (`pending`) are skipped. Each one's last-synced manifest gives where a
+  file with a hash may be, the same path first; it is only a hint, as is
+  the stat cache, whose size (for a path whose cached hash matches) skips
+  small files without opening them. None of these checkouts is locked:
+  the mount only reads them.
+* **Which files.** Files of at least 64 KiB (the source's size), whose
+  blob is in PairDB, so a missing blob fails the mount as it does without
+  cloning. That is a presence check only: the blob isn't read, since
+  inflating it is the cost a clone saves. A clone that hashes to the
+  entry's hash has the entry's bytes whatever the stored blob holds, so
+  a damaged blob behind a cloned file doesn't fail the mount; it fails
+  whatever reads it next (a mount without a source, a merge, blame).
+* **No links, either side.** The source is reached from its checkout's
+  folder with no-follow folder descriptors, as sync's writeback walks, and
+  opened read-only with `O_NOFOLLOW|O_NONBLOCK` (a FIFO doesn't block);
+  it must be a regular file. Only that descriptor is handed to the clone.
+  The destination is created in the staging folder by the mount's own
+  writer, as a written file is.
+* **Clone, then prove the clone.** On Linux the destination is created
+  as a written file is (`O_EXCL|O_NOFOLLOW`, the umask's permissions,
+  the executable bit set or cleared), but open for reading and writing,
+  and filled with `FICLONE`; if that fails, the file is removed before
+  the blob is written. On macOS `fclonefileat` (with
+  `CLONE_NOFOLLOW|CLONE_NOOWNERCOPY`, without `CLONE_ACL`) creates it,
+  from a source with no immutable or append-only flag and no system
+  flag. The clone carries the source's mode, flags and extended
+  attributes as they are at the clone, which may differ from what was
+  checked (the source isn't locked); the clone call itself needs the
+  source readable by the mount, but nothing makes that check and the
+  copy of its attributes atomic. The clone is reopened read-only without
+  following links. If its owner (the mount, `CLONE_NOOWNERCOPY`) may not
+  read it, its user flags are cleared first without opening it (an
+  immutable file refuses a mode change, and its removal): there is no
+  flags call relative to a folder descriptor, so `setattrlist` with
+  `FSOPT_NOFOLLOW` takes its path, once the path's folder is checked to
+  be the folder the mount has open (in its own staging folder, which
+  only its owner can enter); then its mode is set to `0600` relative to
+  its folder, without following a link, and it is reopened. Then,
+  through that descriptor, its
+  user flags are cleared (but transparent compression and document
+  tracking, which don't change its bytes), its owner may read and write
+  it, its extended attributes (resource fork included) are removed, and
+  its mode and times are set as a written file's. A system flag that
+  appeared after the check can't be cleared (only root can), and a
+  clone that keeps one makes the mount fail, as an entry the staging
+  folder can't remove does. Then the destination's bytes are read back
+  and must hash to the entry's hash before the file is fsynced and kept.
+  Hashing the clone, not the source, is what makes a source edited
+  before or during the clone harmless: the bytes in the checkout are the
+  bytes checked. A mismatch, or a clone whose metadata can't be made a
+  written file's, removes the clone. A test makes the source immutable
+  and read-only, or unreadable, or edits it, between the check and the
+  clone, and another gives a file the state such a race could leave a
+  clone in (unreadable, immutable, with an extended attribute) and
+  checks it is made a written file's, and can be removed.
+* **Several sources.** A file whose clone fails or is rejected is tried
+  from its next source (sources on a device that gave up are skipped),
+  up to four clone calls, before its blob is written.
+* **Fallback.** Any failure reaching or opening the source, of the clone
+  call, or of the check writes the blob instead. `EXDEV`, `EOPNOTSUPP`
+  and `ENOTSUP` stop cloning from that source's device for the rest of
+  the mount (so a file system without reflinks costs one failed call),
+  `ENOSYS` stops it for the whole mount, and other errors (`EINVAL`,
+  `EACCES`, a mismatch) affect that file only. There is no same-device
+  test beforehand: Btrfs clones between subvolumes, whose devices differ.
+  Errors on the destination side (it exists, can't be removed after a
+  rejected clone, can't be fsynced) fail the mount as writing errors do.
+  `PAIRTREE_NO_REFLINK=1` turns cloning off.
+* **Crash safety and records.** Unchanged: clones are made, checked and
+  fsynced in the staging folder, which a failure removes and a killed
+  mount leaves unplaced; nothing about them is recorded. The mount's
+  result counts them (`cloned` in `--json`; `files` is still every file).
+* **Tests.** A cloner the tests replace covers the logic on any file
+  system (a clone that succeeds, sources edited before or during the
+  clone, sources that are links, folders or FIFOs, per-device and
+  per-file failures, sources in a fork's parent or at another path).
+  Linux's `FICLONE` fails with `EOPNOTSUPP` on ext4 and tmpfs, so the
+  real fallback runs there. A test that needs real clones skips where the
+  file system can't clone unless `PAIRTREE_TEST_COW=1`, which makes it
+  fail instead; macOS CI (APFS) sets it, and `PAIRTREE_TEST_COW_DIR`
+  points it at a folder on a reflink file system elsewhere.
 
 ### jj checkouts
 
