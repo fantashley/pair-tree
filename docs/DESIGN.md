@@ -298,8 +298,10 @@ $PAIRTREE_HOME/
                             its sequence and log offset
   checkouts/<checkout-id>.json   path, worktree, kind, last-synced sequence and
                                  manifest, pending sync, stat cache, the
-                                 commit HEAD was at when a sync last looked,
-                                 submodules awaiting the worktree's commit
+                                 commit HEAD was at when a sync last looked
+                                 (and a hash of HEAD's newest reflog entry
+                                 then), submodules awaiting the worktree's
+                                 commit
   sessions/<agent>/<session-id>.json   binding, epoch, lease, current model, start folder
   claims/<checkout-id>.json the thread the next session started in the checkout
                             binds to, until when (see Sharing worktrees)
@@ -413,7 +415,11 @@ Every change to a worktree is a record in `edits.jsonl`.
   An edit no one can be credited with (sessions of two threads writing
   in the checkout at once) has no `thread`.
 * `origin` says how the edit was captured: `import`, `sync`, `merge`,
-  `revert`, `resolve` or `conflict`. A `merge` edit also names its source
+  `revert`, `resolve`, `conflict` or `checkout`. A `checkout` edit is a
+  change a move of `HEAD` brought (see [Checked-out
+  commits](#checked-out-commits)): it names the commit `HEAD` moved to
+  (`commit`), its author is `unknown`, and it has no thread and no event.
+  A `merge` edit also names its source
   state (`src`: worktree and sequence), and a `revert` edit that writes a
   path names the state it restores (`src`, in its own worktree), for blame.
   A `revert` edit made by `thread undo` also lists the sequences of the
@@ -445,7 +451,8 @@ sequence:
 * `commit`: a commit made in a checkout (`commit`, and the `checkout` that
   saw it), with `paths`: for each path the commit added or changed whose
   committed content the worktree has recorded, the sequence of the newest
-  edit that wrote that content there. See [Commits](#commits).
+  edit that wrote that content there. A commit a proved move of `HEAD`
+  brought has `brought: true` and no `paths`. See [Commits](#commits).
 
 These records carry `"kind":"merge"` or `"kind":"commit"`; an edit has no
 `kind`. Sequences run 1, 2, 3… in log order. Replaying checks each edit's
@@ -798,7 +805,120 @@ same for one polling interval, so a burst of saves becomes one batch.
 `HEAD` moving needs a sync too (`status` compares it with the checkout's
 `commit`, see [Commits](#commits)), so committing what was already synced
 is recorded without waiting for a file change; such a sync appends only
-the commit records.
+the commit records. A move of `HEAD` onto others' commits is recorded as
+[checked-out commits](#checked-out-commits).
+
+### Checked-out commits
+
+When `HEAD` moves onto commits made elsewhere (`git pull`, `git switch
+topic`, `git reset --hard origin/main`, `jj new main` after another
+workspace's change landed), the files the move changes are not the
+person's work. A sync that can prove a path's change came from such a
+move records it as a **checkout edit**: `origin: "checkout"`, `commit`:
+the commit `HEAD` moved to, `author: {"kind": "unknown"}`, no thread, no
+event (`0`), never a guest's. Blame follows its lines through that commit
+(see [Agent blame](#agent-blame)). Whenever the proof is missing, the
+sync records the change as it always has: an ordinary sync edit.
+
+**The move.** A sync that isn't a revert's reads `HEAD` once, before its
+first transaction (H; `recordCommits` uses the same H afterwards, so a
+commit made during the sync is the next one's). O is the checkout
+record's `commit`, the commit `HEAD` was at when a sync last looked. There
+is a move when O is set, the repository has it, and H differs. The moved
+paths are those `git diff-tree -r O H` changes, gitlinks left out. The
+sync reads `HEAD` again after its first scan; if it moved meanwhile, that
+sync records no checkout edit.
+
+**The proof** says which commits of the move were made elsewhere
+(*brought*) and which are the person's own (*local*), and which moved
+paths a local commit touched. Every moved path a local commit touched is
+ordinary, and so is every path of a move that isn't proved:
+
+* **Git** (no top-level `.jj`): `HEAD`'s reflog in the checkout (`git
+  rev-parse --git-path logs/HEAD`). When a sync saves `commit`, the
+  checkout record also keeps `head_log`, a hash of the reflog's newest
+  entry then, if that entry's new value is the saved commit. The proof
+  walks the entries newest first, from the one that reached H back to
+  that entry (at most 100; each entry's old value the next older entry's
+  new one), so it covers every move of `HEAD` since the last look, even
+  one that left O and came back. Every entry in that interval must be a
+  local commit (`commit: …`, `commit (amend): …`, `commit (merge): …`,
+  `commit (initial): …`) or a move that writes the files it changes
+  (`checkout: moving from …`, `…: Fast-forward`). Anything else (a reset,
+  which may leave the files as they were, a cherry-pick, a rebase, a
+  merge made here, `export from jj`), a gap, no `head_log`, or the entry
+  not found means the move isn't proved. That interval says what
+  happened since the last look, but a commit the move reaches may have
+  been made here earlier, on a branch no sync saw. So the commits of
+  `git rev-list H --not O` (at most 1000) are also looked up in the
+  whole reflog read (its last MiB): any that is the new value of an
+  entry other than a checkout or a fast-forward (a commit, a cherry-pick,
+  a rebase, a merge made here, …) was made here and is local, and the
+  oldest entry read must be older than every commit of the range
+  (committer time), else a local one may be out of reach and the move
+  isn't proved. The local commits are those, and the new values of the
+  interval's commit entries, even ones pushed before the sync; every
+  other commit of the range was brought. A path is touched by a local
+  commit when its change from its first parent, or `diff-tree` of an
+  interval commit entry's old and new values, changes it.
+* **jj** (a top-level `.jj` folder; jj's exports to Git don't say what
+  moved `HEAD`): jj's evolution log names the operation that created
+  each commit, and the workspace it ran in. For the commits of `git
+  rev-list H --not O` (at most 200), `jj evolog --ignore-working-copy`
+  over that range gives each commit's creating operation. A commit
+  created by an operation of another workspace, or by `jj git fetch`, is
+  brought; one created by any other operation of this checkout's
+  workspace (`jj commit`, `jj new` after describing, a rebase, …) is
+  local, whenever it was made and wherever it was pushed since. A commit
+  jj imported from Git (made by a `git` command, so the person's for all
+  jj knows), one whose operation the log doesn't give, more than 200
+  commits, or no jj (or one whose evolog can't name operations) means the
+  move isn't proved.
+  A path is touched by a local commit when the local commit's change
+  from its first parent changes it.
+
+So a `git pull` that fast-forwards, `git switch` to a branch, and `jj new
+main` onto work committed in another workspace or fetched are proved; a
+person's own commits stay theirs; and a reset, a cherry-pick, a rebase,
+a pull that merges, and a commit jj can't place fall back.
+
+**Recording.** A moved path P that no local commit touched gets a checkout
+edit only when the sync would otherwise record a purely local change
+there from the last-synced entry, with no rescued save, no remote change
+(the head's entry is the last-synced one), no conflict, and no awaited
+submodule, and when that last-synced entry (what the last sync left on
+disk) is O's entry at P (type, mode and bytes), so nothing the move
+replaced was the worktree's own work. Then:
+
+* if the disk has H's entry at P (or nothing, where H has none), one
+  checkout edit from the last-synced entry to it;
+* otherwise one ordinary sync edit, as before: when the disk differs
+  from H's entry, nothing tells the lines the move wrote from changes the
+  person made before it (Git leaves a file alone when the index already
+  has the destination's version), so none of it is the commit's.
+
+Renames pair only edits of the same origin. A file the person made
+byte for byte H's before the move (which Git then leaves as it is) can't
+be told from one the move wrote: by design it is credited through the
+commit, which holds those bytes, as `git blame` would credit it.
+
+**Commit records.** A proved move's brought commits are recorded first,
+before the sync's transactions, as one batch of `commit` records with
+`brought: true` and no paths (see [Commits](#commits)); the local ones
+are recorded after the transactions, as every commit is. So the
+classification is durable before any checkout edit that relies on it: a
+sync interrupted after its checkout edits, then retried after `HEAD`
+moved again in a way that can't be proved, finds the brought records and
+doesn't record those commits again. Brought records are skipped by their
+exact commit ids, never used to exclude ancestors from the walk, so a
+local commit below a brought one is still recorded, with its matches,
+after the transactions or by the retry. Otherwise the move is found again
+from O and H by any sync until `recordCommits` saves H as the checkout's
+`commit`, and a retry finds the paths already recorded no longer
+changed. With no proof, no commit is marked brought. Logs
+written before checkout edits existed are read as written: whether an old
+sync's change came from a move can't be told afterwards (`commit alias`
+can still correct `--revision` for such commits).
 
 ### Attribution
 
@@ -3370,6 +3490,17 @@ a line diff (`internal/difftext`).
   edits recorded before `src` existed fall back to the last earlier
   version with the same entry. An undo edit (one with `undo`) restores
   its `src` the same way.
+* **Checked-out commits**: a `checkout` edit's lines that the version
+  it replaced has keep their attribution; the others are blamed through
+  its `commit` at its path, as `--revision` blames that commit (`git
+  blame` there, then an alias, the commit record's exact match, an
+  inferred rewrite or the nearest version: see [Commits](#commits)), in
+  the checkout's repository. Lines nothing places there are `git-only`
+  with the commit `git blame` gives. When the repository doesn't have
+  the commit, the lines are the checkout edit's own. While a commit is
+  being followed (inside `--revision`, or within this following), a
+  checkout edit's lines are `git-only` with its commit instead of being
+  followed again, so following never loops.
 * Lines from the import have no Pairtree record: they are reported as
   `git-only`, with the commit from `git blame` of the worktree's base commit
   (run with the start's contents, so lines a working copy had uncommitted
@@ -3408,7 +3539,8 @@ nothing to do, and a sync costs one `git rev-parse`. `status` makes the
 same comparison and reports a moved `HEAD` as something the next sync
 records, so `watch` syncs for it. New commits are
 `git rev-list HEAD --not <base commit> <recorded commits>` (the worktree's
-commit records, and the checkout's `commit`, those the repository holds),
+commit records but `brought` ones, and the checkout's `commit`, those the
+repository holds), less the commits this checkout recorded as `brought`,
 which stays bounded after a rebase or amend because the base commit is
 always excluded. The walk stops at 1000 commits with a warning, recording
 the newest 1000; the older ones are their ancestors, so they are never
@@ -3423,7 +3555,14 @@ blob and looks for the newest edit to that path with the same content
 commit there, in a worktree that records gitlinks). This works for partial staging, several commits seen at
 once, and amended or rebased commits whose content was recorded before.
 Commits that bring nothing the worktree wrote (an upstream pull) are
-recorded too, with no paths, so they aren't walked again.
+recorded too, with no paths, so they aren't walked again. A `checkout`
+edit is never matched: its content was the commit's, not the worktree's
+work. The record of a commit a proved move brought (see [Checked-out
+commits](#checked-out-commits)) has `brought: true` and no paths, so the
+worktree that only saw it never claims its lines; the commit index keeps
+the flag. Such a record only stops the checkout that wrote it from recording
+the commit again (its ancestors are still walked): another checkout of the same worktree (where
+the commit may have been made) still records it with its matches.
 
 `blame --revision REV` runs `git blame` on the revision (without textconv
 drivers: lines are mapped onto the blob's raw bytes). The path is taken
@@ -3435,8 +3574,9 @@ commit with a recorded match, it **replays the file's history up to the
 matched edit** to get per-line attribution, then maps those lines onto the
 committed file. Where the committed file has no exact match, it diffs
 against the nearest recorded version (the file in the worktree's state at
-the commit record) and reports lines it can't match as `git-only`, with the
-commit. Lines from commits no sync recorded are `git-only` with their commit,
+the commit record; never a `brought` record's, whose state there is only
+what the move brought) and reports lines it can't match as `git-only`,
+with the commit. Lines from commits no sync recorded are `git-only` with their commit,
 unless they are followed to the commits they rewrote (see [Rewritten
 commits](#rewritten-commits)).
 
@@ -3584,7 +3724,9 @@ Not covered: GitHub's API (a later, explicit `commit alias --github PR`
 that asks `gh` for a pull request's commits), fetching missing commits,
 aliases across projects, inexact attribution of lines a rewrite changed
 (conflict resolutions), and work brought into a checkout by checking out
-others' commits, which a sync records as the person's edits.
+others' commits that a sync couldn't prove came from the move (see
+[Checked-out commits](#checked-out-commits)), which it records as the
+person's edits.
 
 ## Command surface
 
