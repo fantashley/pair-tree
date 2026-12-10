@@ -213,6 +213,9 @@ func (m *gcMarker) entry(ent *Entry, flag uint8, src gcSource) error {
 				return err
 			}
 		}
+	case TypeGitlink:
+		// A submodule's commit: a Git object, kept by its repositories.
+		return nil
 	case TypeTree:
 		for p, sub := range ent.Tree {
 			s := src

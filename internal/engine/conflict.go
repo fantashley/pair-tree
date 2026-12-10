@@ -32,6 +32,17 @@ type ConflictStatus struct {
 	// Theirs is where a checkout keeps the other side, relative to its
 	// folder; "" for a text conflict, or a side that is absent.
 	Theirs string `json:"theirs,omitempty"`
+	// Commits are a conflict's gitlink sides' commits, since a gitlink
+	// side is never written; nil if it has none.
+	Commits *GitlinkSides `json:"commits,omitempty"`
+}
+
+// GitlinkSides are the commits of a conflict's gitlink sides ("" for a
+// side that is absent or not a gitlink).
+type GitlinkSides struct {
+	Base   string `json:"base,omitempty"`
+	Ours   string `json:"ours,omitempty"`
+	Theirs string `json:"theirs,omitempty"`
 }
 
 // conflictStatuses lists m's conflicts.
@@ -40,8 +51,17 @@ func conflictStatuses(m Manifest) []ConflictStatus {
 	for _, p := range conflictPaths(m) {
 		c := m[p]
 		cs := ConflictStatus{Path: p, Kind: c.Kind}
-		if c.Kind != ConflictText && c.Theirs != nil {
+		if c.Kind != ConflictText && c.Theirs != nil && c.Theirs.Type != TypeGitlink {
 			cs.Theirs = TheirsPath(p)
+		}
+		oid := func(ent *Entry) string {
+			if ent != nil && ent.Type == TypeGitlink {
+				return ent.OID
+			}
+			return ""
+		}
+		if sides := (GitlinkSides{oid(c.Base), oid(c.Ours), oid(c.Theirs)}); sides != (GitlinkSides{}) {
+			cs.Commits = &sides
 		}
 		out = append(out, cs)
 	}

@@ -308,7 +308,7 @@ func (e *Engine) FindMergeBase(ctx context.Context, dest, src StateRef, blobs *s
 		}
 		return empty, Manifest{}, warnings, nil
 	}
-	m, err := recordCommit(ctx, repo, mb, blobs, &Created{})
+	m, err := recordCommit(ctx, repo, mb, dw.Gitlinks, blobs, &Created{})
 	if err != nil {
 		return nil, nil, nil, err
 	}

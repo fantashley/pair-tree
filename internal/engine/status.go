@@ -69,6 +69,9 @@ type CheckoutStatus struct {
 	// which no sync records until the conflict is resolved.
 	Conflicts  []ConflictStatus `json:"conflicts,omitempty"`
 	Unrecorded []string         `json:"unrecorded,omitempty"`
+	// Awaiting are the submodule paths where the checkout doesn't have
+	// what the worktree gives it, which no sync switches.
+	Awaiting []AwaitingStatus `json:"awaiting,omitempty"`
 	// Turn is the owner thread's open turn, Windows its tool windows
 	// (sync and watch don't capture while one that isn't abandoned is
 	// open), and Sessions the agent sessions bound to it, with their
@@ -208,7 +211,8 @@ func (e *Engine) localStatus(ctx context.Context, co *Checkout, w *Worktree, hea
 	synced, heads := scanSources(co.Synced, head.Manifest)
 	sc, err := e.scan(ctx, scanInput{
 		repo: repo, dir: co.Path, synced: synced, head: heads,
-		included: w.Included, cache: co.Stat, consumed: consumedSlots(co),
+		included: w.Included, cache: co.Stat,
+		gitlinks: w.Gitlinks, view: co.Synced.View(), want: wantFiles(head.Manifest), consumed: consumedSlots(co),
 	})
 	if err != nil {
 		return err
@@ -232,6 +236,7 @@ func (e *Engine) localStatus(ctx context.Context, co *Checkout, w *Worktree, hea
 	st.Unrecorded = unrecorded
 	st.Local = diffManifests(co.Synced.View(), sc.disk, paths)
 	st.Conflicts = conflictStatuses(head.Manifest)
+	st.Awaiting = awaitingStatuses(co.Synced.Awaiting, wantFiles(co.Synced.Manifest), sc)
 	var all []string
 	for _, m := range []Manifest{co.Synced.Manifest, head.Manifest} {
 		for p := range m {
@@ -296,7 +301,8 @@ func (e *Engine) unrecordedHeld(ctx context.Context, co *Checkout, w *Worktree) 
 	synced, heads := scanSources(co.Synced, head.Manifest)
 	sc, err := e.scan(ctx, scanInput{
 		repo: repo, dir: co.Path, synced: synced, head: heads,
-		included: w.Included, cache: co.Stat, consumed: consumedSlots(co),
+		included: w.Included, cache: co.Stat,
+		gitlinks: w.Gitlinks, view: co.Synced.View(), want: wantFiles(head.Manifest), consumed: consumedSlots(co),
 	})
 	if err != nil {
 		return nil, err

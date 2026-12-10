@@ -662,6 +662,8 @@ func TestGCDiffWritesNoBlobs(t *testing.T) {
 // it, and list it here.
 func TestGCRootCoverage(t *testing.T) {
 	// Where gc reads entries (marked), and where it deliberately doesn't.
+	// Gitlink entries name commits, not blobs, and Synced.Awaiting holds
+	// commit IDs only, so neither is a root.
 	want := []string{
 		"Checkout.Pending.Ops.From",
 		"Checkout.Pending.Ops.To",

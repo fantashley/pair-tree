@@ -106,6 +106,10 @@ func (m *Merger) MergeEntry(ctx context.Context, p string, base, ours, theirs *E
 		return conflict(ConflictType), nil, nil
 	case ours.Type == TypeSymlink:
 		return conflict(ConflictSymlink), nil, nil
+	case ours.Type == TypeGitlink:
+		// Two different commits always conflict, even if one contains
+		// the other: see docs/DESIGN.md, "Submodules".
+		return conflict(ConflictGitlink), nil, nil
 	case ours.Type != TypeFile:
 		return nil, nil, fmt.Errorf("merging %s: can't merge %s entries", p, ours.Type)
 	}
@@ -387,6 +391,9 @@ func DiskForm(p string, c Entry) ConflictDisk {
 	}
 	place(out.Files, p, c.Ours)
 	place(out.Theirs, TheirsPath(p), c.Theirs)
+	// A gitlink side is never written in the conflicts folder: no
+	// alternate submodule is set up there.
+	maps.DeleteFunc(out.Theirs, func(_ string, ent Entry) bool { return ent.Type == TypeGitlink })
 	return out
 }
 

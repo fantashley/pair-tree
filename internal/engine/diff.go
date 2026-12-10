@@ -128,6 +128,9 @@ func (e *Engine) DiffWorktree(ctx context.Context, ref string, opts DiffOptions)
 		if src.ID == ref {
 			return nil, fmt.Errorf("can't merge worktree %s into itself", ref)
 		}
+		if err := checkSamePolicy(src, w); err != nil {
+			return nil, err
+		}
 		sh, err := e.PeekHead(src.ID)
 		if err != nil {
 			return nil, err
@@ -177,7 +180,7 @@ func (e *Engine) DiffWorktree(ctx context.Context, ref string, opts DiffOptions)
 		if repo == nil {
 			return nil, fmt.Errorf("no repository of project %s holds worktree %s's base commit %s", w.Project, ref, shortCommit(w.BaseCommit))
 		}
-		if from, err = recordCommit(ctx, repo, w.BaseCommit, blobs, &Created{}); err != nil {
+		if from, err = recordCommit(ctx, repo, w.BaseCommit, w.Gitlinks, blobs, &Created{}); err != nil {
 			return nil, err
 		}
 		d.From = DiffSide{Kind: DiffCommit, Commit: w.BaseCommit}
@@ -222,14 +225,14 @@ func diffFiles(a, b Manifest, blobs *store.BlobBatch) ([]FileDiff, error) {
 	type key struct{ typ, hash string }
 	gone := map[key][]string{}
 	for _, p := range deleted {
-		k := key{av[p].Type, av[p].Hash}
+		k := key{av[p].Type, av[p].Hash + av[p].OID}
 		gone[k] = append(gone[k], p)
 	}
 	used := map[string]bool{}
 	for _, p := range added {
 		after := entryAt(bv, p)
 		fd := FileDiff{Path: p, Status: DiffAdded, New: after}
-		cands := gone[key{after.Type, after.Hash}]
+		cands := gone[key{after.Type, after.Hash + after.OID}]
 		pick := ""
 		for _, c := range cands {
 			if !used[c] && (pick == "" || path.Base(c) == path.Base(p) && path.Base(pick) != path.Base(p)) {
@@ -283,8 +286,11 @@ func diffFiles(a, b Manifest, blobs *store.BlobBatch) ([]FileDiff, error) {
 
 // entryMode is an entry's mode as Git writes it.
 func entryMode(ent *Entry) string {
-	if ent.Type == TypeSymlink {
+	switch ent.Type {
+	case TypeSymlink:
 		return "120000"
+	case TypeGitlink:
+		return "160000"
 	}
 	return ent.Mode
 }
@@ -371,13 +377,20 @@ func fileHeaderName(name string) string {
 func diffOne(old, new *Entry, blobs *store.BlobBatch) (*FileDiff, error) {
 	var a, b []byte
 	var err error
+	read := func(ent *Entry) ([]byte, error) {
+		if ent.Type == TypeGitlink {
+			// A submodule's commit, as Git shows it.
+			return []byte("Subproject commit " + ent.OID + "\n"), nil
+		}
+		return blobs.Get(ent.Hash)
+	}
 	if old != nil {
-		if a, err = blobs.Get(old.Hash); err != nil {
+		if a, err = read(old); err != nil {
 			return nil, err
 		}
 	}
 	if new != nil {
-		if b, err = blobs.Get(new.Hash); err != nil {
+		if b, err = read(new); err != nil {
 			return nil, err
 		}
 	}

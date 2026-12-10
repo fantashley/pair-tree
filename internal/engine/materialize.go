@@ -296,6 +296,14 @@ func (e *Engine) materialize(ctx context.Context, top string, m Manifest, writte
 			return 0, 0, 0, err
 		}
 		ent := m[p]
+		if ent.Type == TypeGitlink {
+			// A submodule's folder, made empty: setupSubmodules sets it
+			// up.
+			if _, err := t.dir(p, true); err != nil {
+				return 0, 0, 0, fmt.Errorf("making %s: %w", p, err)
+			}
+			continue
+		}
 		if _, ok := written[p]; !ok && cl != nil && ent.Type == TypeFile {
 			ok, err := t.cloneEntry(p, ent, cl)
 			if err != nil {

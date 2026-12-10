@@ -1847,22 +1847,25 @@ candidate's folder that is initialized, obstructed or held as a gitlink
 by the index is refused (`ErrCantSync`) as one below a nested repository
 is: move or deinit and remove the submodule, then sync. An ordinary file
 where the result has a gitlink is removed as any other entry is, and
-the path then awaits the submodule. The writeback also checks, before
-each operation and when recovery runs one again, that no folder on the
-way to its path (below the checkout's top) holds `.git`: a repository
-that appeared since the plan (a submodule initialized while the sync
-ran, or before an interrupted one is recovered) is never written into
-or displaced from. Such an operation is skipped, with a warning, leaving
-what is there, and the transaction finishes, with the checkout's
-last-synced state at that path (`synced.manifest`, or `synced.disk` for
-a conflict's file) set to what the path holds when the operation is
-skipped, read without following links: its `from` if the operation
-hadn't run, nothing if an interrupted run had already displaced it
-(the displaced entry is the recorded `from`, which the store keeps, so
-nothing is lost, and the absence is Pairtree's, not a deletion to
-record). The worktree's entry there stays a change the checkout
-hasn't written, so the next sync refuses it, as a write below a nested
-repository, until the repository goes, and then writes it.
+the path then awaits the submodule. The writeback also checks, right
+before each change it makes on disk (a displacement, an install, the
+folders it makes on the way, a folder it removes), through the folders
+it holds open for that change, that no folder on the way to the path
+(below the checkout's top) holds `.git`: a repository that appeared
+since the plan (a submodule initialized while the sync ran, or before
+an interrupted one is recovered) is never written into or displaced
+from. Such an operation is skipped, with a warning, leaving what is
+there (a folder to remove stays), and the transaction finishes. Its
+displacement slot is checked as ever (anything but `from` there, a save
+made after the plan, is rescued), and the checkout's last-synced state
+at the path (`synced.manifest`, or `synced.disk` for a conflict's file)
+is set to `from` if no run of the operation displaced anything (what is
+there now, if it differs, is the person's, for the next sync to
+record), else to nothing: the absence is Pairtree's, not a deletion to
+record, and `from` is in the store. The worktree's entry there stays a
+change the checkout hasn't written, so the next sync refuses it, as a
+write below a nested repository, until the repository goes, and then
+writes it.
 
 `resolve PATH` records a gitlink conflict as the checkout has it: its
 submodule's commit, refused while the submodule is uninitialized or

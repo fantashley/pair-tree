@@ -66,9 +66,13 @@ type Worktree struct {
 	// ReservedBy is the ID of the unfinished revert (its op) that holds
 	// the worktree: until it finishes, no one else can attach it, bind
 	// a session to it or merge into it. See CheckNotReserved.
-	ReservedBy string    `json:"reserved_by,omitempty"`
-	Tombstone  bool      `json:"tombstone,omitempty"`
-	Created    time.Time `json:"created"`
+	ReservedBy string `json:"reserved_by,omitempty"`
+	Tombstone  bool   `json:"tombstone,omitempty"`
+	// Gitlinks says the worktree records submodules as gitlink entries.
+	// A worktree created before they were recorded has it unset and
+	// keeps skipping them. See docs/DESIGN.md, "Submodules".
+	Gitlinks bool      `json:"gitlinks,omitempty"`
+	Created  time.Time `json:"created"`
 }
 
 // Start is a worktree's starting state: start.json. It is self-contained,

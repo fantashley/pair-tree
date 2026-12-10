@@ -457,7 +457,7 @@ func TestJJForRecordedJJ(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	j, warn, err := jjFor(context.Background(), proj, Manifest{".jj/x": File("100644", "h")}, "")
+	j, warn, err := jjFor(context.Background(), proj, Manifest{".jj/x": File("100644", "h")}, "", false)
 	if j != nil || err != nil || !strings.Contains(warn, "records .jj/x") {
 		t.Errorf("%v %q %v", j, warn, err)
 	}
@@ -465,7 +465,7 @@ func TestJJForRecordedJJ(t *testing.T) {
 	r.Write(".JJ/tracked", "t\n", 0o644)
 	r.Git("add", "-f", ".JJ/tracked")
 	base := r.Commit("tracks .jj")
-	j, warn, err = jjFor(context.Background(), proj, Manifest{}, base)
+	j, warn, err = jjFor(context.Background(), proj, Manifest{}, base, false)
 	if j != nil || err != nil || !strings.Contains(warn, "jj's folder, in its tree") {
 		t.Errorf("%v %q %v", j, warn, err)
 	}

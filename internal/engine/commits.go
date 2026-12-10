@@ -160,29 +160,39 @@ func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Ch
 	if err != nil {
 		return nil, nil, err
 	}
-	// The newest edit that wrote each content at each path.
+	// The newest edit that wrote each content at each path (a gitlink's
+	// content is its commit).
 	type content struct{ typ, hash string }
+	contentOf := func(a *Entry) (content, bool) {
+		switch a.Type {
+		case TypeFile, TypeSymlink:
+			return content{a.Type, a.Hash}, true
+		case TypeGitlink:
+			return content{a.Type, a.OID}, true
+		}
+		return content{}, false
+	}
 	newest := map[string]map[content]int64{}
 	recorded := map[string]bool{}
 	if w.ForkOrigin != nil {
 		// A fork's start holds the parent's edits: blame continues there.
 		for p, a := range lg.start {
-			if a.Type == TypeFile || a.Type == TypeSymlink {
-				newest[p] = map[content]int64{{a.Type, a.Hash}: 0}
+			if c, ok := contentOf(&a); ok {
+				newest[p] = map[content]int64{c: 0}
 			}
 		}
 	}
 	for i, r := range lg.recs {
 		switch {
 		case r.edit != nil && r.edit.After != nil && r.edit.Op != OpDelete:
-			a := r.edit.After
-			if a.Type != TypeFile && a.Type != TypeSymlink {
+			c, ok := contentOf(r.edit.After)
+			if !ok {
 				continue
 			}
 			if newest[r.edit.Path] == nil {
 				newest[r.edit.Path] = map[content]int64{}
 			}
-			newest[r.edit.Path][content{a.Type, a.Hash}] = int64(i) + 1
+			newest[r.edit.Path][c] = int64(i) + 1
 		case r.commit != nil:
 			recorded[r.commit.Commit] = true
 		}
@@ -235,15 +245,25 @@ func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Ch
 		seq++
 		rec := CommitRecord{Seq: seq, Batch: batch, Kind: KindCommit, Time: now, Commit: c.ID, Checkout: co.ID}
 		for _, ch := range changes[c.ID] {
-			h, ok := hashes[ch.NewOID]
-			if !ok || ch.Absent() {
+			if ch.Absent() {
 				continue
 			}
-			typ := TypeFile
-			if ch.NewMode == gitx.ModeSymlink {
-				typ = TypeSymlink
+			var want content
+			if ch.NewMode == gitx.ModeGitlink {
+				// Matched by commit id directly.
+				want = content{TypeGitlink, ch.NewOID}
+			} else {
+				h, ok := hashes[ch.NewOID]
+				if !ok {
+					continue
+				}
+				typ := TypeFile
+				if ch.NewMode == gitx.ModeSymlink {
+					typ = TypeSymlink
+				}
+				want = content{typ, h}
 			}
-			if s, ok := newest[ch.Path][content{typ, h}]; ok {
+			if s, ok := newest[ch.Path][want]; ok {
 				if rec.Paths == nil {
 					rec.Paths = map[string]int64{}
 				}

@@ -232,6 +232,11 @@ synced co_efcndvbif2i5 with wt_ql6ed2i3mb5j at seq 2: 1 edit recorded, 0 paths w
 * `pair-tree add PATH` adds an ignored path (with `--force`) or an
   untracked file over 10 MiB, which sync otherwise skips, to the
   worktree's included paths; the next sync records it.
+* Submodules are recorded by the commit they are at: a commit in one
+  is an edit of its path, and a mount checks each out at its recorded
+  commit. Files inside a submodule are its own repository's, not
+  recorded. A sync never switches a submodule: when the worktree moved
+  one elsewhere, `status` and `sync` say how to check out its commit.
 
 With the Claude Code plugin you rarely run these yourself: its hooks sync
 around every prompt and tool call.

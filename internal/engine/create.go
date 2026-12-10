@@ -41,6 +41,7 @@ type Skipped struct {
 // Reasons a path is skipped.
 const (
 	SkipSubmodule = "submodule"
+	SkipUnmerged  = "unmerged submodule, not checked out"
 	SkipFolder    = "folder"     // a tracked path that is a folder on disk
 	SkipNested    = "repository" // an untracked nested repository
 	SkipSpecial   = "special file"
@@ -56,6 +57,7 @@ type Created struct {
 	ProjectCreated bool      `json:"project_created"`
 	Files          int       `json:"files"`
 	Symlinks       int       `json:"symlinks"`
+	Gitlinks       int       `json:"gitlinks,omitempty"`
 	Skipped        []Skipped `json:"skipped"`
 	// Warnings are problems after the worktree was published, which
 	// didn't stop the create.
@@ -109,7 +111,7 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 		}
 	}
 
-	w := Worktree{ID: opts.id, Repo: repo.Dir}
+	w := Worktree{ID: opts.id, Repo: repo.Dir, Gitlinks: true}
 	if w.ID == "" {
 		w.ID = store.NewID(store.PrefixWorktree)
 	} else if !store.HasPrefix(w.ID, store.PrefixWorktree) {
@@ -146,7 +148,7 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 		if err != nil {
 			return nil, err
 		}
-		m, err = recordCommit(ctx, repo, w.BaseCommit, blobs, out)
+		m, err = recordCommit(ctx, repo, w.BaseCommit, true, blobs, out)
 	}
 	if err != nil {
 		return nil, err
@@ -162,9 +164,12 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 		return nil, err
 	}
 	for _, ent := range m {
-		if ent.Type == TypeSymlink {
+		switch ent.Type {
+		case TypeSymlink:
 			out.Symlinks++
-		} else {
+		case TypeGitlink:
+			out.Gitlinks++
+		default:
 			out.Files++
 		}
 	}
@@ -250,8 +255,9 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 }
 
 // recordCommit returns the manifest of commit's tree, storing each blob
-// once. Submodules (gitlinks) are skipped.
-func recordCommit(ctx context.Context, repo *gitx.Repo, commit string, blobs *store.BlobBatch, out *Created) (Manifest, error) {
+// once. Submodules are gitlink entries if gitlinks is set (a worktree
+// that records them), else skipped.
+func recordCommit(ctx context.Context, repo *gitx.Repo, commit string, gitlinks bool, blobs *store.BlobBatch, out *Created) (Manifest, error) {
 	entries, err := repo.LsTree(ctx, commit)
 	if err != nil {
 		return nil, err
@@ -265,7 +271,18 @@ func recordCommit(ctx context.Context, repo *gitx.Repo, commit string, blobs *st
 			if err := CheckPath(te.Path); err != nil {
 				return nil, fmt.Errorf("commit %s: %w", commit, err)
 			}
-			out.Skipped = append(out.Skipped, Skipped{te.Path, SkipSubmodule})
+			switch {
+			case !gitlinks:
+				out.Skipped = append(out.Skipped, Skipped{te.Path, SkipSubmodule})
+			case IsJJ(te.Path):
+				out.Skipped = append(out.Skipped, Skipped{te.Path, SkipJJ})
+			case IsGenerated(te.Path):
+				out.Skipped = append(out.Skipped, Skipped{te.Path, SkipGenerated})
+			case !ValidOID(te.OID):
+				return nil, fmt.Errorf("%s in commit %s is a submodule at %q, not a commit id", te.Path, commit, te.OID)
+			default:
+				m[te.Path] = Gitlink(te.OID)
+			}
 			continue
 		case te.Type != "blob" || te.Mode != gitx.ModeFile && te.Mode != gitx.ModeExecutable && te.Mode != gitx.ModeSymlink:
 			return nil, fmt.Errorf("%s in commit %s has unsupported mode %s (%s)", te.Path, commit, te.Mode, te.Type)
@@ -308,7 +325,8 @@ func recordCommit(ctx context.Context, repo *gitx.Repo, commit string, blobs *st
 
 // recordWorkingCopy returns the manifest of the files on disk that are in
 // the index or that are untracked and not ignored, storing their contents.
-// Indexed submodules (gitlinks) are skipped whatever is on disk. Symbolic
+// Indexed submodules are gitlink entries whatever is on disk: the commit
+// checked out there, else the index's (see readGitlink). Symbolic
 // links are recorded, never followed: a path under a symbolically linked
 // folder is skipped. Indexed paths missing from disk are absent. Folders
 // (nested repositories) and special files are skipped.
@@ -323,6 +341,7 @@ func recordWorkingCopy(ctx context.Context, repo *gitx.Repo, blobs *store.BlobBa
 	}
 	defer w.close()
 	m := Manifest{}
+	oidLen := 0
 	for _, f := range files {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -339,16 +358,37 @@ func recordWorkingCopy(ctx context.Context, repo *gitx.Repo, blobs *store.BlobBa
 		if err := CheckPath(p); err != nil {
 			return nil, err
 		}
-		if f.Mode == gitx.ModeGitlink {
-			out.Skipped = append(out.Skipped, Skipped{p, SkipSubmodule})
-			continue
-		}
 		if IsJJ(p) {
 			out.Skipped = append(out.Skipped, Skipped{p, SkipJJ})
 			continue
 		}
 		if IsGenerated(p) {
 			out.Skipped = append(out.Skipped, Skipped{p, SkipGenerated})
+			continue
+		}
+		if f.Mode == gitx.ModeGitlink {
+			state, oid, err := readGitlink(ctx, w, repo.Dir, p)
+			if err == nil && state == gitlinkInitialized {
+				if oidLen == 0 {
+					oidLen, err = repo.OIDLength(ctx)
+				}
+				// A repository of another object format there is
+				// obstructing the submodule, as the scan reads it: the
+				// index's commit is recorded.
+				if err == nil && len(oid) != oidLen {
+					state = gitlinkOther
+				}
+			}
+			switch {
+			case err != nil:
+				return nil, err
+			case state == gitlinkInitialized:
+				m[p] = Gitlink(oid)
+			case f.Unmerged || !ValidOID(f.OID):
+				out.Skipped = append(out.Skipped, Skipped{p, SkipUnmerged})
+			default:
+				m[p] = Gitlink(f.OID)
+			}
 			continue
 		}
 		ent, data, reason, err := w.read(p)

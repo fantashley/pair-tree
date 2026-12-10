@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -542,6 +543,11 @@ func (h *handler) syncThread(held *store.Locks, thread string, opts engine.SyncO
 		if made := results[i].NewConflicts(); len(made) > 0 {
 			h.warn("the sync of %s made conflicts on %s: they are written in the files (pair-tree status lists them), and pair-tree resolve resolves them",
 				results[i].Path, strings.Join(made, ", "))
+		}
+		for _, a := range results[i].Awaiting {
+			if slices.Contains(results[i].NewlyAwaiting, a.Path) {
+				h.warn("in %s, a submodule doesn't have the worktree's commit, and Pairtree never switches one: %s", results[i].Path, a.Advice())
+			}
 		}
 	}
 	return h.recordFailures(held, thread, failed)

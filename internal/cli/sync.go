@@ -226,6 +226,9 @@ func (a *app) reportSync(res *engine.SyncResult) {
 	for _, p := range res.Unrecorded {
 		a.diag("%s changed while conflicted: not recorded until the conflict is resolved", p)
 	}
+	for _, aw := range res.Awaiting {
+		a.diag("warning: a submodule awaits you, since Pairtree never switches one: %s", aw.Advice())
+	}
 	if n := len(res.Commits); n > 0 {
 		matched := 0
 		for _, c := range res.Commits {
@@ -549,6 +552,9 @@ sessions whose process is gone.`,
 					if c.Theirs != "" {
 						fmt.Fprintf(&b, ", the other side in %s", c.Theirs)
 					}
+					if g := c.Commits; g != nil {
+						fmt.Fprintf(&b, ", submodule commits: ours %s, theirs %s, base %s", orDash(short(g.Ours)), orDash(short(g.Theirs)), orDash(short(g.Base)))
+					}
 					fmt.Fprintln(&b)
 				}
 			}
@@ -556,6 +562,12 @@ sessions whose process is gone.`,
 				fmt.Fprintf(&b, "changed while conflicted (not recorded until the conflict is resolved):\n")
 				for _, p := range st.Unrecorded {
 					fmt.Fprintf(&b, "  %s\n", p)
+				}
+			}
+			if len(st.Awaiting) > 0 {
+				fmt.Fprintf(&b, "submodules awaiting the worktree's commit (Pairtree never switches one):\n")
+				for _, aw := range st.Awaiting {
+					fmt.Fprintf(&b, "  %s\n", aw.Advice())
 				}
 			}
 			list("changes on disk (the next sync records them)", st.Local)

@@ -120,8 +120,13 @@ type SyncResult struct {
 	// CommitsFailed is the commit HEAD pointed at when recording the
 	// new commits failed (a warning says why); "" if it didn't fail or
 	// HEAD couldn't be read.
-	CommitsFailed string   `json:"commits_failed,omitempty"`
-	Warnings      []string `json:"warnings,omitempty"`
+	CommitsFailed string `json:"commits_failed,omitempty"`
+	// Awaiting are the submodule paths the checkout awaits after the
+	// sync (see AwaitingStatus), and NewlyAwaiting those of them that
+	// weren't awaiting the same before it.
+	Awaiting      []AwaitingStatus `json:"awaiting,omitempty"`
+	NewlyAwaiting []string         `json:"newly_awaiting,omitempty"`
+	Warnings      []string         `json:"warnings,omitempty"`
 }
 
 // Recovered describes an interrupted sync that a sync found in the
@@ -625,7 +630,8 @@ func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, 
 	synced, heads := scanSources(co.Synced, head.Manifest)
 	sc, err := e.scan(ctx, scanInput{
 		repo: repo, dir: co.Path, synced: synced, head: heads,
-		included: w.Included, cache: co.Stat, blobs: blobs, consumed: consumedSlots(co),
+		included: w.Included, cache: co.Stat,
+		gitlinks: w.Gitlinks, view: co.Synced.View(), want: wantFiles(head.Manifest), blobs: blobs, consumed: consumedSlots(co),
 	})
 	if err != nil {
 		return nil, err
@@ -648,20 +654,30 @@ func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, 
 	}
 	res.Warnings = append(res.Warnings, info.warnings...)
 	res.Unrecorded = info.unrecorded
+	res.Awaiting = awaitingStatuses(pending.Synced.Awaiting, wantFiles(pending.Synced.Manifest), sc)
+	for _, a := range res.Awaiting {
+		if old, ok := co.Synced.Awaiting[a.Path]; (!ok || old != a.Has) && !slices.Contains(res.NewlyAwaiting, a.Path) {
+			res.NewlyAwaiting = append(res.NewlyAwaiting, a.Path)
+		}
+	}
 	if ifChanged && len(edits) == 0 && len(pending.Ops) == 0 && len(pending.Rescued) == 0 && len(pending.Kept) == 0 &&
 		head.Seq == co.Synced.Seq && maps.EqualFunc(pending.Synced.Disk, co.Synced.Disk, func(a, b DiskEntry) bool {
 		return a.Conflict == b.Conflict && a.Entry.Equal(&b.Entry)
 	}) && maps.EqualFunc(pending.Synced.Manifest, co.Synced.Manifest, func(a, b Entry) bool { return a.Equal(&b) }) {
 		// Keep what this sync learnt: a stat cache, so polling needn't
-		// reread every file, and a cleanup done.
+		// reread every file, a cleanup done, and a submodule that
+		// reconciled (or moved on while awaiting) without a change to
+		// record.
+		awaitingChanged := !maps.Equal(pending.Synced.Awaiting, co.Synced.Awaiting)
 		// What the scan stored (or a cache hit reused) is durable
 		// before a stat cache names it, and before a later sync's
 		// cache hit takes it as stored.
 		if err := blobs.Commit(); err != nil {
 			return nil, err
 		}
-		if co.Stat == nil || hadCleanup && co.Cleanup == nil {
+		if co.Stat == nil || hadCleanup && co.Cleanup == nil || awaitingChanged {
 			co.Stat = sc.stat
+			co.Synced.Awaiting = pending.Synced.Awaiting
 			if err := e.saveCheckout(co); err != nil {
 				return nil, err
 			}
@@ -910,8 +926,23 @@ func (s *strayError) Unwrap() error { return ErrCantSync }
 func (e *Engine) planOnce(ctx context.Context, co *Checkout, head *State, sc *scanned, blobs *store.BlobBatch, batch string, author Author, thread string, resolve map[string]string, forced []string) (*Pending, []Edit, *planned, []*strayError, error) {
 	S, H := co.Synced.Manifest, head.Manifest
 	SV := co.Synced.View()
-	sOwner, hOwner := conflictOwner(S), conflictOwner(H)
 	get := entryAt
+	// A submodule that awaited what the last sync gave the checkout and
+	// now has it is reconciled: no local change. One still awaiting
+	// merges any change with its observation as the base. See
+	// docs/DESIGN.md, "Submodules".
+	awaited := map[string]bool{}
+	if len(co.Synced.Awaiting) > 0 {
+		wantS := wantFiles(S)
+		for p := range co.Synced.Awaiting {
+			if w := get(wantS, p); get(sc.disk, p).Equal(w) {
+				setEntry(SV, p, w)
+			} else {
+				awaited[p] = true
+			}
+		}
+	}
+	sOwner, hOwner := conflictOwner(S), conflictOwner(H)
 	info := &planned{}
 	merger := e.NewMerger(blobs, MergeLabels{
 		Ours:   "disk (" + co.ID + ")",
@@ -1002,12 +1033,20 @@ func (e *Engine) planOnce(ctx context.Context, co *Checkout, head *State, sc *sc
 				}
 			}
 			for r := range sc.excluded {
-				if under(r, c) || under(c, r) {
-					return nil, nil, nil, nil, fmt.Errorf("can't resolve %s as it is on disk: %s is a nested Git repository or submodule, which Pairtree doesn't record: %w", c, r, ErrCantSync)
+				if !under(r, c) && !under(c, r) {
+					continue
 				}
+				if seen, ok := sc.gitlinks[r]; ok && under(r, c) {
+					// A submodule is resolved as the commit it has.
+					if seen.State == gitlinkInitialized && !seen.Obstructed {
+						continue
+					}
+					return nil, nil, nil, nil, fmt.Errorf("can't resolve %s as it is on disk: the submodule %s isn't checked out, or something else is in its way: %w; initialize it, or resolve with --ours or --theirs", c, r, ErrCantSync)
+				}
+				return nil, nil, nil, nil, fmt.Errorf("can't resolve %s as it is on disk: %s is a nested Git repository or submodule, which Pairtree doesn't record: %w", c, r, ErrCantSync)
 			}
 			// Nor anything the scan doesn't read (an ignored file, say).
-			if missed, err := unscannedBelow(co.Path, c, sc.disk); err != nil {
+			if missed, err := unscannedBelow(co.Path, c, sc.disk, sc.gitlinks); err != nil {
 				return nil, nil, nil, nil, err
 			} else if len(missed) > 0 {
 				return nil, nil, nil, nil, fmt.Errorf("can't resolve %s as it is on disk: %s isn't recorded (ignored by Git, or a special file): %w; pair-tree add it, or move it, then resolve", c, strings.Join(missed, ", "), ErrCantSync)
@@ -1091,7 +1130,7 @@ func (e *Engine) planOnce(ctx context.Context, co *Checkout, head *State, sc *sc
 	for _, p := range slices.Sorted(maps.Keys(recordable)) {
 		vs := recordable[p]
 		sp, hp := get(S, p), get(H, p)
-		if hp.Equal(sp) {
+		if hp.Equal(sp) && !awaited[p] {
 			onlyOurs[p] = true
 			prev := sp
 			for _, v := range vs {
@@ -1107,6 +1146,9 @@ func (e *Engine) planOnce(ctx context.Context, co *Checkout, head *State, sc *sc
 			continue
 		}
 		prevOurs, cur := sp, hp
+		if awaited[p] {
+			prevOurs = get(SV, p)
+		}
 		for i, v := range vs {
 			if v.slot != "" {
 				consumed[v.slot] = true
@@ -1232,7 +1274,7 @@ func (e *Engine) planOnce(ctx context.Context, co *Checkout, head *State, sc *sc
 		best := ""
 		for _, d := range dels {
 			de := S[d]
-			if usedDel[d] || de.Type != ae.Type || de.Hash != ae.Hash {
+			if usedDel[d] || de.Type != ae.Type || de.Hash != ae.Hash || de.OID != ae.OID {
 				continue
 			}
 			if best == "" || path.Base(d) == path.Base(a) && path.Base(best) != path.Base(a) {
@@ -1319,11 +1361,50 @@ func (e *Engine) planOnce(ctx context.Context, co *Checkout, head *State, sc *sc
 			cand[p] = true
 		}
 	}
+	// What the checkout last had inside a repository the scan leaves
+	// alone: a change there (a deletion the worktree has, say) is refused
+	// below, not dropped from the checkout's last-synced state.
+	for p := range SV {
+		if sc.underExcluded(p) {
+			cand[p] = true
+		}
+	}
 	var ops []PendingOp
 	var toFolder []string // folders on disk that must become a file or link
+	var awaiting map[string]string
+	await := func(p string, ent *Entry) {
+		if awaiting == nil {
+			awaiting = map[string]string{}
+		}
+		awaiting[p] = ""
+		if ent != nil {
+			awaiting[p] = ent.OID
+		}
+	}
 	for p := range cand {
 		tgt := get(want, p)
 		cur := get(sc.disk, p)
+		// A submodule is never switched, removed or replaced: the path
+		// awaits what the result gives it. See docs/DESIGN.md,
+		// "Submodules".
+		if _, ok := sc.gitlinks[p]; ok {
+			if tgt != nil && tgt.Type != TypeGitlink {
+				return nil, nil, nil, nil, fmt.Errorf("the worktree has a %s at %s, but in %s it is a submodule, which a sync never removes: %w; move or deinit and remove it, then sync again", tgt.Type, p, co.Path, ErrCantSync)
+			}
+			if !cur.Equal(tgt) {
+				await(p, cur)
+			}
+			continue
+		}
+		if tgt != nil && tgt.Type == TypeGitlink {
+			// No submodule here: what is there goes, and the path
+			// awaits one.
+			await(p, nil)
+			if cur == nil {
+				continue
+			}
+			tgt = nil
+		}
 		from := cur
 		keep := false
 		if dropped[p] {
@@ -1515,7 +1596,7 @@ func (e *Engine) planOnce(ctx context.Context, co *Checkout, head *State, sc *sc
 	slices.Sort(info.unrecorded)
 	return &Pending{
 		Batch:   batch,
-		Synced:  Synced{Seq: head.Seq + int64(len(edits)), Manifest: next, Disk: owned},
+		Synced:  Synced{Seq: head.Seq + int64(len(edits)), Manifest: next, Disk: owned, Awaiting: awaiting},
 		Ops:     ops,
 		Folders: folderList,
 		Rescued: slots,
@@ -1578,7 +1659,10 @@ type writeback struct {
 	// unwritten are kept paths with nothing at them as spelled, because
 	// on a file system that ignores case another spelling was in the way.
 	unwritten []string
-	top       string // the checkout
+	// skipped are operations below a repository that appeared since the
+	// plan, with what the checkout has at their path.
+	skipped []skippedOp
+	top     string // the checkout
 }
 
 // otherSpelling reports whether nothing is at p as spelled because an
@@ -1715,6 +1799,20 @@ func (e *Engine) complete(co *Checkout, cache *StatCache, recovering bool, br *B
 		} else {
 			err = wb.runOp(op)
 		}
+		var below *belowRepoError
+		if errors.As(err, &below) {
+			// A repository that appeared on the way since the plan (a
+			// submodule initialized meanwhile) is never written into:
+			// the operation is skipped. See docs/DESIGN.md,
+			// "Submodules".
+			res.Warnings = append(res.Warnings, fmt.Sprintf("%s isn't written back: %s is a Git repository now, which Pairtree doesn't write into", op.Path, below.repo))
+			has, serr := wb.skip(op)
+			if serr != nil {
+				return fmt.Errorf("writing back %s: %w", op.Path, serr)
+			}
+			wb.skipped = append(wb.skipped, skippedOp{op.Path, has})
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("writing back %s: %w", op.Path, err)
 		}
@@ -1768,6 +1866,23 @@ func (e *Engine) complete(co *Checkout, cache *StatCache, recovering bool, br *B
 			}
 		}
 	}
+	if len(wb.skipped) > 0 {
+		// The checkout still has what a skipped operation would have
+		// replaced: the worktree's entry stays a change to write.
+		co.Synced.Manifest = co.Synced.Manifest.Clone()
+		co.Synced.Disk = maps.Clone(co.Synced.Disk)
+		for _, op := range wb.skipped {
+			if d, ok := co.Synced.Disk[op.path]; ok {
+				if op.has == nil {
+					delete(co.Synced.Disk, op.path)
+				} else {
+					co.Synced.Disk[op.path] = DiskEntry{Entry: *op.has, Conflict: d.Conflict}
+				}
+			} else {
+				setEntry(co.Synced.Manifest, op.path, op.has)
+			}
+		}
+	}
 	co.Pending = nil
 	co.Stat = cache
 	if co.Cleanup == nil {
@@ -1786,6 +1901,71 @@ func (e *Engine) complete(co *Checkout, cache *StatCache, recovering bool, br *B
 		res.Warnings = append(res.Warnings, fmt.Sprintf("the sync finished, but %v; the next sync tries again", err))
 	}
 	return nil
+}
+
+// skippedOp is a writeback operation skipped below a repository, and
+// what the checkout has at its path for its last-synced state.
+type skippedOp struct {
+	path string
+	has  *Entry
+}
+
+// belowRepoError is what a writeback mutation returns, having changed
+// nothing, when a folder above its path holds .git.
+type belowRepoError struct{ repo string }
+
+func (e *belowRepoError) Error() string { return e.repo + " is a Git repository" }
+
+// guard returns a *belowRepoError if a folder above p, below the
+// checkout's top, holds .git: a nested repository or submodule that
+// appeared since the plan. It looks through the folders the tree holds
+// open, so a mutation that follows with them acts where it checked.
+func (wb *writeback) guard(p string) error {
+	for d := parentPath(p); d != ""; d = parentPath(d) {
+		fd, err := wb.t.dir(d, false)
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, errNotFolder) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		var st unix.Stat_t
+		switch err := unix.Fstatat(fd, ".git", &st, unix.AT_SYMLINK_NOFOLLOW); err {
+		case nil:
+			return &belowRepoError{d}
+		case unix.ENOENT, unix.ENOTDIR:
+		default:
+			return &os.PathError{Op: "lstat", Path: d + "/.git", Err: err}
+		}
+	}
+	return nil
+}
+
+// skip settles an operation skipped below a repository. What it
+// displaced, if anything, is checked as ever (a save rescued). The
+// checkout's last-synced state at its path is From if it never
+// displaced anything there (what is there now is the person's to
+// record), else nothing: the absence is Pairtree's, and From is in the
+// store.
+func (wb *writeback) skip(op PendingOp) (*Entry, error) {
+	if err := wb.check(op); err != nil {
+		return nil, err
+	}
+	wb.t.reset()
+	empty, err := wb.slotEmpty(op)
+	if err != nil {
+		return nil, err
+	}
+	ran := !empty
+	if !ran {
+		if ran, err = wb.rescued(op); err != nil {
+			return nil, err
+		}
+	}
+	if ran {
+		return nil, nil
+	}
+	return op.From, nil
 }
 
 // removeFolders removes, deepest first, the folders the plan empties.
@@ -1813,6 +1993,12 @@ func (wb *writeback) removeFolders() error {
 			} else if !there {
 				continue // another spelling's folder: not ours to remove
 			}
+		}
+		var below *belowRepoError
+		if err := wb.guard(d); errors.As(err, &below) {
+			continue // in a repository now: left alone
+		} else if err != nil {
+			return err
 		}
 		if unix.Unlinkat(fd, name, unix.AT_REMOVEDIR) == nil {
 			wb.t.forget(d)
@@ -1944,6 +2130,9 @@ func (wb *writeback) displace(op PendingOp) error {
 	if err != nil || !ok {
 		return err
 	}
+	if err := wb.guard(op.Path); err != nil {
+		return err
+	}
 	var st unix.Stat_t
 	if err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err == unix.ENOENT {
 		return nil
@@ -1987,6 +2176,11 @@ func (wb *writeback) install(op PendingOp) error {
 		return err
 	}
 	wb.t.reset()
+	// Checked first, so no folder is made in a repository, and again
+	// before the rename.
+	if err := wb.guard(op.Path); err != nil {
+		return err
+	}
 	sfd, err := wb.t.dir(wb.slots(), true)
 	if err != nil {
 		return err
@@ -2037,16 +2231,53 @@ func (wb *writeback) install(op PendingOp) error {
 		return nil
 	}
 	d, name := splitPath(op.Path)
-	fd, err := wb.t.dir(d, true)
-	if errors.Is(err, errNotFolder) {
-		return keep() // a save put something else on the way
-	}
-	if err != nil {
+	if err := wb.e.atStep("install-folders"); err != nil {
 		return err
+	}
+	// The folders on the way are made one at a time, each after checking
+	// no repository is above it.
+	var fd int
+	for i := 0; ; {
+		j := strings.IndexByte(d[i:], '/')
+		q := d
+		if j >= 0 {
+			q = d[:i+j]
+		}
+		if q != "" {
+			if err := wb.guard(q + "/"); err != nil {
+				// The slots folder's descriptor may be stale after dir
+				// made folders: open it again.
+				sfd, serr := wb.t.dir(wb.slots(), false)
+				if serr != nil {
+					return serr
+				}
+				if uerr := unix.Unlinkat(sfd, tmp, 0); uerr != nil && uerr != unix.ENOENT {
+					return uerr
+				}
+				return err
+			}
+		}
+		fd, err = wb.t.dir(q, true)
+		if errors.Is(err, errNotFolder) {
+			return keep() // a save put something else on the way
+		}
+		if err != nil {
+			return err
+		}
+		if j < 0 {
+			break
+		}
+		i += j + 1
 	}
 	// The temporary file's folder may be stale after dir made folders.
 	sfd, err = wb.t.dir(wb.slots(), false)
 	if err != nil {
+		return err
+	}
+	if err := wb.guard(op.Path); err != nil {
+		if uerr := unix.Unlinkat(sfd, tmp, 0); uerr != nil && uerr != unix.ENOENT {
+			return uerr
+		}
 		return err
 	}
 	if err := renameNoReplace(sfd, tmp, fd, name); err != nil {
@@ -2226,7 +2457,10 @@ func checkTheirsCollisions(want, next Manifest, again string) error {
 // unscannedBelow returns the files and special files on disk at or below
 // p, in the checkout top, that the scan didn't read into disk: ignored
 // by Git, or inside a nested repository, say.
-func unscannedBelow(top, p string, disk Manifest) ([]string, error) {
+func unscannedBelow(top, p string, disk Manifest, gitlinks map[string]gitlinkSeen) ([]string, error) {
+	if _, ok := gitlinks[p]; ok {
+		return nil, nil // a submodule: what it holds is its own
+	}
 	w, err := newWalker(top)
 	if err != nil {
 		return nil, err
@@ -2240,9 +2474,17 @@ func unscannedBelow(top, p string, disk Manifest) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	missed := special
+	inSubmodule := func(f string) bool {
+		for a := parentPath(f); a != "" && a != parentPath(p); a = parentPath(a) {
+			if _, ok := gitlinks[a]; ok {
+				return true
+			}
+		}
+		return false
+	}
+	missed := slices.DeleteFunc(special, inSubmodule)
 	for _, f := range files {
-		if _, ok := disk[f]; !ok {
+		if _, ok := disk[f]; !ok && !inSubmodule(f) {
 			missed = append(missed, f)
 		}
 	}

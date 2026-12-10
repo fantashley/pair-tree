@@ -54,10 +54,17 @@ type Synced struct {
 	// never taken for new ones. Records written before conflicts
 	// existed have none.
 	Disk map[string]DiskEntry `json:"disk,omitempty"`
+	// Awaiting holds, for each submodule path where the checkout doesn't
+	// show what the files the worktree gives it have there, the commit
+	// it was last observed to have ("" for no submodule): a sync never
+	// switches a submodule, so the path awaits the person. See
+	// docs/DESIGN.md, "Submodules". Commit ids only: no blob.
+	Awaiting map[string]string `json:"awaiting,omitempty"`
 }
 
 // View returns the files the checkout held after its last sync: the
-// manifest's entries that aren't conflicts, and the disk entries.
+// manifest's entries that aren't conflicts, the disk entries, and the
+// submodules it awaits as last observed.
 func (s Synced) View() Manifest {
 	out := make(Manifest, len(s.Manifest)+len(s.Disk))
 	for p, ent := range s.Manifest {
@@ -67,6 +74,13 @@ func (s Synced) View() Manifest {
 	}
 	for p, d := range s.Disk {
 		out[p] = d.Entry
+	}
+	for p, oid := range s.Awaiting {
+		if oid == "" {
+			delete(out, p)
+		} else {
+			out[p] = Gitlink(oid)
+		}
 	}
 	return out
 }
@@ -207,7 +221,27 @@ func (e *Engine) Checkout(id string) (*Checkout, error) {
 	if c.ID != id {
 		return nil, fmt.Errorf("%s names checkout %q", path, c.ID)
 	}
+	for _, sy := range []*Synced{&c.Synced, pendingSynced(c.Pending)} {
+		if sy == nil {
+			continue
+		}
+		for p, oid := range sy.Awaiting {
+			if err := CheckPath(p); err != nil {
+				return nil, fmt.Errorf("%s: awaiting: %w", path, err)
+			}
+			if oid != "" && !ValidOID(oid) {
+				return nil, fmt.Errorf("%s: awaiting %q at %s, not a commit id", path, oid, p)
+			}
+		}
+	}
 	return &c, nil
+}
+
+func pendingSynced(p *Pending) *Synced {
+	if p == nil {
+		return nil
+	}
+	return &p.Synced
 }
 
 // Checkouts returns the records of the checkouts the worktree lists, in
@@ -594,7 +628,7 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 	}
 
 	// A jj project's checkout is a jj repository too, if it can be.
-	jj, jjWarn, err := jjFor(ctx, proj, st.Manifest, w.BaseCommit)
+	jj, jjWarn, err := jjFor(ctx, proj, st.Manifest, w.BaseCommit, w.Gitlinks)
 	if err != nil {
 		return nil, err
 	}
@@ -688,12 +722,20 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 		return nil, err
 	}
 	res.Conflicts = conflictPaths(st.Manifest)
+	if err := e.atStep("submodules"); err != nil {
+		return nil, err
+	}
+	warn, err = e.setupSubmodules(ctx, clone, proj, w, files)
+	if err != nil {
+		return nil, fmt.Errorf("setting up submodules: %w", err)
+	}
+	res.Warnings = append(res.Warnings, warn...)
 	// Links are made and checked before the checkout is published, so
 	// one Git doesn't ignore never survives in a checkout.
 	if err := e.atStep("link"); err != nil {
 		return nil, err
 	}
-	res.Linked, err = link(ctx, proj, clone, linkedFile, linked, &res.Warnings)
+	res.Linked, err = link(ctx, proj, clone, linkedFile, linked, files, &res.Warnings)
 	if err != nil {
 		return nil, fmt.Errorf("linking the files %s lists: %w", linkedFile, err)
 	}

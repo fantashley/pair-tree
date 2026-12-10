@@ -35,7 +35,7 @@ var findJJ = jjx.Find
 // sorted order. It
 // returns nil and a warning when the project is a jj project but the
 // checkout can't be one, and nil and no warning when the project isn't.
-func jjFor(ctx context.Context, proj *gitx.Repo, head Manifest, base string) (*jjx.JJ, string, error) {
+func jjFor(ctx context.Context, proj *gitx.Repo, head Manifest, base string, gitlinks bool) (*jjx.JJ, string, error) {
 	fi, err := os.Lstat(filepath.Join(proj.Dir, JJDir))
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, "", nil
@@ -57,6 +57,20 @@ func jjFor(ctx context.Context, proj *gitx.Repo, head Manifest, base string) (*j
 	for _, p := range slices.Sorted(maps.Keys(head)) {
 		if IsJJ(p) {
 			return nil, fmt.Sprintf("the project is a jj repository, but the worktree records %s, in jj's folder; %s", p, plain), nil
+		}
+	}
+	// jj doesn't support submodules: see docs/DESIGN.md, "Submodules".
+	if gitlinks {
+		const why = "the project is a jj repository, but the worktree has submodules, which jj doesn't support; %s"
+		if hasGitlinks(wantFiles(head)) {
+			return nil, fmt.Sprintf(why, plain), nil
+		}
+		if base != "" {
+			if has, err := proj.HasGitlinks(ctx, base); err != nil {
+				return nil, "", err
+			} else if has {
+				return nil, fmt.Sprintf(why, plain), nil
+			}
 		}
 	}
 	if base != "" {

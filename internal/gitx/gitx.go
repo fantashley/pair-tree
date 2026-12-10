@@ -381,6 +381,12 @@ type IndexFile struct {
 	// Mode is the path's mode in the index, such as ModeGitlink, or ""
 	// for an untracked path.
 	Mode string
+	// OID is the object the index holds for the path at stage 0 (a
+	// gitlink's commit, say), or "" for an untracked or unmerged path.
+	OID string
+	// Unmerged says the index holds the path in merge stages (a merge in
+	// progress), not at stage 0.
+	Unmerged bool
 }
 
 // LsFiles lists the paths in the index (`ls-files --stage`) and the
@@ -419,7 +425,11 @@ func (r *Repo) LsFiles(ctx context.Context) ([]IndexFile, error) {
 		}
 		seen[path] = true
 		at[path] = len(files)
-		files = append(files, IndexFile{Path: path, Mode: f[0]})
+		file := IndexFile{Path: path, Mode: f[0], OID: f[1]}
+		if f[2] != "0" {
+			file.OID, file.Unmerged = "", true
+		}
+		files = append(files, file)
 	}
 	for _, p := range splitZ(others) {
 		if !seen[p] {

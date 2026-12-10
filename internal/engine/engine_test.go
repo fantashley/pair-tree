@@ -152,11 +152,14 @@ func TestCreateFromCommit(t *testing.T) {
 	wantSymlink(t, e, m, "dangling", "missing/target")
 	wantSymlink(t, e, m, "docs/outside", "../../outside/secret")
 	wantSymlink(t, e, m, "abs", "/etc/passwd")
-	wantAbsent(t, m, "vendor/sub", "vendor/sub/inner.txt", "untracked.txt")
-	if len(m) != 8 || res.Files != 4 || res.Symlinks != 4 {
-		t.Errorf("recorded %d paths (%d files, %d symlinks): %v", len(m), res.Files, res.Symlinks, m)
+	wantAbsent(t, m, "vendor/sub/inner.txt", "untracked.txt")
+	if g := m["vendor/sub"]; g.Type != TypeGitlink || !ValidOID(g.OID) || !w.Gitlinks {
+		t.Errorf("vendor/sub: %+v (worktree records gitlinks: %v)", g, w.Gitlinks)
 	}
-	if len(res.Skipped) != 1 || res.Skipped[0] != (Skipped{"vendor/sub", SkipSubmodule}) {
+	if len(m) != 9 || res.Files != 4 || res.Symlinks != 4 || res.Gitlinks != 1 {
+		t.Errorf("recorded %d paths (%d files, %d symlinks, %d gitlinks): %v", len(m), res.Files, res.Symlinks, res.Gitlinks, m)
+	}
+	if len(res.Skipped) != 0 {
 		t.Errorf("skipped: %+v", res.Skipped)
 	}
 
@@ -244,15 +247,18 @@ func TestCreateFromWorkingCopy(t *testing.T) {
 	wantSymlink(t, e, m, "link-in", "README.md")
 	wantSymlink(t, e, m, "dangling", "missing/target")
 	wantSymlink(t, e, m, "docs/outside", "../../outside/secret")
-	wantAbsent(t, m, "abs", "debug.log", "build/out.o", "vendor/sub", "vendor/sub/inner.txt", "nested", "nested/x")
-	if len(m) != 9 {
+	wantAbsent(t, m, "abs", "debug.log", "build/out.o", "vendor/sub/inner.txt", "nested", "nested/x")
+	if g := m["vendor/sub"]; g.Type != TypeGitlink || !ValidOID(g.OID) {
+		t.Errorf("vendor/sub: %+v", g)
+	}
+	if len(m) != 10 {
 		t.Errorf("recorded %d paths: %v", len(m), m)
 	}
 	skipped := map[string]string{}
 	for _, s := range res.Skipped {
 		skipped[s.Path] = s.Reason
 	}
-	if skipped["vendor/sub"] != SkipSubmodule || skipped["nested"] != SkipNested || len(skipped) != 2 {
+	if skipped["nested"] != SkipNested || len(skipped) != 1 {
 		t.Errorf("skipped: %+v", res.Skipped)
 	}
 }
@@ -690,7 +696,9 @@ func TestCheckPath(t *testing.T) {
 	}
 }
 
-func TestWorkingCopySkipsIndexedGitlinks(t *testing.T) {
+// A gitlink in the index is recorded whatever is on disk: the index's
+// commit where no submodule is checked out. An unmerged one is skipped.
+func TestWorkingCopyRecordsIndexedGitlinks(t *testing.T) {
 	e := newEngine(t)
 	r := gittest.Init(t)
 	r.Write("a.txt", "a\n", 0o644)
@@ -715,16 +723,15 @@ func TestWorkingCopySkipsIndexedGitlinks(t *testing.T) {
 
 	res := create(t, e, CreateOptions{Repo: r.Dir, FromWorkingCopy: true})
 	m := readStart(t, e, res.Worktree.ID)
-	wantAbsent(t, m, "as-file", "as-link", "as-dir", "as-dir/x", "mixed")
+	wantAbsent(t, m, "as-dir/x", "mixed")
 	wantFile(t, e, m, "staged", ModeFile, "now a file\n")
-	skipped := map[string]string{}
-	for _, s := range res.Skipped {
-		skipped[s.Path] = s.Reason
-	}
-	for _, p := range []string{"as-file", "as-link", "as-dir", "mixed"} {
-		if skipped[p] != SkipSubmodule {
-			t.Errorf("%s: skipped as %q", p, skipped[p])
+	for _, p := range []string{"as-file", "as-link", "as-dir"} {
+		if g := m[p]; !g.Equal(&Entry{Type: TypeGitlink, OID: c}) {
+			t.Errorf("%s: recorded as %+v, want the index's gitlink", p, g)
 		}
+	}
+	if len(res.Skipped) != 1 || res.Skipped[0] != (Skipped{"mixed", SkipUnmerged}) {
+		t.Errorf("skipped: %+v", res.Skipped)
 	}
 }
 

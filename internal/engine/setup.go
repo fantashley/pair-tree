@@ -308,9 +308,10 @@ func findPrepare(project string) (script, warn string) {
 // link symlinks each path into the new checkout clone, pointing at the
 // project's copy, and returns the paths it linked. A path is skipped, with
 // a warning, if the project has nothing there, if the checkout already
-// has something there or a folder above it isn't a folder, or if Git
-// doesn't ignore the link in the checkout (a sync would record it).
-func link(ctx context.Context, proj, clone *gitx.Repo, linkedFile string, paths []string, warnings *[]string) (linked []string, err error) {
+// has something there or a folder above it isn't a folder, if it is at
+// or below one of files' submodules, or if Git doesn't ignore the link
+// in the checkout (a sync would record it).
+func link(ctx context.Context, proj, clone *gitx.Repo, linkedFile string, paths []string, files Manifest, warnings *[]string) (linked []string, err error) {
 	if len(paths) == 0 {
 		return nil, nil
 	}
@@ -327,7 +328,19 @@ func link(ctx context.Context, proj, clone *gitx.Repo, linkedFile string, paths 
 		}
 	}()
 	var made []string
+	belowGitlink := func(p string) bool {
+		for a := p; a != ""; a = parentPath(a) {
+			if ent, ok := files[a]; ok && ent.Type == TypeGitlink {
+				return true
+			}
+		}
+		return false
+	}
 	for _, p := range paths {
+		if belowGitlink(p) {
+			warn(p, "is a submodule's folder or below one")
+			continue
+		}
 		target := filepath.Join(proj.Dir, filepath.FromSlash(p))
 		if _, err := os.Lstat(target); errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 			warn(p, "is not in the project")

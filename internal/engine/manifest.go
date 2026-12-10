@@ -16,6 +16,9 @@ const (
 	TypeFile     = "file"
 	TypeSymlink  = "symlink"
 	TypeConflict = "conflict"
+	// TypeGitlink is a submodule: the commit its repository has checked
+	// out. See docs/DESIGN.md, "Submodules".
+	TypeGitlink = "gitlink"
 	// TypeTree is a conflict side that is a whole subtree: a type
 	// conflict folded from a prefix collision. It is never a manifest
 	// entry itself.
@@ -32,10 +35,12 @@ const (
 	ConflictModifyDelete = "modify-delete"
 	ConflictType         = "type"
 	ConflictSymlink      = "symlink"
+	ConflictGitlink      = "gitlink"
 )
 
 // Entry is one path's state in a manifest: a file with its mode, a symbolic
-// link whose target is the blob, or an unresolved conflict.
+// link whose target is the blob, a submodule's commit (a gitlink), or an
+// unresolved conflict.
 //
 // Hash names a blob in the store: the SHA-256 of the raw bytes (a file's
 // contents, or a link's target).
@@ -43,6 +48,8 @@ type Entry struct {
 	Type string
 	Mode string // files only
 	Hash string // files and symlinks
+	// OID is a gitlink's commit: a Git object id, not a blob.
+	OID string
 
 	// Conflicts only. A nil side is absent. Merged is a text conflict's
 	// file with conflict markers, its disk form.
@@ -64,6 +71,9 @@ func File(mode, hash string) Entry { return Entry{Type: TypeFile, Mode: mode, Ha
 // Symlink returns a symlink entry.
 func Symlink(hash string) Entry { return Entry{Type: TypeSymlink, Hash: hash} }
 
+// Gitlink returns a gitlink entry: a submodule at commit oid.
+func Gitlink(oid string) Entry { return Entry{Type: TypeGitlink, OID: oid} }
+
 type fileJSON struct {
 	Type string `json:"type"`
 	Mode string `json:"mode"`
@@ -73,6 +83,11 @@ type fileJSON struct {
 type symlinkJSON struct {
 	Type string `json:"type"`
 	Hash string `json:"hash"`
+}
+
+type gitlinkJSON struct {
+	Type string `json:"type"`
+	OID  string `json:"oid"`
 }
 
 type conflictJSON struct {
@@ -105,6 +120,8 @@ func (e Entry) MarshalJSON() ([]byte, error) {
 		return json.Marshal(symlinkJSON{e.Type, e.Hash})
 	case TypeTree:
 		return json.Marshal(treeJSON{e.Type, e.Tree})
+	case TypeGitlink:
+		return json.Marshal(gitlinkJSON{e.Type, e.OID})
 	default:
 		return json.Marshal(conflictJSON{e.Type, e.Kind, e.Base, e.Ours, e.Theirs, e.Merged})
 	}
@@ -116,6 +133,7 @@ func (e *Entry) UnmarshalJSON(data []byte) error {
 		Type   string   `json:"type"`
 		Mode   string   `json:"mode"`
 		Hash   string   `json:"hash"`
+		OID    string   `json:"oid"`
 		Kind   string   `json:"kind"`
 		Base   *Entry   `json:"base"`
 		Ours   *Entry   `json:"ours"`
@@ -151,26 +169,33 @@ func (e Entry) Validate() error {
 		if !validHash(e.Hash) {
 			return fmt.Errorf("file entry with hash %q", e.Hash)
 		}
-		if e.hasConflictFields() || e.Tree != nil {
-			return errors.New("file entry with conflict fields")
+		if e.hasConflictFields() || e.Tree != nil || e.OID != "" {
+			return errors.New("file entry with extra fields")
 		}
 	case TypeSymlink:
 		if !validHash(e.Hash) {
 			return fmt.Errorf("symlink entry with hash %q", e.Hash)
 		}
-		if e.Mode != "" || e.hasConflictFields() || e.Tree != nil {
+		if e.Mode != "" || e.OID != "" || e.hasConflictFields() || e.Tree != nil {
 			return errors.New("symlink entry with extra fields")
+		}
+	case TypeGitlink:
+		if !ValidOID(e.OID) {
+			return fmt.Errorf("gitlink entry with oid %q", e.OID)
+		}
+		if e.Mode != "" || e.Hash != "" || e.hasConflictFields() || e.Tree != nil {
+			return errors.New("gitlink entry with extra fields")
 		}
 	case TypeConflict:
 		switch e.Kind {
-		case ConflictText, ConflictBinary, ConflictModifyDelete, ConflictType, ConflictSymlink:
+		case ConflictText, ConflictBinary, ConflictModifyDelete, ConflictType, ConflictSymlink, ConflictGitlink:
 		case "":
 			return errors.New("conflict entry without a kind")
 		default:
 			return fmt.Errorf("conflict entry of unknown kind %q", e.Kind)
 		}
-		if e.Mode != "" || e.Hash != "" || e.Tree != nil {
-			return errors.New("conflict entry with a mode, hash or tree")
+		if e.Mode != "" || e.Hash != "" || e.OID != "" || e.Tree != nil {
+			return errors.New("conflict entry with a mode, hash, oid or tree")
 		}
 		if (e.Kind == ConflictText) != (e.Merged != "") {
 			return errors.New("a text conflict, and only one, has a merged file")
@@ -180,6 +205,9 @@ func (e Entry) Validate() error {
 		}
 		if e.Kind == ConflictText && (e.Ours == nil || e.Ours.Type != TypeFile || e.Theirs == nil || e.Theirs.Type != TypeFile) {
 			return errors.New("text conflict whose sides aren't both files")
+		}
+		if e.Kind == ConflictGitlink && (e.Ours == nil || e.Ours.Type != TypeGitlink || e.Theirs == nil || e.Theirs.Type != TypeGitlink) {
+			return errors.New("gitlink conflict whose sides aren't both gitlinks")
 		}
 		for _, side := range []*Entry{e.Base, e.Ours, e.Theirs} {
 			if side == nil {
@@ -202,7 +230,7 @@ func (e Entry) validateSide() error {
 	case TypeConflict:
 		return errors.New("a conflict as a side")
 	case TypeTree:
-		if e.Mode != "" || e.Hash != "" || e.hasConflictFields() {
+		if e.Mode != "" || e.Hash != "" || e.OID != "" || e.hasConflictFields() {
 			return errors.New("tree side with extra fields")
 		}
 		if len(e.Tree) == 0 {
@@ -212,7 +240,7 @@ func (e Entry) validateSide() error {
 			if err := CheckPath(p); err != nil {
 				return err
 			}
-			if ent.Type != TypeFile && ent.Type != TypeSymlink {
+			if ent.Type != TypeFile && ent.Type != TypeSymlink && ent.Type != TypeGitlink {
 				return fmt.Errorf("tree side holding a %s at %s", ent.Type, p)
 			}
 			if err := ent.Validate(); err != nil {
@@ -238,9 +266,24 @@ func (e *Entry) Equal(o *Entry) bool {
 	if e == nil || o == nil {
 		return e == o
 	}
-	return e.Type == o.Type && e.Mode == o.Mode && e.Hash == o.Hash && e.Kind == o.Kind &&
+	return e.Type == o.Type && e.Mode == o.Mode && e.Hash == o.Hash && e.OID == o.OID && e.Kind == o.Kind &&
 		e.Merged == o.Merged && e.Base.Equal(o.Base) && e.Ours.Equal(o.Ours) && e.Theirs.Equal(o.Theirs) &&
 		maps.EqualFunc(e.Tree, o.Tree, func(a, b Entry) bool { return (&a).Equal(&b) })
+}
+
+// ValidOID reports whether oid is a full Git object id: 40 (SHA-1) or 64
+// (SHA-256) lowercase hex digits.
+func ValidOID(oid string) bool {
+	if len(oid) != 40 && len(oid) != 64 {
+		return false
+	}
+	for i := 0; i < len(oid); i++ {
+		c := oid[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func validHash(h string) bool {

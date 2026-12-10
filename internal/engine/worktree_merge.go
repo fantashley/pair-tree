@@ -145,6 +145,9 @@ func (e *Engine) mergeHeld(ctx context.Context, held *store.Locks, src, dest str
 	if err != nil {
 		return nil, err
 	}
+	if err := checkSamePolicy(sw, dw); err != nil {
+		return nil, err
+	}
 	// Another session writing in one of its checkouts as a guest.
 	if err := e.checkNoGuestsHeld(held, dw); err != nil {
 		return nil, err

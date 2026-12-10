@@ -1169,6 +1169,51 @@ Guest checkouts (#67), `internal/engine/guest.go`, `guest_join.go`;
   detaches); `thread search repo:` matches guest worktrees
   (`guestWorktrees`); `BlameEdit.Guest`.
 
+Submodules (#13), `internal/engine/gitlink.go`; `gitx/submodule.go`;
+DESIGN.md, "Submodules":
+
+* `TypeGitlink` entries (`Gitlink(oid)`, `Entry.OID`, `ValidOID`: 40 or
+  64 lowercase hex; no blob) and the `ConflictGitlink` kind (both sides
+  gitlinks; `DiskForm` never writes a gitlink theirs side;
+  `ConflictStatus.Commits` = `GitlinkSides`). `Worktree.Gitlinks`
+  (`gitlinks`, omitted when false) is the policy: new creates and adopts
+  set it, forks copy it, legacy worktrees keep skipping submodules
+  (`recordCommit(…, gitlinks, …)`, the scan's `scanInput.gitlinks`);
+  merge and `diff --merge` across policies are `ErrGitlinkPolicy`
+  (`checkSamePolicy`). Unmerged index gitlinks: `SkipUnmerged`.
+* Scan: `scanned.readGitlinks` reads candidates (index gitlinks, the
+  view's, `wantFiles(head)`'s) with `readGitlink` (`gitx.SubmoduleHead`
+  under `GIT_CEILING_DIRECTORIES`) into `scanned.gitlinks`
+  (`gitlinkSeen{State, Index, Obstructed}`): initialized → its HEAD;
+  uninitialized/obstructed keep the view's entry; no index gitlink →
+  removed (or ordinary paths). Only paths below one read as a submodule
+  are left out.
+* A sync never switches a submodule: `Synced.Awaiting` (`awaiting`,
+  path → the commit observed, "" none) is folded into `View()`; an
+  awaiting path whose disk matches the wanted entry reconciles (no
+  batch); a real change merges three ways (observation, disk, worktree).
+  `AwaitingStatus{Path, Has, Uninitialized, Index, Wants}` with
+  `Advice()` (the git commands) in `SyncResult.Awaiting` /
+  `NewlyAwaiting` (hooks warn on the new ones), `CheckoutStatus.Awaiting`.
+* Writeback and recovery skip an op below a folder holding `.git`:
+  `writeback.guard` runs right before each displace, install (and its
+  mkdirs) and folder removal, through the open folder fds, returning
+  `*belowRepoError`; `writeback.skip` checks the slot (rescue) and gives
+  the baseline (`skippedOp`): `From`, or nil if the op displaced
+  anything.
+* Mount: step `submodules` (`setupSubmodules`, after materialize and
+  conflicts, before link): stages the head's gitlinks in the clone's
+  index (`SetIndexGitlinks`), clones each from a local source (project
+  folder, then the worktree's checkouts), fetches the commit, checks it
+  out detached, `submodule init`, origin URL, `absorbgitdirs`; a failure
+  leaves it uninitialized with a warning; a wrong-length OID is
+  `ErrCantSync`. `link` skips paths at or below gitlinks; `jjFor` falls
+  back to Git when the head or base commit has gitlinks.
+* Elsewhere: diff (`160000`, `Subproject commit X`), blame
+  (`ErrSubmodule`), commit records (gitlinks matched by OID), gc (no
+  blob). Tests: `gitlink_test.go` (`submoduleProject`, `-c
+  protocol.file.allow=always`).
+
 ## How to work
 
 * **Build and test:** `go vet ./... && go test -race ./...`. Tests build

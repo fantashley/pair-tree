@@ -172,7 +172,7 @@ func (e *Engine) forkHeld(ctx context.Context, held *store.Locks, thread, id str
 		nw := &Worktree{
 			ID: store.NewID(store.PrefixWorktree), Project: w.Project, Repo: w.Repo, Source: w.Source,
 			Rev: w.Rev, BaseCommit: w.BaseCommit, ForkOrigin: &StateRef{Worktree: src, Seq: sources[src]},
-			Owner: id, Included: slices.Clone(w.Included), Created: e.now(),
+			Owner: id, Included: slices.Clone(w.Included), Gitlinks: w.Gitlinks, Created: e.now(),
 		}
 		if err := e.atStep("fork-start"); err != nil {
 			return nil, err

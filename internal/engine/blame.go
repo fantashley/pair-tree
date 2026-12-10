@@ -101,6 +101,9 @@ type BlameCommit struct {
 // ErrBinary is returned for blame of a binary file.
 var ErrBinary = errors.New("is a binary file")
 
+// ErrSubmodule is returned for blame of a submodule's path.
+var ErrSubmodule = errors.New("is a submodule, which has no lines to blame")
+
 // lineOrigin is where lines come from: an edit, the start of a worktree
 // whose history goes no further (git-only), a Git commit with no
 // recorded match, or the disk (unrecorded). Lines share it.
@@ -872,6 +875,9 @@ func (b *blamer) disk(full string) (*BlameResult, []lineAttr, *gitx.Repo, error)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if ent, ok := co.Synced.View()[rel]; ok && ent.Type == TypeGitlink {
+		return nil, nil, nil, fmt.Errorf("%s %w", rel, ErrSubmodule)
+	}
 	data, err := readDisk(full)
 	if err != nil {
 		return nil, nil, nil, err
@@ -950,6 +956,9 @@ func (b *blamer) revision(file, rev string) (*BlameResult, []lineAttr, *gitx.Rep
 	}
 	if ent == nil {
 		return nil, nil, nil, fmt.Errorf("%s is not a file in %s", rel, shortCommit(commit))
+	}
+	if ent.Mode == gitx.ModeGitlink {
+		return nil, nil, nil, fmt.Errorf("%s %w", rel, ErrSubmodule)
 	}
 	var data []byte
 	if err := repo.ReadBlobs(ctx, []string{ent.OID}, func(_ string, d []byte) error {

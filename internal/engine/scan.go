@@ -84,7 +84,23 @@ type scanned struct {
 	// excluded are the submodules and nested repositories in the
 	// checkout: nothing below them is looked at or written.
 	excluded map[string]bool
+	// gitlinks are the submodule paths read as gitlinks (see
+	// readGitlinks): what is there, for the plan and status. Each is
+	// also excluded, and its entry, if any, in disk.
+	gitlinks map[string]gitlinkSeen
 	warnings []string
+}
+
+// gitlinkSeen is what a scan found at a submodule's path.
+type gitlinkSeen struct {
+	// State is gitlinkInitialized, gitlinkEmpty, gitlinkNoHead or
+	// gitlinkOther (obstructed).
+	State int
+	// Index is the commit the index holds there at stage 0, or "".
+	Index string
+	// Obstructed says the path's entry is the view's because what is
+	// there can't be read as a gitlink.
+	Obstructed bool
 }
 
 // underExcluded reports whether p is one of the excluded roots or below
@@ -112,6 +128,11 @@ type scanInput struct {
 	blobs *store.BlobBatch
 	// consumed are rescue slots finished syncs recorded, not read again.
 	consumed map[string]bool
+	// gitlinks says the worktree records submodules (Worktree.Gitlinks);
+	// view and want are then the checkout's last-synced view and the
+	// files the worktree head gives it (diskFiles).
+	gitlinks   bool
+	view, want Manifest
 }
 
 // scan looks at the checkout's folder: every path Git lists (tracked, and
@@ -136,8 +157,13 @@ func (e *Engine) scan(ctx context.Context, in scanInput) (*scanned, error) {
 	set := map[string]bool{}
 	tracked := map[string]bool{} // exempt from the size limit
 	var gitPaths []string
+	index := map[string]gitx.IndexFile{} // gitlinks in the index
 	for _, f := range files {
 		p := f.Path
+		if f.Mode == gitx.ModeGitlink && in.gitlinks {
+			index[p] = f
+			continue
+		}
 		if f.Mode == "" && strings.HasSuffix(p, "/") || f.Mode == gitx.ModeGitlink {
 			// A nested repository or a submodule: left alone.
 			sc.excluded[strings.TrimSuffix(p, "/")] = true
@@ -183,6 +209,14 @@ func (e *Engine) scan(ctx context.Context, in scanInput) (*scanned, error) {
 			}
 		}
 		return false
+	}
+	if in.gitlinks {
+		if err := sc.readGitlinks(ctx, w, in, index, inRepo); err != nil {
+			return nil, err
+		}
+		if walkErr != nil {
+			return nil, walkErr
+		}
 	}
 	// Git lists the files a nested repository's folder holds if the outer
 	// repository tracks them: they are left alone too.
@@ -263,11 +297,17 @@ func (e *Engine) scan(ctx context.Context, in scanInput) (*scanned, error) {
 			sc.paths = append(sc.paths, p)
 		}
 	}
+	for p := range sc.gitlinks {
+		sc.paths = append(sc.paths, p)
+	}
 	slices.Sort(sc.paths)
 
 	for _, p := range sc.paths {
 		if err := ctx.Err(); err != nil {
 			return nil, err
+		}
+		if _, ok := sc.gitlinks[p]; ok {
+			continue // read already
 		}
 		if err := e.scanPath(w, p, tracked[p], in, sc); err != nil {
 			return nil, err

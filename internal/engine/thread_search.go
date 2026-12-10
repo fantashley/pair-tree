@@ -454,6 +454,9 @@ func (e *Engine) editTouches(ed Edit, f WroteFilter) (bool, error) {
 	if f.From == 0 {
 		return true, nil
 	}
+	if ed.After != nil && ed.After.Type == TypeGitlink || ed.Op == OpDelete && ed.Before != nil && ed.Before.Type == TypeGitlink {
+		return false, nil // a submodule has no lines
+	}
 	if ed.Op == OpDelete || ed.Op == OpRename && ed.From == f.Path {
 		return true, nil // the path's lines all went
 	}
