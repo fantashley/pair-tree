@@ -455,6 +455,12 @@ func splitZ(out []byte) []string {
 // `git cat-file --batch` and calls fn with each, in order. It stops at the
 // first error fn returns.
 func (r *Repo) ReadBlobs(ctx context.Context, oids []string, fn func(oid string, data []byte) error) (err error) {
+	return r.readObjects(ctx, oids, "blob", fn)
+}
+
+// readObjects reads the objects named by oids, each of type typ, with
+// one `git cat-file --batch`, and calls fn with each, in order.
+func (r *Repo) readObjects(ctx context.Context, oids []string, typ string, fn func(oid string, data []byte) error) (err error) {
 	if len(oids) == 0 {
 		return nil
 	}
@@ -524,8 +530,8 @@ func (r *Repo) ReadBlobs(ctx context.Context, oids []string, fn func(oid string,
 		if len(f) != 3 || f[0] != oid {
 			return fmt.Errorf("git cat-file: unexpected header %q for %s", strings.TrimSpace(header), oid)
 		}
-		if f[1] != "blob" {
-			return fmt.Errorf("git cat-file: %s is a %s, not a blob", oid, f[1])
+		if f[1] != typ {
+			return fmt.Errorf("git cat-file: %s is a %s, not a %s", oid, f[1], typ)
 		}
 		size, err := strconv.ParseInt(f[2], 10, 64)
 		if err != nil || size < 0 {

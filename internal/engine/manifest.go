@@ -449,6 +449,9 @@ type Edit struct {
 	// `thread undo`) compensates. See docs/DESIGN.md, "Undoing guest
 	// edits".
 	Undo []int64 `json:"undo,omitempty"`
+	// Commit is the commit HEAD moved to, for a checkout edit (origin
+	// checkout). See docs/DESIGN.md, "Checked-out commits".
+	Commit string `json:"commit,omitempty"`
 }
 
 // Apply applies e to m in place. It checks that the edit's Before matches

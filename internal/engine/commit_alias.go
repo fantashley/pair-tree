@@ -137,7 +137,7 @@ func (b *blamer) spanLine(sp AliasSpan, k int) (lineAttr, bool, error) {
 // worktree wt after record seq, if that version hashes to hash and the
 // line comes from an edit.
 func (b *blamer) recordLine(wt string, seq int64, path string, j int, hash string) (lineAttr, bool, error) {
-	fb, err := b.at(wt, seq, path)
+	fb, err := b.atNested(wt, seq, path)
 	if err != nil {
 		return lineAttr{}, false, err
 	}

@@ -437,6 +437,36 @@ func (e *Engine) syncHeldGuests(ctx context.Context, held *store.Locks, checkout
 		}
 	}
 	res.Seq = co.Synced.Seq
+	// HEAD, read once: a move onto others' commits it proves is recorded
+	// as checkout edits, and recordCommits records up to it. See
+	// docs/DESIGN.md, "Checked-out commits".
+	var pinned, anchor string
+	var mv *headMove
+	if opts.Revert == "" {
+		if pinned, err = repo.Head(ctx); err != nil {
+			pinned = "" // recordCommits reports it
+		} else if pinned != co.Commit {
+			anchor = headLogAnchor(ctx, repo, pinned)
+			if mv, err = e.findMove(ctx, co, repo, pinned); err != nil {
+				return res, err
+			}
+		}
+	}
+	if mv != nil {
+		// The commits it brought, recorded before anything relies on
+		// them.
+		recs, warns, err := e.recordNewCommits(ctx, held, co, w, repo, pinned, mv, "", true)
+		res.Warnings = append(res.Warnings, warns...)
+		if err != nil {
+			if isStopped(err) || ctx.Err() != nil {
+				return res, err
+			}
+			res.Warnings = append(res.Warnings, fmt.Sprintf("recording the commits brought into %s: %v", co.Path, err))
+			mv = nil
+		}
+		res.Commits = append(res.Commits, recs...)
+		res.Seq = co.Synced.Seq
+	}
 	resolve := opts.Resolve
 	if len(resolve) > 0 {
 		head, err := e.Head(w.ID)
@@ -471,7 +501,7 @@ func (e *Engine) syncHeldGuests(ctx context.Context, held *store.Locks, checkout
 		if round > 0 {
 			r = nil
 		}
-		br, err := e.transact(ctx, held, co, w, repo, author, thread, opts.guest, opts.IfChanged && r == nil || round > 0, opts.InTurn, opts.Event, r, res)
+		br, err := e.transact(ctx, held, co, w, repo, author, thread, opts.guest, opts.IfChanged && r == nil || round > 0, opts.InTurn, opts.Event, r, mv, res)
 		if err != nil {
 			return res, err
 		}
@@ -488,7 +518,7 @@ func (e *Engine) syncHeldGuests(ctx context.Context, held *store.Locks, checkout
 	// Commits made in the checkout: see docs/DESIGN.md, "Commits". A
 	// revert's syncs leave them to the next sync.
 	if opts.Revert == "" {
-		head, recs, warns, err := e.recordCommits(ctx, held, co, w, repo)
+		head, recs, warns, err := e.recordCommits(ctx, held, co, w, repo, pinned, mv, anchor)
 		res.Warnings = append(res.Warnings, warns...)
 		if isStopped(err) {
 			return res, err
@@ -497,9 +527,9 @@ func (e *Engine) syncHeldGuests(ctx context.Context, held *store.Locks, checkout
 			res.Warnings = append(res.Warnings, fmt.Sprintf("recording the commits made in %s: %v", co.Path, err))
 			res.CommitsFailed = head
 		}
-		res.Commits = recs
+		res.Commits = append(res.Commits, recs...)
 		res.Seq = co.Synced.Seq
-		if len(recs) > 0 {
+		if len(res.Commits) > 0 {
 			res.UpToDate = false
 		}
 	}
@@ -618,7 +648,7 @@ func (e *Engine) saveCheckout(co *Checkout) error {
 // transact runs one sync transaction: scan, plan, save the plan, append
 // the batch, write back, make it durable, finish. With ifChanged, a sync
 // with nothing to record or write back returns nil and changes nothing.
-func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo, author Author, thread string, guest, ifChanged, inTurn bool, credit *int64, resolve map[string]string, res *SyncResult) (*BatchResult, error) {
+func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo, author Author, thread string, guest, ifChanged, inTurn bool, credit *int64, resolve map[string]string, mv *headMove, res *SyncResult) (*BatchResult, error) {
 	head, err := e.Head(w.ID)
 	if err != nil {
 		return nil, err
@@ -638,8 +668,18 @@ func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, 
 		return nil, err
 	}
 	res.Warnings = append(res.Warnings, sc.warnings...)
+	if mv != nil {
+		// HEAD moved again during the scan: what the disk holds may be
+		// neither commit's.
+		if h, err := repo.Head(ctx); err != nil || h != mv.to {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
+			mv = nil
+		}
+	}
 	batch := store.NewID(store.PrefixBatch)
-	pending, edits, info, err := e.plan(ctx, co, head, sc, blobs, batch, author, thread, resolve)
+	pending, edits, info, err := e.plan(ctx, co, head, sc, blobs, batch, author, thread, resolve, mv)
 	if err != nil {
 		return nil, err
 	}
@@ -648,7 +688,7 @@ func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, 
 	}
 	if guest {
 		for i := range edits {
-			if edits[i].Thread == thread {
+			if edits[i].Thread == thread && edits[i].Origin != OriginCheckout {
 				edits[i].Guest = true
 			}
 		}
@@ -876,11 +916,11 @@ type planVersion struct {
 // the new last-synced state, and the writeback's operations. It writes
 // nothing but blobs. A folder that must become a file but holds paths
 // the plan doesn't remove makes the path a type conflict.
-func (e *Engine) plan(ctx context.Context, co *Checkout, head *State, sc *scanned, blobs *store.BlobBatch, batch string, author Author, thread string, resolve map[string]string) (*Pending, []Edit, *planned, error) {
+func (e *Engine) plan(ctx context.Context, co *Checkout, head *State, sc *scanned, blobs *store.BlobBatch, batch string, author Author, thread string, resolve map[string]string, mv *headMove) (*Pending, []Edit, *planned, error) {
 	var forced []string
 	var first *strayError
 	for {
-		pending, edits, info, strays, err := e.planOnce(ctx, co, head, sc, blobs, batch, author, thread, resolve, forced)
+		pending, edits, info, strays, err := e.planOnce(ctx, co, head, sc, blobs, batch, author, thread, resolve, forced, mv)
 		switch {
 		case err != nil && first != nil && errors.Is(err, ErrNestedConflict):
 			// The folder can't be folded into a type conflict.
@@ -928,7 +968,7 @@ func (s *strayError) Unwrap() error { return ErrCantSync }
 // conflicts. It returns the folders that must become a file but hold
 // paths the plan doesn't remove, if folding them into type conflicts
 // would help, instead of a plan.
-func (e *Engine) planOnce(ctx context.Context, co *Checkout, head *State, sc *scanned, blobs *store.BlobBatch, batch string, author Author, thread string, resolve map[string]string, forced []string) (*Pending, []Edit, *planned, []*strayError, error) {
+func (e *Engine) planOnce(ctx context.Context, co *Checkout, head *State, sc *scanned, blobs *store.BlobBatch, batch string, author Author, thread string, resolve map[string]string, forced []string, mv *headMove) (*Pending, []Edit, *planned, []*strayError, error) {
 	S, H := co.Synced.Manifest, head.Manifest
 	SV := co.Synced.View()
 	get := entryAt
@@ -1128,6 +1168,26 @@ func (e *Engine) planOnce(ctx context.Context, co *Checkout, head *State, sc *sc
 		recordable[p] = vs
 	}
 
+	// Changes a proved move of HEAD brought: see docs/DESIGN.md,
+	// "Checked-out commits".
+	var moved []string
+	if mv != nil {
+		for _, p := range slices.Sorted(maps.Keys(recordable)) {
+			vs := recordable[p]
+			if _, ok := mv.paths[p]; ok && len(vs) == 1 && vs[0].slot == "" && get(H, p).Equal(get(S, p)) && get(S, p).Equal(get(SV, p)) && !awaited[p] {
+				moved = append(moved, p)
+			}
+		}
+		if len(moved) > 0 {
+			if err := mv.load(ctx, moved); err != nil {
+				if cerr := ctx.Err(); cerr != nil {
+					return nil, nil, nil, nil, cerr
+				}
+				moved = nil // unproved: recorded as before
+			}
+		}
+	}
+
 	// Local changes outside conflicts: taken as they are where the
 	// worktree has no change, else merged with the worktree's change.
 	onlyOurs := map[string]bool{}
@@ -1137,6 +1197,12 @@ func (e *Engine) planOnce(ctx context.Context, co *Checkout, head *State, sc *sc
 		sp, hp := get(S, p), get(H, p)
 		if hp.Equal(sp) && !awaited[p] {
 			onlyOurs[p] = true
+			if slices.Contains(moved, p) && mv.checkoutEdit(p, sp, vs[0].ent) {
+				edits = append(edits, Edit{Batch: batch, Time: now, Op: opOf(vs[0].ent), Path: p, Before: sp, After: vs[0].ent,
+					Event: new(int64), Author: Author{Kind: AuthorUnknown}, Origin: OriginCheckout, Commit: mv.to})
+				setEntry(ours, p, vs[0].ent)
+				continue
+			}
 			prev := sp
 			for _, v := range vs {
 				if v.slot != "" {
@@ -1279,7 +1345,7 @@ func (e *Engine) planOnce(ctx context.Context, co *Checkout, head *State, sc *sc
 		best := ""
 		for _, d := range dels {
 			de := S[d]
-			if usedDel[d] || de.Type != ae.Type || de.Hash != ae.Hash || de.OID != ae.OID {
+			if usedDel[d] || edits[byPath[d]].Origin != edits[byPath[a]].Origin || de.Type != ae.Type || de.Hash != ae.Hash || de.OID != ae.OID {
 				continue
 			}
 			if best == "" || path.Base(d) == path.Base(a) && path.Base(best) != path.Base(a) {

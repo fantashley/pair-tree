@@ -844,7 +844,9 @@ ordinary, and so is every path of a move that isn't proved:
   one that left O and came back. Every entry in that interval must be a
   local commit (`commit: …`, `commit (amend): …`, `commit (merge): …`,
   `commit (initial): …`) or a move that writes the files it changes
-  (`checkout: moving from …`, `…: Fast-forward`). Anything else (a reset,
+  (`checkout: moving from …`, and a fast-forward: `pull[ ARGS]:
+  Fast-forward` or `merge REV: Fast-forward`, the action itself, not a
+  commit subject that ends that way). Anything else (a reset,
   which may leave the files as they were, a cherry-pick, a rebase, a
   merge made here, `export from jj`), a gap, no `head_log`, or the entry
   not found means the move isn't proved. That interval says what
@@ -853,14 +855,30 @@ ordinary, and so is every path of a move that isn't proved:
   `git rev-list H --not O` (at most 1000) are also looked up in the
   whole reflog read (its last MiB): any that is the new value of an
   entry other than a checkout or a fast-forward (a commit, a cherry-pick,
-  a rebase, a merge made here, …) was made here and is local, and the
-  oldest entry read must be older than every commit of the range
-  (committer time), else a local one may be out of reach and the move
-  isn't proved. The local commits are those, and the new values of the
-  interval's commit entries, even ones pushed before the sync; every
-  other commit of the range was brought. A path is touched by a local
-  commit when its change from its first parent, or `diff-tree` of an
-  interval commit entry's old and new values, changes it.
+  a rebase, a merge made here, …) was made here and is local. What was
+  read must be one chain (each entry's old value the next older entry's
+  new one) whose oldest entry created `HEAD` or is older than every
+  commit of the range (committer time), else a local one may be out of
+  reach and the move isn't proved. Expiring entries can drop a local
+  commit's entry without breaking the chain. `git gc` expires none newer
+  than its cutoff (the latest of `gc.reflogExpire` and
+  `gc.reflogExpireUnreachable`, by default 90 and 30 days ago, and
+  their `gc.<pattern>.` forms whose pattern may match `HEAD`, judged by its
+  literal start), so the
+  `head_log` entry and every commit of the range (committer time) must
+  be newer than that, else the move isn't proved: a pull of work older
+  than a month falls back. An expiry run by hand with its own cutoff is
+  beyond what the reflog can show; as a guard against it, a commit of
+  the range whose committer email is the one Git gives a commit made
+  here now (`git var GIT_COMMITTER_IDENT`) and whose committer time
+  isn't after the `head_log` entry's is local too (the person's commits
+  made elsewhere and pulled fall back with it). The local
+  commits are those, and the new values of the interval's commit
+  entries, even ones pushed before the sync; every other commit of the
+  range was brought. A path is touched by a local commit when its change
+  from its first parent, or `diff-tree` of an interval commit entry's
+  old and new values, changes it (an amend's entry shows only what the
+  amend changed; its first-parent change shows the rest).
 * **jj** (a top-level `.jj` folder; jj's exports to Git don't say what
   moved `HEAD`): jj's evolution log names the operation that created
   each commit, and the workspace it ran in. For the commits of `git
@@ -3649,7 +3667,8 @@ first of these that applies:
 2. **C's commit record** with an exact match for P (see above).
 3. **An inferred rewrite**, found locally from the project's commit index
    and the repository, without anything stored: when C has one parent,
-   every indexed commit T the repository holds that isn't an ancestor of
+   every indexed commit T the repository holds (with a record that isn't
+   `brought`: a commit only ever brought leads to no edit) that isn't an ancestor of
    C's parent and isn't newer than C (committer time, with a day's slack)
    is a candidate source tip, with two bases: T's first parent (a
    rebase or cherry-pick of T) and the merge base of T and C's parent,

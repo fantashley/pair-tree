@@ -197,7 +197,11 @@ type Checkout struct {
 	Cleanup *Cleanup `json:"cleanup,omitempty"`
 	// Commit is the commit HEAD pointed at when a sync last looked for
 	// new commits: until HEAD moves, there are none. See recordCommits.
-	Commit  string    `json:"commit,omitempty"`
+	Commit string `json:"commit,omitempty"`
+	// HeadLog is a hash of HEAD's newest reflog entry when a sync saved
+	// Commit, if that entry moved HEAD to Commit: where the next move's
+	// proof starts. See docs/DESIGN.md, "Checked-out commits".
+	HeadLog string    `json:"head_log,omitempty"`
 	Created time.Time `json:"created"`
 }
 

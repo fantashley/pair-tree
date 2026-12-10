@@ -38,6 +38,9 @@ type CommitRecord struct {
 	Commit   string           `json:"commit"`
 	Checkout string           `json:"checkout,omitempty"`
 	Paths    map[string]int64 `json:"paths,omitempty"`
+	// Brought marks a commit a proved move of HEAD brought: it has no
+	// paths. See docs/DESIGN.md, "Checked-out commits".
+	Brought bool `json:"brought,omitempty"`
 }
 
 // logRecord is one record of edits.jsonl, decoded: an edit, a merge
@@ -135,13 +138,21 @@ func (e *Engine) readWorktreeLog(id string) (*worktreeLog, error) {
 // last look saw (Checkout.Commit). It returns the records it appended;
 // warnings are for what it couldn't do, which doesn't fail the sync.
 // head is the commit HEAD pointed at ("" if it couldn't be read).
-func (e *Engine) recordCommits(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo) (head string, recs []CommitRecord, warnings []string, err error) {
-	head, err = repo.Head(ctx)
-	if errors.Is(err, gitx.ErrNoCommits) {
-		return "", nil, nil, nil
-	}
-	if err != nil {
-		return "", nil, nil, err
+//
+// pinned is HEAD as the sync read it before its transactions ("" to read
+// it now); mv the move it proved (nil for none), whose brought commits
+// are recorded as such; anchor the hash of HEAD's newest reflog entry
+// then (see headLogAnchor), saved with the new HEAD.
+func (e *Engine) recordCommits(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo, pinned string, mv *headMove, anchor string) (head string, recs []CommitRecord, warnings []string, err error) {
+	head = pinned
+	if head == "" {
+		head, err = repo.Head(ctx)
+		if errors.Is(err, gitx.ErrNoCommits) {
+			return "", nil, nil, nil
+		}
+		if err != nil {
+			return "", nil, nil, err
+		}
 	}
 	if head == co.Commit {
 		return head, nil, nil, nil
@@ -149,13 +160,18 @@ func (e *Engine) recordCommits(ctx context.Context, held *store.Locks, co *Check
 	if err := e.failAt("commits"); err != nil {
 		return head, nil, nil, err
 	}
-	recs, warnings, err = e.recordNewCommits(ctx, held, co, w, repo, head)
+	if pinned == "" {
+		anchor = headLogAnchor(ctx, repo, head)
+	}
+	recs, warnings, err = e.recordNewCommits(ctx, held, co, w, repo, head, mv, anchor, false)
 	return head, recs, warnings, err
 }
 
 // recordNewCommits is recordCommits once HEAD (head) is known to have
-// moved.
-func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo, head string) (recs []CommitRecord, warnings []string, err error) {
+// moved. With broughtOnly, it records only the commits mv brought, and
+// leaves the checkout's Commit as it was: see docs/DESIGN.md,
+// "Checked-out commits", Commit records.
+func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo, head string, mv *headMove, anchor string, broughtOnly bool) (recs []CommitRecord, warnings []string, err error) {
 	lg, err := e.readWorktreeLog(w.ID)
 	if err != nil {
 		return nil, nil, err
@@ -173,7 +189,14 @@ func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Ch
 		return content{}, false
 	}
 	newest := map[string]map[content]int64{}
-	recorded := map[string]bool{}
+	// Test steps: the brought commits' batch has its own.
+	step := func(commits, brought string) string {
+		if broughtOnly {
+			return brought
+		}
+		return commits
+	}
+	recorded, ownBrought := map[string]bool{}, map[string]bool{}
 	if w.ForkOrigin != nil {
 		// A fork's start holds the parent's edits: blame continues there.
 		for p, a := range lg.start {
@@ -184,7 +207,9 @@ func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Ch
 	}
 	for i, r := range lg.recs {
 		switch {
-		case r.edit != nil && r.edit.After != nil && r.edit.Op != OpDelete:
+		case r.edit != nil && r.edit.After != nil && r.edit.Op != OpDelete && r.edit.Origin != OriginCheckout:
+			// (A checkout edit's content was the commit's, not the
+			// worktree's work.)
 			c, ok := contentOf(r.edit.After)
 			if !ok {
 				continue
@@ -193,8 +218,13 @@ func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Ch
 				newest[r.edit.Path] = map[content]int64{}
 			}
 			newest[r.edit.Path][c] = int64(i) + 1
-		case r.commit != nil:
+		case r.commit != nil && !r.commit.Brought:
 			recorded[r.commit.Commit] = true
+		case r.commit != nil && r.commit.Checkout == co.ID:
+			// Skipped by its id alone: its ancestors may hold local
+			// commits still to record. (A commit another checkout only
+			// saw brought may have been made in this one.)
+			ownBrought[r.commit.Commit] = true
 		}
 	}
 	exclude := slices.Sorted(maps.Keys(recorded))
@@ -216,6 +246,10 @@ func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Ch
 	if more {
 		warnings = append(warnings, fmt.Sprintf("%s: more than %d new commits; recorded the newest %d", co.Path, maxNewCommits, maxNewCommits))
 	}
+	commits = slices.DeleteFunc(commits, func(c gitx.Commit) bool { return ownBrought[c.ID] || broughtOnly && !mv.brought(c.ID) })
+	if broughtOnly && len(commits) == 0 {
+		return nil, warnings, nil
+	}
 	changes, err := repo.CommitChanges(ctx, commits)
 	if err != nil {
 		return nil, nil, err
@@ -223,6 +257,9 @@ func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Ch
 	// Hash only the committed blobs at paths the worktree has written.
 	var oids []string
 	for _, c := range commits {
+		if mv != nil && mv.to == head && mv.brought(c.ID) {
+			continue
+		}
 		for _, ch := range changes[c.ID] {
 			if !ch.Absent() && newest[ch.Path] != nil && (ch.NewMode != gitx.ModeGitlink && ch.NewMode != gitx.ModeTree) {
 				oids = append(oids, ch.NewOID)
@@ -244,6 +281,11 @@ func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Ch
 	for _, c := range commits {
 		seq++
 		rec := CommitRecord{Seq: seq, Batch: batch, Kind: KindCommit, Time: now, Commit: c.ID, Checkout: co.ID}
+		if mv != nil && mv.to == head && mv.brought(c.ID) {
+			rec.Brought = true
+			recs = append(recs, rec)
+			continue
+		}
 		for _, ch := range changes[c.ID] {
 			if ch.Absent() {
 				continue
@@ -278,7 +320,7 @@ func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Ch
 		if err != nil {
 			return nil, warnings, err
 		}
-		if err := e.atStep("commits-append"); err != nil {
+		if err := e.atStep(step("commits-append", "brought-append")); err != nil {
 			return nil, warnings, err
 		}
 		log, err := e.s.WorktreeLog(w.ID, EditsLog)
@@ -299,12 +341,14 @@ func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Ch
 			}
 		}
 	}
-	if err := e.atStep("commits-save"); err != nil {
+	if err := e.atStep(step("commits-save", "brought-save")); err != nil {
 		return recs, warnings, err
 	}
 	// Commit records change no path: a checkout that was in step with
 	// the head still is.
-	co.Commit = head
+	if !broughtOnly {
+		co.Commit, co.HeadLog = head, anchor
+	}
 	if co.Synced.Seq == before {
 		co.Synced.Seq = seq
 	}
@@ -321,6 +365,7 @@ type CommitEntry struct {
 	Worktree string           `json:"worktree"`
 	Seq      int64            `json:"seq"`
 	Paths    map[string]int64 `json:"paths,omitempty"`
+	Brought  bool             `json:"brought,omitempty"`
 }
 
 // commitsMarks is commits-index.json: the end of commits.jsonl it
@@ -467,8 +512,9 @@ func (e *Engine) catchUpCommits(held *store.Locks, project string, rebuild bool)
 			for _, raw := range b.Records {
 				var r struct {
 					RecordHead
-					Commit string           `json:"commit"`
-					Paths  map[string]int64 `json:"paths"`
+					Commit  string           `json:"commit"`
+					Paths   map[string]int64 `json:"paths"`
+					Brought bool             `json:"brought"`
 				}
 				if err := json.Unmarshal(raw, &r); err != nil {
 					return err
@@ -478,7 +524,7 @@ func (e *Engine) catchUpCommits(held *store.Locks, project string, rebuild bool)
 				}
 				m.Seq = r.Seq
 				if r.Kind == KindCommit && r.Commit != "" {
-					ent := CommitEntry{Commit: r.Commit, Worktree: w.ID, Seq: r.Seq, Paths: r.Paths}
+					ent := CommitEntry{Commit: r.Commit, Worktree: w.ID, Seq: r.Seq, Paths: r.Paths, Brought: r.Brought}
 					idx.add(ent)
 					add = append(add, &ent)
 				}

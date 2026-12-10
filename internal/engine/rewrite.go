@@ -316,8 +316,19 @@ func (b *blamer) finder() (*rewriteFinder, error) {
 		return b.rf, nil
 	}
 	rf := &rewriteFinder{held: map[string]gitx.CommitMeta{}}
-	if b.idx != nil && len(b.idx.Commits) > 0 {
-		held, err := b.repo.CommitInfo(b.ctx, slices.Sorted(maps.Keys(b.idx.Commits)))
+	// Candidates are commits some worktree recorded as its own: a
+	// commit only ever seen brought leads to no edit.
+	var ids []string
+	if b.idx != nil {
+		for c, ents := range b.idx.Commits {
+			if slices.ContainsFunc(ents, func(e CommitEntry) bool { return !e.Brought }) {
+				ids = append(ids, c)
+			}
+		}
+		slices.Sort(ids)
+	}
+	if len(ids) > 0 {
+		held, err := b.repo.CommitInfo(b.ctx, ids)
 		if err != nil {
 			return nil, err
 		}

@@ -139,6 +139,9 @@ type blameKey struct {
 	wt   string
 	seq  int64
 	path string
+	// nested: blamed while following a commit, where checkout edits
+	// aren't followed again (see blamer.nested).
+	nested bool
 }
 
 // blamer replays files' histories. It reads each worktree's log once.
@@ -168,6 +171,17 @@ type blamer struct {
 	files     map[[2]string]*commitFile
 	// commitTimes are committer times git blame reported.
 	commitTimes map[string]time.Time
+
+	// nested counts the commits being followed (a commit record's
+	// version replayed): there, a checkout edit's lines are git-only
+	// with its commit rather than followed again. See docs/DESIGN.md,
+	// "Agent blame", Checked-out commits.
+	nested int
+	// idxTried says the commit index and aliases were looked up (for a
+	// disk blame, at the first checkout edit); project is the project
+	// whose they are.
+	idxTried bool
+	project  string
 }
 
 func (e *Engine) newBlamer(ctx context.Context) *blamer {
@@ -285,7 +299,8 @@ func carry(hash string, lines []string, o *lineOrigin, sources ...*fileBlame) *f
 // at returns the blame of path in worktree wt's state after record seq,
 // or nil if the state has no file there.
 func (b *blamer) at(wt string, seq int64, path string) (*fileBlame, error) {
-	key := blameKey{wt, seq, path}
+	nested := b.nested > 0
+	key := blameKey{wt, seq, path, nested}
 	if fb, ok := b.memo[key]; ok {
 		return fb, nil
 	}
@@ -316,7 +331,7 @@ func (b *blamer) at(wt string, seq int64, path string) (*fileBlame, error) {
 			continue
 		}
 		if ed.Path == cur {
-			if fb, ok := b.memo[blameKey{wt, i, cur}]; ok && ed.Op != OpDelete {
+			if fb, ok := b.memo[blameKey{wt, i, cur, nested}]; ok && ed.Op != OpDelete {
 				known, created = fb, true
 				break
 			}
@@ -369,7 +384,7 @@ func (b *blamer) at(wt string, seq int64, path string) (*fileBlame, error) {
 			return nil, err
 		}
 		ed := lg.recs[chain[j]-1].edit
-		b.memo[blameKey{wt, chain[j], ed.Path}] = fb
+		b.memo[blameKey{wt, chain[j], ed.Path, nested}] = fb
 	}
 	b.memo[key] = fb
 	return fb, nil
@@ -407,6 +422,17 @@ func (b *blamer) apply(lg *worktreeLog, seq int64, prev *fileBlame) (*fileBlame,
 		return nil, err
 	}
 	o := &lineOrigin{status: BlameRecorded, wt: lg.w.ID, edit: ed}
+	if ed.Origin == OriginCheckout && ed.Commit != "" {
+		if b.nested > 0 {
+			o = &lineOrigin{status: BlameGitOnly, commit: &BlameCommit{Commit: ed.Commit, Path: ed.Path}}
+			return carry(hash, lines, o, prev), nil
+		}
+		followed, err := b.checkoutLines(lg, ed, hash, lines)
+		if err != nil {
+			return nil, err
+		}
+		return carry(hash, lines, o, prev, followed), nil
+	}
 	srcs, prefer := b.sources(lg, seq, ed)
 	blames := make([]*fileBlame, 0, len(srcs)+1)
 	if !prefer {
@@ -502,7 +528,7 @@ func (b *blamer) sources(lg *worktreeLog, seq int64, ed *Edit) ([]StateRef, bool
 // changes only the entry at its path and a rename's source, from the
 // last such edit before the state, else from the worktree's start.
 func (b *blamer) entryAt(ref StateRef, path string) (*Entry, error) {
-	key := blameKey{ref.Worktree, ref.Seq, path}
+	key := blameKey{ref.Worktree, ref.Seq, path, false}
 	if ent, ok := b.entries[key]; ok {
 		return ent, nil
 	}
@@ -906,6 +932,14 @@ func (b *blamer) disk(full string) (*BlameResult, []lineAttr, *gitx.Repo, error)
 		return nil, nil, nil, fmt.Errorf("%s %w", rel, ErrBinary)
 	}
 	res := &BlameResult{Path: rel, Dir: co.Path, Checkout: co.ID, Worktree: w.ID, Seq: co.Synced.Seq}
+	// The checkout's repository: for git-only lines' commits, and for
+	// following checkout edits' commits.
+	repo, err := gitx.Open(b.ctx, co.Path)
+	if err != nil {
+		b.warn("%v", err)
+		repo = nil
+	}
+	b.repo, b.project = repo, w.Project
 	if co.Pending != nil {
 		b.warn("checkout %s has an unfinished sync: `pair-tree sync` finishes it", co.ID)
 	}
@@ -928,11 +962,6 @@ func (b *blamer) disk(full string) (*BlameResult, []lineAttr, *gitx.Repo, error)
 	res.Lines = make([]BlameLine, len(lines))
 	for i, l := range lines {
 		res.Lines[i] = BlameLine{Line: i + 1, Text: strings.TrimSuffix(l, "\n")}
-	}
-	repo, err := gitx.Open(b.ctx, co.Path)
-	if err != nil {
-		b.warn("%v", err)
-		repo = nil
 	}
 	return res, fb.attrs, repo, nil
 }
@@ -1013,7 +1042,7 @@ func (b *blamer) revision(file, rev string) (*BlameResult, []lineAttr, *gitx.Rep
 	} else if !errors.Is(err, ErrNotFound) {
 		return nil, nil, nil, err
 	}
-	b.repo = repo
+	b.repo, b.idxTried, b.project = repo, true, project
 	rl, err := b.revLines(commit, rel, 0)
 	if err != nil {
 		return nil, nil, nil, err
@@ -1247,7 +1276,11 @@ func (b *blamer) commitVersion(commit, path string, exact bool) (*fileBlame, err
 		if !ok {
 			continue
 		}
-		fb, err := b.at(ent.Worktree, seq, path)
+		if ent.Brought {
+			// Its state there is only what the move brought.
+			continue
+		}
+		fb, err := b.atNested(ent.Worktree, seq, path)
 		if err != nil {
 			return nil, err
 		}
@@ -1356,4 +1389,63 @@ func (b *blamer) gitBlame(o *lineOrigin, repo *gitx.Repo) ([]gitx.BlameLine, err
 		return nil, nil
 	}
 	return gl, nil
+}
+
+// atNested is at while following a commit: see blamer.nested.
+func (b *blamer) atNested(wt string, seq int64, path string) (*fileBlame, error) {
+	b.nested++
+	defer func() { b.nested-- }()
+	return b.at(wt, seq, path)
+}
+
+// checkoutLines blames the file a checkout edit wrote as its commit has
+// it, as --revision does (docs/DESIGN.md, "Agent blame", Checked-out
+// commits), or returns nil when the repository can't: the edit's lines
+// are then its own.
+func (b *blamer) checkoutLines(lg *worktreeLog, ed *Edit, hash string, lines []string) (*fileBlame, error) {
+	if b.repo == nil || len(lines) == 0 {
+		return nil, nil
+	}
+	if has, err := b.repo.HasCommit(b.ctx, ed.Commit); err != nil || !has {
+		if cerr := b.ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		b.warn("the repository doesn't have %s, which %s's lines came from: they are shown as the checkout's", shortCommit(ed.Commit), ed.Path)
+		return nil, nil
+	}
+	if !b.idxTried {
+		b.idxTried = true
+		project := b.project
+		if project == "" {
+			project = lg.w.Project
+		}
+		if _, err := b.e.Project(project); err == nil {
+			if b.idx, err = b.e.CommitIndex(b.ctx, project); err != nil {
+				return nil, err
+			}
+			b.warnings = append(b.warnings, b.idx.Warnings...)
+			if b.aliases, err = b.e.liveAliases(project); err != nil {
+				return nil, err
+			}
+		} else if !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+	}
+	rl, err := b.revLines(ed.Commit, ed.Path, 0)
+	if err != nil {
+		var ge *gitx.Error
+		if errors.As(err, &ge) {
+			b.warn("git blame %s at %s: %v", ed.Path, shortCommit(ed.Commit), err)
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(rl) != len(lines) {
+		return nil, nil
+	}
+	fb := &fileBlame{hash: hash, lines: lines, attrs: make([]lineAttr, len(lines))}
+	for i := range rl {
+		fb.attrs[i] = rl[i].attr
+	}
+	return fb, nil
 }

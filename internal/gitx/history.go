@@ -306,10 +306,11 @@ func parseBlame(out []byte) ([]BlameLine, error) {
 }
 
 // CommitMeta is what CommitInfo says of a commit: its parents, first
-// parent first, and its committer time.
+// parent first, its committer time and its committer's email.
 type CommitMeta struct {
 	Parents    []string
 	CommitTime time.Time
+	Committer  string
 }
 
 // CommitInfo returns the parents and committer time of each of oids that
@@ -331,22 +332,37 @@ func (r *Repo) CommitInfo(ctx context.Context, oids []string) (map[string]Commit
 	if in.Len() == 0 {
 		return out, nil
 	}
-	res, err := runInput(ctx, r.Dir, in.Bytes(), "log", "--no-walk=unsorted", "--stdin", "--format=%H %ct %P")
+	res, err := runInput(ctx, r.Dir, in.Bytes(), "log", "--no-walk=unsorted", "--stdin", "--format=%H%x09%ct%x09%ce%x09%P")
 	if err != nil {
 		return nil, err
 	}
-	for _, l := range strings.Split(strings.TrimSpace(string(res)), "\n") {
-		f := strings.Fields(l)
-		if len(f) < 2 || !isOID(f[0]) {
+	for _, l := range strings.Split(strings.TrimRight(string(res), "\n"), "\n") {
+		f := strings.SplitN(l, "\t", 4)
+		if len(f) < 4 || !isOID(f[0]) {
 			continue
 		}
 		s, err := strconv.ParseInt(f[1], 10, 64)
 		if err != nil {
 			return nil, fmt.Errorf("git log: unexpected line %q", l)
 		}
-		out[f[0]] = CommitMeta{Parents: f[2:], CommitTime: time.Unix(s, 0).UTC()}
+		out[f[0]] = CommitMeta{Parents: strings.Fields(f[3]), CommitTime: time.Unix(s, 0).UTC(), Committer: f[2]}
 	}
 	return out, nil
+}
+
+// CommitterEmail returns the email Git would give a commit made here
+// now (environment and configuration included).
+func (r *Repo) CommitterEmail(ctx context.Context) (string, error) {
+	out, err := run(ctx, r.Dir, "var", "GIT_COMMITTER_IDENT")
+	if err != nil {
+		return "", err
+	}
+	s := string(out)
+	i, j := strings.IndexByte(s, '<'), strings.IndexByte(s, '>')
+	if i < 0 || j < i {
+		return "", fmt.Errorf("git var: unexpected identity %q", strings.TrimSpace(s))
+	}
+	return s[i+1 : j], nil
 }
 
 // RevListAll lists the commits reachable from any of tips but from none

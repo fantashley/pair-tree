@@ -393,7 +393,7 @@ func (e *Engine) setTurnEvent(thread string, inTurn bool, credit *int64, edits [
 		return err
 	}
 	for i := range edits {
-		if edits[i].Thread == thread {
+		if edits[i].Thread == thread && edits[i].Origin != OriginCheckout {
 			n := *ev
 			edits[i].Event = &n
 		}

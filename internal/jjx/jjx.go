@@ -354,3 +354,42 @@ func (j *JJ) Keeps(ctx context.Context, dir, commit string) (bool, error) {
 	}
 	return strings.TrimSpace(string(out)) != "", nil
 }
+
+// CommitOrigin is the operation that created a commit, as jj's
+// evolution log names it: the workspace it ran in and its description.
+type CommitOrigin struct {
+	Workspace   string
+	Description string
+}
+
+// CommitOrigins returns, for each commit of every change in revset's
+// evolution, the operation that created it, without snapshotting a
+// working copy.
+func (j *JJ) CommitOrigins(ctx context.Context, dir, revset string) (map[string]CommitOrigin, error) {
+	out, err := j.run(ctx, dir, "--ignore-working-copy", "evolog", "--no-graph", "-r", revset, "-T",
+		`commit.commit_id() ++ "\t" ++ json(operation.workspace_name()) ++ "\t" ++ json(operation.description()) ++ "\n"`)
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]CommitOrigin{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			continue
+		}
+		f := strings.SplitN(line, "\t", 3)
+		if len(f) != 3 {
+			return nil, fmt.Errorf("jj evolog: unexpected line %q", line)
+		}
+		var o CommitOrigin
+		if err := json.Unmarshal([]byte(f[1]), &o.Workspace); err != nil {
+			return nil, fmt.Errorf("jj evolog: %q: %w", line, err)
+		}
+		if err := json.Unmarshal([]byte(f[2]), &o.Description); err != nil {
+			return nil, fmt.Errorf("jj evolog: %q: %w", line, err)
+		}
+		if _, ok := m[f[0]]; !ok {
+			m[f[0]] = o
+		}
+	}
+	return m, nil
+}

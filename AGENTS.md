@@ -1400,6 +1400,50 @@ DESIGN.md, "Remotes":
 * Tests: `remote_test.go` (`twoMachines`: two PairDBs, two clones of
   one origin, a folder remote), each push and pull step interrupted.
 
+Checked-out commits (#76), `internal/engine/move.go`; DESIGN.md,
+"Checked-out commits":
+
+* A sync (not a revert's) reads HEAD once (`pinned`, also passed to
+  `recordCommits`); when it moved from `Checkout.Commit`, `findMove` /
+  `proveMove` → `*headMove{from, to, local, paths}` or nil (unproved:
+  ordinary sync, today's behaviour). Git: `gitLocal` walks HEAD's
+  reflog (`gitx.HeadReflog`, `ReflogEntry{Old, New, Message, Time,
+  Line}`) back to `Checkout.HeadLog` (`head_log`, the hash of the newest
+  entry when `commit` was saved: `headLogAnchor`), allowing only commit
+  entries and moves (`reflogKind`: checkout, `isFastForward`; a reset
+  proves nothing), and marks local any range commit some non-move
+  entry created (the whole last MiB read, one chain, which must reach
+  HEAD's creation or predate the range; the anchor and the range
+  must be newer than gc's cutoff, `gitx.ReflogExpiry`) or that this repository's
+  committer (`gitx.CommitterEmail`, `CommitMeta.Committer`) made no
+  later than the `head_log` entry (expiry leaves no gap); local range
+  commits count with their first-parent change (amends). jj (`isJJCheckout`): `jjLocal` reads
+  each range commit's creating operation (`jjx.CommitOrigins`, jj's
+  evolog; `jjWorkspaceName`, `sameWorkspace`): another workspace's or a
+  fetch's is brought, this workspace's local, an import or unknown
+  unproved (`maxMoveCommits` 200). Paths a local commit touched are left
+  out of `headMove.paths`.
+* `planOnce` records a purely local change at a moved path as an
+  `OriginCheckout` edit (`Edit.Commit`, unknown author, no thread,
+  event 0; `setTurnEvent` and guest marking skip it) only when the
+  last-synced entry is O's and the disk H's (`headMove.load`,
+  `checkoutEdit`); renames pair same-origin edits only. `transact`
+  drops the move when HEAD changed during the scan.
+* Commit records: `CommitRecord.Brought` / `CommitEntry.Brought`. The
+  brought commits are appended first (`recordNewCommits(…,
+  broughtOnly)`, steps `brought-append`, `brought-save`); the walk
+  excludes non-brought records and skips this checkout's brought ones
+  by id; `newest` never takes a checkout edit.
+* Blame: `apply` follows a checkout edit's commit with `revLines`
+  (`checkoutLines`; lazily loads the index and aliases, `idxTried`;
+  `disk` sets `b.repo` first); `atNested` / `blamer.nested` (in
+  `blameKey`) makes checkout edits git-only with their commit inside a
+  commit record's replay (`commitVersion`, `recordLine`);
+  `commitVersion` skips brought entries, and rewrite inference
+  (`finder`) commits with only brought records.
+* Tests: `move_test.go` (`moveScene`, `upstream` for another
+  committer's commits; Git, jj, fallbacks, every step interrupted).
+
 ## How to work
 
 * **Build and test:** `go vet ./... && go test -race ./...`. Tests build
