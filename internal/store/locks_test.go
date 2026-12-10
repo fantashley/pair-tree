@@ -442,3 +442,111 @@ func TestBlobBatchKeep(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestLockExclusive: the guard held exclusive keeps other handles' lock
+// sets out, lets its own take sets, and a pull's journal refuses every
+// hold but a recovering one.
+func TestLockExclusive(t *testing.T) {
+	s := newStore(t)
+	other, err := Open(s.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	ex, err := s.LockExclusive(ctx, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The same handle takes a set under it, and can append.
+	held, err := s.Lock(ctx, ThreadLock("t"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := s.ThreadLog("thread_x", "events.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	held2, err := s.Lock(ctx, log.Lock())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(held2, "b_1", []any{map[string]any{"seq": 1}}); err != nil {
+		t.Fatal(err)
+	}
+	held2.Release()
+	held.Release()
+	// Another handle waits.
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := other.Lock(short, ThreadLock("u")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("another handle under the exclusive guard: %v", err)
+	}
+	if _, err := s.LockExclusive(ctx, false); !errors.Is(err, ErrGuardHeld) {
+		t.Fatalf("exclusive twice: %v", err)
+	}
+	if err := ex.Release(); err != nil {
+		t.Fatal(err)
+	}
+
+	// A journal refuses shared, exclusive and gc holds; recovery may.
+	if err := os.WriteFile(s.PullPendingPath(), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.Lock(ctx, ThreadLock("u")); !errors.Is(err, ErrPullPending) {
+		t.Fatalf("lock set during a pending pull: %v", err)
+	}
+	if _, err := other.Lock(ctx); !errors.Is(err, ErrPullPending) {
+		t.Fatalf("guard alone during a pending pull: %v", err)
+	}
+	if _, err := other.LockGCExclusive(ctx); !errors.Is(err, ErrPullPending) {
+		t.Fatalf("gc during a pending pull: %v", err)
+	}
+	if _, err := other.LockExclusive(ctx, false); !errors.Is(err, ErrPullPending) {
+		t.Fatalf("exclusive during a pending pull: %v", err)
+	}
+	rec, err := other.LockExclusive(ctx, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if held, err := other.Lock(ctx, ThreadLock("u")); err != nil {
+		t.Fatalf("a set under the recovering hold: %v", err)
+	} else {
+		held.Release()
+	}
+	os.Remove(s.PullPendingPath())
+	rec.Release()
+	if held, err := other.Lock(ctx, ThreadLock("u")); err != nil {
+		t.Fatal(err)
+	} else {
+		held.Release()
+	}
+}
+
+func TestLockRemote(t *testing.T) {
+	s := newStore(t)
+	other, err := Open(s.Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	unlock, err := s.LockRemote(ctx, "shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	if _, err := other.LockRemote(short, "shared"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second holder: %v", err)
+	}
+	if _, err := s.LockRemote(ctx, "Bad Name"); err == nil {
+		t.Fatal("a bad name locked")
+	}
+	if err := unlock(); err != nil {
+		t.Fatal(err)
+	}
+	u2, err := other.LockRemote(ctx, "shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	u2()
+}

@@ -1,0 +1,291 @@
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/fantashley/pair-tree/internal/engine"
+)
+
+func (a *app) remoteCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "remote",
+		Short: "Carry PairDB's history to and from a remote",
+		Long: `A remote holds a copy of PairDB's history (threads, worktrees and the
+file contents they name) outside this machine, so it can be carried to
+another one: push publishes local history, pull brings the remote's in.
+It is a PairDB remote, not a Git remote.
+
+The first kind of remote is a folder, on this machine or a shared or
+network file system. Its objects are written once and never changed;
+numbered generations order the changes. Two machines that both record in
+the same thread or worktree between a push and a pull diverge: pull
+refuses, naming what diverged, and both histories stay as they were.
+See docs/DESIGN.md, "Remotes".`,
+	}
+	cmd.AddCommand(a.remoteAddCommand(), a.remoteListCommand(), a.remoteRemoveCommand(),
+		a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand())
+	return cmd
+}
+
+func (a *app) remoteAddCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "add NAME DIR",
+		Short: "Add a folder remote",
+		Long: `Add a folder remote named NAME at DIR. A missing or empty folder becomes a
+remote; a folder that is one already (another machine's, on a shared
+file system) is used as it is; any other folder is refused.`,
+		Args: cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c, err := a.eng.RemoteAdd(cmd.Context(), args[0], args[1])
+			if err != nil {
+				return err
+			}
+			if a.json {
+				return a.printJSON(c)
+			}
+			fmt.Fprintf(a.stdout, "added remote %s at %s\n", c.Name, c.Path)
+			return nil
+		},
+	}
+}
+
+func (a *app) remoteListCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "list",
+		Short: "List the remotes",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			all, err := a.eng.Remotes()
+			if err != nil {
+				return err
+			}
+			if a.json {
+				if all == nil {
+					all = []engine.RemoteConfig{}
+				}
+				return a.printJSON(all)
+			}
+			for _, c := range all {
+				fmt.Fprintf(a.stdout, "%s\t%s\t%s\n", c.Name, c.Kind, c.Path)
+			}
+			return nil
+		},
+	}
+}
+
+func (a *app) remoteRemoveCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "remove NAME",
+		Short: "Forget a remote on this machine",
+		Long:  `Forget the remote named NAME here. The remote keeps everything it holds.`,
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := a.eng.RemoteRemove(cmd.Context(), args[0]); err != nil {
+				return err
+			}
+			if a.json {
+				return a.printJSON(map[string]string{"removed": args[0]})
+			}
+			fmt.Fprintf(a.stdout, "removed remote %s\n", args[0])
+			return nil
+		},
+	}
+}
+
+func optName(args []string) string {
+	if len(args) > 0 {
+		return args[0]
+	}
+	return ""
+}
+
+func (a *app) remotePushCommand() *cobra.Command {
+	var opts engine.PushOptions
+	var all bool
+	cmd := &cobra.Command{
+		Use:   "push [NAME] --all [--dry-run]",
+		Short: "Publish local history to a remote",
+		Long: `Publish every thread, worktree and project, with the file contents their
+history names, to the remote NAME (the only remote if there is one).
+--all is required: later versions will push a selection.
+
+Push refuses while the remote has history this machine hasn't pulled
+(run pair-tree remote pull first), and while a revert, delete or rename
+is unfinished or a worktree has a pending owner change. An interrupted
+push is finished by running it again.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !all {
+				return errors.New("push needs --all (selections are a later addition)")
+			}
+			name, err := a.eng.RemoteName(optName(args))
+			if err != nil {
+				return err
+			}
+			res, err := a.eng.RemotePush(cmd.Context(), name, opts)
+			if err != nil {
+				return a.remoteError(err)
+			}
+			if a.json {
+				return a.printJSON(res)
+			}
+			switch {
+			case res.UpToDate:
+				fmt.Fprintf(a.stdout, "%s is up to date (generation %d)\n", name, res.Gen)
+			case res.DryRun:
+				fmt.Fprintf(a.stdout, "would publish %s and %d %s to %s\n", countBatches(res.Logs), len(res.Docs), plural(len(res.Docs), "object's fields", "objects' fields"), name)
+			default:
+				fmt.Fprintf(a.stdout, "published %s and %d %s to %s as generation %d (%d %s uploaded, %d present)\n",
+					countBatches(res.Logs), len(res.Docs), plural(len(res.Docs), "object's fields", "objects' fields"), name, res.Gen,
+					res.Blobs, plural(res.Blobs, "blob", "blobs"), res.Present)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&all, "all", false, "publish every thread, worktree and project")
+	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "report what would be published, uploading nothing")
+	return cmd
+}
+
+func countBatches(logs map[string]int) string {
+	n := 0
+	for _, c := range logs {
+		n += c
+	}
+	return fmt.Sprintf("%d %s in %d %s", n, plural(n, "batch", "batches"), len(logs), plural(len(logs), "log", "logs"))
+}
+
+func (a *app) remotePullCommand() *cobra.Command {
+	var opts engine.PullOptions
+	cmd := &cobra.Command{
+		Use:   "pull [NAME] [--dry-run]",
+		Short: "Bring a remote's history into PairDB",
+		Long: `Bring in everything the remote NAME (the only remote if there is one) has
+that this machine hasn't pulled, as one transaction: new threads and
+worktrees, new batches of the ones here, and their changed fields.
+
+Pull refuses, changing nothing, when a log here and on the remote
+diverged, a field changed differently on both sides, or what it would
+change is busy: a thread with an open turn or tool, a live session, an
+unfinished revert, delete or rename, a checkout with an unfinished sync.
+A thread or worktree deleted here isn't brought back unless something
+pulled needs it.
+
+Checkout files aren't touched: the next sync of each checkout writes the
+pulled edits. A project new to this machine has no folder yet: adopt or
+create a worktree in a clone of it, then mount the pulled worktrees.
+
+An interrupted pull blocks every other command until pull finishes it.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			name, err := a.eng.RemoteName(optName(args))
+			if err != nil {
+				return err
+			}
+			res, err := a.eng.RemotePull(cmd.Context(), name, opts)
+			if err != nil {
+				return a.remoteError(err)
+			}
+			if a.json {
+				return a.printJSON(res)
+			}
+			if res.Recovered != "" {
+				fmt.Fprintf(a.stdout, "finished an interrupted pull from %s\n", res.Recovered)
+			}
+			if res.UpToDate {
+				fmt.Fprintf(a.stdout, "%s has nothing new (generation %d)\n", name, res.Gen)
+				return nil
+			}
+			verb := "pulled"
+			if res.DryRun {
+				verb = "would pull"
+			}
+			fmt.Fprintf(a.stdout, "%s %s to generation %d: %s, %d new %s, %d changed\n", verb, name, res.Gen,
+				countBatches(res.Appended), len(res.Imported), plural(len(res.Imported), "object", "objects"), len(res.Docs))
+			if len(res.Skipped) > 0 {
+				fmt.Fprintf(a.stdout, "skipped, deleted here: %s\n", strings.Join(res.Skipped, ", "))
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "plan the pull, changing nothing")
+	return cmd
+}
+
+func (a *app) remoteStatusCommand() *cobra.Command {
+	var verbose bool
+	cmd := &cobra.Command{
+		Use:   "status [NAME]",
+		Short: "Compare PairDB with a remote",
+		Long: `Compare every thread, worktree and project with the remote NAME (the
+only remote if there is one): in sync, ahead (push), behind (pull),
+diverged, or deleted here. It reads the remote and writes nothing.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			name, err := a.eng.RemoteName(optName(args))
+			if err != nil {
+				return err
+			}
+			res, err := a.eng.RemoteStatus(cmd.Context(), name)
+			if err != nil {
+				return err
+			}
+			if a.json {
+				return a.printJSON(res)
+			}
+			fmt.Fprintf(a.stdout, "remote %s: generation %d, pulled to %d\n", name, res.Gen, res.Pulled)
+			if res.Pending != "" {
+				fmt.Fprintf(a.stdout, "an interrupted pull from %s: run pair-tree remote pull\n", res.Pending)
+			}
+			counts := res.Counts()
+			if len(counts) == 0 {
+				fmt.Fprintf(a.stdout, "all %d %s in sync\n", len(res.Objects), plural(len(res.Objects), "object", "objects"))
+			}
+			for _, o := range res.Objects {
+				if o.State == engine.RemoteInSync && !verbose {
+					continue
+				}
+				line := fmt.Sprintf("%-14s %s", o.State, o.Key)
+				if len(o.Diverged) > 0 {
+					line += " (logs: " + strings.Join(o.Diverged, ", ") + ")"
+				}
+				if len(o.Conflicts) > 0 {
+					line += " (fields: " + strings.Join(o.Conflicts, ", ") + ")"
+				}
+				fmt.Fprintln(a.stdout, line)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVarP(&verbose, "verbose", "v", false, "list the objects in sync too")
+	return cmd
+}
+
+// remoteError prints a refusal's details, one per line, and returns it.
+func (a *app) remoteError(err error) error {
+	var ref *engine.RemoteRefusal
+	if !errors.As(err, &ref) {
+		return err
+	}
+	if a.json {
+		if perr := a.printJSON(ref); perr != nil {
+			return perr
+		}
+		return quietError{err}
+	}
+	a.diag("remote %s refused, changing nothing:", ref.Op)
+	for _, g := range []struct {
+		what  string
+		items []string
+	}{{"diverged", ref.Diverged}, {"conflicting field", ref.Conflicts}, {"busy", ref.Busy}, {"missing", ref.Missing}, {"damaged", ref.Damaged}} {
+		for _, it := range slices.Compact(slices.Sorted(slices.Values(g.items))) {
+			a.diag("  %s: %s", g.what, it)
+		}
+	}
+	return quietError{err}
+}

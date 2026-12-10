@@ -375,8 +375,95 @@ func (s *Store) acquireGuard(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := s.checkPullPending(); err != nil {
+		unlockClose(f)
+		return err
+	}
 	s.guard.f, s.guard.n = f, 1
 	return nil
+}
+
+// ErrPullPending is wrapped by the error every lock set, and gc, returns
+// while an interrupted remote pull's journal exists: see
+// docs/DESIGN.md, "Pull".
+var ErrPullPending = errors.New("an interrupted remote pull must be finished first: run pair-tree remote pull")
+
+// checkPullPending returns an error wrapping ErrPullPending if a pull's
+// journal exists. It is called holding the guard, which the pull holds
+// exclusive while it writes or removes the journal.
+func (s *Store) checkPullPending() error {
+	_, err := os.Lstat(s.PullPendingPath())
+	if err == nil {
+		return fmt.Errorf("%w", ErrPullPending)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func unlockClose(f *os.File) error {
+	var errs []error
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		errs = append(errs, err)
+	}
+	if err := f.Close(); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+// LockExclusive takes the blob guard exclusive and returns it as a set
+// holding only the guard. While it is held no other process holds any
+// lock set, and this one may take lock sets (they count the hold, as a
+// set taken under a guard-only set does). Remote push takes it to read a
+// consistent snapshot, and pull to apply what it pulled. It fails with
+// ErrPullPending while a pull's journal exists, unless recovering (the
+// pull that finishes it). It must be taken holding no other lock.
+func (s *Store) LockExclusive(ctx context.Context, recovering bool) (*Locks, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	s.guard.mu.Lock()
+	defer s.guard.mu.Unlock()
+	if s.guard.n > 0 {
+		return nil, ErrGuardHeld
+	}
+	p, err := s.guardPath()
+	if err != nil {
+		return nil, err
+	}
+	f, err := s.lockFile(ctx, p, GuardKey, syscall.LOCK_EX)
+	if err != nil {
+		return nil, err
+	}
+	if !recovering {
+		if err := s.checkPullPending(); err != nil {
+			unlockClose(f)
+			return nil, err
+		}
+	}
+	s.guard.f, s.guard.n = f, 1
+	return &Locks{s: s, root: s.root, keys: []LockKey{GuardKey}, files: []*os.File{nil}}, nil
+}
+
+// LockRemote takes the lock of the remote named name
+// (locks/remote/<name>.lock), which serializes the commands that read or
+// write its configuration and receipt. It is taken before the blob guard,
+// holding no other lock. Release it with the returned function.
+func (s *Store) LockRemote(ctx context.Context, name string) (func() error, error) {
+	if err := CheckObjectID(name); err != nil {
+		return nil, fmt.Errorf("remote name: %w", err)
+	}
+	p := filepath.Join(s.root, "locks", "remote", name+".lock")
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return nil, err
+	}
+	f, err := s.lockFile(ctx, p, LockKey{Class: LockFolder, ID: "remote:" + name}, syscall.LOCK_EX)
+	if err != nil {
+		return nil, err
+	}
+	return func() error { return unlockClose(f) }, nil
 }
 
 // releaseGuard ends a shared hold of the blob guard.
@@ -454,6 +541,10 @@ func (s *Store) LockGCExclusive(ctx context.Context) (*GCLock, error) {
 	}
 	f, err := s.lockFile(ctx, p, GuardKey, syscall.LOCK_EX)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.checkPullPending(); err != nil {
+		unlockClose(f)
 		return nil, err
 	}
 	return &GCLock{f: f}, nil

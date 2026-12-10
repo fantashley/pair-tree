@@ -1,0 +1,83 @@
+package cli
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/fantashley/pair-tree/internal/engine"
+	"github.com/fantashley/pair-tree/internal/gittest"
+)
+
+// TestRemoteCLI carries a thread between two PairDBs through a folder
+// remote, as the README's walkthrough does.
+func TestRemoteCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	r.Git("remote", "add", "origin", "https://example.com/team/proj.git")
+	shared := filepath.Join(t.TempDir(), "shared")
+	homeA, homeB := filepath.Join(t.TempDir(), "a"), filepath.Join(t.TempDir(), "b")
+
+	// Machine A records a thread and pushes it.
+	t.Setenv("PAIRTREE_HOME", homeA)
+	out, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt := strings.TrimSpace(out)
+	out, _ = mustRun(t, "thread", "create", "--title", "carried", "--worktree", wt)
+	thread := strings.TrimSpace(out)
+	dir := filepath.Join(t.TempDir(), "co")
+	mustRun(t, "worktree", "mount", wt, dir)
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, "sync", "--agent", "claude-code", dir)
+	mustRun(t, "remote", "add", "shared", shared)
+	mustFail(t, "--all", "remote", "push")
+	out, _ = mustRun(t, "remote", "status")
+	if !strings.Contains(out, "ahead") || !strings.Contains(out, "t/"+thread) {
+		t.Fatalf("status before push:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "push", "--all", "--dry-run")
+	if !strings.HasPrefix(out, "would publish") {
+		t.Fatalf("dry run: %s", out)
+	}
+	out, _ = mustRun(t, "remote", "push", "--all")
+	if !strings.Contains(out, "as generation 1") {
+		t.Fatalf("push: %s", out)
+	}
+	out, _ = mustRun(t, "remote", "status")
+	if !strings.Contains(out, "in sync") {
+		t.Fatalf("status after push:\n%s", out)
+	}
+
+	// Machine B pulls it.
+	t.Setenv("PAIRTREE_HOME", homeB)
+	mustRun(t, "remote", "add", "shared", shared)
+	out, _ = mustRun(t, "remote", "list")
+	if !strings.HasPrefix(out, "shared\tfolder\t") {
+		t.Fatalf("list: %s", out)
+	}
+	out, _ = mustRun(t, "remote", "pull", "--dry-run")
+	if !strings.HasPrefix(out, "would pull") {
+		t.Fatalf("dry run: %s", out)
+	}
+	out, _ = mustRun(t, "--json", "remote", "pull")
+	var res engine.PullResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("pull --json %s: %v", out, err)
+	}
+	if res.Gen != 1 || len(res.Imported) == 0 {
+		t.Fatalf("pull: %s", out)
+	}
+	out, _ = mustRun(t, "thread", "show", thread)
+	if !strings.Contains(out, "carried") {
+		t.Fatalf("thread show on b:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "pull")
+	if !strings.Contains(out, "nothing new") {
+		t.Fatalf("second pull: %s", out)
+	}
+	mustRun(t, "remote", "remove", "shared")
+	mustFail(t, "no such remote", "remote", "pull", "shared")
+}

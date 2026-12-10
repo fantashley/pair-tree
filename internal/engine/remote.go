@@ -1,0 +1,999 @@
+package engine
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/fantashley/pair-tree/internal/remote"
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+// PairDB remotes: see docs/DESIGN.md, "Remotes". This file holds what
+// push, pull and status share: configuration, receipts, the remote's
+// state (its generations replayed), portable documents and the local
+// snapshot they are compared with.
+
+// RemoteFormat is the object format this version reads and writes.
+const RemoteFormat = 1
+
+// RemoteKindFolder is a folder remote.
+const RemoteKindFolder = "folder"
+
+// Files in remotes/<name>/.
+const (
+	remoteConfigFile  = "remote.json"
+	remoteReceiptFile = "receipt.json"
+	remoteViewFile    = "view.json"
+)
+
+// Errors of remote commands.
+var (
+	// ErrRemoteExists is returned by RemoteAdd for a name in use.
+	ErrRemoteExists = errors.New("a remote with that name exists")
+	// ErrNoRemote is returned for a remote name that isn't configured,
+	// or when none is given and there isn't exactly one.
+	ErrNoRemote = errors.New("no such remote")
+	// ErrRemoteAhead is returned by push when the remote has
+	// generations this machine hasn't pulled.
+	ErrRemoteAhead = errors.New("the remote has generations this machine hasn't pulled: run pair-tree remote pull first")
+	// ErrRemoteRefused is wrapped by a RemoteRefusal.
+	ErrRemoteRefused = errors.New("refused")
+	// ErrRemoteChanged is returned when the remote's history doesn't
+	// match what this machine read from it before, or is damaged.
+	ErrRemoteChanged = errors.New("the remote's history doesn't match what this machine read from it")
+	// ErrPushChanged is returned when PairDB changed under a push in a
+	// way it can't publish: run it again.
+	ErrPushChanged = errors.New("PairDB changed during the push: run it again")
+)
+
+// RemoteRefusal is the error of a push or pull that refuses, writing
+// nothing: what diverged, conflicted, is busy or missing.
+type RemoteRefusal struct {
+	Op        string   `json:"op"`
+	Diverged  []string `json:"diverged,omitempty"`
+	Conflicts []string `json:"conflicts,omitempty"`
+	Busy      []string `json:"busy,omitempty"`
+	Missing   []string `json:"missing,omitempty"`
+	Damaged   []string `json:"damaged,omitempty"`
+}
+
+func (r *RemoteRefusal) empty() bool {
+	return len(r.Diverged)+len(r.Conflicts)+len(r.Busy)+len(r.Missing)+len(r.Damaged) == 0
+}
+
+func (r *RemoteRefusal) Error() string {
+	var parts []string
+	add := func(what string, items []string) {
+		if len(items) > 0 {
+			parts = append(parts, what+": "+strings.Join(items, ", "))
+		}
+	}
+	add("diverged", r.Diverged)
+	add("conflicting fields", r.Conflicts)
+	add("busy", r.Busy)
+	add("missing", r.Missing)
+	add("damaged", r.Damaged)
+	return fmt.Sprintf("remote %s %s; %s", r.Op, ErrRemoteRefused, strings.Join(parts, "; "))
+}
+
+func (r *RemoteRefusal) Unwrap() error { return ErrRemoteRefused }
+
+// RemoteConfig is remotes/<name>/remote.json.
+type RemoteConfig struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+	Path string `json:"path"`
+}
+
+// doc is an object's portable fields, by JSON name: the values compare
+// as bytes. An absent field and null are the same.
+type doc map[string]json.RawMessage
+
+// receipt is remotes/<name>/receipt.json: the generation this machine
+// has pulled to, and each exchanged object's portable fields as agreed.
+type receipt struct {
+	Gen    int64          `json:"gen"`
+	Digest string         `json:"digest,omitempty"`
+	Agreed map[string]doc `json:"agreed,omitempty"`
+}
+
+// viewBatch is a batch as a generation names it.
+type viewBatch struct {
+	ID  string `json:"id"`
+	SHA string `json:"sha256"`
+}
+
+// remoteView is the remote's state at a generation: generations 1 to Gen
+// applied in order. remotes/<name>/view.json caches it at the receipt's
+// generation.
+type remoteView struct {
+	Gen    int64                  `json:"gen"`
+	Digest string                 `json:"digest,omitempty"`
+	Logs   map[string][]viewBatch `json:"logs"`
+	Docs   map[string]doc         `json:"docs"`
+	Starts map[string]string      `json:"starts"`
+}
+
+func newView() *remoteView {
+	return &remoteView{Logs: map[string][]viewBatch{}, Docs: map[string]doc{}, Starts: map[string]string{}}
+}
+
+func (v *remoteView) clone() *remoteView {
+	c := &remoteView{Gen: v.Gen, Digest: v.Digest, Logs: map[string][]viewBatch{}, Docs: map[string]doc{}, Starts: map[string]string{}}
+	for k, b := range v.Logs {
+		c.Logs[k] = slices.Clone(b)
+	}
+	for k, d := range v.Docs {
+		c.Docs[k] = d
+	}
+	for k, s := range v.Starts {
+		c.Starts[k] = s
+	}
+	return c
+}
+
+// generation is the object gen/<n>: what changed on the remote.
+type generation struct {
+	Format int               `json:"format"`
+	Gen    int64             `json:"gen"`
+	Prev   string            `json:"prev"`
+	Time   time.Time         `json:"time"`
+	Logs   map[string]genLog `json:"logs,omitempty"`
+	Docs   map[string]doc    `json:"docs,omitempty"`
+	Starts map[string]string `json:"starts,omitempty"`
+}
+
+type genLog struct {
+	From    int         `json:"from"`
+	Batches []viewBatch `json:"batches"`
+}
+
+// apply applies generation g, whose bytes hash to digest, to v.
+func (v *remoteView) apply(g *generation, digest string) error {
+	if g.Format != RemoteFormat {
+		return fmt.Errorf("%w: generation %d has format %d, not %d", ErrRemoteChanged, g.Gen, g.Format, RemoteFormat)
+	}
+	if g.Gen != v.Gen+1 || g.Prev != v.Digest {
+		return fmt.Errorf("%w: generation %d doesn't follow generation %d", ErrRemoteChanged, g.Gen, v.Gen)
+	}
+	for k, l := range g.Logs {
+		if _, _, err := parseLogKey(k); err != nil {
+			return fmt.Errorf("%w: generation %d: %v", ErrRemoteChanged, g.Gen, err)
+		}
+		if len(v.Logs[k]) != l.From {
+			return fmt.Errorf("%w: generation %d extends %s from batch %d, but it has %d", ErrRemoteChanged, g.Gen, k, l.From, len(v.Logs[k]))
+		}
+		for _, b := range l.Batches {
+			if err := remote.CheckKey(b.ID); err != nil || !validSHA(b.SHA) {
+				return fmt.Errorf("%w: generation %d names batch %q", ErrRemoteChanged, g.Gen, b.ID)
+			}
+		}
+		v.Logs[k] = append(v.Logs[k], l.Batches...)
+	}
+	for k, d := range g.Docs {
+		if _, _, err := parseObjectKey(k); err != nil {
+			return fmt.Errorf("%w: generation %d: %v", ErrRemoteChanged, g.Gen, err)
+		}
+		v.Docs[k] = d
+	}
+	for wt, sha := range g.Starts {
+		if !store.HasPrefix(wt, store.PrefixWorktree) || store.CheckObjectID(wt) != nil || !validSHA(sha) {
+			return fmt.Errorf("%w: generation %d names start %q", ErrRemoteChanged, g.Gen, wt)
+		}
+		if old, ok := v.Starts[wt]; ok && old != sha {
+			return fmt.Errorf("%w: generation %d replaces the start of %s", ErrRemoteChanged, g.Gen, wt)
+		}
+		v.Starts[wt] = sha
+	}
+	v.Gen, v.Digest = g.Gen, digest
+	return nil
+}
+
+func validSHA(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil && strings.ToLower(s) == s
+}
+
+func sha(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+// Object keys. Objects are "w/<worktree>", "t/<thread>" and "p/<project>";
+// their logs are "w/<worktree>", "t/<thread>" and "p/<project>/aliases".
+func worktreeKey(id string) string { return "w/" + id }
+func threadKey(id string) string   { return "t/" + id }
+func projectKey(id string) string  { return "p/" + id }
+func aliasesKey(id string) string  { return "p/" + id + "/aliases" }
+func startKey(wt string) string    { return "w/" + wt + "/start" }
+func blobKey(h string) string      { return "blobs/" + h }
+func genKey(n int64) string        { return fmt.Sprintf("gen/%012d", n) }
+func batchKey(log, id string) string {
+	return log + "/b/" + id
+}
+
+const remoteFormatKey = "format.json"
+
+// Object kinds.
+const (
+	objWorktree = "w"
+	objThread   = "t"
+	objProject  = "p"
+)
+
+// parseObjectKey splits an object key into its kind and ID.
+func parseObjectKey(k string) (kind, id string, err error) {
+	kind, id, ok := strings.Cut(k, "/")
+	if !ok || strings.Contains(id, "/") {
+		return "", "", fmt.Errorf("bad object key %q", k)
+	}
+	prefix := map[string]string{objWorktree: store.PrefixWorktree, objThread: store.PrefixThread, objProject: store.PrefixProject}[kind]
+	if prefix == "" || !store.HasPrefix(id, prefix) || store.CheckObjectID(id) != nil {
+		return "", "", fmt.Errorf("bad object key %q", k)
+	}
+	return kind, id, nil
+}
+
+// parseLogKey returns the object a log key belongs to.
+func parseLogKey(k string) (kind, id string, err error) {
+	if p, ok := strings.CutSuffix(k, "/aliases"); ok {
+		kind, id, err := parseObjectKey(p)
+		if err != nil || kind != objProject {
+			return "", "", fmt.Errorf("bad log key %q", k)
+		}
+		return kind, id, nil
+	}
+	kind, id, err = parseObjectKey(k)
+	if err != nil || kind == objProject {
+		return "", "", fmt.Errorf("bad log key %q", k)
+	}
+	return kind, id, nil
+}
+
+// objectOfLog returns the object key a log key belongs to.
+func objectOfLog(k string) string {
+	return strings.TrimSuffix(k, "/aliases")
+}
+
+// Portable fields: see docs/DESIGN.md, "What replicates".
+var (
+	worktreeFields = []string{"project", "source", "rev", "base_commit", "fork_origin", "gitlinks", "created", "owner", "included"}
+	threadFields   = []string{"title", "parent", "archived", "epoch", "created", "shares"}
+	projectFields  = []string{"identity_kind", "identity"}
+)
+
+func fieldsOf(kind string) []string {
+	switch kind {
+	case objWorktree:
+		return worktreeFields
+	case objThread:
+		return threadFields
+	}
+	return projectFields
+}
+
+// portable returns v's portable fields.
+func portable(v any, fields []string) (doc, error) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var all map[string]json.RawMessage
+	if err := json.Unmarshal(data, &all); err != nil {
+		return nil, err
+	}
+	d := doc{}
+	for _, f := range fields {
+		if raw, ok := all[f]; ok && !isNull(raw) {
+			d[f] = raw
+		}
+	}
+	return d, nil
+}
+
+func isNull(raw json.RawMessage) bool { return len(raw) == 0 || string(raw) == "null" }
+
+// applyPortable sets dst's portable fields to d's: each field d lacks is
+// cleared. dst points to a struct.
+func applyPortable(dst any, d doc, fields []string) error {
+	data, err := json.Marshal(dst)
+	if err != nil {
+		return err
+	}
+	var all map[string]json.RawMessage
+	if err := json.Unmarshal(data, &all); err != nil {
+		return err
+	}
+	for _, f := range fields {
+		if raw, ok := d[f]; ok && !isNull(raw) {
+			all[f] = raw
+		} else {
+			delete(all, f)
+		}
+	}
+	out, err := json.Marshal(all)
+	if err != nil {
+		return err
+	}
+	rv := reflect.ValueOf(dst).Elem()
+	rv.Set(reflect.Zero(rv.Type()))
+	return json.Unmarshal(out, dst)
+}
+
+// fieldEqual compares two fields' values as JSON: documents saved
+// indented (the receipt, the view) hold the same values with other
+// spacing.
+func fieldEqual(a, b json.RawMessage) bool {
+	if isNull(a) || isNull(b) {
+		return isNull(a) && isNull(b)
+	}
+	return bytes.Equal(compactJSON(a), compactJSON(b))
+}
+
+func compactJSON(raw json.RawMessage) []byte {
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, raw); err != nil {
+		return raw
+	}
+	return buf.Bytes()
+}
+
+func docEqual(a, b doc) bool {
+	for k, v := range a {
+		if !fieldEqual(v, b[k]) {
+			return false
+		}
+	}
+	for k, v := range b {
+		if !fieldEqual(v, a[k]) {
+			return false
+		}
+	}
+	return true
+}
+
+// merge3 merges local and remote fields three ways against base: a field
+// one side changed takes that side's value. It returns the merged fields,
+// the fields both changed differently, and the fields now agreed (the
+// remote's value where the merge took it or both agree, else base's).
+func merge3(base, local, rem doc) (merged doc, conflicts []string, agreed doc) {
+	merged, agreed = doc{}, doc{}
+	names := map[string]bool{}
+	for _, d := range []doc{base, local, rem} {
+		for k := range d {
+			names[k] = true
+		}
+	}
+	for _, k := range slices.Sorted(mapsKeys(names)) {
+		b, l, r := base[k], local[k], rem[k]
+		var m json.RawMessage
+		switch {
+		case fieldEqual(l, r):
+			m = l
+		case fieldEqual(l, b):
+			m = r
+		case fieldEqual(r, b):
+			m = l
+		default:
+			conflicts = append(conflicts, k)
+			m = l
+		}
+		if !isNull(m) {
+			merged[k] = m
+		}
+		a := b
+		if fieldEqual(m, r) {
+			a = r
+		}
+		if !isNull(a) {
+			agreed[k] = a
+		}
+	}
+	return merged, conflicts, agreed
+}
+
+func mapsKeys[K comparable, V any](m map[K]V) func(func(K) bool) {
+	return func(yield func(K) bool) {
+		for k := range m {
+			if !yield(k) {
+				return
+			}
+		}
+	}
+}
+
+// portableIdentity reports whether a project's identity names a network
+// location, so it may leave the machine: a URL with a host (not file:),
+// or host:path.
+func portableIdentity(kind, identity string) bool {
+	if kind != IdentityRemote || identity == "" || filepath.IsAbs(identity) || strings.HasPrefix(identity, "/") {
+		return false
+	}
+	if u, err := url.Parse(identity); err == nil && u.Scheme != "" {
+		return u.Scheme != "file" && u.Host != ""
+	}
+	// host:path, as Git takes it: a colon before any slash.
+	colon := strings.IndexByte(identity, ':')
+	slash := strings.IndexByte(identity, '/')
+	return colon > 0 && (slash < 0 || colon < slash)
+}
+
+// Portable documents of local objects.
+
+func worktreeDoc(w *Worktree) (doc, error) { return portable(w, worktreeFields) }
+func threadDoc(t *Thread) (doc, error)     { return portable(t, threadFields) }
+
+func projectDoc(p *Project) (doc, error) {
+	q := Project{IdentityKind: p.IdentityKind}
+	if portableIdentity(p.IdentityKind, p.Identity) {
+		q.Identity = p.Identity
+	}
+	return portable(&q, projectFields)
+}
+
+// Configuration.
+
+func (e *Engine) remoteFile(name, file string) (string, error) {
+	dir, err := e.s.RemoteDir(name)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, file), nil
+}
+
+// Remote returns the configuration of the remote named name.
+func (e *Engine) Remote(name string) (*RemoteConfig, error) {
+	p, err := e.remoteFile(name, remoteConfigFile)
+	if err != nil {
+		return nil, err
+	}
+	var c RemoteConfig
+	if err := store.ReadJSON(p, &c); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("remote %s: %w", name, ErrNoRemote)
+		}
+		return nil, err
+	}
+	return &c, nil
+}
+
+// Remotes returns every configured remote, by name.
+func (e *Engine) Remotes() ([]RemoteConfig, error) {
+	ents, err := os.ReadDir(filepath.Join(e.s.Root(), "remotes"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []RemoteConfig
+	for _, ent := range ents {
+		if !ent.IsDir() || store.CheckObjectID(ent.Name()) != nil {
+			continue
+		}
+		c, err := e.Remote(ent.Name())
+		if errors.Is(err, ErrNoRemote) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *c)
+	}
+	return out, nil
+}
+
+// RemoteName returns name, or with name empty the only remote's name.
+func (e *Engine) RemoteName(name string) (string, error) {
+	if name != "" {
+		return name, nil
+	}
+	all, err := e.Remotes()
+	if err != nil {
+		return "", err
+	}
+	if len(all) != 1 {
+		return "", fmt.Errorf("%w: there are %d remotes; name one", ErrNoRemote, len(all))
+	}
+	return all[0].Name, nil
+}
+
+// openRemote opens a configured remote and checks its format.
+func (e *Engine) openRemote(ctx context.Context, c *RemoteConfig) (remote.Remote, error) {
+	var r remote.Remote
+	switch {
+	case e.remoteOpener != nil:
+		var err error
+		if r, err = e.remoteOpener(c); err != nil {
+			return nil, err
+		}
+	case c.Kind == RemoteKindFolder:
+		f, err := remote.OpenFolder(c.Path)
+		if err != nil {
+			return nil, fmt.Errorf("remote %s: %w", c.Name, err)
+		}
+		r = f
+	default:
+		return nil, fmt.Errorf("remote %s has unknown kind %q", c.Name, c.Kind)
+	}
+	data, err := remote.ReadAll(ctx, r, remoteFormatKey)
+	if err != nil {
+		return nil, fmt.Errorf("remote %s: reading its format: %w", c.Name, err)
+	}
+	if err := checkFormat(data); err != nil {
+		return nil, fmt.Errorf("remote %s: %w", c.Name, err)
+	}
+	return r, nil
+}
+
+func checkFormat(data []byte) error {
+	var f struct {
+		Format int `json:"format"`
+	}
+	if err := json.Unmarshal(data, &f); err != nil || f.Format != RemoteFormat {
+		return fmt.Errorf("unknown remote format %s (this version reads %d)", bytes.TrimSpace(data), RemoteFormat)
+	}
+	return nil
+}
+
+func formatObject() []byte {
+	return []byte(fmt.Sprintf("{\"format\":%d}\n", RemoteFormat))
+}
+
+// RemoteAdd adds a folder remote named name at dir, creating the folder
+// and its format if it is missing or empty.
+func (e *Engine) RemoteAdd(ctx context.Context, name, dir string) (*RemoteConfig, error) {
+	unlock, err := e.s.LockRemote(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if _, err := e.Remote(name); err == nil {
+		return nil, fmt.Errorf("remote %s: %w", name, ErrRemoteExists)
+	} else if !errors.Is(err, ErrNoRemote) {
+		return nil, err
+	}
+	// A folder without a configuration holds nothing to keep.
+	if old, err := e.s.RemoteDir(name); err != nil {
+		return nil, err
+	} else if err := e.s.RemoveTree(old); err != nil {
+		return nil, err
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	if within(abs, e.s.Root()) || within(e.s.Root(), abs) {
+		return nil, fmt.Errorf("a remote can't be inside PairDB, or hold it: %s", abs)
+	}
+	f, err := remote.CreateFolder(abs)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := f.PutIfAbsent(ctx, remoteFormatKey, bytes.NewReader(formatObject())); err != nil {
+		return nil, err
+	}
+	data, err := remote.ReadAll(ctx, f, remoteFormatKey)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkFormat(data); err != nil {
+		return nil, err
+	}
+	c := &RemoteConfig{Name: name, Kind: RemoteKindFolder, Path: f.Dir()}
+	p, err := e.remoteFile(name, remoteConfigFile)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.s.WriteJSON(p, c); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// ErrPullPendingHere is returned by RemoteRemove for the remote an
+// unfinished pull's journal names.
+var ErrPullPendingHere = errors.New("an interrupted pull from this remote must be finished first: run pair-tree remote pull")
+
+// RemoteRemove forgets the remote named name on this machine. The remote
+// keeps everything.
+func (e *Engine) RemoteRemove(ctx context.Context, name string) error {
+	unlock, err := e.s.LockRemote(ctx, name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, err := e.Remote(name); err != nil {
+		return err
+	}
+	j, err := e.readJournal()
+	if err != nil {
+		return err
+	}
+	if j != nil && j.Remote == name {
+		return fmt.Errorf("remote %s: %w", name, ErrPullPendingHere)
+	}
+	dir, err := e.s.RemoteDir(name)
+	if err != nil {
+		return err
+	}
+	// One rename hides the whole folder: the configuration, receipt and
+	// cache go together.
+	return e.s.RemoveTree(dir)
+}
+
+// remoteSession takes a remote's lock and opens it.
+func (e *Engine) remoteSession(ctx context.Context, name string) (*RemoteConfig, remote.Remote, func() error, error) {
+	unlock, err := e.s.LockRemote(ctx, name)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	c, err := e.Remote(name)
+	if err != nil {
+		unlock()
+		return nil, nil, nil, err
+	}
+	r, err := e.openRemote(ctx, c)
+	if err != nil {
+		unlock()
+		return nil, nil, nil, err
+	}
+	return c, r, unlock, nil
+}
+
+func (e *Engine) readReceipt(name string) (*receipt, error) {
+	p, err := e.remoteFile(name, remoteReceiptFile)
+	if err != nil {
+		return nil, err
+	}
+	var r receipt
+	if err := store.ReadJSON(p, &r); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return &receipt{Agreed: map[string]doc{}}, nil
+		}
+		return nil, err
+	}
+	if r.Agreed == nil {
+		r.Agreed = map[string]doc{}
+	}
+	return &r, nil
+}
+
+func (e *Engine) saveReceipt(name string, r *receipt) error {
+	p, err := e.remoteFile(name, remoteReceiptFile)
+	if err != nil {
+		return err
+	}
+	return e.s.WriteJSON(p, r)
+}
+
+// saveView caches the remote's state; a failure only costs a rebuild.
+func (e *Engine) saveView(name string, v *remoteView) {
+	p, err := e.remoteFile(name, remoteViewFile)
+	if err == nil {
+		_ = e.s.WriteJSON(p, v)
+	}
+}
+
+// readGen reads generation n, or nil if it doesn't exist.
+func readGen(ctx context.Context, r remote.Remote, n int64) (*generation, string, error) {
+	data, err := remote.ReadAll(ctx, r, genKey(n))
+	if errors.Is(err, remote.ErrNotFound) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	var g generation
+	if err := json.Unmarshal(data, &g); err != nil {
+		return nil, "", fmt.Errorf("%w: generation %d: %v", ErrRemoteChanged, n, err)
+	}
+	return &g, sha(data), nil
+}
+
+// loadView returns the remote's state at the receipt's generation: the
+// cache if it matches, else replayed from generation 1.
+func (e *Engine) loadView(ctx context.Context, name string, r remote.Remote, rec *receipt) (*remoteView, error) {
+	p, err := e.remoteFile(name, remoteViewFile)
+	if err != nil {
+		return nil, err
+	}
+	// The remote must still hold the generation this machine last read:
+	// a folder replaced by another remote mustn't pass for this one.
+	if rec.Gen > 0 {
+		g, digest, err := readGen(ctx, r, rec.Gen)
+		if err != nil {
+			return nil, err
+		}
+		if g == nil {
+			return nil, fmt.Errorf("%w: generation %d is gone", ErrRemoteChanged, rec.Gen)
+		}
+		if digest != rec.Digest {
+			return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, rec.Gen)
+		}
+	}
+	var v remoteView
+	if err := store.ReadJSON(p, &v); err == nil && v.Gen == rec.Gen && v.Digest == rec.Digest && v.Logs != nil && v.Docs != nil && v.Starts != nil {
+		return &v, nil
+	}
+	nv := newView()
+	for n := int64(1); n <= rec.Gen; n++ {
+		g, digest, err := readGen(ctx, r, n)
+		if err != nil {
+			return nil, err
+		}
+		if g == nil {
+			return nil, fmt.Errorf("%w: generation %d is gone", ErrRemoteChanged, n)
+		}
+		if err := nv.apply(g, digest); err != nil {
+			return nil, err
+		}
+	}
+	if nv.Digest != rec.Digest {
+		return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, rec.Gen)
+	}
+	return nv, nil
+}
+
+// fetchGens applies to v every generation after its own, and returns how
+// many there were.
+func fetchGens(ctx context.Context, r remote.Remote, v *remoteView) (int, error) {
+	n := 0
+	for {
+		g, digest, err := readGen(ctx, r, v.Gen+1)
+		if err != nil {
+			return n, err
+		}
+		if g == nil {
+			return n, nil
+		}
+		if err := v.apply(g, digest); err != nil {
+			return n, err
+		}
+		n++
+	}
+}
+
+// The local snapshot.
+
+// localBatch is a complete batch of a local log.
+type localBatch struct {
+	ID      string
+	SHA     string
+	Records []json.RawMessage
+}
+
+// localDB is what push, pull and status compare with a remote: every
+// published thread, worktree and project, and their logs' batches.
+type localDB struct {
+	threads   map[string]*Thread
+	worktrees map[string]*Worktree
+	projects  map[string]*Project
+	logs      map[string][]localBatch
+}
+
+// batchObject returns the remote object of a batch.
+func batchObject(id string, records []json.RawMessage) ([]byte, error) {
+	if records == nil {
+		records = []json.RawMessage{}
+	}
+	return json.Marshal(struct {
+		Batch   string            `json:"batch"`
+		Records []json.RawMessage `json:"records"`
+	}{id, records})
+}
+
+// parseBatchObject decodes a batch object, checking it names batch id.
+func parseBatchObject(data []byte, id string) ([]json.RawMessage, error) {
+	var b struct {
+		Batch   string            `json:"batch"`
+		Records []json.RawMessage `json:"records"`
+	}
+	if err := json.Unmarshal(data, &b); err != nil {
+		return nil, err
+	}
+	if b.Batch != id {
+		return nil, fmt.Errorf("batch object names batch %q, not %q", b.Batch, id)
+	}
+	for _, r := range b.Records {
+		line, err := store.EncodeRecord(id, r)
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(line, r) {
+			return nil, fmt.Errorf("batch %s holds a record that isn't a log line", id)
+		}
+	}
+	return b.Records, nil
+}
+
+func (e *Engine) readLog(log *store.Log) ([]localBatch, error) {
+	var out []localBatch
+	err := log.ReadBatches(func(b store.Batch) error {
+		obj, err := batchObject(b.ID, b.Records)
+		if err != nil {
+			return err
+		}
+		out = append(out, localBatch{ID: b.ID, SHA: sha(obj), Records: b.Records})
+		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	return out, err
+}
+
+// readLocal reads every published thread, worktree and project and their
+// logs.
+func (e *Engine) readLocal() (*localDB, error) {
+	db := &localDB{threads: map[string]*Thread{}, worktrees: map[string]*Worktree{}, projects: map[string]*Project{}, logs: map[string][]localBatch{}}
+	threads, err := e.readThreads()
+	if err != nil {
+		return nil, err
+	}
+	for i := range threads {
+		t := &threads[i]
+		db.threads[t.ID] = t
+		log, err := e.eventsLog(t.ID)
+		if err != nil {
+			return nil, err
+		}
+		if db.logs[threadKey(t.ID)], err = e.readLog(log); err != nil {
+			return nil, err
+		}
+	}
+	wts, err := e.listWorktrees("", true)
+	if err != nil {
+		return nil, err
+	}
+	for i := range wts {
+		w := &wts[i]
+		db.worktrees[w.ID] = w
+		log, err := e.s.WorktreeLog(w.ID, EditsLog)
+		if err != nil {
+			return nil, err
+		}
+		if db.logs[worktreeKey(w.ID)], err = e.readLog(log); err != nil {
+			return nil, err
+		}
+	}
+	ents, err := os.ReadDir(filepath.Join(e.s.Root(), "projects"))
+	if err != nil {
+		return nil, err
+	}
+	for _, ent := range ents {
+		if !ent.IsDir() || !store.HasPrefix(ent.Name(), store.PrefixProject) {
+			continue
+		}
+		p, err := e.Project(ent.Name())
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		db.projects[p.ID] = p
+		log, err := e.s.ProjectLog(p.ID, CommitAliasesLog)
+		if err != nil {
+			return nil, err
+		}
+		if db.logs[aliasesKey(p.ID)], err = e.readLog(log); err != nil {
+			return nil, err
+		}
+	}
+	for k, b := range db.logs {
+		if len(b) == 0 {
+			delete(db.logs, k)
+		}
+	}
+	return db, nil
+}
+
+// has reports whether the object key exists locally.
+func (db *localDB) has(k string) bool {
+	kind, id, err := parseObjectKey(k)
+	if err != nil {
+		return false
+	}
+	switch kind {
+	case objWorktree:
+		return db.worktrees[id] != nil
+	case objThread:
+		return db.threads[id] != nil
+	}
+	return db.projects[id] != nil
+}
+
+// docOf returns the local object's portable fields.
+func (db *localDB) docOf(k string) (doc, error) {
+	kind, id, err := parseObjectKey(k)
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case objWorktree:
+		return worktreeDoc(db.worktrees[id])
+	case objThread:
+		return threadDoc(db.threads[id])
+	}
+	return projectDoc(db.projects[id])
+}
+
+// logsOf returns the log keys of an object.
+func logsOf(k string) []string {
+	kind, id, _ := parseObjectKey(k)
+	if kind == objProject {
+		return []string{aliasesKey(id)}
+	}
+	return []string{k}
+}
+
+// recordHashes returns the blobs a worktree log's records name.
+func recordHashes(records []json.RawMessage, into map[string]bool) error {
+	for _, raw := range records {
+		var r struct {
+			Kind   string `json:"kind"`
+			Before *Entry `json:"before"`
+			After  *Entry `json:"after"`
+		}
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return err
+		}
+		if r.Kind != KindEdit {
+			continue
+		}
+		entryHashes(r.Before, into)
+		entryHashes(r.After, into)
+	}
+	return nil
+}
+
+// entryHashes adds the blobs an entry names: as gc marks them.
+func entryHashes(ent *Entry, into map[string]bool) {
+	if ent == nil {
+		return
+	}
+	switch ent.Type {
+	case TypeFile, TypeSymlink:
+		into[ent.Hash] = true
+	case TypeConflict:
+		if ent.Merged != "" {
+			into[ent.Merged] = true
+		}
+		for _, side := range []*Entry{ent.Base, ent.Ours, ent.Theirs} {
+			entryHashes(side, into)
+		}
+	case TypeTree:
+		for _, sub := range ent.Tree {
+			entryHashes(&sub, into)
+		}
+	}
+}
+
+// readJournal reads an unfinished pull's journal, or nil.
+func (e *Engine) readJournal() (*pullJournal, error) {
+	var j pullJournal
+	if err := store.ReadJSON(e.s.PullPendingPath(), &j); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &j, nil
+}

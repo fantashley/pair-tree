@@ -1,0 +1,571 @@
+package engine
+
+import (
+	"bytes"
+	"compress/zlib"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+
+	"github.com/fantashley/pair-tree/internal/remote"
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+// PushOptions are RemotePush's options.
+type PushOptions struct {
+	// DryRun computes what would be published and uploads nothing.
+	DryRun bool
+}
+
+// PushResult is what a push published (or, with DryRun, would).
+type PushResult struct {
+	Remote   string `json:"remote"`
+	Gen      int64  `json:"gen"`
+	UpToDate bool   `json:"up_to_date,omitempty"`
+	DryRun   bool   `json:"dry_run,omitempty"`
+	// Logs counts the batches published per log.
+	Logs map[string]int `json:"logs,omitempty"`
+	// Docs are the objects whose portable fields were published.
+	Docs []string `json:"docs,omitempty"`
+	// Blobs counts the blobs uploaded; Present those the remote had.
+	Blobs   int `json:"blobs"`
+	Present int `json:"present"`
+}
+
+// pushPlan is what a push publishes.
+type pushPlan struct {
+	logs    map[string]genLog
+	records map[string][]localBatch // the new batches, per log
+	docs    map[string]doc
+	starts  map[string][]byte // new worktrees' start.json
+	blobs   map[string]bool
+}
+
+func (p *pushPlan) empty() bool {
+	return len(p.logs) == 0 && len(p.docs) == 0 && len(p.starts) == 0
+}
+
+// RemotePush publishes every thread, worktree and project to the remote
+// named name: see docs/DESIGN.md, "Push".
+func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) (*PushResult, error) {
+	_, r, unlock, err := e.remoteSession(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	rec, err := e.readReceipt(name)
+	if err != nil {
+		return nil, err
+	}
+	if !opts.DryRun {
+		if rec, err = e.finishPush(ctx, name, r, rec); err != nil {
+			return nil, err
+		}
+	}
+	view, err := e.loadView(ctx, name, r, rec)
+	if err != nil {
+		return nil, err
+	}
+	res := &PushResult{Remote: name, Gen: view.Gen, DryRun: opts.DryRun}
+	// 1. Everything on the remote must be pulled first.
+	if ok, err := r.Exists(ctx, genKey(view.Gen+1)); err != nil {
+		return nil, err
+	} else if ok {
+		return nil, ErrRemoteAhead
+	}
+
+	// 2. A consistent snapshot, under the guard held exclusive.
+	ex, err := e.s.LockExclusive(ctx, false)
+	if err != nil {
+		return nil, err
+	}
+	db, err := e.readLocal()
+	if err == nil {
+		err = e.checkPushable(db)
+	}
+	if rerr := ex.Release(); err == nil {
+		err = rerr
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	// 3. Compare.
+	plan, err := e.planPush(db, view, rec)
+	if err != nil {
+		return nil, err
+	}
+	if plan.empty() {
+		res.UpToDate = true
+		if !opts.DryRun {
+			if err := e.saveReceipt(name, rec); err != nil {
+				return nil, err
+			}
+			e.saveView(name, view)
+		}
+		return res, nil
+	}
+	res.Logs = map[string]int{}
+	for k, l := range plan.logs {
+		res.Logs[k] = len(l.Batches)
+	}
+	res.Docs = slices.Sorted(mapsKeys(plan.docs))
+	if opts.DryRun {
+		res.Blobs = len(plan.blobs)
+		return res, nil
+	}
+
+	// 4. Upload, holding the guard shared so gc keeps the blobs.
+	held, err := e.s.Lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer held.Release()
+	for _, h := range slices.Sorted(mapsKeys(plan.blobs)) {
+		ok, err := r.Exists(ctx, blobKey(h))
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			res.Present++
+			continue
+		}
+		data, err := e.s.GetBlob(h)
+		if errors.Is(err, store.ErrBlobNotFound) {
+			return nil, fmt.Errorf("%w: blob %s is gone", ErrPushChanged, h)
+		}
+		if err != nil {
+			return nil, err
+		}
+		var buf bytes.Buffer
+		zw := zlib.NewWriter(&buf)
+		if _, err := zw.Write(data); err != nil {
+			return nil, err
+		}
+		if err := zw.Close(); err != nil {
+			return nil, err
+		}
+		if _, err := r.PutIfAbsent(ctx, blobKey(h), &buf); err != nil {
+			return nil, err
+		}
+		res.Blobs++
+	}
+	if err := e.atStep("remote-push-blobs"); err != nil {
+		return nil, err
+	}
+	for _, wt := range slices.Sorted(mapsKeys(plan.starts)) {
+		if err := putImmutable(ctx, r, startKey(wt), plan.starts[wt]); err != nil {
+			return nil, err
+		}
+	}
+	for _, k := range slices.Sorted(mapsKeys(plan.records)) {
+		for _, b := range plan.records[k] {
+			obj, err := batchObject(b.ID, b.Records)
+			if err != nil {
+				return nil, err
+			}
+			if err := putImmutable(ctx, r, batchKey(k, b.ID), obj); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := e.atStep("remote-push-objects"); err != nil {
+		return nil, err
+	}
+
+	// 5. The generation.
+	g := &generation{Format: RemoteFormat, Gen: view.Gen + 1, Prev: view.Digest, Time: e.now(), Logs: plan.logs, Docs: plan.docs}
+	if len(plan.starts) > 0 {
+		g.Starts = map[string]string{}
+		for wt, data := range plan.starts {
+			g.Starts[wt] = sha(data)
+		}
+	}
+	data, err := json.Marshal(g)
+	if err != nil {
+		return nil, err
+	}
+	// The intent first: if the generation is created but the receipt
+	// isn't saved, the next push or pull finds it and records it as this
+	// machine's, so the fields it published are agreed ones.
+	if err := e.savePushIntent(name, &pushIntent{Gen: g.Gen, Data: data}); err != nil {
+		return nil, err
+	}
+	if err := e.atStep("remote-push-intent"); err != nil {
+		return nil, err
+	}
+	created, err := r.PutIfAbsent(ctx, genKey(g.Gen), bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	if !created {
+		if err := e.removePushIntent(name); err != nil {
+			return nil, err
+		}
+		return nil, ErrRemoteAhead
+	}
+	if err := view.apply(g, sha(data)); err != nil {
+		return nil, err
+	}
+	if err := e.atStep("remote-push-gen"); err != nil {
+		return nil, err
+	}
+
+	// 6. The receipt, then the intent goes.
+	advanceReceipt(rec, g, sha(data))
+	if err := e.saveReceipt(name, rec); err != nil {
+		return nil, err
+	}
+	if err := e.atStep("remote-push-receipt"); err != nil {
+		return nil, err
+	}
+	if err := e.removePushIntent(name); err != nil {
+		return nil, err
+	}
+	e.saveView(name, view)
+	res.Gen = view.Gen
+	return res, nil
+}
+
+// advanceReceipt records generation g, this machine's own, in rec: its
+// fields were this machine's, so they are agreed.
+func advanceReceipt(rec *receipt, g *generation, digest string) {
+	rec.Gen, rec.Digest = g.Gen, digest
+	for k, d := range g.Docs {
+		rec.Agreed[k] = d
+	}
+}
+
+// pushIntent is remotes/<name>/push-pending.json: the generation a push
+// is about to create, saved before it tries.
+type pushIntent struct {
+	Gen  int64  `json:"gen"`
+	Data []byte `json:"data"` // the generation object's bytes
+}
+
+const remotePushIntentFile = "push-pending.json"
+
+func (e *Engine) savePushIntent(name string, in *pushIntent) error {
+	p, err := e.remoteFile(name, remotePushIntentFile)
+	if err != nil {
+		return err
+	}
+	return e.s.WriteJSON(p, in)
+}
+
+func (e *Engine) removePushIntent(name string) error {
+	p, err := e.remoteFile(name, remotePushIntentFile)
+	if err != nil {
+		return err
+	}
+	if err := e.s.RemoveFile(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// finishPush settles an interrupted push's intent, holding the remote's
+// lock: if the remote holds the generation it was about to create, or
+// every object that generation names is there and nobody took its
+// number, the receipt records it as this machine's (its fields agreed).
+// It returns the receipt to go on with.
+func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, rec *receipt) (*receipt, error) {
+	p, err := e.remoteFile(name, remotePushIntentFile)
+	if err != nil {
+		return nil, err
+	}
+	var in pushIntent
+	if err := store.ReadJSON(p, &in); errors.Is(err, fs.ErrNotExist) {
+		return rec, nil
+	} else if err != nil {
+		return nil, err
+	}
+	// The intent's rename may not be durable yet: it must be before a
+	// generation is created from it.
+	if err := store.SyncDir(filepath.Dir(p)); err != nil {
+		return nil, err
+	}
+	var g generation
+	if err := json.Unmarshal(in.Data, &g); err != nil || g.Gen != in.Gen {
+		return nil, fmt.Errorf("%s is damaged: %v", p, err)
+	}
+	if g.Gen != rec.Gen+1 || g.Prev != rec.Digest {
+		// The receipt is past it already.
+		return rec, e.removePushIntent(name)
+	}
+	if j, err := e.readJournal(); err != nil {
+		return nil, err
+	} else if j != nil {
+		return nil, store.ErrPullPending
+	}
+	// The remote must be the one this machine last read.
+	if rec.Gen > 0 {
+		have, digest, err := readGen(ctx, r, rec.Gen)
+		if err != nil {
+			return nil, err
+		}
+		if have == nil || digest != rec.Digest {
+			return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, rec.Gen)
+		}
+	}
+	have, err := remote.ReadAll(ctx, r, genKey(g.Gen))
+	switch {
+	case errors.Is(err, remote.ErrNotFound):
+		ok, err := genComplete(ctx, r, &g)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			// Not this remote's objects (or not all of them): a fresh
+			// push uploads them again.
+			return rec, e.removePushIntent(name)
+		}
+		created, err := r.PutIfAbsent(ctx, genKey(g.Gen), bytes.NewReader(in.Data))
+		if err != nil {
+			return nil, err
+		}
+		if !created {
+			return e.finishPush(ctx, name, r, rec) // someone raced: look again
+		}
+	case err != nil:
+		return nil, err
+	case !bytes.Equal(have, in.Data):
+		// Another machine took the number: nothing was published.
+		return rec, e.removePushIntent(name)
+	}
+	next := &receipt{Agreed: map[string]doc{}}
+	for k, d := range rec.Agreed {
+		next.Agreed[k] = d
+	}
+	advanceReceipt(next, &g, sha(in.Data))
+	if err := e.saveReceipt(name, next); err != nil {
+		return nil, err
+	}
+	return next, e.removePushIntent(name)
+}
+
+// genComplete reports whether the remote holds every object g names, and
+// the blobs those name, with the digests g gives.
+func genComplete(ctx context.Context, r remote.Remote, g *generation) (bool, error) {
+	hashes := map[string]bool{}
+	for _, k := range slices.Sorted(mapsKeys(g.Logs)) {
+		kind, _, err := parseLogKey(k)
+		if err != nil {
+			return false, nil
+		}
+		for _, b := range g.Logs[k].Batches {
+			data, err := remote.ReadAll(ctx, r, batchKey(k, b.ID))
+			if errors.Is(err, remote.ErrNotFound) {
+				return false, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			if sha(data) != b.SHA {
+				return false, nil
+			}
+			if kind != objWorktree {
+				continue
+			}
+			recs, err := parseBatchObject(data, b.ID)
+			if err != nil {
+				return false, nil
+			}
+			if err := recordHashes(recs, hashes); err != nil {
+				return false, nil
+			}
+		}
+	}
+	for _, wt := range slices.Sorted(mapsKeys(g.Starts)) {
+		data, err := remote.ReadAll(ctx, r, startKey(wt))
+		if errors.Is(err, remote.ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if sha(data) != g.Starts[wt] {
+			return false, nil
+		}
+		var st Start
+		if err := json.Unmarshal(data, &st); err != nil {
+			return false, nil
+		}
+		for _, ent := range st.Manifest {
+			entryHashes(&ent, hashes)
+		}
+	}
+	for _, h := range slices.Sorted(mapsKeys(hashes)) {
+		ok, err := r.Exists(ctx, blobKey(h))
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+// putImmutable creates key with data, or checks that the object there
+// already holds data (an earlier, interrupted push's).
+func putImmutable(ctx context.Context, r remote.Remote, key string, data []byte) error {
+	created, err := r.PutIfAbsent(ctx, key, bytes.NewReader(data))
+	if err != nil || created {
+		return err
+	}
+	have, err := remote.ReadAll(ctx, r, key)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(have, data) {
+		return fmt.Errorf("%w: %s holds other contents", ErrRemoteChanged, key)
+	}
+	return nil
+}
+
+// checkPushable refuses a snapshot with an operation left half done.
+func (e *Engine) checkPushable(db *localDB) error {
+	ref := &RemoteRefusal{Op: "push"}
+	for _, id := range slices.Sorted(mapsKeys(db.threads)) {
+		for _, f := range []string{RevertFile, DeleteFile, RenameFile} {
+			p, err := e.threadPath(id, f)
+			if err != nil {
+				return err
+			}
+			if _, err := os.Lstat(p); err == nil {
+				ref.Busy = append(ref.Busy, fmt.Sprintf("%s (an unfinished %s)", id, f))
+			}
+		}
+	}
+	for _, id := range slices.Sorted(mapsKeys(db.worktrees)) {
+		w := db.worktrees[id]
+		if w.PendingEvent != nil {
+			ref.Busy = append(ref.Busy, id+" (a pending owner event)")
+		}
+		if w.ReservedBy != "" {
+			ref.Busy = append(ref.Busy, id+" (reserved by a revert)")
+		}
+	}
+	if !ref.empty() {
+		return ref
+	}
+	return nil
+}
+
+// localDocFor returns the portable fields a local object publishes. A
+// tombstoned worktree publishes no owner of its own: the remote's stays.
+func (db *localDB) localDocFor(k string, rem doc) (doc, error) {
+	d, err := db.docOf(k)
+	if err != nil {
+		return nil, err
+	}
+	kind, id, _ := parseObjectKey(k)
+	if kind == objWorktree && db.worktrees[id].Tombstone {
+		delete(d, "owner")
+		if o, ok := rem["owner"]; ok {
+			d["owner"] = o
+		}
+	}
+	return d, nil
+}
+
+func (e *Engine) planPush(db *localDB, view *remoteView, rec *receipt) (*pushPlan, error) {
+	plan := &pushPlan{logs: map[string]genLog{}, records: map[string][]localBatch{}, docs: map[string]doc{}, starts: map[string][]byte{}, blobs: map[string]bool{}}
+	ref := &RemoteRefusal{Op: "push"}
+	for _, k := range slices.Sorted(mapsKeys(db.logs)) {
+		local, rem := db.logs[k], view.Logs[k]
+		if !batchPrefix(rem, local) {
+			ref.Diverged = append(ref.Diverged, k)
+			continue
+		}
+		if len(local) == len(rem) {
+			continue
+		}
+		add := local[len(rem):]
+		gl := genLog{From: len(rem)}
+		for _, b := range add {
+			gl.Batches = append(gl.Batches, viewBatch{ID: b.ID, SHA: b.SHA})
+		}
+		plan.logs[k] = gl
+		plan.records[k] = add
+		if kind, _, _ := parseLogKey(k); kind == objWorktree {
+			for _, b := range add {
+				if err := recordHashes(b.Records, plan.blobs); err != nil {
+					return nil, fmt.Errorf("%s: %w", k, err)
+				}
+			}
+		}
+	}
+	var keys []string
+	for id := range db.threads {
+		keys = append(keys, threadKey(id))
+	}
+	for id := range db.worktrees {
+		keys = append(keys, worktreeKey(id))
+	}
+	for id := range db.projects {
+		keys = append(keys, projectKey(id))
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		rem, onRemote := view.Docs[k]
+		d, err := db.localDocFor(k, rem)
+		if err != nil {
+			return nil, err
+		}
+		if onRemote && docEqual(d, rem) {
+			rec.Agreed[k] = rem
+			continue
+		}
+		plan.docs[k] = d
+	}
+	for _, id := range slices.Sorted(mapsKeys(db.worktrees)) {
+		if _, ok := view.Starts[id]; ok {
+			continue
+		}
+		p, err := e.worktreePath(id, StartFile)
+		if err != nil {
+			return nil, err
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return nil, err
+		}
+		var st Start
+		if err := json.Unmarshal(data, &st); err != nil {
+			return nil, fmt.Errorf("%s: %w", p, err)
+		}
+		for _, ent := range st.Manifest {
+			entryHashes(&ent, plan.blobs)
+		}
+		plan.starts[id] = data
+		if _, ok := plan.docs[worktreeKey(id)]; !ok {
+			d, err := db.localDocFor(worktreeKey(id), nil)
+			if err != nil {
+				return nil, err
+			}
+			plan.docs[worktreeKey(id)] = d
+		}
+	}
+	if !ref.empty() {
+		return nil, ref
+	}
+	return plan, nil
+}
+
+// batchPrefix reports whether a is a prefix of b: the same batch IDs with
+// the same digests.
+func batchPrefix(a []viewBatch, b []localBatch) bool {
+	if len(a) > len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].SHA != b[i].SHA {
+			return false
+		}
+	}
+	return true
+}

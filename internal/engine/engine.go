@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/fantashley/pair-tree/internal/proc"
+	"github.com/fantashley/pair-tree/internal/remote"
 	"github.com/fantashley/pair-tree/internal/store"
 )
 
@@ -35,6 +36,9 @@ type Engine struct {
 	// clone, if set, replaces the system's file cloning in mounts (see
 	// cloneFunc). Tests set it.
 	clone cloneFunc
+	// remoteOpener, if set, opens remotes instead of their backends.
+	// Tests set it.
+	remoteOpener func(*RemoteConfig) (remote.Remote, error)
 }
 
 // failAt returns the failure Fail injects at name, if any.

@@ -1,0 +1,1101 @@
+package engine
+
+import (
+	"bytes"
+	"compress/zlib"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"time"
+
+	"github.com/fantashley/pair-tree/internal/remote"
+	"github.com/fantashley/pair-tree/internal/store"
+)
+
+// PullOptions are RemotePull's options.
+type PullOptions struct {
+	// DryRun plans the pull and changes nothing.
+	DryRun bool
+}
+
+// PullResult is what a pull brought in (or, with DryRun, would).
+type PullResult struct {
+	Remote    string `json:"remote"`
+	Gen       int64  `json:"gen"`
+	UpToDate  bool   `json:"up_to_date,omitempty"`
+	DryRun    bool   `json:"dry_run,omitempty"`
+	Recovered string `json:"recovered,omitempty"` // the remote of an interrupted pull it finished
+	// Appended counts the batches appended per log.
+	Appended map[string]int `json:"appended,omitempty"`
+	// Imported are the objects new to this machine; Docs those whose
+	// portable fields changed; Skipped those deleted here.
+	Imported []string `json:"imported,omitempty"`
+	Docs     []string `json:"docs,omitempty"`
+	Skipped  []string `json:"skipped,omitempty"`
+	Blobs    int      `json:"blobs"`
+}
+
+// pullJournal is remotes/pull-pending.json: everything an interrupted
+// pull needs to finish, without the remote.
+type pullJournal struct {
+	Remote  string            `json:"remote"`
+	Gen     int64             `json:"gen"`
+	Digest  string            `json:"digest"`
+	Starts  map[string][]byte `json:"starts,omitempty"`
+	Logs    []journalLog      `json:"logs,omitempty"`
+	Docs    []journalDoc      `json:"docs,omitempty"`
+	Receipt *receipt          `json:"receipt"`
+}
+
+type journalLog struct {
+	Key     string         `json:"key"`
+	From    int            `json:"from"`
+	Batches []journalBatch `json:"batches"`
+}
+
+type journalBatch struct {
+	ID      string            `json:"id"`
+	SHA     string            `json:"sha256"`
+	Records []json.RawMessage `json:"records"`
+}
+
+type journalDoc struct {
+	Key string          `json:"key"`
+	Doc json.RawMessage `json:"doc"`
+}
+
+// downloads holds what a pull fetched, verified.
+type downloads struct {
+	batches map[string][]json.RawMessage // by batch object key
+	starts  map[string][]byte            // by worktree
+	blobs   map[string][]byte            // by hash
+}
+
+// pullNeed is what a plan needs that isn't downloaded yet.
+type pullNeed struct {
+	batches map[string]string // batch object key → digest
+	starts  map[string]string // worktree → digest
+	blobs   map[string]bool
+}
+
+// has reports whether dl holds everything n names.
+func (dl *downloads) has(n *pullNeed) bool {
+	for k := range n.batches {
+		if _, ok := dl.batches[k]; !ok {
+			return false
+		}
+	}
+	for k := range n.starts {
+		if _, ok := dl.starts[k]; !ok {
+			return false
+		}
+	}
+	for k := range n.blobs {
+		if _, ok := dl.blobs[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (n *pullNeed) empty() bool {
+	return len(n.batches)+len(n.starts)+len(n.blobs) == 0
+}
+
+// pullPlan is a planned pull.
+type pullPlan struct {
+	journal  *pullJournal
+	blobs    []string // downloaded blobs to store
+	kept     []string // blobs already here, made durable with them
+	appended map[string]int
+	imported []string
+	docs     []string
+	skipped  []string
+}
+
+// RemotePull brings in every generation of the remote named name after
+// the receipt's: see docs/DESIGN.md, "Pull". An interrupted pull from any
+// remote is finished first.
+func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) (*PullResult, error) {
+	res := &PullResult{Remote: name, DryRun: opts.DryRun}
+	if !opts.DryRun {
+		recovered, err := e.recoverPull(ctx)
+		if err != nil {
+			return nil, err
+		}
+		res.Recovered = recovered
+	}
+	_, r, unlock, err := e.remoteSession(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	rec, err := e.readReceipt(name)
+	if err != nil {
+		return nil, err
+	}
+	if !opts.DryRun {
+		if rec, err = e.finishPush(ctx, name, r, rec); err != nil {
+			return nil, err
+		}
+	}
+	view, err := e.loadView(ctx, name, r, rec)
+	if err != nil {
+		return nil, err
+	}
+	nv := view.clone()
+	n, err := fetchGens(ctx, r, nv)
+	if err != nil {
+		return nil, err
+	}
+	res.Gen = nv.Gen
+	if n == 0 {
+		res.UpToDate = true
+		if !opts.DryRun {
+			e.saveView(name, nv)
+		}
+		return res, nil
+	}
+	// The objects the new generations touch.
+	touched := map[string]bool{}
+	for k := range nv.Logs {
+		if len(nv.Logs[k]) != len(view.Logs[k]) {
+			touched[objectOfLog(k)] = true
+		}
+	}
+	for k, d := range nv.Docs {
+		if old, ok := view.Docs[k]; !ok || !docEqual(old, d) {
+			touched[k] = true
+		}
+	}
+	for wt := range nv.Starts {
+		if _, ok := view.Starts[wt]; !ok {
+			touched[worktreeKey(wt)] = true
+		}
+	}
+
+	dl := &downloads{batches: map[string][]json.RawMessage{}, starts: map[string][]byte{}, blobs: map[string][]byte{}}
+	// Rounds that only download what the plan found it needs don't
+	// count: each fetches something new, so they end. Retries because
+	// PairDB changed between the plans do.
+	const maxRetries = 8
+	for range maxRetries {
+		// Plan without locks to learn what to download.
+		for {
+			db, err := e.readLocal()
+			if err != nil {
+				return nil, err
+			}
+			_, need, err := e.planPull(name, db, nv, rec, touched, dl, false)
+			if err != nil {
+				return nil, err
+			}
+			if need.empty() {
+				break
+			}
+			if dl.has(need) {
+				return nil, fmt.Errorf("pulling from %s: the plan needs what it has downloaded", name)
+			}
+			if err := download(ctx, r, need, dl); err != nil {
+				return nil, err
+			}
+		}
+		// Plan again under the guard held exclusive, and apply.
+		ex, err := e.s.LockExclusive(ctx, false)
+		if err != nil {
+			return nil, err
+		}
+		done, err := e.pullHeld(ctx, ex, name, nv, rec, touched, dl, opts, res)
+		if rerr := ex.Release(); err == nil {
+			err = rerr
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !done {
+			continue
+		}
+		if !opts.DryRun {
+			e.saveView(name, nv)
+		}
+		return res, nil
+	}
+	return nil, fmt.Errorf("pulling from %s: PairDB kept changing; try again", name)
+}
+
+// pullHeld plans and applies a pull holding the guard exclusive in ex. It
+// returns false if the plan needs more downloads.
+func (e *Engine) pullHeld(ctx context.Context, ex *store.Locks, name string, nv *remoteView, rec *receipt, touched map[string]bool, dl *downloads, opts PullOptions, res *PullResult) (bool, error) {
+	db, err := e.readLocal()
+	if err != nil {
+		return false, err
+	}
+	plan, need, err := e.planPull(name, db, nv, rec, touched, dl, true)
+	if err != nil {
+		return false, err
+	}
+	if !need.empty() {
+		return false, nil
+	}
+	res.Appended, res.Imported, res.Docs, res.Skipped, res.Blobs = plan.appended, plan.imported, plan.docs, plan.skipped, len(plan.blobs)
+	if opts.DryRun {
+		return true, nil
+	}
+	// Store the blobs before the journal names records that need them.
+	blobs := e.s.NewBlobBatch(ex)
+	for _, h := range plan.blobs {
+		if _, err := blobs.Put(dl.blobs[h]); err != nil {
+			return false, err
+		}
+	}
+	// A blob found here may be an interrupted writer's, not yet durable.
+	for _, h := range plan.kept {
+		if err := blobs.Keep(h); err != nil {
+			return false, err
+		}
+	}
+	if err := blobs.Commit(); err != nil {
+		return false, err
+	}
+	if err := e.atStep("remote-pull-blobs"); err != nil {
+		return false, err
+	}
+	data, err := json.Marshal(plan.journal)
+	if err != nil {
+		return false, err
+	}
+	if err := e.s.WriteFile(e.s.PullPendingPath(), data, 0o600); err != nil {
+		return false, err
+	}
+	if err := e.atStep("remote-pull-journal"); err != nil {
+		return false, err
+	}
+	return true, e.applyPull(ctx, plan.journal)
+}
+
+// recoverPull finishes an interrupted pull from its journal, and returns
+// the remote it was from ("" if there was none).
+func (e *Engine) recoverPull(ctx context.Context) (string, error) {
+	for {
+		j, err := e.readJournal()
+		if err != nil || j == nil {
+			return "", err
+		}
+		done, err := e.recoverPullFrom(ctx, j.Remote)
+		if err != nil || done {
+			return j.Remote, err
+		}
+		// The journal named another remote by the time the locks were
+		// held: start again with its lock.
+	}
+}
+
+// recoverPullFrom finishes the journal if it is still name's, holding
+// name's lock and the guard exclusive. It returns false if the journal
+// is another remote's now.
+func (e *Engine) recoverPullFrom(ctx context.Context, name string) (bool, error) {
+	unlock, err := e.s.LockRemote(ctx, name)
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	ex, err := e.s.LockExclusive(ctx, true)
+	if err != nil {
+		return false, err
+	}
+	defer ex.Release()
+	j, err := e.readJournal()
+	if err != nil || j == nil {
+		return err == nil, err
+	}
+	if j.Remote != name {
+		return false, nil
+	}
+	// A journal whose receipt is saved was applied whole: it is one whose
+	// removal a crash undid, and later writes may have followed it.
+	if _, err := e.Remote(name); errors.Is(err, ErrNoRemote) {
+		// remove refuses a journaled remote: the pull had finished.
+		return true, e.s.RemoveFile(e.s.PullPendingPath())
+	}
+	rec, err := e.readReceipt(name)
+	if err != nil {
+		return false, err
+	}
+	if rec.Gen > j.Gen || (rec.Gen == j.Gen && rec.Digest == j.Digest) {
+		// The receipt's rename must be durable before the journal goes.
+		dir, err := e.s.RemoteDir(name)
+		if err != nil {
+			return false, err
+		}
+		if err := store.SyncDir(dir); err != nil {
+			return false, err
+		}
+		return true, e.s.RemoveFile(e.s.PullPendingPath())
+	}
+	// The journal's own rename may not be durable yet.
+	if err := store.SyncDir(filepath.Dir(e.s.PullPendingPath())); err != nil {
+		return false, err
+	}
+	if err := e.applyPull(ctx, j); err != nil {
+		return false, fmt.Errorf("finishing an interrupted pull from %s: %w", j.Remote, err)
+	}
+	return true, nil
+}
+
+// lockKeyOf returns the lock guarding a log or an object's document.
+func lockKeyOf(k string) store.LockKey {
+	kind, id, _ := parseObjectKey(objectOfLog(k))
+	switch kind {
+	case objWorktree:
+		return store.WorktreeLock(id)
+	case objThread:
+		return store.ThreadLock(id)
+	}
+	return store.ProjectLock(id)
+}
+
+func (e *Engine) logOf(k string) (*store.Log, error) {
+	kind, id, err := parseLogKey(k)
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case objWorktree:
+		return e.s.WorktreeLog(id, EditsLog)
+	case objThread:
+		return e.eventsLog(id)
+	}
+	return e.s.ProjectLog(id, CommitAliasesLog)
+}
+
+func (e *Engine) docPath(k string) (string, error) {
+	kind, id, err := parseObjectKey(k)
+	if err != nil {
+		return "", err
+	}
+	switch kind {
+	case objWorktree:
+		return e.worktreePath(id, WorktreeFile)
+	case objThread:
+		return e.threadPath(id, ThreadFile)
+	}
+	dir, err := e.s.ProjectDir(id)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, ProjectFile), nil
+}
+
+// applyPull applies a journal: start files, the logs' new batches, the
+// documents, then makes the logs durable, saves the receipt and removes
+// the journal. Every step can run again. The caller holds the guard
+// exclusive.
+func (e *Engine) applyPull(ctx context.Context, j *pullJournal) error {
+	var keys []store.LockKey
+	for _, l := range j.Logs {
+		keys = append(keys, lockKeyOf(l.Key))
+	}
+	for _, d := range j.Docs {
+		keys = append(keys, lockKeyOf(d.Key))
+	}
+	for wt := range j.Starts {
+		keys = append(keys, store.WorktreeLock(wt))
+	}
+	held, err := e.s.Lock(ctx, keys...)
+	if err != nil {
+		return err
+	}
+	defer held.Release()
+	for _, wt := range slices.Sorted(mapsKeys(j.Starts)) {
+		p, err := e.worktreePath(wt, StartFile)
+		if err != nil {
+			return err
+		}
+		if have, err := os.ReadFile(p); err == nil && bytes.Equal(have, j.Starts[wt]) {
+			continue
+		}
+		if err := e.s.WriteFile(p, j.Starts[wt], 0o644); err != nil {
+			return err
+		}
+	}
+	var logs []*store.Log
+	for _, jl := range j.Logs {
+		log, err := e.logOf(jl.Key)
+		if err != nil {
+			return err
+		}
+		logs = append(logs, log)
+		local, err := e.readLog(log)
+		if err != nil {
+			return err
+		}
+		if len(local) < jl.From {
+			return fmt.Errorf("%w: %s has %d batches, fewer than the pull's %d", ErrRemoteChanged, jl.Key, len(local), jl.From)
+		}
+		have := local[jl.From:]
+		if len(have) > len(jl.Batches) {
+			return fmt.Errorf("%w: %s has batches the pull didn't plan", store.ErrLogCorrupt, jl.Key)
+		}
+		for i, b := range have {
+			if b.ID != jl.Batches[i].ID || b.SHA != jl.Batches[i].SHA {
+				return fmt.Errorf("%w: %s has batch %s where the pull planned %s", store.ErrLogCorrupt, jl.Key, b.ID, jl.Batches[i].ID)
+			}
+		}
+		for _, b := range jl.Batches[len(have):] {
+			if err := e.atStep("remote-pull-append"); err != nil {
+				return err
+			}
+			recs := make([]any, len(b.Records))
+			for i, r := range b.Records {
+				recs[i] = r
+			}
+			if _, err := log.Append(held, b.ID, recs); err != nil {
+				return err
+			}
+		}
+	}
+	if err := e.atStep("remote-pull-docs"); err != nil {
+		return err
+	}
+	for _, d := range j.Docs {
+		p, err := e.docPath(d.Key)
+		if err != nil {
+			return err
+		}
+		if err := e.s.WriteJSON(p, d.Doc); err != nil {
+			return err
+		}
+	}
+	for _, log := range logs {
+		if err := log.Sync(held); err != nil {
+			return err
+		}
+	}
+	if err := e.atStep("remote-pull-receipt"); err != nil {
+		return err
+	}
+	if err := e.saveReceipt(j.Remote, j.Receipt); err != nil {
+		return err
+	}
+	if err := e.atStep("remote-pull-clear"); err != nil {
+		return err
+	}
+	return e.s.RemoveFile(e.s.PullPendingPath())
+}
+
+// download fetches what need names into dl, verifying each digest and
+// blob hash.
+func download(ctx context.Context, r remote.Remote, need *pullNeed, dl *downloads) error {
+	for _, k := range slices.Sorted(mapsKeys(need.batches)) {
+		data, err := remote.ReadAll(ctx, r, k)
+		if err != nil {
+			return fmt.Errorf("reading %s: %w", k, err)
+		}
+		if sha(data) != need.batches[k] {
+			return fmt.Errorf("%w: %s doesn't match its digest", ErrRemoteChanged, k)
+		}
+		id := path.Base(k)
+		recs, err := parseBatchObject(data, id)
+		if err != nil {
+			return fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
+		}
+		dl.batches[k] = recs
+	}
+	for _, wt := range slices.Sorted(mapsKeys(need.starts)) {
+		data, err := remote.ReadAll(ctx, r, startKey(wt))
+		if err != nil {
+			return fmt.Errorf("reading the start of %s: %w", wt, err)
+		}
+		if sha(data) != need.starts[wt] {
+			return fmt.Errorf("%w: the start of %s doesn't match its digest", ErrRemoteChanged, wt)
+		}
+		dl.starts[wt] = data
+	}
+	for _, h := range slices.Sorted(mapsKeys(need.blobs)) {
+		rc, err := r.Get(ctx, blobKey(h))
+		if err != nil {
+			return fmt.Errorf("reading blob %s: %w", h, err)
+		}
+		zr, err := zlib.NewReader(rc)
+		var data []byte
+		if err == nil {
+			data, err = io.ReadAll(zr)
+		}
+		rc.Close()
+		if err != nil || store.HashBytes(data) != h {
+			return fmt.Errorf("%w: blob %s is damaged", ErrRemoteChanged, h)
+		}
+		dl.blobs[h] = data
+	}
+	return nil
+}
+
+// planPull plans a pull of nv into db. It returns what it still needs
+// downloaded, if anything; with strict (holding the guard exclusive) it
+// also checks that nothing affected is busy and that the result replays.
+func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt, touched map[string]bool, dl *downloads, strict bool) (*pullPlan, *pullNeed, error) {
+	need := &pullNeed{batches: map[string]string{}, starts: map[string]string{}, blobs: map[string]bool{}}
+	ref := &RemoteRefusal{Op: "pull"}
+	plan := &pullPlan{appended: map[string]int{}}
+	j := &pullJournal{Remote: name, Gen: nv.Gen, Digest: nv.Digest, Starts: map[string][]byte{}}
+	newRec := &receipt{Gen: nv.Gen, Digest: nv.Digest, Agreed: map[string]doc{}}
+	for k, d := range rec.Agreed {
+		newRec.Agreed[k] = d
+	}
+	j.Receipt = newRec
+
+	// Which objects to update or import: those touched, and what they
+	// refer to that is missing here.
+	const (
+		modeUpdate = "update"
+		modeImport = "import"
+	)
+	mode := map[string]string{}
+	needed := map[string]bool{}
+	var queue []string
+	for _, k := range slices.Sorted(mapsKeys(touched)) {
+		queue = append(queue, k)
+	}
+	newRecords := map[string][]json.RawMessage{} // per log, the records it gains
+	refer := func(from, k string) {
+		if k == "" || mode[k] != "" || db.has(k) {
+			return
+		}
+		if _, ok := nv.Docs[k]; !ok {
+			ref.Missing = append(ref.Missing, fmt.Sprintf("%s (named by %s)", k, from))
+			return
+		}
+		if !needed[k] {
+			needed[k] = true
+			queue = append(queue, k)
+		}
+	}
+	// A worktree tombstoned here keeps its own (empty) owner, so the
+	// remote's names nothing the pull needs.
+	keepsLocalOwner := func(k string) bool {
+		kind, id, _ := parseObjectKey(k)
+		return kind == objWorktree && mode[k] == modeUpdate && db.worktrees[id] != nil && db.worktrees[id].Tombstone
+	}
+	for len(queue) > 0 {
+		k := queue[0]
+		queue = queue[1:]
+		if mode[k] != "" {
+			continue
+		}
+		kind, id, err := parseObjectKey(k)
+		if err != nil {
+			return nil, nil, err
+		}
+		_, onRemote := nv.Docs[k]
+		if db.has(k) {
+			mode[k] = modeUpdate
+		} else {
+			if _, agreed := rec.Agreed[k]; agreed && !needed[k] {
+				if !slices.Contains(plan.skipped, k) {
+					plan.skipped = append(plan.skipped, k)
+				}
+				continue
+			}
+			if !onRemote {
+				ref.Damaged = append(ref.Damaged, k+" (history without its fields)")
+				continue
+			}
+			mode[k] = modeImport
+			plan.skipped = slices.DeleteFunc(plan.skipped, func(s string) bool { return s == k })
+		}
+		// Logs.
+		for _, lk := range logsOf(k) {
+			rem, local := nv.Logs[lk], db.logs[lk]
+			if mode[k] == modeImport {
+				local = nil
+			}
+			if batchPrefix(rem, local) {
+				continue // the local log has all the remote's, maybe more
+			}
+			if !localPrefix(local, rem) {
+				ref.Diverged = append(ref.Diverged, lk)
+				continue
+			}
+			add := rem[len(local):]
+			jl := journalLog{Key: lk, From: len(local)}
+			for _, b := range add {
+				bk := batchKey(lk, b.ID)
+				recs, ok := dl.batches[bk]
+				if !ok {
+					need.batches[bk] = b.SHA
+					continue
+				}
+				jl.Batches = append(jl.Batches, journalBatch{ID: b.ID, SHA: b.SHA, Records: recs})
+				newRecords[lk] = append(newRecords[lk], recs...)
+			}
+			if len(jl.Batches) == len(add) {
+				j.Logs = append(j.Logs, jl)
+				plan.appended[lk] = len(add)
+			}
+		}
+		// The start of an imported worktree.
+		if kind == objWorktree && mode[k] == modeImport {
+			s, ok := nv.Starts[id]
+			switch {
+			case !ok:
+				ref.Damaged = append(ref.Damaged, k+" (no start)")
+			case dl.starts[id] == nil:
+				need.starts[id] = s
+			default:
+				j.Starts[id] = dl.starts[id]
+			}
+		}
+		// What the worktree refers to.
+		if kind == objWorktree {
+			if d, ok := nv.Docs[k]; ok {
+				var w Worktree
+				if err := applyPortable(&w, d, worktreeFields); err != nil {
+					return nil, nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
+				}
+				if w.Owner != "" && !keepsLocalOwner(k) {
+					refer(k, threadKey(w.Owner))
+				}
+				if w.ForkOrigin != nil {
+					refer(k, worktreeKey(w.ForkOrigin.Worktree))
+				}
+				if w.Project != "" {
+					refer(k, projectKey(w.Project))
+				}
+			}
+			srcs, err := recordSources(newRecords[k])
+			if err != nil {
+				return nil, nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
+			}
+			for _, s := range srcs {
+				refer(k, worktreeKey(s.Worktree))
+			}
+		}
+	}
+	if !ref.empty() {
+		return nil, nil, ref
+	}
+	// Blobs of the new records and starts.
+	hashes := map[string]bool{}
+	for lk, recs := range newRecords {
+		if kind, _, _ := parseLogKey(lk); kind == objWorktree {
+			if err := recordHashes(recs, hashes); err != nil {
+				return nil, nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, lk, err)
+			}
+		}
+	}
+	starts := map[string]*Start{}
+	for wt, data := range j.Starts {
+		var st Start
+		if err := json.Unmarshal(data, &st); err != nil {
+			return nil, nil, fmt.Errorf("%w: the start of %s: %v", ErrRemoteChanged, wt, err)
+		}
+		if st.Manifest == nil {
+			st.Manifest = Manifest{}
+		}
+		starts[wt] = &st
+		for _, ent := range st.Manifest {
+			entryHashes(&ent, hashes)
+		}
+	}
+	for _, h := range slices.Sorted(mapsKeys(hashes)) {
+		if _, ok := dl.blobs[h]; ok {
+			plan.blobs = append(plan.blobs, h)
+			continue
+		}
+		ok, err := e.s.HasBlob(h)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok {
+			need.blobs[h] = true
+		} else {
+			plan.kept = append(plan.kept, h)
+		}
+	}
+	if !need.empty() {
+		return nil, need, nil
+	}
+
+	// Documents.
+	for _, k := range slices.Sorted(mapsKeys(mode)) {
+		kind, id, _ := parseObjectKey(k)
+		rem, onRemote := nv.Docs[k]
+		if mode[k] == modeImport {
+			out, err := newObject(kind, id, rem, e.now())
+			if err != nil {
+				ref.Damaged = append(ref.Damaged, fmt.Sprintf("%s (%v)", k, err))
+				continue
+			}
+			newRec.Agreed[k] = rem
+			j.Docs = append(j.Docs, journalDoc{Key: k, Doc: out})
+			plan.imported = append(plan.imported, k)
+			continue
+		}
+		if !onRemote {
+			continue // only here: push material
+		}
+		local, err := db.localDocFor(k, rem)
+		if err != nil {
+			return nil, nil, err
+		}
+		merged, conflicts, agreed := merge3(rec.Agreed[k], local, rem)
+		for _, f := range conflicts {
+			ref.Conflicts = append(ref.Conflicts, k+"."+f)
+		}
+		newRec.Agreed[k] = agreed
+		if docEqual(merged, local) || kind == objProject {
+			continue
+		}
+		out, err := db.updatedObject(k, merged)
+		if err != nil {
+			return nil, nil, err
+		}
+		j.Docs = append(j.Docs, journalDoc{Key: k, Doc: out})
+		plan.docs = append(plan.docs, k)
+	}
+	// Imported objects' documents go last, projects first, as a create
+	// publishes them.
+	slices.SortStableFunc(j.Docs, func(a, b journalDoc) int {
+		rank := func(k string) int {
+			if mode[k] != modeImport {
+				return 0
+			}
+			switch k[0] {
+			case 'p':
+				return 1
+			case 't':
+				return 2
+			}
+			return 3
+		}
+		return rank(a.Key) - rank(b.Key)
+	})
+
+	// What the result holds must replay and refer to what exists.
+	count := func(wk string) int64 {
+		var n int64
+		for _, b := range db.logs[wk] {
+			n += int64(len(b.Records))
+		}
+		if mode[wk] == modeImport {
+			n = 0
+		}
+		return n + int64(len(newRecords[wk]))
+	}
+	exists := func(k string) bool { return mode[k] != "" || db.has(k) }
+	for _, k := range slices.Sorted(mapsKeys(mode)) {
+		kind, id, _ := parseObjectKey(k)
+		if kind == objThread {
+			if err := checkEventSeqs(db.logs[k], mode[k] == modeImport, newRecords[k]); err != nil {
+				ref.Damaged = append(ref.Damaged, fmt.Sprintf("%s (%v)", k, err))
+			}
+			continue
+		}
+		if kind != objWorktree {
+			continue
+		}
+		if d, ok := nv.Docs[k]; ok {
+			var w Worktree
+			if err := applyPortable(&w, d, worktreeFields); err != nil {
+				return nil, nil, err
+			}
+			if w.ForkOrigin != nil && (!exists(worktreeKey(w.ForkOrigin.Worktree)) || count(worktreeKey(w.ForkOrigin.Worktree)) < w.ForkOrigin.Seq) {
+				ref.Missing = append(ref.Missing, fmt.Sprintf("%s at %d (the fork origin of %s)", w.ForkOrigin.Worktree, w.ForkOrigin.Seq, id))
+			}
+			if w.Owner != "" && !keepsLocalOwner(k) && !exists(threadKey(w.Owner)) {
+				ref.Missing = append(ref.Missing, fmt.Sprintf("%s (the owner of %s)", w.Owner, id))
+			}
+			if w.Project != "" && !exists(projectKey(w.Project)) {
+				ref.Missing = append(ref.Missing, fmt.Sprintf("%s (the project of %s)", w.Project, id))
+			}
+		}
+		srcs, err := recordSources(newRecords[k])
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, s := range srcs {
+			sk := worktreeKey(s.Worktree)
+			if s.Worktree == id {
+				continue
+			}
+			if !exists(sk) || count(sk) < s.Seq {
+				ref.Missing = append(ref.Missing, fmt.Sprintf("%s at %d (a source of %s)", s.Worktree, s.Seq, id))
+			}
+		}
+		if len(newRecords[k]) > 0 && strict {
+			var st *State
+			if mode[k] == modeImport {
+				st = &State{Manifest: starts[id].Manifest}
+			} else {
+				st, err = e.PeekHead(id)
+				if err != nil {
+					return nil, nil, err
+				}
+			}
+			for _, raw := range newRecords[k] {
+				if err := st.apply(raw); err != nil {
+					ref.Damaged = append(ref.Damaged, fmt.Sprintf("%s (%v)", k, err))
+					break
+				}
+			}
+		}
+	}
+	if strict {
+		if err := e.checkPullBusy(db, nv, j, ref); err != nil {
+			return nil, nil, err
+		}
+	}
+	if !ref.empty() {
+		return nil, nil, ref
+	}
+	plan.journal = j
+	slices.Sort(plan.skipped)
+	return plan, need, nil
+}
+
+// localPrefix reports whether the local batches a are a prefix of the
+// remote's b.
+func localPrefix(a []localBatch, b []viewBatch) bool {
+	if len(a) > len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].SHA != b[i].SHA {
+			return false
+		}
+	}
+	return true
+}
+
+// recordSources returns the other states a worktree log's records refer
+// to: merge sources and bases, and the sources of edits.
+func recordSources(records []json.RawMessage) ([]StateRef, error) {
+	var out []StateRef
+	for _, raw := range records {
+		var r struct {
+			Kind string     `json:"kind"`
+			Src  *StateRef  `json:"src"`
+			Base *MergeBase `json:"base"`
+		}
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return nil, err
+		}
+		if r.Src != nil {
+			out = append(out, *r.Src)
+		}
+		if r.Base != nil && r.Base.State != nil {
+			out = append(out, *r.Base.State)
+		}
+	}
+	return out, nil
+}
+
+// checkEventSeqs checks that a thread's new events continue its
+// numbering.
+func checkEventSeqs(local []localBatch, imported bool, recs []json.RawMessage) error {
+	var n int64
+	if !imported {
+		for _, b := range local {
+			n += int64(len(b.Records))
+		}
+	}
+	for _, raw := range recs {
+		var ev struct {
+			Seq int64 `json:"seq"`
+		}
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			return err
+		}
+		if ev.Seq != n+1 {
+			return fmt.Errorf("event %d follows event %d", ev.Seq, n)
+		}
+		n = ev.Seq
+	}
+	return nil
+}
+
+// newObject returns the document of an object new to this machine.
+func newObject(kind, id string, d doc, now time.Time) (json.RawMessage, error) {
+	var v any
+	switch kind {
+	case objWorktree:
+		w := &Worktree{}
+		if err := applyPortable(w, d, worktreeFields); err != nil {
+			return nil, err
+		}
+		w.ID = id
+		v = w
+	case objThread:
+		t := &Thread{}
+		if err := applyPortable(t, d, threadFields); err != nil {
+			return nil, err
+		}
+		t.ID = id
+		v = t
+	default:
+		p := &Project{}
+		if err := applyPortable(p, d, projectFields); err != nil {
+			return nil, err
+		}
+		p.ID, p.Created = id, now
+		if p.Identity != "" && ProjectID(p.IdentityKind, p.Identity) != id {
+			return nil, fmt.Errorf("its identity doesn't give its ID")
+		}
+		v = p
+	}
+	return json.Marshal(v)
+}
+
+// updatedObject returns a local object's document with its portable
+// fields set to d. A tombstoned worktree keeps its own owner.
+func (db *localDB) updatedObject(k string, d doc) (json.RawMessage, error) {
+	kind, id, _ := parseObjectKey(k)
+	switch kind {
+	case objWorktree:
+		w := *db.worktrees[id]
+		owner, tomb := w.Owner, w.Tombstone
+		if err := applyPortable(&w, d, worktreeFields); err != nil {
+			return nil, err
+		}
+		if tomb {
+			w.Owner = owner
+		}
+		return json.Marshal(&w)
+	case objThread:
+		t := *db.threads[id]
+		if err := applyPortable(&t, d, threadFields); err != nil {
+			return nil, err
+		}
+		return json.Marshal(&t)
+	}
+	return nil, fmt.Errorf("%s: a project's fields don't change", k)
+}
+
+// checkPullBusy adds to ref what the pull would change under a running
+// tool, a live session or an unfinished operation.
+func (e *Engine) checkPullBusy(db *localDB, nv *remoteView, j *pullJournal, ref *RemoteRefusal) error {
+	changedWT := map[string]bool{}
+	threads := map[string]bool{}
+	for _, jl := range j.Logs {
+		kind, id, _ := parseLogKey(jl.Key)
+		switch kind {
+		case objWorktree:
+			changedWT[id] = true
+		case objThread:
+			threads[id] = true
+		}
+	}
+	for _, d := range j.Docs {
+		kind, id, _ := parseObjectKey(d.Key)
+		switch kind {
+		case objWorktree:
+			changedWT[id] = true
+		case objThread:
+			threads[id] = true
+		}
+	}
+	for id := range changedWT {
+		if w := db.worktrees[id]; w != nil {
+			if w.Owner != "" {
+				threads[w.Owner] = true
+			}
+			if w.PendingEvent != nil {
+				ref.Busy = append(ref.Busy, id+" (a pending owner event)")
+			}
+			if w.ReservedBy != "" {
+				ref.Busy = append(ref.Busy, id+" (reserved by a revert)")
+			}
+			cos, err := e.Checkouts(w)
+			if err != nil {
+				return err
+			}
+			for _, c := range cos {
+				if c.Pending != nil {
+					ref.Busy = append(ref.Busy, fmt.Sprintf("%s (checkout %s has an unfinished sync)", id, c.ID))
+				}
+			}
+		}
+		if d, ok := nv.Docs[worktreeKey(id)]; ok {
+			var w Worktree
+			if err := applyPortable(&w, d, worktreeFields); err == nil && w.Owner != "" {
+				threads[w.Owner] = true
+			}
+		}
+	}
+	for _, id := range slices.Sorted(mapsKeys(threads)) {
+		t := db.threads[id]
+		if t == nil {
+			continue
+		}
+		for _, f := range []string{TurnFile, RevertFile, DeleteFile, RenameFile} {
+			p, err := e.threadPath(id, f)
+			if err != nil {
+				return err
+			}
+			if _, err := os.Lstat(p); err == nil {
+				what := "an open turn or tool"
+				if f != TurnFile {
+					what = "an unfinished " + f
+				}
+				ref.Busy = append(ref.Busy, fmt.Sprintf("%s (%s)", id, what))
+			}
+		}
+		sessions, err := e.ThreadSessions(id)
+		if err != nil {
+			return err
+		}
+		for i := range sessions {
+			st, err := e.LeaseState(&sessions[i], t)
+			if err != nil {
+				return err
+			}
+			if st == LeaseLive {
+				ref.Busy = append(ref.Busy, fmt.Sprintf("%s (session %s is live)", id, sessions[i].ID))
+			}
+		}
+	}
+	// Guest windows and joined guest checkouts of changed worktrees.
+	for _, id := range slices.Sorted(mapsKeys(db.threads)) {
+		turn, err := e.Turn(id)
+		if err != nil {
+			return err
+		}
+		for _, w := range turn.Windows {
+			for _, g := range w.Guests {
+				if changedWT[g.Worktree] {
+					ref.Busy = append(ref.Busy, fmt.Sprintf("%s (a tool of %s works in it)", g.Worktree, id))
+				}
+			}
+		}
+	}
+	sessions, err := e.Sessions()
+	if err != nil {
+		return err
+	}
+	for i := range sessions {
+		s := &sessions[i]
+		if s.Lease == nil {
+			continue
+		}
+		joined := s.JoinedGuests()
+		if len(joined) == 0 {
+			continue
+		}
+		live, err := e.leaseLive(s.Lease)
+		if err != nil {
+			return err
+		}
+		for _, g := range joined {
+			if live && changedWT[g.Worktree] {
+				ref.Busy = append(ref.Busy, fmt.Sprintf("%s (session %s joined it)", g.Worktree, s.ID))
+			}
+		}
+	}
+	return nil
+}

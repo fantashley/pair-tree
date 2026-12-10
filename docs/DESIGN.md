@@ -3065,7 +3065,10 @@ operations that changed what they select).
 
 1. **Read the remote**: the generations after the receipt's, checking each
    one's `prev` against the previous one's bytes (a mismatch means the
-   remote's history changed, and push refuses). If there is any, push
+   remote's history changed, and push refuses). The receipt's own
+   generation must still be there with the same bytes, cache or not (push,
+   pull and status check it), so a folder replaced by another remote isn't
+   taken for this one. If there is any, push
    refuses: "the remote has generations this machine hasn't pulled: run
    `pair-tree remote pull` first". So everything on the remote is already
    in the local PairDB, or was deleted here.
@@ -3086,16 +3089,27 @@ operations that changed what they select).
    published whole.
 4. **Upload** the blobs the new batches and start objects name (skipping
    those the remote has), then the start objects and the batch objects.
-5. **Create** the next generation. If another machine created it first,
-   push refuses as in step 1: pull, then push again.
-6. **Save the receipt**: the new generation, and each published field's
-   value as agreed.
+5. **Save the intent**, `remotes/<name>/push-pending.json`: the exact
+   bytes of the generation it is about to create.
+6. **Create** the next generation. If another machine created it first,
+   push removes the intent and refuses as in step 1: pull, then push
+   again.
+7. **Save the receipt**: the new generation, and each published field's
+   value as agreed; then remove the intent.
 
-An interrupted push changed nothing locally. Running it again compares
-afresh: objects already uploaded are not sent again; if its generation was
-created but the receipt not saved, step 1 sees a generation it hasn't
-pulled, and the pull that follows finds this machine's own batches already
-there.
+An interrupted push changed nothing locally but the intent. The next push
+or pull of that remote settles the intent first (after fsyncing its
+folder): if the receipt is already past it, it is dropped; else the
+receipt's own generation must still be on the remote with the same bytes
+(else it refuses, as in step 1). If the remote lacks the intent's
+generation but holds every object it names (batch and start objects with
+their digests, and the blobs they name), the generation is created now
+with the same bytes; if some are missing, the intent is dropped and a
+fresh push uploads them. If the remote then holds those bytes at that
+number, the receipt records it as this machine's own, its fields agreed,
+before anything is compared. So a field changed here after the interruption is a local
+change, not one the remote made. If another machine took the number, the
+intent is dropped. Objects already uploaded are not sent again.
 
 ### Pull
 
@@ -3156,17 +3170,25 @@ receipt's, as one transaction:
    with no `root`).
 6. **Make it durable**: fsync every log it appended to and its folder
    (`Log.Sync`), as sync's recovery does for a batch it finds; then save
-   the receipt and remove the journal.
+   the receipt and remove the journal. Blobs the plan found already in
+   PairDB are fsynced with those it stored (step 3), since a writer that
+   died may have left one not yet durable.
 
 **An interrupted pull** leaves the journal. While it exists, every command
 that takes PairDB's locks or the blob guard (every lock set, hook, sync,
 watch, gc, blame, diff, push) refuses with "an interrupted remote pull: run
 `pair-tree remote pull`" (hooks deny the tool and say so). The next `remote
 pull`, whichever remote it names, finishes it first, holding the guard
-exclusive: for each log, the local batches from the planned starting
-position must be a prefix of the planned ones (same IDs and digests),
-which it completes; anything else is damage, and it stops. Then steps 5
-and 6. So no local writer ever appends to a half-pulled log, and no reader
+exclusive, and holding the lock of the remote the journal names (if the
+journal names another remote once the locks are held, it lets them go and
+starts again). A journal whose receipt is already saved (its generation
+and digest, or a later one) was applied whole, and a crash undid its
+removal: it is removed (after fsyncing the receipt's folder), not
+applied again over later writes. Otherwise
+it fsyncs the journal's folder first, then, for each log, the local
+batches from the planned starting position must be a prefix of the
+planned ones (same IDs and digests), which it completes; anything else
+is damage, and it stops. Then steps 5 and 6. So no local writer ever appends to a half-pulled log, and no reader
 that takes locks sees half a pull; commands that read without locks
 (`status`, `thread show`, `thread list`) may, as they may see a revert half
 done.
@@ -3209,6 +3231,7 @@ $PAIRTREE_HOME/remotes/
   <name>/receipt.json     the generation pulled to, and the agreed fields
   <name>/view.json        the remote's state at that generation (a cache,
                           rebuilt from the generations when missing)
+  <name>/push-pending.json  an interrupted push's generation (Push)
   pull-pending.json       an unfinished pull's journal
 $PAIRTREE_HOME/locks/remote/<name>.lock
 ```

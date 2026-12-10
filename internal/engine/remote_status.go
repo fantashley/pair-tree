@@ -1,0 +1,152 @@
+package engine
+
+import (
+	"context"
+	"slices"
+)
+
+// Remote object states, as RemoteStatus reports them.
+const (
+	RemoteInSync      = "in sync"
+	RemoteAhead       = "ahead"         // this machine has more: push
+	RemoteBehind      = "behind"        // the remote has more: pull
+	RemoteBoth        = "ahead, behind" // both, without diverging: pull, then push
+	RemoteDiverged    = "diverged"
+	RemoteDeletedHere = "deleted here"
+)
+
+// RemoteObjectStatus is one thread, worktree or project compared with a
+// remote.
+type RemoteObjectStatus struct {
+	Key   string `json:"key"`
+	State string `json:"state"`
+	// Diverged are its logs that diverged; Conflicts its fields changed
+	// differently on both sides.
+	Diverged  []string `json:"diverged,omitempty"`
+	Conflicts []string `json:"conflicts,omitempty"`
+}
+
+// RemoteStatusResult compares PairDB with a remote.
+type RemoteStatusResult struct {
+	Remote string `json:"remote"`
+	// Pulled is the generation this machine has pulled to; Gen the
+	// remote's latest.
+	Pulled int64 `json:"pulled"`
+	Gen    int64 `json:"gen"`
+	// Pending names the remote of an interrupted pull, if any.
+	Pending string               `json:"pending,omitempty"`
+	Objects []RemoteObjectStatus `json:"objects"`
+}
+
+// Counts returns how many objects are in each state other than in sync.
+func (r *RemoteStatusResult) Counts() map[string]int {
+	out := map[string]int{}
+	for _, o := range r.Objects {
+		if o.State != RemoteInSync {
+			out[o.State]++
+		}
+	}
+	return out
+}
+
+// RemoteStatus compares every thread, worktree and project with the
+// remote named name. It reads the remote and writes nothing.
+func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusResult, error) {
+	c, err := e.Remote(name)
+	if err != nil {
+		return nil, err
+	}
+	r, err := e.openRemote(ctx, c)
+	if err != nil {
+		return nil, err
+	}
+	rec, err := e.readReceipt(name)
+	if err != nil {
+		return nil, err
+	}
+	view, err := e.loadView(ctx, name, r, rec)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := fetchGens(ctx, r, view); err != nil {
+		return nil, err
+	}
+	res := &RemoteStatusResult{Remote: name, Pulled: rec.Gen, Gen: view.Gen, Objects: []RemoteObjectStatus{}}
+	if j, err := e.readJournal(); err != nil {
+		return nil, err
+	} else if j != nil {
+		res.Pending = j.Remote
+	}
+	db, err := e.readLocal()
+	if err != nil {
+		return nil, err
+	}
+	keys := map[string]bool{}
+	for id := range db.threads {
+		keys[threadKey(id)] = true
+	}
+	for id := range db.worktrees {
+		keys[worktreeKey(id)] = true
+	}
+	for id := range db.projects {
+		keys[projectKey(id)] = true
+	}
+	for k := range view.Docs {
+		keys[k] = true
+	}
+	for _, k := range slices.Sorted(mapsKeys(keys)) {
+		o := RemoteObjectStatus{Key: k}
+		rem, onRemote := view.Docs[k]
+		local := db.has(k)
+		var ahead, behind bool
+		switch {
+		case !onRemote:
+			ahead = true
+		case !local:
+			if _, agreed := rec.Agreed[k]; agreed {
+				o.State = RemoteDeletedHere
+			} else {
+				behind = true
+			}
+		default:
+			for _, lk := range logsOf(k) {
+				l, rl := db.logs[lk], view.Logs[lk]
+				switch {
+				case batchPrefix(rl, l):
+					ahead = ahead || len(l) > len(rl)
+				case localPrefix(l, rl):
+					behind = true
+				default:
+					o.Diverged = append(o.Diverged, lk)
+				}
+			}
+			d, err := db.localDocFor(k, rem)
+			if err != nil {
+				return nil, err
+			}
+			merged, conflicts, _ := merge3(rec.Agreed[k], d, rem)
+			o.Conflicts = conflicts
+			kind, _, _ := parseObjectKey(k)
+			if len(conflicts) == 0 && kind != objProject {
+				behind = behind || !docEqual(merged, d)
+				ahead = ahead || !docEqual(merged, rem)
+			}
+		}
+		if o.State == "" {
+			switch {
+			case len(o.Diverged) > 0 || len(o.Conflicts) > 0:
+				o.State = RemoteDiverged
+			case ahead && behind:
+				o.State = RemoteBoth
+			case ahead:
+				o.State = RemoteAhead
+			case behind:
+				o.State = RemoteBehind
+			default:
+				o.State = RemoteInSync
+			}
+		}
+		res.Objects = append(res.Objects, o)
+	}
+	return res, nil
+}

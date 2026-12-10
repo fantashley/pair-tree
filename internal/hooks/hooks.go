@@ -171,7 +171,19 @@ func (ad *Adapter) handle(ctx context.Context, eng *engine.Engine, ev *Event, op
 	if err := ev.Validate(); err != nil {
 		return h.res, err
 	}
-	return h.res, h.dispatch()
+	err = h.dispatch()
+	if errors.Is(err, store.ErrPullPending) {
+		// Nothing can be recorded until the pull is finished, and
+		// nothing must change unrecorded: see docs/DESIGN.md, "Pull".
+		msg := "Pairtree: an interrupted `pair-tree remote pull` must be finished before anything can be recorded: ask the person to run `pair-tree remote pull` in a terminal."
+		if ev.Event == EventToolStart {
+			h.res.Deny = msg
+		} else {
+			h.res.Warning = msg
+		}
+		return h.res, nil
+	}
+	return h.res, err
 }
 
 func (h *handler) warn(format string, args ...any) {

@@ -46,7 +46,7 @@ func DefaultHome() (string, error) {
 }
 
 // topDirs are PairDB's top-level folders.
-var topDirs = []string{"blobs", "projects", "threads", "worktrees", "checkouts", "sessions", "adopt", "workspaces", "claims", "locks"}
+var topDirs = []string{"blobs", "projects", "threads", "worktrees", "checkouts", "sessions", "adopt", "workspaces", "claims", "locks", "remotes"}
 
 // Open opens the PairDB folder at root, creating it and its top-level
 // folders durably if they don't exist.
@@ -303,4 +303,20 @@ func (s *Store) SessionPath(agent, id string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(s.root, "sessions", agent, id+".json"), nil
+}
+
+// RemoteDir returns the folder of the remote named name: its
+// configuration and receipt. Remote names pass CheckObjectID.
+func (s *Store) RemoteDir(name string) (string, error) {
+	if err := CheckObjectID(name); err != nil {
+		return "", fmt.Errorf("remote name: %w", err)
+	}
+	return filepath.Join(s.root, "remotes", name), nil
+}
+
+// PullPendingPath returns the path of an unfinished remote pull's
+// journal. While it exists, taking the blob guard fails with
+// ErrPullPending (see LockExclusive).
+func (s *Store) PullPendingPath() string {
+	return filepath.Join(s.root, "remotes", "pull-pending.json")
 }

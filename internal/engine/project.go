@@ -128,6 +128,16 @@ func (e *Engine) findProject(held *store.Locks, kind, ident, root string, remote
 	case errors.Is(err, ErrNotFound):
 	case err != nil:
 		return nil, false, err
+	case p.IdentityKind == kind && p.Identity == "":
+		// Pulled from a remote, which doesn't carry an identity that
+		// names a local path (docs/DESIGN.md, "What replicates"): the
+		// ID matches, so this is it.
+		q := *p
+		q.Identity = ident
+		if err := e.writeProject(&q); err != nil {
+			return nil, false, err
+		}
+		return &q, false, nil
 	case p.IdentityKind != kind || p.Identity != ident:
 		return nil, false, fmt.Errorf("project %s belongs to %s %q, not %s %q", id, p.IdentityKind, p.Identity, kind, ident)
 	default:

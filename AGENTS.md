@@ -62,6 +62,15 @@ the design's Building order, and changes the design where they differ.
 Copilot CLI (no tool call IDs) and a `pair-tree run` wrapper are deferred;
 `watch --agent` covers agents without hooks.
 
+**Remotes** (#11, roadmap umbrella): the replication model and the
+`remote.Remote` storage interface are designed (DESIGN.md, "Remotes")
+and built against a folder backend (`pair-tree remote`). The rest are
+follow-up issues: backends #84, push selections #85, divergence as a
+fork #78, remote gc and delete propagation #79, streaming pulls #80,
+sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
+the default `$PAIRTREE_HOME`** while trying remotes: use temporary
+PairDBs (`PAIRTREE_HOME=$(mktemp -d)`).
+
 ## Dog-fooding
 
 Develop Pairtree with Pairtree as soon as it can record anything. Each
@@ -1333,6 +1342,63 @@ Shared worktrees (#12), `internal/engine/share.go`, `undo.go`;
   compensated) and `src` = before the earliest; no intent file (a rerun
   finds the pairs). Steps `undo-sync`, `undo-append`, `undo-writeback`.
   Blame needs nothing new: an undo edit restores its `src` exactly.
+
+PairDB remotes, first slice of #11 (a folder backend only),
+`internal/remote` (+ `remotetest`), `internal/engine/remote.go`,
+`remote_push.go`, `remote_pull.go`, `remote_status.go`; CLI
+`internal/cli/remote.go` (`remote add|list|remove|push|pull|status`);
+DESIGN.md, "Remotes":
+
+* `remote.Remote` {`PutIfAbsent` (created or not), `Get`, `Exists`,
+  `List(prefix)`}: immutable objects; whatever a call reports is
+  durable. `CheckKey` (segments of `[a-z0-9_.-]`), `ErrNotFound`.
+  `remote.NewMemory()`; `remote.CreateFolder` / `OpenFolder` (`DIR/o/`
+  objects, `DIR/tmp/` temps, link-into-place, fsyncs up to `DIR`;
+  `ErrNotRemote`). **A new backend runs `remotetest.Run(t, newRemote)`.**
+* Remote keys: `format.json`, `blobs/<sha>`, `w/<wt>/start`,
+  `w/<wt>/b/<batch>`, `t/<thread>/b/<batch>`, `p/<proj>/aliases/b/…`,
+  `gen/<%012d>`: a `generation` (`prev` = SHA of the previous one's
+  bytes, `logs{key:{from, batches[{id,sha256}]}}`, `docs` = portable
+  fields, `starts`) is the only commit point; `remoteView` replays them
+  (cached in `remotes/<name>/view.json`). Portable fields: `worktreeFields`,
+  `threadFields`, `projectFields` (identity only when `portableIdentity`).
+  Everything else (checkouts, sessions, leases, turn.json, claims,
+  intents, `reserved_by`, tombstones, roots) stays local.
+* `remotes/<name>/remote.json` (`RemoteConfig`), `receipt.json`
+  (`receipt{Gen, Digest, Agreed}`: per-object, per-field values both
+  sides agreed on, the base of `merge3`). `store.LockRemote(name)`
+  (before the guard) serializes add/remove/push/pull of one remote.
+* Push (`RemotePush`, `--all` only): refuses `ErrRemoteAhead` while the
+  remote has generations past the receipt; snapshots under
+  `store.LockExclusive` (`checkPushable`: no unfinished revert, delete,
+  rename, pending owner event, reservation), uploads blobs, starts,
+  batches, saves the intent (`remotes/<name>/push-pending.json`, the
+  generation's bytes), creates the generation, saves the receipt (steps
+  `remote-push-blobs`, `-objects`, `-intent`, `-gen`, `-receipt`);
+  `finishPush` (first thing in push and pull) creates or recognizes an
+  intent's generation and advances the receipt, so its fields are
+  agreed. `loadView` checks the receipt's generation on the remote even
+  on a cache hit.
+* Pull (`RemotePull`): downloads without locks, plans under the
+  exclusive guard (`planPull`: prefixes, `merge3`, local deletes
+  skipped unless a pulled object needs them, `checkPullBusy`), errors
+  as `*RemoteRefusal{Op, Diverged, Conflicts, Busy, Missing, Damaged}`;
+  then blobs, the journal `remotes/pull-pending.json`
+  (`store.PullPendingPath`), appends, docs, receipt, journal removed
+  (steps `remote-pull-blobs`, `-journal`, `-append`, `-docs`,
+  `-receipt`, `-clear`). **While the journal exists every guard taker
+  fails with `store.ErrPullPending`** (hooks deny tools with the
+  advice); `RemotePull` recovers it first (`recoverPull`,
+  `LockExclusive(ctx, true)`, under the journal's remote's lock; a
+  journal whose receipt is saved is dropped, not reapplied). Download
+  rounds don't count against the retry limit; `planPull` also lists
+  blobs found here (`kept`), fsynced with `BlobBatch.Keep`. `findProject` fills a pulled project's
+  identity (pulled with no root) at the first create.
+* `RemoteStatus` (no locks, writes nothing) → per-object states
+  `in sync`, `ahead`, `behind`, `ahead, behind`, `diverged`, `deleted
+  here`.
+* Tests: `remote_test.go` (`twoMachines`: two PairDBs, two clones of
+  one origin, a folder remote), each push and pull step interrupted.
 
 ## How to work
 

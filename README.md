@@ -645,6 +645,61 @@ merged wt_hv9t9dygjotz (seq 1) into wt_ql6ed2i3mb5j at seq 6, base wt_ql6ed2i3mb
 M greet.py
 ```
 
+## Carrying history between machines: remotes
+
+A PairDB remote holds a copy of your threads and worktrees, with the file
+contents they name, so another machine can pull them. The first kind of
+remote is a folder: on a shared or network file system, or a disk you
+carry. (It is a PairDB remote, not a Git remote; commits still travel
+with Git.)
+
+```console
+$ pair-tree remote add shared /mnt/team/pairtree
+added remote shared at /mnt/team/pairtree
+$ pair-tree remote push --all
+published 12 batches in 3 logs and 3 objects' fields to shared as generation 1 (41 blobs uploaded, 0 present)
+```
+
+On the other machine, add the same folder and pull:
+
+```console
+$ pair-tree remote add shared /mnt/team/pairtree
+$ pair-tree remote pull
+pulled shared to generation 1: 12 batches in 3 logs, 3 new objects, 0 changed
+$ pair-tree remote status
+remote shared: generation 1, pulled to 1
+all 3 objects in sync
+```
+
+Pulled threads read like local ones (`thread show`, `blame`, `fork`). A
+pulled worktree has no checkout yet: in your clone of the project, adopt
+the folder or `worktree create` once (so the project has a folder here),
+then `pair-tree worktree mount WT DIR`. A pulled edit reaches an existing
+checkout at its next sync.
+
+What stays local: checkouts, sessions and their leases, open turns and
+tool windows, locks and caches, and anything mid-change. Push refuses
+while a revert, delete or rename is unfinished, and while the remote has
+history you haven't pulled (pull first). Remote objects are written once
+and never changed, so a push interrupted anywhere is finished by running
+it again.
+
+**Divergence is refused, never merged silently.** If both machines record
+in the same thread or worktree between a push and a pull, their logs
+diverge: pull refuses, naming them, and changes nothing; each machine
+keeps its own history. Fields such as a title or the archived flag merge
+when only one side changed them, and refuse when both changed them
+differently. Pull also refuses while what it would change is busy (an
+agent's turn or tool open, a live session, an unfinished sync). A thread
+deleted on this machine isn't brought back, unless something pulled
+needs its worktree. An interrupted pull blocks every other command until
+`pair-tree remote pull` finishes it.
+
+`remote push --dry-run` and `remote pull --dry-run` say what would
+change; `remote list` and `remote remove NAME` manage the remotes
+(removing one leaves its folder alone). `pair-tree gc` doesn't delete
+the remote's copy of anything. See [docs/DESIGN.md, "Remotes"](docs/DESIGN.md#remotes).
+
 ## Safety
 
 Pairtree is built so that recording your work can't destroy it:
@@ -682,8 +737,7 @@ Pairtree is built so that recording your work can't destroy it:
 
 The first full set of features (everything above) has landed and is used
 to develop Pairtree itself, but the formats may still change. Planned
-work, such as integrations for other coding agents, syncing between
-machines and garbage collection, is tracked in the issues labelled
+work, such as hosted remotes and sharing with other people, is tracked in the issues labelled
 [`roadmap`](https://github.com/fantashley/pair-tree/issues?q=is%3Aopen+label%3Aroadmap).
 
 * [docs/DESIGN.md](docs/DESIGN.md): the model, the on-disk formats and
