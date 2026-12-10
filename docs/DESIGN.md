@@ -275,6 +275,8 @@ $PAIRTREE_HOME/
     project.json            root path, remotes
     commits.jsonl           commit SHA → worktree and record (blame index, rebuildable)
     commits-index.json      per worktree, the last log sequence indexed
+    commit-aliases.jsonl    commits that rewrite others, with the lines they
+                            map (see Rewritten commits; not rebuildable)
   threads/<thread-id>/
     thread.json             title, parent, archived, revert epoch, created time,
                             the worktrees a shared fork shares
@@ -3037,7 +3039,9 @@ matched edit** to get per-line attribution, then maps those lines onto the
 committed file. Where the committed file has no exact match, it diffs
 against the nearest recorded version (the file in the worktree's state at
 the commit record) and reports lines it can't match as `git-only`, with the
-commit. Lines from commits no sync recorded are `git-only` with their commit.
+commit. Lines from commits no sync recorded are `git-only` with their commit,
+unless they are followed to the commits they rewrote (see [Rewritten
+commits](#rewritten-commits)).
 
 The project index is how blame works outside the checkout that made the
 commits, such as in your project folder after `git push local`: any folder of
@@ -3060,6 +3064,130 @@ damaged, or that names a worktree that is gone, or whose mark for a worktree
 doesn't fall on a batch of a log that reads from its start, is deleted
 (marks first) and rebuilt from every log. `sync` catches the index up after releasing its
 locks (a failure is a warning); hooks leave it to the next reader.
+
+#### Rewritten commits
+
+A commit that copies recorded work under a new id (a squash or rebase
+merge made on GitHub, a cherry-pick, a rebase no checkout's `HEAD`
+reached) has no commit record of its own, or one whose paths name only
+the edits that brought it into another checkout. `blame --revision`
+follows such a commit to the commits it rewrote, so its lines keep the
+edits and turns that wrote them. Git still says where each line is:
+`--revision` shows the commit, path and line `git blame` gives, and
+following only changes which edit that commit's line is credited to.
+
+Only lines the rewriting commit introduced are followed, and only through
+a **verified correspondence** of changes: a source change (from a base
+commit to a source tip) and the rewriting commit's change (from its first
+parent) must change the same paths with the same modes, and, per path,
+`difftext.Diff` of the old and new versions must give the same sequence
+of changes: the same deleted and inserted lines, each with the same three
+lines of context before and after it in the old version, compared byte
+for byte (a change at a file's start or end matches only one at the same
+edge). Placement must be unambiguous: when a path's old versions are the
+same blob on both sides, corresponding changes must also be at the same
+place; when they differ, each change's window in the old version (its
+context before, deleted lines and context after) must occur exactly once
+in that old version, on both sides, else the path doesn't correspond, so
+an edit to the first of two identical blocks is never credited to the
+second. Positions may differ, so a change upstream elsewhere in the same
+file doesn't stop the match. A path whose old and new versions are the
+same blobs on both sides corresponds line for line; binary files,
+symlinks and gitlinks correspond only when their blobs (or commits) are
+the same on both sides, and give no lines. Each inserted line of a
+matched change maps to the inserted line at the same place in the source
+tip's file, which is blamed as `--revision` blames any commit (`git blame`
+at the source tip names the commit in the source range that wrote the
+line, whose record leads to the edit), so a squash of several turns
+credits each line to its own turn. Following a source that was itself
+rewritten works the same way, at most eight commits deep, never through a
+commit already being followed.
+
+A line `git blame` credits to commit C at path P is attributed by the
+first of these that applies:
+
+1. **An alias** of C (below) decides alone: a line its spans cover whose
+   bound record still resolves gets that record's edit, and every other
+   line of C is `git-only`, even if C has a commit record of its own.
+2. **C's commit record** with an exact match for P (see above).
+3. **An inferred rewrite**, found locally from the project's commit index
+   and the repository, without anything stored: when C has one parent,
+   every indexed commit T the repository holds that isn't an ancestor of
+   C's parent and isn't newer than C (committer time, with a day's slack)
+   is a candidate source tip, with two bases: T's first parent (a
+   rebase or cherry-pick of T) and the merge base of T and C's parent,
+   when it is the only one (a squash of the branch ending at T, so the
+   tip needn't have touched P itself). Candidates are shortlisted by the
+   paths their changes touch; past 50 left after that, inference gives
+   nothing for C (with a warning), since a candidate it didn't verify
+   could disagree. A line maps through every verified source; when they
+   don't all lead to the same edit, it is `git-only`.
+   Inference needs the source commits in the repository.
+4. **The nearest recorded version** (C's commit record without an exact
+   match for P), as above, for the lines 3 didn't place.
+
+Lines none of these place are `git-only` with C. In `--json`, a line
+credited by following names the source commit and how it was found
+(`followed`: `commit` and `how`, `inferred` or `alias`).
+
+**Aliases.** `pair-tree commit alias --from RANGE --to REV` says that
+commit REV rewrites the commits of RANGE, a nonempty linear range (`A^..A`
+for one commit; a single revision `A` means `A^..A`), and is what follows
+a commit inference can't: an edited cherry-pick, a squash whose base
+can't be found, a commit whose source commits will be pruned (they must
+be in the repository when the alias is made; after that it no longer
+needs them). Both are resolved in the repository of the current folder (any folder of
+the project, as for `blame --revision`). The change from the range's base
+to its tip and REV's change are paired path by path (paths with the same
+new mode) and, per path, change by change: each of REV's changes is
+paired with the source change it corresponds to as above, in any order,
+when there is exactly one, and unmatched changes on either side are
+skipped (placement as above already lets a change correspond to at most
+one), so an edited cherry-pick keeps every change it kept, even in a
+file whose blocks were reordered, and its own lines stay `git-only`. Each inserted line of a
+paired change is resolved then, through `git blame` at the tip, to the
+commit, path and line that wrote it, and on to the commit record that
+matched that commit's file exactly (a worktree and the edit's sequence),
+whose replayed version must have the committed file's hash and credit
+the line to an edit. The alias stores the lines that resolve, as spans
+bound to their record:
+
+```json
+{"kind": "alias", "to": "<sha>", "from": ["<sha>", "..."], "base": "<sha>",
+ "time": "...", "author": "Ada",
+ "paths": {"src/a.go": [{"line": 12, "n": 4, "commit": "<sha>",
+                         "path": "src/a.go", "src_line": 30, "hash": "<sha256>",
+                         "worktree": "wt_3f8h2n5r0b6d", "seq": 17}]}}
+```
+
+Blame reads the spans, not the repository: a span's line is credited only
+through its bound record (that worktree's commit record of that commit,
+matching that path at that sequence), if the version replayed there
+still has the stored hash, else it is `git-only`; it never moves to
+another worktree's record of the same content. So an alias gives the same
+answer after the source commits are pruned, and credits only what it
+verified when it was made. An alias with no line that resolves is
+refused ("sync first"). An alias for a
+commit takes precedence over the commit's own record, so it also corrects
+a cherry-pick that a sync recorded as the person's edits.
+
+Aliases are kept in `projects/<id>/commit-aliases.jsonl`, a framed log
+appended under the project lock, one batch per command. A commit has at
+most one alias: a new `alias` record for it replaces the old one, and
+`commit alias remove --to REV` appends `{"kind": "unalias", "to":
+"<sha>"}`. `commit alias list` shows the live ones, with how many lines
+each maps and how many of those no longer resolve (their worktree or
+record is gone, or the replayed hash differs). Aliases are what the
+person said, not a cache: the commit index's rebuilds leave them alone.
+They name commits and hashes of committed files, never blobs, so they are
+no root for garbage collection, and they don't keep a deleted thread's
+worktrees: lines through a deleted worktree become `git-only`.
+
+Not covered: GitHub's API (a later, explicit `commit alias --github PR`
+that asks `gh` for a pull request's commits), fetching missing commits,
+aliases across projects, inexact attribution of lines a rewrite changed
+(conflict resolutions), and work brought into a checkout by checking out
+others' commits, which a sync records as the person's edits.
 
 ## Command surface
 
@@ -3139,6 +3267,12 @@ pair-tree session join [DIR] [--adopt] [--session ID]
 pair-tree session leave [DIR] [--session ID]
 
 pair-tree blame FILE [-L A,B] [--revision REV] [--json]
+pair-tree commit alias --from RANGE --to REV
+                                        REV rewrites RANGE's commits (A^..A, or A):
+                                        blame --revision credits REV's lines that
+                                        match RANGE's changes to their edits
+pair-tree commit alias list [--json]
+pair-tree commit alias remove --to REV
 
 pair-tree gc [--dry-run] [--grace DUR] [--wait DUR] [--json]
                                         delete the blobs nothing references;
