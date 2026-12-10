@@ -42,6 +42,18 @@ derived from that identity, so every `worktree create` from a clone of the
 same `origin`, or from the same folder, finds the same project.
 `project.json` keeps the folder and remotes of the latest completed create.
 
+A linked Git worktree (or jj workspace) counts as its repository's
+**main working copy** (the first entry of `git worktree list
+--porcelain`): its path is the identity when the project has no remote
+to go by, and the folder `project.json` keeps. A repository whose main
+entry is bare has no main working copy: each of its worktrees is its
+own folder, as before (and `workspace add` refuses it).
+So the [workspaces](#workspaces-a-folder-per-agent-session) of a
+repository without remotes are one project with it, and removing a
+workspace never leaves `project.json` naming a folder that is gone. (A
+linked worktree adopted before this rule, in a repository without
+remotes, keeps its own project: mount accepts either identity for it.)
+
 PairDB never stores the userinfo of a remote URL, where credentials are
 usually written (credentials in a URL's path or query are kept as they
 are). Before a URL becomes the
@@ -179,6 +191,8 @@ $PAIRTREE_HOME/
                                  commit HEAD was at when a sync last looked
   sessions/<agent>/<session-id>.json   binding, epoch, lease, current model
   adopt/<folder-key>.json   an unfinished adopt: the folder and its worktree's id
+  workspaces/<folder-key>.json   an unfinished `workspace add` or `remove`
+                            of the folder (see Workspaces)
   locks/                    advisory lock files; locks/gc/gc.lock is the blob
                             guard (see Garbage collection)
 ```
@@ -204,7 +218,9 @@ planned. It is written under the thread's lock, and removed when all four
 are empty. A session record holds the agent, the session id, the thread it
 is bound to and the epoch it was bound at (kept once it is unbound, with
 `unbound` saying why), the checkout, the agent's transcript path, the
-last `model` its own events reported, and `lease` (`id`,
+last `model` its own events reported, `shared` (while it is refused
+because another session's live lease holds the thread: that session,
+the checkout and the refused process; see Session leases), and `lease` (`id`,
 new for each lease taken, `pid`, `start`, and `seen`, the time of the hook
 that took or renewed it; none once released). A record naming a thread
 is written under that thread's lock; binding it to another thread holds
@@ -1041,14 +1057,58 @@ the process by walking up its parent processes to the agent's executable.
   A session whose lease ended (released by hand or at `SessionEnd`, or
   stale while it was in fact running) takes a **new** lease at its next
   hook, so the windows it opened under the old one stay abandoned, unless
-  another live session holds the thread, or its checkout no longer belongs
-  to the thread: then it is unbound, and its next SessionStart binds it
-  where it runs. A session refused at SessionStart because another live
+  its checkout no longer belongs to the thread: then it is unbound, and
+  its next SessionStart binds it where it runs. While another live
+  session holds the thread it takes none, and records nothing, but stays
+  bound (marked `shared`, below), taking a lease at its first hook once
+  the thread is free. A session refused at SessionStart because another live
   session holds the thread stays **unbound** (its record says why) and its
   hooks do nothing until a later SessionStart binds it, except that its
   `PreToolUse` still denies tools while the checkout's thread is being
   reverted. An unbound session keeps the thread and epoch of its last
   binding, so a revert of that thread still revokes it.
+* The refused session's warning (one message, for every integration)
+  names the way out: "another live session (S, AGENT) is recording
+  thread T, so this session isn't recorded. For a recorded folder of its
+  own, run `pair-tree workspace add` in DIR and start AGENT in the
+  folder it prints; or end the other session and start this one again"
+  (see [Workspaces](#workspaces-a-folder-per-agent-session)). Its record's
+  `shared` holds the holder session (`with`, `agent`), the `thread`, the
+  checkout the session was refused in (`checkout`), the refused process
+  (`pid`, `start`, as a lease names one; none if it can't be found) and
+  the `time`. It is cleared whenever the session takes a lease: a
+  SessionStart binds it, or, for a session that lost its lease while
+  another live one took the thread (it is marked the same way at its
+  next hook, but not unbound), its first hook once the thread is free
+  again. `pair-tree status` lists the marked sessions whose refused
+  process still runs (for one that couldn't be found, refused less than
+  the lease fallback ago), and,
+  while a live session holds the checkout's thread, says that a second
+  session there wouldn't be recorded and names `pair-tree workspace add`.
+  One case isn't sharing: a session from the **same process** as the
+  holder while the holder has a tool window open that launches subagents
+  (an Antigravity subagent's conversation): what it writes is the
+  holder's through that window, so it isn't marked, and its warning
+  says so instead.
+* **Strict mode.** With `"shared_checkout": "deny"` in the
+  `.pairtree/settings.json` of the checkout in `shared` (whatever folder
+  a tool later runs in; the default is `"warn"`: the session runs
+  unrecorded, as before; any other value warns and counts as `"warn"`),
+  `tool.start` denies every agent tool of a session marked `shared`,
+  with the message above, when the hook's process is the one `shared`
+  names (or neither can be found): a process that holds the session's
+  live lease (the same session resumed there) records, and is never
+  denied. The same holds for a session resumed in another process: while
+  its live lease names that process, every agent tool from any other
+  process running the same session ID (which records nothing) is
+  denied, with the settings of the session's checkout, whether or not
+  it is marked. The refusing SessionStart also says, in the agent's
+  context, that its tools are blocked. The denial lasts until the
+  session takes a lease (above). Every tool, reads included: tool names
+  differ between agents and change, and a shell both reads and writes,
+  so a list of safe tools would leak writes. A human's tool (`actor:
+  human`) isn't denied. It is opt-in, so a person's read-only helper
+  session in the same folder keeps working.
 * A thread's worktrees can't be detached while a session holds a live
   lease on the thread: its hooks would stop recording the checkout it
   works in. End the session or release it first.
@@ -1059,7 +1119,11 @@ the process by walking up its parent processes to the agent's executable.
 
 `pair-tree worktree mount REF [DIR]` makes a **managed checkout**. The
 project folder is the one the worktree was recorded from (or, if that is
-gone or now belongs to another project, the project's latest folder).
+gone or now belongs to another project, the project's latest folder);
+for a linked Git worktree or jj workspace, its repository's main working
+copy, so a managed checkout (and its `local` remote) is never put inside
+a [workspace](#workspaces-a-folder-per-agent-session), which `workspace
+remove` deletes.
 `DIR` defaults to `<project>/.pairtree/worktrees/<name>`, where `<name>` is
 the worktree's ID, or the new checkout's ID (`co_…`) if that folder is
 already taken (not empty, or already a checkout), so a worktree can have
@@ -1458,6 +1522,282 @@ its first sync takes them for the worktree's changes and writes them,
 keeping (as above) any file of the folder's own in the way, which is never
 taken for a resolution.
 
+### Workspaces: a folder per agent session
+
+A checkout belongs to one thread, and a thread records one live agent
+session at a time (see [Session leases](#session-leases)): a second
+session started in the same folder isn't recorded, and since files alone
+can't say which agent wrote what, its edits are credited to the bound
+session's agent or to the person. Agents working in parallel each need a
+folder of their own. A **workspace** is that folder: another working copy
+of the project's repository (a jj workspace in a colocated jj
+repository, else a Git worktree), adopted as a checkout, so the first
+agent session there records it in a thread of its own.
+
+```
+pair-tree workspace add [NAME] [--dir DIR] [--revision REV] [--git]
+pair-tree workspace remove NAME|DIR [--force]
+```
+
+**Add.** `workspace add` runs in a folder of the repository (any of its
+working copies). It prints the new folder's absolute path on stdout and
+nothing else, so `cd "$(pair-tree workspace add)"` works; the next step
+(start the agent there) and any warnings go to stderr; `--json` gives
+`path`, `name`, `vcs` (`jj` or `git`), `base`, `worktree`, `checkout`,
+`resumed` and `warnings`.
+
+* **Folder.** By default `<parent>/<base>-<NAME>`, beside the
+  repository's **main** working copy (the first entry of `git worktree
+  list --porcelain`), so
+  adding from `../repo-2` makes `../repo-3`, not `../repo-2-3`. `NAME`
+  matches `[a-z0-9][a-z0-9._-]*` (a valid jj workspace name, and the
+  same on a file system that ignores case), and isn't `default`. Without
+  `NAME`, it is the lowest number from 2 up that nothing takes: not an
+  existing folder at `<parent>/<base>-<N>`, nor a Git worktree
+  registered there, nor a pending record of that folder (below), nor a
+  jj workspace's name. `--dir` names the folder instead; with it, `NAME`
+  defaults to the folder's name (refused if that isn't a valid name or
+  a jj workspace has it: then name it). The folder must not exist. Nothing
+  about the place goes in `.pairtree/settings.json`, which is committed.
+* **Which kind.** A colocated jj repository (the checks of
+  [jj checkouts](#jj-checkouts): a top-level `.jj` folder, `jj` on
+  `PATH`, `jj git root` naming the Git common folder) gets a jj workspace,
+  which needs jj **0.46.0** or later: from then on `jj workspace add
+  --colocate` makes a Git worktree for it, which Pairtree, being
+  Git-based, needs (an older jj makes a workspace without `.git`). Pairtree
+  runs `jj workspace add --colocate --name NAME -r BASE DIR` in the
+  folder `add` runs in; `--colocate` is explicit so a user's
+  `git.colocate = false` can't make a workspace Pairtree can't adopt.
+  This snapshots that folder's working copy, as any jj command run there
+  does (jj refuses `--ignore-working-copy` for it). A jj repository with
+  jj missing or older, or one that fails the checks, is refused with the
+  reason, naming the alternatives: upgrade jj, pass `--git`, or `thread
+  fork` and `worktree mount` (a managed checkout, which needs jj 0.38).
+  A plain Git repository, or `--git`, gets `git worktree add --detach DIR
+  BASE` (detached, so no branch is checked out twice). Git worktrees of a
+  jj repository don't get jj state: jj doesn't work there.
+* **Base.** jj: the parent of the working-copy commit `@` (`@-`), not `@`
+  itself, which the source session keeps rewriting; Git: `HEAD`.
+  `--revision REV` picks another. It is resolved to one commit ID before
+  anything is written; `@-` with several parents, the root commit and an
+  unborn `HEAD` are refused (pass `--revision`). Uncommitted changes in
+  the source folder are **not** carried: they are another session's work
+  in progress. If there are any, stderr says they stayed behind (to start
+  from an exact in-progress state, fork the thread and mount its
+  worktree).
+* **The worktree.** The folder is adopted as `pair-tree adopt` does, so
+  its worktree is recorded from its working copy (the base commit's tree)
+  and is detached: the first agent session started there makes its
+  thread, through the integrations' usual SessionStart. Forking the
+  current thread into it (`--fork`) is left for later: a fork's
+  worktrees start from the source's head, uncommitted edits included,
+  and a new agent session wouldn't see the forked conversation anyway.
+  `.pairtree/linked` and `prepare` aren't run.
+
+Add runs under the new folder's lock (`FolderLock`), the lock adopts
+take, so an agent session started in the folder early waits for it and
+then finds the checkout. Its steps:
+
+1. Read the folder's record, `workspaces/<folder-key>.json`. Without
+   one, resolve the base and write it (`op: add`, the folder, the main
+   working copy, `name`, `vcs`, `base`, `time`); the folder must not
+   exist then.
+2. Unless it is there already: save `phase: creating`, create the
+   workspace with jj or Git, write a new token to the file
+   `pairtree-workspace` in the Git registration they made (the
+   administrative folder the folder's `.git` file names; Git ignores
+   files it doesn't know there), then save `phase: created` with the
+   registration (`git_dir`) and the token (`git_dir_id`). jj and Git
+   register the folder and create it before they finish checking its
+   files out, so a folder found in `creating` may be half made.
+3. Adopt the folder (`AdoptFolder`'s steps, under the lock already held,
+   with its own intent).
+4. Remove the record.
+
+An add interrupted after step 1 leaves its record. Running `workspace add
+NAME` (or `--dir DIR`) again finishes it: for a generated name, stderr
+names the folder before step 1. A record found in step 1 decides: its
+kind, base, name and repository are used (the source may have moved on
+since), and an explicit `NAME`, `--revision` or `--git`, or a run from
+another repository, that contradicts it is refused. Then it goes by
+what is there:
+
+* nothing at the folder: what jj or Git still lists for it (a
+  registration made before the creation stopped) is removed, only while
+  nothing is at the path: `jj --ignore-working-copy workspace forget
+  NAME` only if jj lists `NAME` with that root (NAME is the add's own:
+  jj names are unique), and every Git administrative folder whose
+  `gitdir` names the path (or one left aside by a cleanup that stopped):
+  each is renamed aside as remove's step 4 does, then deleted only if
+  nothing is at the path still (a registration of a folder that is
+  there is that folder's, and is moved back); it never touches a working
+  tree. Then step 2 runs;
+* a folder that became a checkout (adopted by this add before it
+  stopped): the adopt's intent, if left, is settled and the record
+  removed;
+* a folder in `phase: created` that jj or Git lists as the workspace:
+  it is adopted;
+* a folder in `phase: creating`: refused, as it may be half checked out;
+* any other folder: refused. `workspace remove --force DIR` cancels a
+  pending add. The folder is removed, as below, only with proof that
+  the add made it: the record is in `phase: created`, the folder's `.git`
+  file names the recorded registration, which still holds the recorded
+  token, and, in jj, jj lists `NAME` with that root. Otherwise (`phase:
+  creating` included: whatever is there may be half made by the add, or
+  made by someone else since) the folder and its registrations are left
+  as they are, the record is removed, and a warning names the commands
+  that remove the folder if it is the add's (`git worktree remove
+  --force DIR`, or `jj workspace forget NAME` and deleting it). Then
+  `add` again.
+
+While an add's record is in `phase: creating`, adopting the folder
+(`pair-tree adopt`, `worktree mount --existing-checkout`, an agent's
+SessionStart) is refused, naming the cancel; in `phase: created` the
+folder is whole, and the add's lock keeps a SessionStart waiting until
+the add has adopted it.
+
+A folder that exists, or is a checkout, without a record is refused: it
+may be another session's folder (an existing workspace made by hand is
+adopted with `pair-tree adopt DIR`). A failed add leaves the folder as it
+is; nothing removes it but `workspace remove`. A repository whose main
+working copy is bare is refused (there is no main folder to put
+workspaces beside, nor a stable project folder: see
+[Project](#project-what-you-give-the-agent)).
+
+**Remove.** `workspace remove` takes the workspace's `NAME` (the folder
+`workspace add NAME` makes, else, in a jj repository, the root of the jj
+workspace of that name) or its folder. It removes the folder and its
+jj or Git registration and unregisters the checkout, keeping the
+recorded history: the worktree, its owner thread, blame and `thread
+show` are unchanged, and gc keeps marking them (deleting the thread
+first frees them). It works on any linked jj workspace or Git worktree
+of the project, made by `add` or by hand, and on a pending add (above).
+
+It never removes the repository's main working copy, a managed checkout,
+a folder that isn't a linked jj workspace or Git worktree of the
+project, the folder the command runs in (or one around it), or a folder
+another registered checkout is inside (a checkout mounted or adopted
+there by hand: unregister or move it first), or a worktree of a
+repository whose main working copy is bare (it is its own project
+folder there, which the recorded worktrees would lose). Under the
+folder's lock and the checkout's owner thread's locks (`ThreadLocks`,
+which cover the checkout and its worktree; the worktree's, if
+detached), after releasing stale leases, it refuses, even with
+`--force`:
+
+* a live session bound to the owner thread (end it, or `pair-tree
+  session release`);
+* an open tool window, or a capture, on the owner thread;
+* an unfinished revert or delete of the owner thread, or a revert
+  reserving the worktree;
+* an unfinished sync, or saves rescued but not recorded: a sync settles
+  them (`pair-tree sync DIR`);
+* a Git worktree Git has locked (`git worktree unlock` first): Git
+  wouldn't remove its registration.
+
+and, unless `--force`:
+
+* local changes not synced yet, or a `HEAD` moved since the last sync
+  (commits not recorded): `pair-tree sync DIR [--agent NAME]` records
+  them. Remove doesn't sync itself, which would credit an agent's edits
+  to the person;
+* unresolved conflicts, or work on a conflicted path not recorded;
+* changes the repository hasn't committed (`git status --porcelain
+  --untracked-files=all` isn't empty; in a jj workspace that is a
+  non-empty `@` too, or a file jj didn't snapshot; files in a nested
+  repository show as its folder), and in a Git worktree a detached
+  `HEAD` that no ref contains (commits only that worktree reaches);
+* files Git ignores (`git status --ignored=matching`: local settings
+  such as `.env`, build output), which neither Pairtree nor jj or Git
+  keeps: they are listed, and `--force` deletes them;
+* saves to conflicted paths that no sync records, kept in rescue slots
+  marked `kept` (see [Merge policy](#merge-policy));
+* checked-out submodules (a gitlink whose folder has a `.git`): their
+  commits and work may exist only in this folder, which Pairtree skips
+  and Git's own checks don't see once the folder is deleted. The status
+  check above runs with `--ignore-submodules=none` too, so a submodule's
+  `ignore` setting doesn't hide its changes.
+
+Neither check counts what Pairtree, jj or Git keep for themselves: the
+generated folders of `.pairtree/` (`IsGenerated`: staging, rescued and
+displaced slots, conflicts, managed checkouts' folder, which holds no
+registered checkout by the rule above), the remove's own token file in
+`.pairtree/staging/`, and, in a jj workspace, `.jj/`.
+
+With `--force`, stderr names what was dropped. Then, each step saving
+its `phase` in the record before the next begins:
+
+1. Pick `token`, a new ID; write and fsync the token file
+   `.pairtree/staging/remove-<token>` in the folder (a generated folder,
+   never recorded), which tells the folder from any made at its path
+   later; then write the record `workspaces/<folder-key>.json` (`op:
+   remove`, the folder, the main working copy, `name`, `vcs`,
+   `checkout`, `worktree`, `token`, `git_dir` (the Git administrative
+   folder the folder's `.git` file names, into which the token is first
+   written as `pairtree-workspace`, durably, unless it holds an add's
+   already: `git_dir_id` is the token it holds), and `staged`, the hidden sibling
+   `.<base>.pairtree-removed-<token>`). A token file without a record
+   (the remove stopped between them) is a stray file in a generated
+   folder, which a fresh remove ignores.
+2. Unregister the checkout: drop it from `worktree.json`'s `checkouts`
+   first (from then on no sync, merge, revert or SessionStart finds it,
+   and gc never sees a listed checkout without its record), then delete
+   `checkouts/<id>.json` and any adopt intent of the folder (a retry
+   that finds the checkout unlisted but the phase not yet saved deletes
+   them). Phase `unlisted`.
+3. Release every lock but the folder's.
+4. Save `phase: forgetting` (from here jj and Git may no longer know
+   the folder), then remove the registration, only while the folder holding the token is
+   at the path (so the registration is the folder's, never one made at
+   the path since): in jj, `jj --ignore-working-copy workspace forget
+   NAME`, run in the main working copy, if jj lists `NAME` with that root
+   (jj 0.46 then removes the Git worktree too: the administrative folder
+   and the folder's `.git` file, never its other files; it snapshots
+   nothing); then the Git registration recorded in step 1, if it is still
+   there: Pairtree renames it aside first, to
+   `worktrees/.pairtree-forget-<name>` (a place derived from its name, so
+   a retry finds it and knows where it came from), so the folder it
+   checks can't change under it; then deletes it if it holds
+   `git_dir_id` and still registers the path, as `git worktree prune`
+   would for a worktree that is gone, and else moves it back with a
+   rename that never replaces (if a registration took its name
+   meanwhile, it stays aside and a warning names it). A registration
+   made at the path later, even under the same name, lacks the token, so
+   it is never deleted. A retry that finds a registration aside settles
+   it the same way before anything else. None of this touches a working
+   tree, and it is never a broad `prune`. jj gives a workspace no
+   identity but its name: a name is unique, so `NAME` at that root is
+   this one unless someone forgets it and adds another of the same name
+   and root in the moment between Pairtree's listing and its forget; jj
+   would then remove that one's registration (its Git administrative
+   folder and `.git` link), never its files. Each part is skipped if
+   already done, so a retry in `forgetting` finishes it. Phase
+   `forgotten`.
+5. Rename the folder to `staged`. Phase `staged`: from here `staged`, a
+   name nothing else uses, is the remove's alone. (A retry before the
+   phase is saved that finds `staged` there knows the rename ran:
+   whatever is at the folder's path now is someone else's.)
+6. Delete `staged`.
+7. Remove the record.
+
+A remove interrupted after step 1 is finished by running `workspace
+remove` again, which goes by the phase. While the checkout is still
+registered it checks everything again, with its own `--force`, before
+step 2. Before `staged`, it goes on only if `staged` is there or the
+token is still in the folder (before `forgetting` it checks again what
+jj or Git hasn't committed, and ignored files, with its own `--force`;
+from `forgetting` on, jj and Git may not know the folder any more, so it
+only finishes step 4); a
+folder at the path without the token (or none, and no `staged`) is
+someone else's, or gone: it is left alone, with any registration, and
+the record removed with a warning. From `staged`, it deletes `staged`
+whatever is left in it.
+While a remove's record exists, adopting the folder (`pair-tree adopt`,
+`worktree mount --existing-checkout`, an agent's SessionStart) and
+`workspace add` of it are refused, naming `workspace remove`; sync,
+merge and revert need the checkout, which is unregistered in the same
+locked step that checks, or rechecks, it.
+
 ## Merging worktrees
 
 `pair-tree worktree diff DEST --merge SRC` previews and
@@ -1854,6 +2194,15 @@ pair-tree adopt [DIR] [--check]          adopt DIR (default .), a repository's t
                                         from its working copy; a checkout already
                                         is a no-op; --check only says (exit 0: a
                                         checkout, 3: not), writing nothing
+pair-tree workspace add [NAME] [--dir DIR] [--revision REV] [--git]
+                                        another working copy of the repository
+                                        (jj workspace or Git worktree) beside
+                                        the main one, adopted as a checkout:
+                                        a folder for a parallel agent session;
+                                        prints the folder
+pair-tree workspace remove NAME|DIR [--force]
+                                        remove a workspace's folder and its
+                                        registration, keeping its history
 pair-tree worktree create [REPO] [REV] [--from-working-copy]
                                         record a worktree from REV (default HEAD);
                                         --from-working-copy records the folder as it
@@ -2019,7 +2368,7 @@ Every event is one JSON object with these fields:
 | `session.end` | `reason` | Release the lease, close the session's turn, forget its subagents. |
 | `prompt` | `text` | Sync as the person, append a `user` message, open a turn (`UserPromptSubmit`). |
 | `notification` | `text`; optional `task`, `status`, `summary`; `opens_turn` | A message the agent generated (a background task finished): a `system` message by the agent. With `opens_turn` it is handled as a prompt that doesn't title the thread (Claude Code's task notifications); without, it is appended with no sync and no turn. When `task` names a background subagent of the session whose report is already recorded, the core records a short note naming the task, `status`, `summary` and the report's event instead of `text`, deciding under the thread's locks so a concurrent `subagent.end` can't record the report twice. |
-| `tool.start` | `call`, `tool`; optional `parent_call` (kept on the window, shown by `status`); `actor`: `agent` (default) or `human`; `launches_subagents` | Deny the tool to a revoked session or while a thread is being reverted (see [Results](#results)); else open a window for `call`, recording its actor, model and whether it launches subagents, syncing as the person first if no other window is open (`PreToolUse`). |
+| `tool.start` | `call`, `tool`; optional `parent_call` (kept on the window, shown by `status`); `actor`: `agent` (default) or `human`; `launches_subagents` | Deny the tool to a revoked session, while a thread is being reverted, or in strict mode to a session refused for sharing a thread (see [Results](#results)); else open a window for `call`, recording its actor, model and whether it launches subagents, syncing as the person first if no other window is open (`PreToolUse`). |
 | `tool.end` | `call`, `tool`, `outcome`: `completed`, `failed`, `skipped` or `unknown`; `actor` as for `tool.start`; optional `launched` `{subagent, background}`, `running` | `completed` and `failed` sync as the agent, whether or not `call`'s window is still open (its `tool.start` may have found the locks busy, or the window been abandoned meanwhile), then close the window if it is; a failed tool can still have written files (`PostToolUse`, `PostToolUseFailure`). With `running` (the tool returned, but what it started runs on, as a subagent the integration can't follow), the window isn't closed but kept as a **background** window (see `turn.end`). `skipped` (the tool never ran) closes the window without a sync (`PermissionDenied`); `unknown` leaves it to be abandoned. `launched` says which subagent a tool launched and whether in the background, when the agent says so at the tool's end: `background: true` marks it running in the background (recording it if `subagent.start` didn't); `background: false` means it ran in the foreground and has finished, its report being the tool's result, so it is forgotten. |
 | `turn.end` | optional `reply`, `running` | Close windows still open as abandoned (but running background subagents' and background windows), sync, append the reply as an `agent` message, close the turn (`Stop`). The adapter resolves the reply (a transcript fallback) before the core sees it. With `running` (the agent says tools of the turn run on in the background past its end, as a command it backgrounded), the session's open windows become background windows first. A background window outlives its turn and the next prompt: what changes while it is open is the agent's, as for any open window. Any sync as the agent while one is open credits the turn every open agent window shares (a background window's is the turn it opened in, a running subagent's its launching turn, any other's the open turn), else no turn: a batch tools of different turns may have written belongs to none. It closes at its `tool.end`, at its limit, when its session's lease ends (both captured as abandoned windows, first), or at the session's next `turn.end` without `running`, which syncs as the agent first: the agent says nothing runs any more. A `turn.end` that names a turn settles only the background windows opened in that turn, even a late one (naming a turn already closed); one naming none settles all the session's. |
 | `turn.aborted` | optional `reason`; `stopped` or `running` | The person interrupted the turn. With `stopped` (the agent says its tools have stopped), close the turn's windows now as abandoned, keeping running background subagents' windows, forget its foreground subagents, and close the turn without a reply. With `running` (the agent says its tools run on), close the turn without a reply and mark the session's open windows `interrupted`: they outlive the turn (a later prompt or `turn.end` doesn't capture them), and close only at their `tool.end`, their limit, or when the session's lease ends. A running subagent's windows are left as they are. While an interrupted window is open, a hook's sync can't tell its writes from anyone else's, so it records what it finds as `unknown`, credited to no turn, and so does the capture that closes it, or any capture while one is open. With neither, nothing changes: the next prompt, `turn.end` or a stale lease captures them. |
@@ -2093,7 +2442,11 @@ session is revoked, when its thread is being reverted, or when the
 checkout around the event's `cwd` belongs to a thread being reverted or
 to a worktree an unfinished revert holds (`reserved_by`), whatever thread
 the session is bound to, and even if it is unbound or Pairtree has no
-record of it. Adapters send the tool's own working folder as `cwd` when
+record of it. In strict mode (`"shared_checkout": "deny"`, see
+[Session leases](#session-leases)) it also denies an agent's tool in a
+session refused for sharing a thread, from the refused process, going
+by the settings of the checkout it was refused in, not the tool's
+`cwd`. Adapters send the tool's own working folder as `cwd` when
 the agent gives one.
 
 **A hook never blocks the agent by failing.** Only a deliberate `deny`
@@ -2265,9 +2618,9 @@ whole run, so hooks, `sync`, `watch` and revert never interleave.
 
 | Hook | Effect |
 |---|---|
-| `SessionStart` | In a checkout, bind the session to the checkout's owner thread, creating one if the worktree is detached. A revoked session is never rebound. If another session holds a live lease on the thread, warn and leave this one unbound (use `thread fork` for a parallel agent). See [Session leases](#session-leases) for resume, `/clear` and `/compact`. In a plain project folder, do nothing unless `.pairtree/settings.json` sets `"adopt": true`. After a revert, add the transcript as context. |
+| `SessionStart` | In a checkout, bind the session to the checkout's owner thread, creating one if the worktree is detached. A revoked session is never rebound. If another session holds a live lease on the thread, warn and leave this one unbound, naming `pair-tree workspace add` for a folder of its own (and, with `"shared_checkout": "deny"`, deny its tools). See [Session leases](#session-leases) for resume, `/clear` and `/compact`. In a plain project folder, do nothing unless `.pairtree/settings.json` sets `"adopt": true`. After a revert, add the transcript as context. |
 | `UserPromptSubmit` | Close an abandoned tool window (changes become `unknown`), forget subagents whose session's lease ended, sync every checkout of the thread's worktrees as the person (as the agent while a running subagent's window is open), append the prompt as a `user` message with heads taken after that sync, then open a turn, recording the hook's `prompt_id`. A turn still open from this session was interrupted; it is closed first. A thread without a title takes the prompt's first line. A task notification (see below) is recorded as a `system` message instead, and still opens the turn. |
-| `PreToolUse` (matcher `*`) | A revoked session, or a thread being reverted (the session's, or the thread of the checkout the hook's `cwd` is in): deny the tool. Otherwise open a window for this `tool_use_id`, syncing as the person first if no other window is open. |
+| `PreToolUse` (matcher `*`) | A revoked session, a thread being reverted (the session's, or the thread of the checkout the hook's `cwd` is in), or, in strict mode, a session refused for sharing a thread (or run by a process its live lease doesn't name): deny the tool. Otherwise open a window for this `tool_use_id`, syncing as the person first if no other window is open. |
 | `PostToolUse`, `PostToolUseFailure` (matcher `*`) | Sync as the agent and close this `tool_use_id`'s window. A failed tool can still have written files. A running subagent's tool (the hook's `agent_id`) credits its edits to the turn that launched it. The `Agent` tool's `PostToolUse` whose `tool_response` has `status: "async_launched"` marks the subagent it names (`agentId`) as running in the background, recording it if `SubagentStart` didn't. |
 | `SubagentStart` | Record the subagent (`agent_id`, `agent_type`) as running, credited to the turn of the hook's `prompt_id` (see [Subagents](#subagents)). |
 | `SubagentStop` | Mark the subagent stopped; for a background one, append its report (`last_assistant_message`, else the last assistant text in `agent_transcript_path`) as an `agent` message naming the subagent and the turn that launched it, without syncing (its tools synced). |
@@ -2293,10 +2646,12 @@ a turn, so the edits the agent makes in response, and its reply, are
 credited to it.
 
 A hook never blocks the session, with one exception: `PreToolUse` denies
-tools to a revoked session or while the thread is being reverted
+tools to a revoked session, while the thread is being reverted, or in
+strict mode (see [Session leases](#session-leases))
 (`hookSpecificOutput.permissionDecision: "deny"`, with a reason that tells
-the agent to have the user start a new session, and the same text as a
-`systemMessage` for the user). If a sync fails, the hook still records the
+the agent to have the user start a new session, or, in strict mode, to
+use `pair-tree workspace add`, and the same text as a `systemMessage` for
+the user). If a sync fails, the hook still records the
 message, adds a `system` event describing the failure, warns on stderr and
 exits 0. The message's heads are then the last good ones. A tool hook's
 failed sync adds a `system` event too, unless the thread's last event is
@@ -2645,7 +3000,9 @@ lease of the one before only if that one is idle (`ReplacesAny`, as for
 Codex): after `/clear`, it is (its turn ended at `Stop`); while a
 subagent starts, its parent isn't (its turn is open, and the
 `invoke_subagent` window too). The subagent's session is told it isn't
-recorded (a warning in its own conversation), its tools open no window,
+recorded (a warning in its own conversation, which says the parent's
+window covers it; it isn't marked `shared`, so strict mode doesn't
+deny its tools), its tools open no window,
 and what it writes is the agent's through its parent's background
 window, credited to the turn that launched it.
 
