@@ -595,11 +595,13 @@ abandoned windows syncs all of them (see [Attribution](#attribution)).
    above a path, since Git doesn't list a repository inside an ignored
    folder. A sync refuses to write a change below one;
    `.git` and Pairtree's generated folders (`.pairtree/worktrees/`,
-   `staging/`, `displaced/`, `rescued/` and `conflicts/`) are skipped;
+   `staging/`, `displaced/`, `rescued/` and `conflicts/`) are skipped,
+   and so is a top-level `.jj` (jj's metadata; see [jj
+   checkouts](#jj-checkouts));
    everything else in `.pairtree/` (`prepare`, `linked`, `settings.json`)
    is a project file, recorded like any other. A commit's or working
-   copy's files in the generated folders are likewise never recorded or
-   written.
+   copy's files in the generated folders or `.jj` are likewise never
+   recorded or written.
 2. **Hash only what may have changed.** Size, mtime, ctime, inode, device
    and permissions from `lstat` short-circuit rehashing, except for files
    whose mtime or ctime is not older than the previous sync's start, less
@@ -1107,13 +1109,15 @@ inside the project and another ignore rule un-ignores it anyway (a later
    and lines starting with `#` are skipped, and surrounding spaces and a
    trailing `/` are dropped. An entry that is absolute, has an empty, `.`
    or `..` part or a `.git` part in any letter case, or starts with
-   `.pairtree`, fails the whole mount before anything is written. A path
+   `.pairtree` or a top-level `.jj` (any letter case; see [jj
+   checkouts](#jj-checkouts)), fails the whole mount before anything is written. A path
    that the project doesn't have, that the checkout already has (a
    recorded file, say), that is below something in the checkout that isn't
    a folder, or that Git doesn't ignore in the checkout once it is a link
    (a pattern ending in `/` matches folders, not links to them), is
    skipped with a warning, since a sync would otherwise record it.
-2. **Placing.** All of the above happens in a staging folder that the
+2. **Placing.** All of the above, and a jj repository's setup (see
+   [jj checkouts](#jj-checkouts)), happens in a staging folder that the
    mount creates, only its owner can enter, and Git ignores: in the
    project's `.pairtree/staging/` for a checkout inside the project (if
    that is on the same file system as `DIR`), else next to `DIR`. It is then renamed onto `DIR`, taking the permissions of
@@ -1143,6 +1147,140 @@ the person. Every sync makes sure of the exclude lines before it creates
 anything in `.pairtree/`. With `"adopt": true` in
 `.pairtree/settings.json`, the Claude Code integration creates the worktree
 with `--from-working-copy`, so there is no difference to begin with.
+
+### jj checkouts
+
+When the project is a jj repository colocated with its Git repository, a
+managed checkout is one too, so `jj` works there as it does in the
+project. Adopting never runs jj (it writes nothing), and a fork's
+worktree mounts like any other: the rule looks at the project folder the
+mount clones, not at the worktree.
+
+**Detection.** The project folder must have a `.jj` folder at its top
+level (`lstat`; a link doesn't count); without one jj is never run. Then
+`jj` must be on `PATH` and `jj --version` at least **0.38.0** (from then
+on a repository's config lives outside it, `remotes.<name>.auto-track-bookmarks`
+takes revset string patterns, and `jj git init --colocate` refuses a
+Git worktree), and `jj git root` run in the project must name the
+project's Git common folder (symlinks resolved), so a stray or
+non-colocated `.jj` doesn't count. Nor does a project whose worktree
+head holds a top-level `.jj` path (possible only in a PairDB written
+before `.jj` was reserved, below), or whose base commit's tree has a
+top-level `.jj` entry: jj would take the reserved path for a change.
+These checks ignore letter case, as the reservation does. If
+any of these fails the checkout is plain Git, with a warning saying why;
+a reserved path in its head is then not written, as for Pairtree's
+generated folders.
+
+The jj commands run in the project only read: they pass
+`--ignore-working-copy`, so Pairtree never snapshots the project's
+working copy. jj may still do its own housekeeping there, as any jj
+command the user runs would: move an older repository's config out of
+`.jj/repo` (once), and note where the repository is for its config
+records. All jj commands run with `--no-pager --color=never` and Git's
+repository variables removed from the environment, as Git commands are.
+
+**Setup.** After the clone is set up, materialized and linked, and before
+it is placed (step `jj`), the mount runs `jj git init --colocate` in the
+staging folder, with `--config` overrides for that one command:
+
+* the project's `user.name` and `user.email` (where it has them, below),
+  so the working-copy commit jj makes has the right author;
+* `remotes."local".auto-track-bookmarks="*"`, unless the project has a
+  remote named `local` of its own (then the checkout has no remote for
+  the project folder, as above);
+* `remotes."NAME".auto-track-bookmarks="~*"` for every other remote of
+  the checkout (the project's remotes, its own `local` included; `NAME`
+  quoted as a TOML key, since a remote's name may hold dots), so the
+  import makes local bookmarks from the project's bookmarks alone: a
+  user's setting that tracks `origin` can't move or conflict them at
+  init. Later fetches follow the user's config. jj before 0.42 also
+  reads the deprecated `git.auto-local-bookmark`, which tracks every
+  remote whatever the per-remote patterns say, so for those versions
+  `git.auto-local-bookmark=false` is passed too (and jj's deprecation
+  warning about it dropped); and
+* `revset-aliases."trunk()"="root()"`, so init never evaluates a
+  `trunk()` the new repository can't resolve (a user's alias that calls
+  one of the project's own aliases, say).
+
+jj imports the clone's Git refs and snapshots the working copy, under
+the user's config. The working copy commit `@` is a new,
+empty-description commit whose parent is the base commit (`root()` for a
+worktree without one, whose `HEAD` is unborn), holding the worktree's
+changes against it. jj's snapshot rules apply as in any working copy: a
+new file over its `snapshot.max-new-file-size` (1 MiB by default) stays
+on disk and in the worktree but out of `@`, and jj's warnings from init
+(that one included) become warnings of the mount. Each of the project's
+own branches (in a colocated project, its bookmarks), copied as
+`local/*`, becomes a local bookmark tracking `NAME@local`, at the
+project's position, so a `trunk()` or revset naming the project's
+bookmarks means the same in the checkout. `jj git push --remote local`
+can hand a bookmark back to the project, as `git push local` can: Git
+refuses to update the branch checked out in the project (a colocated
+project's `HEAD` is usually detached, with none). The project's other
+remotes' remote-tracking branches become untracked remote bookmarks
+(`main@origin`). A local branch that `git clone` made for the project's
+`HEAD` is left alone: jj imports it as a local bookmark at the project's
+position, where its `local/` copy points too, so the two merge into one
+tracked bookmark (without a project-folder remote, it is a plain local
+bookmark). jj honours `.git/info/exclude`, so
+Pairtree's generated folders and linked files are never snapshotted;
+`/.jj/` is added to the checkout's info/exclude as well, beside jj's own
+`.jj/.gitignore`.
+
+**Config.** Three settings are carried, and nothing else is read:
+`user.name`, `user.email` and `revset-aliases."trunk()"`. A setting is
+carried when the project has a value for it from any config file or the
+environment (`jj config list KEY`, in the project, lists it: jj's
+built-in defaults don't count, and a user-level rule scoped to the
+project folder does), and the checkout then gets that value (`jj config
+get`) in its repository config (`jj config set --repo`), in the staging
+folder: jj keys a repository's config by an ID stored in `.jj/repo`, not
+by its path, so it survives the rename. Carrying doesn't depend on where
+the checkout is placed: repository config overrides the user's, rules
+scoped to the checkout's folder included, so the checkout's identity and
+`trunk()` are the project's. A later change to the user's own value
+doesn't reach a checkout made before it. Values are passed to jj (here
+and in `--config`) as TOML basic strings, so quotes and spaces in a name
+or a revset survive; a `trunk()` expression is kept verbatim. Then
+`trunk()` must resolve in the checkout (`jj --ignore-working-copy log -r
+'trunk()'`) without an error or a warning about `trunk()` (jj warns and
+falls back to `root()` for a bookmark that doesn't exist; its other
+warnings, such as one about the user's own config, don't count). If the carried one doesn't (it may use other
+aliases of the project's, or bookmarks the checkout lacks), it is unset
+again; if what then applies (the user's own `trunk()`, or jj's default)
+doesn't either, the checkout's repository config sets `trunk()` to
+`root()`, so jj keeps working there. Each step warns. No other repository
+config (signing keys, credentials, aliases) is copied.
+
+**Failure and recovery.** A jj command that fails before placing fails
+the mount like any other step there: the staging folder is removed and
+nothing is published, so `worktree mount` can be run again. Right after
+the rename the mount runs `jj --ignore-working-copy root` in the
+checkout, which makes jj note the repository's new place in its config
+records; if that fails, the mount only warns. A crash leaves the staging
+folder, as for any mount, and possibly a repository config folder jj
+made for it (in the user's jj config folder), which jj 0.43 and later
+remove with `jj config gc`. A crash between the rename and that command
+leaves jj's record pointing at the staging folder until the next jj
+command in the checkout, so a `jj config gc` run in between could take
+the checkout's config for an orphan. No PairDB recovery is needed.
+Prepare runs after placing, so it sees the jj checkout.
+
+**Sync.** Sync stays Git-based. A top-level `.jj` (any letter case) is
+reserved like Pairtree's generated folders, in every project: creating a
+worktree (from a commit or the working copy), scanning, `add --force`,
+writeback, status, blame and rescues skip it, and `.pairtree/linked`
+refuses it, so jj's metadata is never recorded, even where Git would list
+it. When jj in the checkout moves Git's `HEAD` (`jj new`, `jj commit`),
+the next sync records the commit as it records any (see
+[Commits](#commits)).
+
+**Tests.** Tests that need jj skip without it unless
+`PAIRTREE_TEST_JJ=1`, which makes them fail instead; the flake's test
+check and CI's test jobs set it and have jj. Tests isolate jj's config
+(`JJ_CONFIG`, `HOME`, `XDG_CONFIG_HOME`), and a stub `jj` covers the
+version check and failures.
 
 ### Adopting a folder
 
