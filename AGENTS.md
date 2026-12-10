@@ -1002,6 +1002,29 @@ Garbage collection (#14), `internal/engine/gc.go`; CLI `internal/cli/gc.go`
   diffed up front, so `WriteText(w)` reads no blob); `NewMerger(nil, …)`
   keeps its results in memory.
 
+Cloned files (#17), `internal/engine/clone.go`, `clone_linux.go`,
+`clone_darwin.go`; DESIGN.md, "Cloned files":
+
+* `mountManaged` makes a `cloner` (`e.newCloner(w, projDir, files,
+  umasked)`: sources by hash from the `Synced.Manifest` of registered,
+  settled checkouts of the worktree, its `ForkOrigin` chain, the project
+  folder's worktree and the project's others) and passes it to
+  `materialize`, which tries `tree.cloneEntry` for files that aren't
+  conflicts' disk forms before writing the blob. `cloneMinSize` (64 KiB,
+  a var), `HasBlob` first, the source opened through a no-follow
+  `dirTree`, the clone kept only once `checkClone` hashes it right;
+  per-device give-up on `EXDEV`/`EOPNOTSUPP`/`ENOTSUP`, off on `ENOSYS`.
+  `cloneFile`: `FICLONE` into a file created as `writeEntry` does
+  (Linux), `fclonefileat` then flags, extended attributes, mode and times
+  normalized (macOS; `afterFlagCheck` is its test hook).
+  `Engine.clone` (unexported) replaces it in tests; `Mounted.Cloned`;
+  `PAIRTREE_NO_REFLINK=1` (`NoReflinkEnv`) turns it off.
+* Tests: `clone_test.go` (a fake cloner on any file system), and
+  `TestMountClonesForReal`, which skips where the file system can't clone
+  unless `PAIRTREE_TEST_COW=1` (macOS CI sets it), with
+  `PAIRTREE_TEST_COW_DIR` for a local reflink folder (a ZFS dataset with
+  block cloning works).
+
 ## How to work
 
 * **Build and test:** `go vet ./... && go test -race ./...`. Tests build

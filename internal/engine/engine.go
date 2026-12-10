@@ -32,6 +32,9 @@ type Engine struct {
 	// stop it as a crash would). Tests set it. Names: "commits" (recording
 	// the commits made in a checkout, once HEAD has moved).
 	Fail func(name string) error
+	// clone, if set, replaces the system's file cloning in mounts (see
+	// cloneFunc). Tests set it.
+	clone cloneFunc
 }
 
 // failAt returns the failure Fail injects at name, if any.

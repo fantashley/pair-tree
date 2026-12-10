@@ -36,6 +36,9 @@ jobs:
       - run: go test -race -timeout 20m ./...
         env:
           PAIRTREE_TEST_JJ: "1"
+          # APFS clones files: the reflink tests fail there rather than
+          # skip (ext4 can't, so they skip on Linux).
+          PAIRTREE_TEST_COW: ${{ runner.os == 'macOS' && '1' || '' }}
 
   nix:
     runs-on: ubuntu-latest

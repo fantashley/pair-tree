@@ -1186,43 +1186,38 @@ either way.
   it must be a regular file. Only that descriptor is handed to the clone.
   The destination is created in the staging folder by the mount's own
   writer, as a written file is.
-* **Clone, then prove the clone.** On Linux the destination is created
-  as a written file is (`O_EXCL|O_NOFOLLOW`, the umask's permissions,
-  the executable bit set or cleared), but open for reading and writing,
-  and filled with `FICLONE`; if that fails, the file is removed before
-  the blob is written. On macOS `fclonefileat` (with
+* **Clone, then prove the clone.** On Linux the destination is created as
+  a written file is (`O_EXCL|O_NOFOLLOW`, the umask's permissions, the
+  executable bit set or cleared), but open for reading and writing, and
+  filled with `FICLONE`; if that fails, the file is removed before the
+  blob is written. On macOS `fclonefileat` (with
   `CLONE_NOFOLLOW|CLONE_NOOWNERCOPY`, without `CLONE_ACL`) creates it,
-  from a source with no immutable or append-only flag and no system
-  flag. The clone carries the source's mode, flags and extended
-  attributes as they are at the clone, which may differ from what was
-  checked (the source isn't locked); the clone call itself needs the
-  source readable by the mount, but nothing makes that check and the
-  copy of its attributes atomic. The clone is reopened read-only without
-  following links. If its owner (the mount, `CLONE_NOOWNERCOPY`) may not
-  read it, its user flags are cleared first without opening it (an
-  immutable file refuses a mode change, and its removal): there is no
-  flags call relative to a folder descriptor, so `setattrlist` with
-  `FSOPT_NOFOLLOW` takes its path, once the path's folder is checked to
-  be the folder the mount has open (in its own staging folder, which
-  only its owner can enter); then its mode is set to `0600` relative to
-  its folder, without following a link, and it is reopened. Then,
-  through that descriptor, its
-  user flags are cleared (but transparent compression and document
-  tracking, which don't change its bytes), its owner may read and write
-  it, its extended attributes (resource fork included) are removed, and
-  its mode and times are set as a written file's. A system flag that
-  appeared after the check can't be cleared (only root can), and a
-  clone that keeps one makes the mount fail, as an entry the staging
-  folder can't remove does. Then the destination's bytes are read back
-  and must hash to the entry's hash before the file is fsynced and kept.
-  Hashing the clone, not the source, is what makes a source edited
-  before or during the clone harmless: the bytes in the checkout are the
-  bytes checked. A mismatch, or a clone whose metadata can't be made a
-  written file's, removes the clone. A test makes the source immutable
-  and read-only, or unreadable, or edits it, between the check and the
-  clone, and another gives a file the state such a race could leave a
-  clone in (unreadable, immutable, with an extended attribute) and
-  checks it is made a written file's, and can be removed.
+  from a source the mount's user owns and may read, with no user flag (but
+  transparent compression and document tracking, which don't change its
+  bytes) and no system flag: the clone is the mount's, with the source's
+  mode, flags and extended attributes, so only such a source gives one it
+  can open and normalize. Those are what the source has at the clone,
+  which may differ from what was checked (the source isn't locked, and
+  nothing makes the clone call's own check and its copy of the attributes
+  atomic). The clone is reopened read-only without following links; if its
+  owner may not read it (the source's owner, or root, took the permission
+  away in between), its mode is set to `0600` relative to its folder,
+  without following a link, and it is reopened. Then, through that
+  descriptor, its user flags are cleared (but those two), its owner may
+  read and write it, its extended attributes (resource fork included) are
+  removed, and its mode and times are set as a written file's. A clone
+  made unreadable and immutable, or given a system flag, in between can't
+  be normalized (only root can clear a system flag, and an immutable file
+  refuses a mode change) or removed, and makes the mount fail, as an entry
+  the staging folder can't remove does. Then the destination's bytes are
+  read back and must hash to the entry's hash before the file is fsynced
+  and kept. Hashing the clone, not the source, is what makes a source
+  edited before or during the clone harmless: the bytes in the checkout
+  are the bytes checked. A mismatch, or a clone whose metadata can't be
+  made a written file's, removes the clone. A test makes the source
+  immutable and read-only, or unreadable, or edits it, between the check
+  and the clone, and another gives a file the states such a race could
+  leave a clone in and checks it is made a written file's, or refused.
 * **Several sources.** A file whose clone fails or is rejected is tried
   from its next source (sources on a device that gave up are skipped),
   up to four clone calls, before its blob is written.

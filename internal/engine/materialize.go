@@ -230,27 +230,54 @@ func writeAndSync(f *os.File, data []byte, exec bool) error {
 	if _, err := f.Write(data); err != nil {
 		return err
 	}
+	if err := fixMode(f, exec); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+// fixMode gives the new file f the owner's executable bit if exec, and
+// takes it away if not, leaving the rest of the umask's permissions.
+func fixMode(f *os.File, exec bool) error {
 	st, err := f.Stat()
 	if err != nil {
 		return err
 	}
 	perm := st.Mode().Perm()
 	if exec != (perm&0o100 != 0) {
-		if err := f.Chmod(perm ^ 0o100); err != nil {
-			return err
-		}
+		return f.Chmod(perm ^ 0o100)
 	}
-	return f.Sync()
+	return nil
+}
+
+// cloneEntry tries to clone the file ent at p with cl, creating its
+// folders, and reports whether it did (see cloner.cloneEntry).
+func (t *tree) cloneEntry(p string, ent Entry, cl *cloner) (bool, error) {
+	d, name := splitPath(p)
+	if err := t.evict(d); err != nil {
+		return false, err
+	}
+	r, err := t.dir(d, true)
+	if err != nil {
+		return false, err
+	}
+	ok, err := cl.cloneEntry(r, p, name, ent)
+	if ok || err != nil {
+		t.dirty[d] = true
+	}
+	return ok, err
 }
 
 // materialize writes the manifest m into the folder top, which must hold
 // none of its paths: files with their bytes and mode, and symbolic links
 // as links. Nothing is written through a symbolic link, and nothing is
-// replaced. Files and folders are fsynced.
-func (e *Engine) materialize(ctx context.Context, top string, m Manifest) (files, symlinks int, err error) {
+// replaced. Files and folders are fsynced. With cl, files may be cloned
+// from other checkouts instead, except the paths in written (conflicts'
+// disk forms); cloned counts them.
+func (e *Engine) materialize(ctx context.Context, top string, m Manifest, written map[string]DiskEntry, cl *cloner) (files, symlinks, cloned int, err error) {
 	t, err := newTree(top)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	defer func() {
 		if cerr := t.close(); err == nil && cerr != nil {
@@ -266,15 +293,26 @@ func (e *Engine) materialize(ctx context.Context, top string, m Manifest) (files
 	slices.Sort(paths)
 	for _, p := range paths {
 		if err := ctx.Err(); err != nil {
-			return 0, 0, err
+			return 0, 0, 0, err
 		}
 		ent := m[p]
+		if _, ok := written[p]; !ok && cl != nil && ent.Type == TypeFile {
+			ok, err := t.cloneEntry(p, ent, cl)
+			if err != nil {
+				return 0, 0, 0, fmt.Errorf("cloning %s: %w", p, err)
+			}
+			if ok {
+				files++
+				cloned++
+				continue
+			}
+		}
 		data, err := e.s.GetBlob(ent.Hash)
 		if err != nil {
-			return 0, 0, fmt.Errorf("%s: %w", p, err)
+			return 0, 0, 0, fmt.Errorf("%s: %w", p, err)
 		}
 		if err := t.writeEntry(p, ent, data); err != nil {
-			return 0, 0, fmt.Errorf("writing %s: %w", p, err)
+			return 0, 0, 0, fmt.Errorf("writing %s: %w", p, err)
 		}
 		if ent.Type == TypeSymlink {
 			symlinks++
@@ -282,5 +320,5 @@ func (e *Engine) materialize(ctx context.Context, top string, m Manifest) (files
 			files++
 		}
 	}
-	return files, symlinks, nil
+	return files, symlinks, cloned, nil
 }

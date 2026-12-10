@@ -293,6 +293,9 @@ type Mounted struct {
 	Seq      int64 `json:"seq"`
 	Files    int   `json:"files"`
 	Symlinks int   `json:"symlinks"`
+	// Cloned counts the files cloned from other checkouts (see DESIGN.md,
+	// "Cloned files") rather than written; Files counts them too.
+	Cloned int `json:"cloned,omitempty"`
 	// Linked lists the paths symlinked to the project's copies.
 	Linked []string `json:"linked,omitempty"`
 	// Conflicts are the worktree's unresolved conflicts, written in
@@ -549,7 +552,7 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 	// alike but for letter case, the conflicts' other sides included,
 	// refuse the mount once the staging folder shows the file system
 	// ignores case, as they refuse a sync.
-	files, _ := diskFiles(st.Manifest)
+	files, owned := diskFiles(st.Manifest)
 	collision := checkCaseCollisions(files, againMount)
 	if collision == nil {
 		collision = checkTheirsCollisions(files, st.Manifest, againMount)
@@ -607,6 +610,12 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 			os.RemoveAll(staging)
 		}
 	}()
+	// The permissions mkdir gave: what a cloned file's are made from.
+	stagingSt, err := os.Stat(staging)
+	if err != nil {
+		return nil, err
+	}
+	umasked := stagingSt.Mode().Perm()
 	perm, err := stagingPerm(staging, co.Path)
 	if err != nil {
 		return nil, err
@@ -635,7 +644,8 @@ func (e *Engine) mountManaged(ctx context.Context, w *Worktree, p *Project, opts
 	if err := e.atStep("materialize"); err != nil {
 		return nil, err
 	}
-	res.Files, res.Symlinks, err = e.materialize(ctx, clone.Dir, files)
+	cl := e.newCloner(w, proj.Dir, files, umasked)
+	res.Files, res.Symlinks, res.Cloned, err = e.materialize(ctx, clone.Dir, files, owned, cl)
 	if err != nil {
 		return nil, err
 	}

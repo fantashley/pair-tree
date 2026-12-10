@@ -133,9 +133,13 @@ Prints the checkout's folder.`,
 				a.diag("adopted %s as checkout %s of %s; what differs from the worktree becomes a local change on the first sync",
 					res.Path, res.ID, res.Worktree)
 			} else {
-				a.diag("mounted %s at %s as checkout %s: %d %s and %d %s",
+				cloned := ""
+				if res.Cloned > 0 {
+					cloned = fmt.Sprintf(" (%d cloned)", res.Cloned)
+				}
+				a.diag("mounted %s at %s as checkout %s: %d %s%s and %d %s",
 					res.Worktree, res.Path, res.ID,
-					res.Files, plural(res.Files, "file", "files"),
+					res.Files, plural(res.Files, "file", "files"), cloned,
 					res.Symlinks, plural(res.Symlinks, "symlink", "symlinks"))
 			}
 			for _, p := range res.Linked {
