@@ -1061,10 +1061,19 @@ add|remove`); hooks' `refuse`, `sharedDenied`, `displacedDenied`
   `.pairtree/staging/remove-<token>` first, then phases `unlisted`,
   `staged`, `forgotten`) makes each retryable. Steps: `workspace-record`,
   `-create`, `-created`, `-adopt`, `-done`; `workspace-token`,
-  `-remove-record`, `-unlist`, `-unrecord`, `-stage`, `-staged`,
+  `-remove-record`, `-project` (moves a legacy project root off the
+  folder, `moveProjectRoot`), `-unlist`, `-unrecord`, `-stage`, `-staged`,
   `-forget`, `-delete`, `-removed`. `checkNotRemoving` (adopt, mount
   `--existing-checkout`) refuses a folder being removed
-  (`ErrWorkspaceRemoving`) or half made (`ErrWorkspaceHalfMade`);
+  (`ErrWorkspaceRemoving`) or half made (`ErrWorkspaceHalfMade`).
+  `removeGitAdmin(admin, op, id, path)` moves a registration aside per
+  operation (`gitAside`: `.pairtree-aside-<op>-<name>`) and deletes a
+  proved one from `gitDeleting` (`.pairtree-delete-<op>-<name>`,
+  `finishDeleting` on retry); an older version's
+  `.pairtree-forget-<name>` is deleted only if meant, other operations'
+  asides never touched. A resumed add picks its VCS from the record
+  before resolving `--revision`, and runs jj in the source folder if it
+  is a jj workspace, else in `rec.Main`;
   `register` refuses a checkout inside a folder being removed
   (`checkNoRemoveAbove`), and remove checks for nested checkouts last
   under every worktree's lock (`checkNoNestedLocked`). `hasRemoveToken`

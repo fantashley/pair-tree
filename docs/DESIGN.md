@@ -1878,8 +1878,12 @@ NAME` (or `--dir DIR`) again finishes it: for a generated name, stderr
 names the folder before step 1. A record found in step 1 decides: its
 kind, base, name and repository are used (the source may have moved on
 since), and an explicit `NAME`, `--revision` or `--git`, or a run from
-another repository, that contradicts it is refused. Then it goes by
-what is there:
+another repository, that contradicts it is refused. It may run from any
+working copy of the repository: a `--revision` is resolved as the add
+resolved its base (jj's revsets for a jj add, Git's revisions for a Git
+add, even in a jj repository), and jj runs in the folder the command
+runs in if that is a jj workspace, else (a Git worktree of the
+repository, where jj doesn't work) in the main working copy. Then it goes by what is there:
 
 * nothing at the folder: what jj or Git still lists for it is removed
   only if the add can prove it made it, and only while nothing is at
@@ -1954,7 +1958,7 @@ repository whose main working copy is bare (it is its own project
 folder there, which the recorded worktrees would lose). Under the
 folder's lock and the checkout's owner thread's locks (`ThreadLocks`,
 which cover the checkout and its worktree; the worktree's, if
-detached), after releasing stale leases, it refuses, even with
+detached) and its project's lock, after releasing stale leases, it refuses, even with
 `--force`:
 
 * a live session bound to the owner thread (end it, or `pair-tree
@@ -2018,7 +2022,12 @@ its `phase` in the record before the next begins:
    `.<base>.pairtree-removed-<token>`). A token file without a record
    (the remove stopped between them) is a stray file in a generated
    folder, which a fresh remove ignores.
-2. Unregister the checkout: drop it from `worktree.json`'s `checkouts`
+2. If the worktree's project names the folder as its root (a project
+   recorded from a linked worktree before projects were rooted at the
+   main working copy), move the root to the main working copy, when it
+   is a folder of the project (else a warning says to adopt or create
+   from one before mounting), so managed checkouts still mount; a
+   retry does it again if needed. Then unregister the checkout: drop it from `worktree.json`'s `checkouts`
    first (from then on no sync, merge, revert or SessionStart finds it,
    and gc never sees a listed checkout without its record), then delete
    `checkouts/<id>.json` and any adopt intent of the folder (a retry
@@ -2034,9 +2043,14 @@ its `phase` in the record before the next begins:
    and the folder's `.git` file, never its other files; it snapshots
    nothing); then the Git registration recorded in step 1, if it is still
    there: Pairtree renames it aside first, to
-   `worktrees/.pairtree-forget-<name>` (a place derived from its name, so
-   a retry finds it and knows where it came from), so the folder it
-   checks can't change under it; then deletes it if it holds
+   `worktrees/.pairtree-aside-<op>-<name>` (a place derived from its name
+   and the operation, `op` being the remove's token, or the add's
+   `git_dir_id` for an add's cleanup, so a retry finds it and knows where
+   it came from, and what another operation left aside never stands in
+   its way), so the folder it
+   checks can't change under it; then deletes it (renamed first to
+   `worktrees/.pairtree-delete-<op>-<name>`, so a retry finishes the
+   deletion without the files that proved it) if it holds
    `git_dir_id` and still registers the path (compared with the
    symbolic links of both resolved, as far as they exist), as `git worktree prune`
    would for a worktree that is gone (unless Git has locked it since:
@@ -2046,7 +2060,12 @@ its `phase` in the record before the next begins:
    meanwhile, it stays aside and a warning names it). A registration
    made at the path later, even under the same name, lacks the token, so
    it is never deleted. A retry that finds a registration aside settles
-   it the same way before anything else. None of this touches a working
+   it the same way before anything else. What older versions left aside
+   at `worktrees/.pairtree-forget-<name>` is deleted the same way if it
+   is the one meant (an interrupted try of this removal), else left:
+   nothing serializes removes of different folders, so it may be
+   another removal's, in flight. Other operations' asides are never
+   touched. None of this touches a working
    tree, and it is never a broad `prune`. jj gives a workspace no
    identity but its name: a name is unique, so `NAME` at that root is
    this one unless someone forgets it and adds another of the same name

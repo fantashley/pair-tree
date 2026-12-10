@@ -466,3 +466,66 @@ func noXattrs(t *testing.T, path string) {
 		t.Errorf("%s has %s", path, testXattr())
 	}
 }
+
+// Conflicts' disk forms (a conflicted path's file, its other side in
+// .pairtree/conflicts/) are written, never cloned, even from a source
+// holding their very bytes.
+func TestMountClonesNotConflicts(t *testing.T) {
+	e := newEngine(t)
+	var calls []cloneCall
+	e.clone = fakeCloner(&calls, nil)
+	r := cloneRepo(t)
+	wa := create(t, e, CreateOptions{Repo: r.Dir}).Worktree
+	wb := create(t, e, CreateOptions{Repo: r.Dir}).Worktree
+	a := mount(t, e, MountOptions{Worktree: wa.ID, Dir: filepath.Join(tempDir(t), "a")})
+	b := mount(t, e, MountOptions{Worktree: wb.ID, Dir: filepath.Join(tempDir(t), "b")})
+	// A text conflict (big.bin) and a binary one (data.dat).
+	ours, theirs := "\x00ours\n"+big("four", 80<<10), "\x00theirs\n"+big("four", 80<<10)
+	write(t, a.Path, "big.bin", "ours\n"+big("one", 80<<10), 0o644)
+	write(t, a.Path, "data.dat", ours, 0o644)
+	doSync(t, e, a.Path, SyncOptions{Author: "Ann"})
+	write(t, b.Path, "big.bin", "theirs\n"+big("one", 80<<10), 0o644)
+	write(t, b.Path, "data.dat", theirs, 0o644)
+	doSync(t, e, b.Path, SyncOptions{Author: "Ann"})
+	res := merge(t, e, wb.ID, wa.ID)
+	kinds := map[string]string{}
+	for _, c := range res.Conflicts {
+		kinds[c.Path] = c.Kind
+	}
+	if len(kinds) != 2 || kinds["big.bin"] != ConflictText || kinds["data.dat"] != ConflictBinary {
+		t.Fatalf("conflicts %+v", res.Conflicts)
+	}
+	text := read(t, a.Path, "big.bin")
+	if !HasConflictMarkers([]byte(text)) || int64(len(text)) < cloneMinSize {
+		t.Fatalf("disk form of %d bytes, markers %v", len(text), HasConflictMarkers([]byte(text)))
+	}
+	if read(t, a.Path, "data.dat") != ours || read(t, a.Path, ".pairtree/conflicts/data.dat") != theirs {
+		t.Fatal("the binary conflict's disk form is wrong")
+	}
+	// b holds every disk form's bytes as recorded files: the text
+	// conflict's file at a copy, the binary conflict's sides at data.dat
+	// (theirs) and a copy (ours).
+	write(t, b.Path, "text-copy.bin", text, 0o644)
+	write(t, b.Path, "ours-copy.dat", ours, 0o644)
+	doSync(t, e, b.Path, SyncOptions{Author: "Ann"})
+
+	calls = nil
+	c := mount(t, e, MountOptions{Worktree: wa.ID, Dir: filepath.Join(tempDir(t), "c")})
+	for _, call := range calls {
+		if call.name == "big.bin" || call.name == "data.dat" {
+			t.Errorf("cloned a conflict's disk form: calls %+v", calls)
+		}
+	}
+	if c.Cloned != 2 || len(calls) != 2 { // bin/tool, a/b/data.txt
+		t.Errorf("mount: %+v, calls %+v", c, calls)
+	}
+	if read(t, c.Path, "big.bin") != text || read(t, c.Path, "data.dat") != ours || read(t, c.Path, ".pairtree/conflicts/data.dat") != theirs {
+		t.Error("the conflicts' files are wrong")
+	}
+	// Where they aren't conflicts, the same bytes clone.
+	calls = nil
+	d := mount(t, e, MountOptions{Worktree: wb.ID, Dir: filepath.Join(tempDir(t), "d")})
+	if d.Cloned != 6 {
+		t.Errorf("mount of the source's worktree: %+v, calls %+v", d, calls)
+	}
+}

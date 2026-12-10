@@ -359,6 +359,10 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 	if j != nil {
 		out.VCS = WorkspaceJJ
 	}
+	// jjDir is where jj runs: the source folder if it is a jj workspace,
+	// else (an add resumed from a Git worktree of the repository, where
+	// jj doesn't work) the main working copy.
+	jjDir := src.Dir
 	switch {
 	case rec != nil && rec.Op == workspaceRemove:
 		return nil, fmt.Errorf("%s: %w: run `pair-tree workspace remove %s` to finish it", target, ErrWorkspaceRemoving, target)
@@ -366,8 +370,22 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 		// Finish it as it began: its kind and base, unless the command
 		// asks for others explicitly.
 		conflict := rec.Name != name || rec.Main != main || opts.Git && rec.VCS != WorkspaceGit
+		if !conflict {
+			// Its kind first: a revision is resolved as the add
+			// resolved its base (jj's revsets or Git's revisions).
+			if rec.VCS == WorkspaceJJ {
+				if j == nil {
+					jjDir = rec.Main
+					if j, err = findJJ(ctx); err != nil {
+						return nil, err
+					}
+				}
+			} else {
+				j = nil
+			}
+		}
 		if !conflict && opts.Revision != "" {
-			base, _, err := e.workspaceBase(ctx, src, j, opts.Revision)
+			base, _, err := e.workspaceBase(ctx, src, j, jjDir, opts.Revision)
 			if err != nil {
 				return nil, err
 			}
@@ -378,13 +396,6 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 				target, rec.Name, rec.VCS, shortCommit(rec.Base), target)
 		}
 		out.VCS, out.Base, out.Resumed = rec.VCS, rec.Base, true
-		if out.VCS == WorkspaceJJ && j == nil {
-			if j, err = findJJ(ctx); err != nil {
-				return nil, err
-			}
-		} else if out.VCS == WorkspaceGit {
-			j = nil
-		}
 	default:
 		fresh = true
 		// Listed again under the folder's lock: what is there now.
@@ -416,7 +427,7 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 			// Only an add's own leftovers are cleaned up.
 			return nil, fmt.Errorf("Git registers a worktree at %s already, whose folder is gone: `git worktree prune` drops it (unlock it first if it is locked)", target)
 		}
-		base, warning, err := e.workspaceBase(ctx, src, j, opts.Revision)
+		base, warning, err := e.workspaceBase(ctx, src, j, jjDir, opts.Revision)
 		if err != nil {
 			return nil, err
 		}
@@ -481,7 +492,7 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 				return nil, err
 			}
 			if j != nil {
-				ws, err := j.AddWorkspace(ctx, src.Dir, name, out.Base, target)
+				ws, err := j.AddWorkspace(ctx, jjDir, name, out.Base, target)
 				if err != nil {
 					return nil, fmt.Errorf("making the workspace: %w", err)
 				}
@@ -504,7 +515,7 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 		case rec.Phase != phaseCreated:
 			return nil, fmt.Errorf("%s is there, but the interrupted add hadn't begun making it: `pair-tree workspace remove --force %s` cancels that add", target, target)
 		default:
-			if err := e.checkMadeWorkspace(ctx, src, j, target, name); err != nil {
+			if err := e.checkMadeWorkspace(ctx, src, j, jjDir, target, name); err != nil {
 				return nil, err
 			}
 		}
@@ -545,13 +556,13 @@ func cmpOr(a, b string) string {
 }
 
 // workspaceBase resolves the commit a workspace of src starts at:
-// revision, else @- (jj) or HEAD. warning says if src has uncommitted
-// changes, which stay behind.
-func (e *Engine) workspaceBase(ctx context.Context, src *gitx.Repo, j *jjx.JJ, revision string) (base, warning string, err error) {
+// revision, else @- (jj, run in jjDir) or HEAD. warning says if src
+// has uncommitted changes, which stay behind.
+func (e *Engine) workspaceBase(ctx context.Context, src *gitx.Repo, j *jjx.JJ, jjDir, revision string) (base, warning string, err error) {
 	const behind = "%s has uncommitted changes; they stay there, and the new workspace starts at %s without them"
 	if j != nil {
 		rev := cmpOr(revision, "@-")
-		commits, err := j.Commits(ctx, src.Dir, rev)
+		commits, err := j.Commits(ctx, jjDir, rev)
 		if err != nil {
 			return "", "", err
 		}
@@ -563,12 +574,12 @@ func (e *Engine) workspaceBase(ctx context.Context, src *gitx.Repo, j *jjx.JJ, r
 		case commits[0] == rootCommit:
 			return "", "", fmt.Errorf("%s is jj's root commit; pick a commit with --revision", rev)
 		}
-		empty, err := j.Empty(ctx, src.Dir, "@")
+		empty, err := j.Empty(ctx, jjDir, "@")
 		if err != nil {
 			return "", "", err
 		}
 		if !empty {
-			warning = fmt.Sprintf(behind, src.Dir, shortCommit(commits[0]))
+			warning = fmt.Sprintf(behind, jjDir, shortCommit(commits[0]))
 		}
 		return commits[0], warning, nil
 	}
@@ -594,17 +605,18 @@ func (e *Engine) workspaceBase(ctx context.Context, src *gitx.Repo, j *jjx.JJ, r
 }
 
 // checkMadeWorkspace refuses a folder an interrupted add finds at
-// target unless jj or Git lists it as the workspace that add made.
-func (e *Engine) checkMadeWorkspace(ctx context.Context, src *gitx.Repo, j *jjx.JJ, target, name string) error {
+// target unless jj (run in jjDir) or Git lists it as the workspace
+// that add made.
+func (e *Engine) checkMadeWorkspace(ctx context.Context, src *gitx.Repo, j *jjx.JJ, jjDir, target, name string) error {
 	refuse := fmt.Errorf("%s is there, but jj or Git doesn't list it as the workspace an interrupted add began: `pair-tree workspace remove --force %s` cancels that add", target, target)
 	if j != nil {
-		ws, err := j.Workspaces(ctx, src.Dir)
+		ws, err := j.Workspaces(ctx, jjDir)
 		if err != nil {
 			return err
 		}
 		found := false
 		for _, w := range ws {
-			if w.Name == name && samePath(w.Root, target, src.Dir) {
+			if w.Name == name && samePath(w.Root, target, jjDir) {
 				found = true
 			}
 		}
@@ -693,17 +705,34 @@ func (e *Engine) forgetRegistrations(ctx context.Context, rec *workspaceRecord, 
 	if err != nil {
 		return nil, err
 	}
+	if proved {
+		// Proved the add's and being deleted when it stopped.
+		if err := finishDeleting(gitDeleting(rec.GitDir, rec.GitDirID)); err != nil {
+			return nil, err
+		}
+	}
 	seen := map[string]bool{}
 	for _, a := range admins {
-		name := strings.TrimPrefix(a.Name(), gitAsidePrefix)
+		if strings.HasPrefix(a.Name(), gitDeletePrefix) {
+			// Being deleted (this add's is finished above).
+			continue
+		}
+		name := a.Name()
+		if n, ok := asideOf(name); ok {
+			name = n
+		}
 		if seen[name] {
 			continue
 		}
 		seen[name] = true
 		admin := filepath.Join(common, "worktrees", name)
+		asides, err := asidesOf(filepath.Dir(admin), name)
+		if err != nil {
+			return nil, err
+		}
 		// Only a registration of this folder is touched at all.
 		var registers []string
-		for _, d := range []string{admin, filepath.Join(common, "worktrees", gitAsidePrefix+name)} {
+		for _, d := range append([]string{admin}, asides...) {
 			ok, err := adminRegisters(d, rec.Path)
 			if err != nil {
 				return nil, err
@@ -722,7 +751,7 @@ func (e *Engine) forgetRegistrations(ctx context.Context, rec *workspaceRecord, 
 			}
 			continue
 		}
-		warning, err := removeGitAdmin(admin, rec.GitDirID, rec.Path)
+		warning, err := removeGitAdmin(admin, rec.GitDirID, rec.GitDirID, rec.Path)
 		if err != nil {
 			return nil, err
 		}
@@ -733,27 +762,97 @@ func (e *Engine) forgetRegistrations(ctx context.Context, rec *workspaceRecord, 
 	return unproved, nil
 }
 
-// gitAsidePrefix names the place a registration is moved to before
-// removeGitAdmin decides on it: worktrees/.pairtree-forget-<name>, so a
-// retry finds it and knows where it came from.
-const gitAsidePrefix = ".pairtree-forget-"
+// The places a registration is moved to before removeGitAdmin decides
+// on it, so a retry finds it and knows where it came from:
+// worktrees/.pairtree-aside-<op>-<name>, named per operation (op is a
+// remove's token, or the add's registration token), so one left aside
+// by another operation never stands in its way. One proved to be the
+// operation's is renamed to worktrees/.pairtree-delete-<op>-<name>
+// before it is deleted, so a retry finishes deleting it without the
+// files that proved it. Older versions used
+// worktrees/.pairtree-forget-<name>.
+const (
+	gitAsidePrefix       = ".pairtree-aside-"
+	gitDeletePrefix      = ".pairtree-delete-"
+	gitLegacyAsidePrefix = ".pairtree-forget-"
+)
+
+// gitAside is the place operation op moves the registration admin to.
+func gitAside(admin, op string) string {
+	return filepath.Join(filepath.Dir(admin), gitAsidePrefix+op+"-"+filepath.Base(admin))
+}
+
+// gitDeleting is the place operation op deletes the registration admin
+// from, once proved its.
+func gitDeleting(admin, op string) string {
+	return filepath.Join(filepath.Dir(admin), gitDeletePrefix+op+"-"+filepath.Base(admin))
+}
+
+// asideOf returns the name of the registration an entry of worktrees/
+// holds aside, if it is an aside (or being deleted).
+func asideOf(entry string) (string, bool) {
+	for _, prefix := range []string{gitAsidePrefix, gitDeletePrefix} {
+		if rest, ok := strings.CutPrefix(entry, prefix); ok {
+			if _, name, ok := strings.Cut(rest, "-"); ok && name != "" {
+				return name, true
+			}
+			return "", false
+		}
+	}
+	if name, ok := strings.CutPrefix(entry, gitLegacyAsidePrefix); ok && name != "" {
+		return name, true
+	}
+	return "", false
+}
+
+// asidesOf lists the asides of the registration name in the folder dir
+// (a common folder's worktrees/), any operation's, sorted.
+func asidesOf(dir, name string) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, ent := range entries {
+		if strings.HasPrefix(ent.Name(), gitDeletePrefix) {
+			continue
+		}
+		if n, ok := asideOf(ent.Name()); ok && n == name {
+			out = append(out, filepath.Join(dir, ent.Name()))
+		}
+	}
+	return out, nil
+}
 
 // removeGitAdmin removes the Git worktree registration admin (a folder
 // in the common folder's worktrees/) if it is the one meant: what `git
 // worktree prune` does for one entry. It never touches a working tree.
-// It first renames admin aside (gitAsidePrefix), so the folder it
-// checks can't change under it, then checks it: it must hold the token
-// id (if given; else nothing may be at path, since a registration of a
-// folder that is there is that folder's), and still register path. One
-// that isn't meant is moved back, unless a registration took its name
-// meanwhile: then it stays aside, with a warning. A retry finds a
-// registration left aside and settles it the same way.
-func removeGitAdmin(admin, id, path string) (warning string, err error) {
-	aside := filepath.Join(filepath.Dir(admin), gitAsidePrefix+filepath.Base(admin))
+// It first renames admin aside (gitAside, for the operation op), so the
+// folder it checks can't change under it, then checks it: it must hold
+// the token id (if given; else nothing may be at path, since a
+// registration of a folder that is there is that folder's), and still
+// register path. One that is meant is renamed to gitDeleting, then
+// deleted; one that isn't is moved back, unless a registration took
+// its name meanwhile: then it stays aside, with a warning. A retry
+// finishes a deletion, and settles a registration it left aside the
+// same way. An older version's aside of admin's name
+// (gitLegacyAsidePrefix) is deleted the same way if it is the one
+// meant (an interrupted try of this very removal), and else left: it
+// may be another removal's, in flight. Other operations' asides are
+// never touched.
+func removeGitAdmin(admin, op, id, path string) (warning string, err error) {
+	aside, deleting := gitAside(admin, op), gitDeleting(admin, op)
+	legacy := filepath.Join(filepath.Dir(admin), gitLegacyAsidePrefix+filepath.Base(admin))
+	if err := finishDeleting(deleting); err != nil {
+		return "", err
+	}
 	// A registration Git has locked (its folder may be on a disk that
 	// isn't mounted, or someone locked it since the remove began) is
 	// never removed.
-	for _, d := range []string{admin, aside} {
+	for _, d := range []string{admin, aside, legacy} {
 		if locked, err := exists(filepath.Join(d, "locked")); err != nil {
 			return "", err
 		} else if locked {
@@ -764,35 +863,80 @@ func removeGitAdmin(admin, id, path string) (warning string, err error) {
 			}
 		}
 	}
-	if there, err := exists(aside); err != nil {
-		return "", err
-	} else if !there {
-		if there, err := exists(admin); err != nil || !there {
-			return "", err
-		}
-		if err := os.Rename(admin, aside); err != nil {
-			return "", err
-		}
-		if err := store.SyncDir(filepath.Dir(admin)); err != nil {
-			return "", err
-		}
-	}
-	meant, err := gitAdminMeant(aside, id, path)
+	there, err := exists(aside)
 	if err != nil {
 		return "", err
 	}
-	if meant {
-		if err := os.RemoveAll(aside); err != nil {
+	if !there {
+		if there, err = exists(admin); err != nil {
 			return "", err
 		}
-		return "", store.SyncDir(filepath.Dir(admin))
+		if there {
+			if err := os.Rename(admin, aside); err != nil {
+				return "", err
+			}
+			if err := store.SyncDir(filepath.Dir(admin)); err != nil {
+				return "", err
+			}
+		}
 	}
-	if err := renameDirNoReplace(aside, admin); errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ENOTEMPTY) {
-		return fmt.Sprintf("Git registration %s isn't this workspace's, and another took its name meanwhile: it is left at %s", admin, aside), nil
-	} else if err != nil {
-		return "", err
+	if there {
+		meant, err := gitAdminMeant(aside, id, path)
+		if err != nil {
+			return "", err
+		}
+		if meant {
+			if err := deleteAside(aside, deleting); err != nil {
+				return "", err
+			}
+		} else if err := renameDirNoReplace(aside, admin); errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ENOTEMPTY) {
+			warning = fmt.Sprintf("Git registration %s isn't this workspace's, and another took its name meanwhile: it is left at %s", admin, aside)
+		} else if err != nil {
+			return "", err
+		} else if err := store.SyncDir(filepath.Dir(admin)); err != nil {
+			return "", err
+		}
 	}
-	return "", store.SyncDir(filepath.Dir(admin))
+	if id != "" {
+		if ok, err := exists(legacy); err != nil {
+			return "", err
+		} else if ok {
+			if meant, err := gitAdminMeant(legacy, id, path); err != nil {
+				return "", err
+			} else if meant {
+				if err := deleteAside(legacy, deleting); err != nil {
+					return "", err
+				}
+			}
+		}
+	}
+	return warning, nil
+}
+
+// deleteAside renames the registration aside, proved to be the one
+// meant, to deleting, then deletes it.
+func deleteAside(aside, deleting string) error {
+	if err := os.Rename(aside, deleting); err != nil {
+		return err
+	}
+	return finishDeleting(deleting)
+}
+
+// finishDeleting deletes the registration being deleted at deleting,
+// if there. Its folder is synced first: the rename that put it there
+// may not be durable yet (a stop between it and its sync), and must be
+// before anything in it goes.
+func finishDeleting(deleting string) error {
+	if there, err := exists(deleting); err != nil || !there {
+		return err
+	}
+	if err := store.SyncDir(filepath.Dir(deleting)); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(deleting); err != nil {
+		return err
+	}
+	return store.SyncDir(filepath.Dir(deleting))
 }
 
 func gitAdminMeant(admin, id, path string) (bool, error) {
@@ -904,7 +1048,7 @@ func (e *Engine) forgetHeld(ctx context.Context, rec *workspaceRecord, warnings 
 		}
 	}
 	if rec.GitDir != "" && rec.GitDirID != "" {
-		warning, err := removeGitAdmin(rec.GitDir, rec.GitDirID, rec.Path)
+		warning, err := removeGitAdmin(rec.GitDir, rec.Token, rec.GitDirID, rec.Path)
 		if warning != "" {
 			*warnings = append(*warnings, warning)
 		}
@@ -1053,14 +1197,24 @@ func (e *Engine) WorkspaceRemove(ctx context.Context, path string, opts Workspac
 	out := &WorkspaceRemoved{Path: path}
 	plan := func() ([]store.LockKey, error) {
 		keys := []store.LockKey{store.FolderLock(key)}
-		if rec, _, err := e.readWorkspaceRecord(path); err != nil {
+		rec, _, err := e.readWorkspaceRecord(path)
+		if err != nil {
 			return nil, err
 		} else if rec != nil && rec.Checkout != "" {
 			keys = append(keys, store.CheckoutLock(rec.Checkout))
 		}
 		w, _, err := e.CheckoutAt(path)
 		if errors.Is(err, ErrNotFound) {
-			return keys, nil
+			// Unregistered by a remove that stopped: its project still
+			// may name the folder.
+			if rec != nil && rec.Worktree != "" {
+				if rw, err := e.Worktree(rec.Worktree); err == nil {
+					keys = append(keys, store.ProjectLock(rw.Project))
+				} else if !errors.Is(err, ErrNotFound) {
+					return nil, err
+				}
+			}
+			return store.SortLockKeys(keys), nil
 		}
 		if err != nil {
 			return nil, err
@@ -1074,6 +1228,7 @@ func (e *Engine) WorkspaceRemove(ctx context.Context, path string, opts Workspac
 		if err != nil {
 			return nil, err
 		}
+		keys = append(keys, store.ProjectLock(w.Project))
 		return store.SortLockKeys(append(keys, more...)), nil
 	}
 	err := e.s.WithLocks(ctx, plan, func(held *store.Locks) error {
@@ -1205,6 +1360,11 @@ func (e *Engine) WorkspaceRemove(ctx context.Context, path string, opts Workspac
 				return err
 			}
 		}
+		if wt := rec.Worktree; wt != "" {
+			if err := e.moveProjectRoot(ctx, held, wt, rec, out); err != nil {
+				return err
+			}
+		}
 		if registered {
 			out.Thread = w.Owner
 			if err := e.unregister(w, ref); err != nil {
@@ -1233,6 +1393,48 @@ func (e *Engine) WorkspaceRemove(ctx context.Context, path string, opts Workspac
 		return nil, err
 	}
 	return out, nil
+}
+
+// moveProjectRoot moves the root of worktree wt's project from the
+// folder the remove rec deletes to the repository's main working copy,
+// so managed checkouts can still be mounted: a project recorded from a
+// linked worktree before projects were rooted at the main working copy
+// names it. The caller holds the project's lock.
+func (e *Engine) moveProjectRoot(ctx context.Context, held *store.Locks, wt string, rec *workspaceRecord, out *WorkspaceRemoved) error {
+	w, err := e.Worktree(wt)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	p, err := e.Project(w.Project)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if p.Root != rec.Path && !samePath(p.Root, rec.Path, rec.Main) {
+		return nil
+	}
+	if err := e.atStep("workspace-project"); err != nil {
+		return err
+	}
+	main, err := gitx.Open(ctx, rec.Main)
+	if err != nil {
+		out.Warnings = append(out.Warnings, fmt.Sprintf("project %s's folder is %s, which this removes, and its main working copy %s can't take its place (%v): adopt or create a worktree from a folder of the project before mounting its worktrees", p.ID, rec.Path, rec.Main, err))
+		return nil
+	}
+	remotes, err := main.Remotes(ctx)
+	if err != nil {
+		return err
+	}
+	if ProjectID(ProjectIdentity(main.Dir, remotes)) != p.ID {
+		out.Warnings = append(out.Warnings, fmt.Sprintf("project %s's folder is %s, which this removes, and its main working copy %s isn't a folder of the project: adopt or create a worktree from a folder of the project before mounting its worktrees", p.ID, rec.Path, rec.Main))
+		return nil
+	}
+	return e.updateProject(held, p, main.Dir, remotes)
 }
 
 // newRemoveToken gives a new remove its token and staging name.

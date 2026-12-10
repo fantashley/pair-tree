@@ -150,7 +150,7 @@ func TestMountCloneSkipsSources(t *testing.T) {
 // A clone that came out unreadable, with a user flag and an extended
 // attribute (a source changed between the check and the clone's copy of
 // its attributes) is still made a written file's; one that came out
-// unreadable and immutable can't be, nor removed.
+// unreadable and immutable can't be, nor removed (unless run as root).
 func TestNormalizeClone(t *testing.T) {
 	dir := tempDir(t)
 	p := filepath.Join(dir, "clone")
@@ -187,6 +187,10 @@ func TestNormalizeClone(t *testing.T) {
 		t.Errorf("read %q, %v", got, err)
 	}
 
+	if os.Geteuid() == 0 {
+		// Root opens an unreadable file and may clear the flag.
+		return
+	}
 	q := filepath.Join(dir, "stuck")
 	if err := os.WriteFile(q, []byte("bytes"), 0); err != nil {
 		t.Fatal(err)

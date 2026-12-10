@@ -770,7 +770,7 @@ func TestWorkspaceNotOurs(t *testing.T) {
 	if again, err := gitRegistration(dir, ""); err != nil || again != gitDir {
 		t.Fatalf("Git named the new registration %s (was %s): %v", again, gitDir, err)
 	}
-	if w, err := removeGitAdmin(gitDir, "ours", dir); err != nil || w != "" {
+	if w, err := removeGitAdmin(gitDir, "op", "ours", dir); err != nil || w != "" {
 		t.Fatal(w, err)
 	}
 	if list := gitOut(t, r.Dir, "worktree", "list", "--porcelain"); !strings.Contains(list, dir+"\n") {
@@ -782,51 +782,136 @@ func TestWorkspaceNotOurs(t *testing.T) {
 }
 
 // A registration left aside by a forget that stopped is settled by the
-// retry: deleted if it is the workspace's, else moved back.
+// retry: deleted if it is the workspace's (even one partly deleted when
+// it stopped), else moved back. One an older version left aside under
+// the name every operation used is deleted if it is the workspace's,
+// else left.
 func TestWorkspaceForgetAside(t *testing.T) {
-	e, r := wsRepo(t)
-	ctx := context.Background()
-	add, err := e.WorkspaceAdd(ctx, WorkspaceAddOptions{Dir: r.Dir})
-	if err != nil {
-		t.Fatal(err)
-	}
-	gitDir, _, err := gitx.GitDirFile(add.Path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stopAt(e, "workspace-forget")
-	if _, err := e.WorkspaceRemove(ctx, add.Path, WorkspaceRemoveOptions{Cwd: r.Dir}); !errors.Is(err, errCrash) {
-		t.Fatal(err)
-	}
-	e.step = nil
-	aside := filepath.Join(filepath.Dir(gitDir), gitAsidePrefix+filepath.Base(gitDir))
-	if err := os.Rename(gitDir, aside); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := e.WorkspaceRemove(ctx, add.Path, WorkspaceRemoveOptions{Cwd: r.Dir, Force: true}); err != nil {
-		t.Fatal(err)
-	}
-	checkGone(t, e, r.Dir, add.Path, add.Worktree)
-	if _, err := os.Lstat(aside); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("aside: %v", err)
-	}
+	for _, mode := range []string{"aside", "deleting", "legacy"} {
+		legacy := mode == "legacy"
+		t.Run(mode, func(t *testing.T) {
+			e, r := wsRepo(t)
+			ctx := context.Background()
+			add, err := e.WorkspaceAdd(ctx, WorkspaceAddOptions{Dir: r.Dir})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gitDir, _, err := gitx.GitDirFile(add.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stopAt(e, "workspace-forget")
+			if _, err := e.WorkspaceRemove(ctx, add.Path, WorkspaceRemoveOptions{Cwd: r.Dir}); !errors.Is(err, errCrash) {
+				t.Fatal(err)
+			}
+			e.step = nil
+			// Stopped between moving the registration aside and deciding
+			// on it.
+			rec, _, err := e.readWorkspaceRecord(add.Path)
+			if err != nil || rec == nil || rec.Token == "" {
+				t.Fatalf("record %+v %v", rec, err)
+			}
+			aside := gitAside(gitDir, rec.Token)
+			if legacy {
+				aside = filepath.Join(filepath.Dir(gitDir), gitLegacyAsidePrefix+filepath.Base(gitDir))
+			}
+			if err := os.Rename(gitDir, aside); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "deleting" {
+				// Proved and partly deleted, the files that proved it
+				// first, before another aside of the name: the retry
+				// finishes deleting it.
+				deleting := gitDeleting(gitDir, rec.Token)
+				if err := os.Rename(aside, deleting); err != nil {
+					t.Fatal(err)
+				}
+				for _, f := range []string{gitAdminMark, "gitdir"} {
+					if err := os.Remove(filepath.Join(deleting, f)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				aside = deleting
+			}
+			if _, err := e.WorkspaceRemove(ctx, add.Path, WorkspaceRemoveOptions{Cwd: r.Dir, Force: true}); err != nil {
+				t.Fatal(err)
+			}
+			checkGone(t, e, r.Dir, add.Path, add.Worktree)
+			if _, err := os.Lstat(aside); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("aside: %v", err)
+			}
 
-	// Someone else's, left aside: moved back.
-	other := filepath.Join(tempDir(t), "other")
-	gitOut(t, r.Dir, "worktree", "add", "--detach", other, "HEAD")
-	theirs, _, err := gitx.GitDirFile(other)
-	if err != nil {
-		t.Fatal(err)
+			// Someone else's, left aside: moved back.
+			other := filepath.Join(tempDir(t), "other")
+			gitOut(t, r.Dir, "worktree", "add", "--detach", other, "HEAD")
+			theirs, _, err := gitx.GitDirFile(other)
+			if err != nil {
+				t.Fatal(err)
+			}
+			theirsAside := gitAside(theirs, "op")
+			if legacy {
+				theirsAside = filepath.Join(filepath.Dir(theirs), gitLegacyAsidePrefix+filepath.Base(theirs))
+			}
+			if err := os.Rename(theirs, theirsAside); err != nil {
+				t.Fatal(err)
+			}
+			if w, err := removeGitAdmin(theirs, "op", "ours", other); err != nil || w != "" {
+				t.Fatal(w, err)
+			}
+			if legacy {
+				// An older version's, maybe in flight: left as it is.
+				if _, err := os.Lstat(theirsAside); err != nil {
+					t.Fatalf("their registration left aside went: %v", err)
+				}
+				return
+			}
+			if st := gitOut(t, other, "status", "--porcelain"); st != "" {
+				t.Errorf("their worktree: %q", st)
+			}
+		})
 	}
-	theirsAside := filepath.Join(filepath.Dir(theirs), gitAsidePrefix+filepath.Base(theirs))
-	if err := os.Rename(theirs, theirsAside); err != nil {
-		t.Fatal(err)
-	}
-	if w, err := removeGitAdmin(theirs, "ours", other); err != nil || w != "" {
-		t.Fatal(w, err)
-	}
-	if st := gitOut(t, other, "status", "--porcelain"); st != "" {
-		t.Errorf("their worktree: %q", st)
+}
+
+// A registration an earlier operation left aside (another took its name
+// meanwhile) doesn't stop a later remove of the workspace Git gave that
+// name: its registration goes, and the one left aside stays (another
+// operation's, which may still be using it).
+func TestWorkspaceStaleAside(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run(map[bool]string{false: "per-operation", true: "legacy"}[legacy], func(t *testing.T) {
+			e, r := wsRepo(t)
+			ctx := context.Background()
+			// Someone else's worktree, left aside by an earlier operation.
+			other := filepath.Join(tempDir(t), filepath.Base(r.Dir)+"-w")
+			gitOut(t, r.Dir, "worktree", "add", "--detach", other, "HEAD")
+			theirs, _, err := gitx.GitDirFile(other)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stale := gitAside(theirs, "earlier")
+			if legacy {
+				stale = filepath.Join(filepath.Dir(theirs), gitLegacyAsidePrefix+filepath.Base(theirs))
+			}
+			if err := os.Rename(theirs, stale); err != nil {
+				t.Fatal(err)
+			}
+			// Git reuses the name for the workspace.
+			add, err := e.WorkspaceAdd(ctx, WorkspaceAddOptions{Dir: r.Dir, Name: "w"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if gitDir, _, err := gitx.GitDirFile(add.Path); err != nil || gitDir != theirs {
+				t.Fatalf("Git named the workspace's registration %s, not %s: %v", gitDir, theirs, err)
+			}
+			rm, err := e.WorkspaceRemove(ctx, add.Path, WorkspaceRemoveOptions{Cwd: r.Dir})
+			if err != nil || len(rm.Warnings) != 0 {
+				t.Fatalf("remove %+v %v", rm, err)
+			}
+			checkGone(t, e, r.Dir, add.Path, add.Worktree)
+			if _, err := os.Lstat(stale); err != nil {
+				t.Errorf("the registration left aside: %v", err)
+			}
+		})
 	}
 }
 
@@ -1619,4 +1704,152 @@ func TestWorkspaceRemoveSkeleton(t *testing.T) {
 	if read(t, staged, PairtreeDir+"/staging/mine") != "x" {
 		t.Error("removed a file")
 	}
+}
+
+// A project recorded from a linked worktree before projects were rooted
+// at the main working copy names the workspace as its folder: removing
+// the workspace moves the root to the main working copy, so its
+// worktrees still mount, even when the remove stopped and was retried.
+func TestWorkspaceRemoveLegacyRoot(t *testing.T) {
+	steps := []string{"", "workspace-project", "workspace-unlist", "workspace-unrecord", "workspace-forget",
+		"workspace-stage", "workspace-delete", "workspace-removed"}
+	for _, step := range steps {
+		t.Run(cmpOr(step, "whole"), func(t *testing.T) {
+			e, r := wsRepo(t)
+			ctx := context.Background()
+			gitOut(t, r.Dir, "remote", "add", "origin", "https://example.com/project.git")
+			add, err := e.WorkspaceAdd(ctx, WorkspaceAddOptions{Dir: r.Dir})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// As an older version recorded it.
+			w, err := e.Worktree(add.Worktree)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := e.Project(w.Project)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if w.Repo != add.Path || p.Root != r.Dir {
+				t.Fatalf("worktree folder %s, project root %s", w.Repo, p.Root)
+			}
+			p.Root = add.Path
+			if err := e.writeProject(p); err != nil {
+				t.Fatal(err)
+			}
+			opts := WorkspaceRemoveOptions{Cwd: r.Dir}
+			if step != "" {
+				stopAt(e, step)
+				if _, err := e.WorkspaceRemove(ctx, add.Path, opts); !errors.Is(err, errCrash) {
+					t.Fatalf("stopped at %s: %v", step, err)
+				}
+				e.step = nil
+				opts.Force = step == "workspace-stage"
+			}
+			if _, err := e.WorkspaceRemove(ctx, add.Path, opts); err != nil {
+				t.Fatal(err)
+			}
+			checkGone(t, e, r.Dir, add.Path, add.Worktree)
+			if p, err := e.Project(w.Project); err != nil || p.Root != r.Dir {
+				t.Fatalf("project %+v %v", p, err)
+			}
+			m := mount(t, e, MountOptions{Worktree: add.Worktree, Dir: filepath.Join(tempDir(t), "co")})
+			if read(t, m.Path, "a.txt") != "a\n" {
+				t.Error("mounted the wrong files")
+			}
+		})
+	}
+}
+
+// An interrupted add resumes from any working copy of the repository,
+// as it began: a jj add from a Git worktree (where jj doesn't work),
+// with jj resolving --revision in the main working copy; a Git add in
+// a jj repository with Git resolving it.
+func TestWorkspaceAddResumeElsewhere(t *testing.T) {
+	for _, tc := range []struct{ step, revision string }{
+		{"workspace-create", ""}, {"workspace-adopt", ""}, {"workspace-create", "@-"}, {"workspace-adopt", "@-"},
+	} {
+		step := tc.step
+		t.Run("jj from git/"+step+"/"+tc.revision, func(t *testing.T) {
+			e, r := jjRepo(t)
+			ctx := context.Background()
+			gitWT := filepath.Join(tempDir(t), "git-wt")
+			gitOut(t, r.Dir, "worktree", "add", "--detach", gitWT, "HEAD")
+			parent := gittest.JJ(t, r.Dir, "log", "--no-graph", "-r", "@-", "-T", "commit_id")
+			stopAt(e, step)
+			if _, err := e.WorkspaceAdd(ctx, WorkspaceAddOptions{Dir: r.Dir, Name: "w"}); !errors.Is(err, errCrash) {
+				t.Fatalf("stopped at %s: %v", step, err)
+			}
+			e.step = nil
+			add, err := e.WorkspaceAdd(ctx, WorkspaceAddOptions{Dir: gitWT, Name: "w", Revision: tc.revision})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !add.Resumed || add.VCS != WorkspaceJJ || add.Base != parent || add.Path != r.Dir+"-w" {
+				t.Errorf("added %+v", add)
+			}
+			if list := gittest.JJ(t, r.Dir, "workspace", "list"); !strings.Contains(list, "w:") {
+				t.Errorf("jj workspaces:\n%s", list)
+			}
+			if _, err := e.WorkspaceRemove(ctx, add.Path, WorkspaceRemoveOptions{Cwd: r.Dir}); err != nil {
+				t.Fatal(err)
+			}
+			checkGone(t, e, r.Dir, add.Path, add.Worktree)
+		})
+	}
+	t.Run("jj from a jj workspace", func(t *testing.T) {
+		// Its @- isn't main's: the retry resolves --revision as the
+		// add did, in the folder it runs in.
+		e, r := jjRepo(t)
+		ctx := context.Background()
+		ws, err := e.WorkspaceAdd(ctx, WorkspaceAddOptions{Dir: r.Dir, Name: "src"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(t, ws.Path, "src.txt", "src\n", 0o644)
+		gittest.JJ(t, ws.Path, "commit", "-m", "src")
+		parent := gittest.JJ(t, ws.Path, "log", "--no-graph", "-r", "@-", "-T", "commit_id")
+		if parent == gittest.JJ(t, r.Dir, "log", "--no-graph", "-r", "@-", "-T", "commit_id") {
+			t.Fatal("the same parent")
+		}
+		opts := WorkspaceAddOptions{Dir: ws.Path, Name: "w", Revision: "@-"}
+		stopAt(e, "workspace-create")
+		if _, err := e.WorkspaceAdd(ctx, opts); !errors.Is(err, errCrash) {
+			t.Fatal(err)
+		}
+		e.step = nil
+		add, err := e.WorkspaceAdd(ctx, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !add.Resumed || add.VCS != WorkspaceJJ || add.Base != parent {
+			t.Errorf("added %+v, want base %s", add, parent)
+		}
+	})
+	t.Run("git in jj", func(t *testing.T) {
+		e, r := jjRepo(t)
+		ctx := context.Background()
+		head := strings.TrimSpace(gitOut(t, r.Dir, "rev-parse", "HEAD"))
+		stopAt(e, "workspace-create")
+		if _, err := e.WorkspaceAdd(ctx, WorkspaceAddOptions{Dir: r.Dir, Name: "w", Git: true, Revision: "HEAD"}); !errors.Is(err, errCrash) {
+			t.Fatal(err)
+		}
+		e.step = nil
+		// HEAD is a Git revision jj doesn't know.
+		add, err := e.WorkspaceAdd(ctx, WorkspaceAddOptions{Dir: r.Dir, Name: "w", Revision: "HEAD"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !add.Resumed || add.VCS != WorkspaceGit || add.Base != head {
+			t.Errorf("added %+v", add)
+		}
+		if _, err := os.Lstat(filepath.Join(add.Path, ".jj")); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("a jj workspace: %v", err)
+		}
+		if _, err := e.WorkspaceRemove(ctx, add.Path, WorkspaceRemoveOptions{Cwd: r.Dir}); err != nil {
+			t.Fatal(err)
+		}
+		checkGone(t, e, r.Dir, add.Path, add.Worktree)
+	})
 }
