@@ -51,6 +51,36 @@ type Session struct {
 	// session's live lease holds the thread: in strict mode its tools
 	// are denied. Taking a lease clears it.
 	Shared *Shared `json:"shared,omitempty"`
+	// Guests are the checkouts the session joined (pair-tree session
+	// join): its shell commands may write there, so they are recorded
+	// as a guest's. A join lasts while the lease it was made under does.
+	Guests []GuestJoin `json:"guests,omitempty"`
+	// GuestWarned are the repositories (top-level folders) the session
+	// wrote in without their being checkouts, already warned about.
+	GuestWarned []string `json:"guest_warned,omitempty"`
+}
+
+// GuestJoin is a checkout a session joined, under the lease Lease.
+type GuestJoin struct {
+	Checkout string    `json:"checkout"`
+	Worktree string    `json:"worktree"`
+	Lease    string    `json:"lease"`
+	Joined   time.Time `json:"joined"`
+}
+
+// JoinedGuests returns the checkouts the session joined under its
+// current lease.
+func (s *Session) JoinedGuests() []GuestRef {
+	if s.Lease == nil {
+		return nil
+	}
+	var out []GuestRef
+	for _, j := range s.Guests {
+		if j.Lease == s.Lease.ID {
+			out = append(out, GuestRef{Worktree: j.Worktree, Checkout: j.Checkout})
+		}
+	}
+	return out
 }
 
 // Shared says why a session isn't recorded when another live session

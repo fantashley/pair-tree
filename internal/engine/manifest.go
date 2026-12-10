@@ -394,7 +394,11 @@ type Edit struct {
 	// background subagent that made it, or 0 when no turn was open.
 	// Edits recorded before it existed have none: blame derives theirs
 	// from the thread's events (see Engine.turnEvent and blamer.event).
-	Event  *int64    `json:"event,omitempty"`
+	Event *int64 `json:"event,omitempty"`
+	// Guest marks an edit a session recorded in a worktree its thread
+	// doesn't own: Thread is the session's thread, not the owner. See
+	// docs/DESIGN.md, "Guest checkouts".
+	Guest  bool      `json:"guest,omitempty"`
 	Author Author    `json:"author"`
 	Origin string    `json:"origin"`
 	Src    *StateRef `json:"src,omitempty"`

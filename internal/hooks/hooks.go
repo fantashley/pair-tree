@@ -142,6 +142,16 @@ type handler struct {
 	// The agent's process, once looked up.
 	agent     *proc.Process
 	agentDone bool
+	// The checkouts the event's tool may write in as a guest, and the
+	// repositories it may write in that aren't checkouts (see
+	// prepareTargets).
+	targets   []engine.Target
+	unadopted []string
+	// joined are the targets that come only from the session's joins
+	// (under the lease it had when they were found), and guestsRecorded
+	// says tool.start recorded its guest windows.
+	joined         map[engine.GuestRef]bool
+	guestsRecorded bool
 }
 
 // handle runs the core on one event, returning its result. Errors are
@@ -180,6 +190,11 @@ func (h *handler) dispatch() error {
 	case EventToolStart:
 		return h.toolStart()
 	case EventToolEnd:
+		if s, err := h.session(); err == nil && s != nil && s.Lease != nil {
+			if err := h.prepareTargets(s, false, false); err != nil {
+				h.warn("%v", err)
+			}
+		}
 		switch h.ev.Outcome {
 		case OutcomeCompleted, OutcomeFailed:
 			return h.withSession(h.toolEnd)
@@ -278,7 +293,11 @@ func (h *handler) withThreadLocks(thread string, fn func(*store.Locks) error) er
 		if s != nil && s.Thread != "" && s.Thread != thread {
 			keys = append(keys, store.ThreadLock(s.Thread))
 		}
-		return keys, nil
+		guests, err := h.guestKeys(thread)
+		if err != nil {
+			return nil, err
+		}
+		return store.SortLockKeys(append(keys, guests...)), nil
 	}, fn)
 	if err != nil && lctx.Err() != nil && h.ctx.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("thread %s stayed locked for %s (a sync or another hook is running); this hook recorded nothing", thread, h.lockWait())
@@ -563,6 +582,20 @@ func (h *handler) closeAbandoned(held *store.Locks, thread, endTurn string) erro
 	return nil
 }
 
+// closeReplaced closes the thread's abandoned tool windows at a new
+// prompt of session: its windows from a turn it didn't end are
+// abandoned, but may still be running.
+func (h *handler) closeReplaced(held *store.Locks, thread, session string) error {
+	c, _, err := h.eng.CloseReplacedHeld(h.ctx, held, thread, session)
+	if err != nil || c == nil {
+		return err
+	}
+	for _, f := range c.Failed {
+		h.warn("%s", f)
+	}
+	return nil
+}
+
 // prompt records a prompt, or a notification: it closes the windows the
 // last turn left open, syncs as the person, appends the prompt as a user
 // message (a notification as a system message by the agent) and opens a
@@ -573,7 +606,7 @@ func (h *handler) prompt(held *store.Locks, s *engine.Session, t *engine.Thread)
 	if note && !h.ev.OpensTurn {
 		return h.notification(held, s, t)
 	}
-	if err := h.closeAbandoned(held, t.ID, s.ID); err != nil {
+	if err := h.closeReplaced(held, t.ID, s.ID); err != nil {
 		return err
 	}
 	if err := h.pruneSubagents(held, t.ID, s.ID); err != nil {
@@ -779,6 +812,12 @@ func (h *handler) toolStart() error {
 	if err != nil {
 		return err
 	}
+	// A checkout its paths name is being reverted: whatever the session,
+	// it mustn't write there.
+	if reason := h.targetsReverting(); reason != "" {
+		h.deny(reason)
+		return nil
+	}
 	if s != nil && (s.Thread == "" || s.Unbound != "") {
 		// Strict mode: a session refused for sharing a thread runs no
 		// tool. (A bound one that lost its lease is decided once its
@@ -812,7 +851,30 @@ func (h *handler) toolStart() error {
 		h.deny(h.revertingReason(s.Thread))
 		return nil
 	}
+	// The checkouts it may write in as a guest, adopting any that asks
+	// to be (before any lock).
+	// A session whose lease was released takes one again below, so its
+	// targets are found too (its joins lapsed with that lease).
+	if s.Thread != "" && s.Unbound == "" {
+		if err := h.prepareTargets(s, true, true); err != nil {
+			h.warn("%v", err)
+		}
+	}
+	for _, tg := range h.targets {
+		if w, err := h.eng.Worktree(tg.Worktree); err == nil {
+			if reason := h.revertReason(w); reason != "" {
+				h.deny(reason)
+				return nil
+			}
+		}
+	}
+	if denied, err := h.denyGuestsOpen(s); denied || err != nil {
+		return err
+	}
 	err = h.withSession(func(held *store.Locks, s *engine.Session, t *engine.Thread) error {
+		if err := h.warnUnadopted(s); err != nil {
+			h.warn("%v", err)
+		}
 		if err := h.closeAbandoned(held, t.ID, ""); err != nil {
 			return err
 		}
@@ -840,6 +902,7 @@ func (h *handler) toolStart() error {
 			Session: s.ID, Agent: h.agentName(), Tool: h.ev.Tool, Subagent: h.ev.Subagent,
 			Opened: h.now(), Limit: int64(h.windowLimit(s) / time.Second), Lease: s.Lease.ID,
 			LaunchesSubagents: h.ev.LaunchesSubagents, ParentCall: h.ev.ParentCall,
+			PID: s.Lease.PID, Start: s.Lease.Start,
 		}
 		if h.ev.human() {
 			w.Actor = engine.ActorHuman
@@ -852,7 +915,28 @@ func (h *handler) toolStart() error {
 		if o := turn.Open; o != nil && o.Session == s.ID && o.Agent == s.Agent {
 			w.PromptID = o.PromptID
 		}
-		turn.Windows[h.windowKey()] = w
+		// Checked again under the locks: a guest window, a revert or
+		// a new owner may have come while the hook waited for them.
+		if denied, err := h.denyGuestsOpen(s); denied || err != nil {
+			return err
+		}
+		if reason, err := h.revalidateTargets(s); reason != "" || err != nil {
+			if reason != "" {
+				h.deny(reason)
+			}
+			return err
+		}
+		key := h.windowKey()
+		// Its guest checkouts: each synced first, then listed on the
+		// window, which is saved before their guest windows.
+		if reason := h.openGuests(held, s, t.ID, key, w); reason != "" {
+			h.deny(reason)
+			return nil
+		}
+		for _, tg := range h.targets {
+			w.Guests = append(w.Guests, tg.GuestRef)
+		}
+		turn.Windows[key] = w
 		if h.ad.SubagentOwnTurns && w.LaunchesSubagents {
 			// Its subagents' starts may come after its turn has ended.
 			// A tool in no turn (a no-turn subagent's) queues -1, so
@@ -866,8 +950,26 @@ func (h *handler) toolStart() error {
 				turn.Launches = turn.Launches[n-maxLaunches:]
 			}
 		}
-		return h.eng.SaveTurnHeld(held, t.ID, turn)
+		if err := h.eng.SaveTurnHeld(held, t.ID, turn); err != nil {
+			return err
+		}
+		if reason := h.recordGuests(held, s, t.ID, key, w); reason != "" {
+			h.deny(reason)
+			h.dropGuests(held, s, key, w)
+			delete(turn.Windows, key)
+			return h.eng.SaveTurnHeld(held, t.ID, turn)
+		}
+		h.guestsRecorded = true
+		return nil
 	})
+	// In strict mode a guest tool runs only once its guest windows are
+	// recorded: a hook that failed before (its locks, its own window)
+	// denies it.
+	if !h.guestsRecorded && (err != nil || h.recording) && h.res.Deny == "" {
+		if reason := h.strictUnrecorded(); reason != "" {
+			h.deny(reason)
+		}
+	}
 	switch {
 	case h.revoked != "":
 		h.deny(h.revokedReason(h.revoked))
@@ -1057,12 +1159,48 @@ func (h *handler) toolEnd(held *store.Locks, s *engine.Session, t *engine.Thread
 	if err := h.syncThread(held, t.ID, opts); err != nil {
 		return err
 	}
+	// The checkouts it may have written in as a guest: each synced,
+	// crediting the session where its guest window still stands.
+	var own *engine.Window
+	if w, ok := turn.Windows[h.ev.Call]; ok && h.ev.Call != "" {
+		own = &w
+	}
+	// What it started runs on: its window stays open, in the
+	// background, until the agent's turn ends with nothing running; its
+	// guest windows with it. If its window can't stay (a subagent's, an
+	// interrupted one), they become suspects: it may still write there.
+	kept := false
 	if h.ev.Running {
-		// What it started runs on: its window stays open, in the
-		// background, until the agent's turn ends with nothing running.
-		if kept, err := h.keepInBackground(held, s, t.ID); err != nil || kept {
+		if kept, err = h.keepInBackground(held, s, t.ID); err != nil {
 			return err
 		}
+	}
+	mode := engine.SettleClose
+	switch {
+	case kept:
+		mode = engine.SettleKeep
+	case h.ev.Running:
+		mode = engine.SettleSuspect
+	}
+	h.settleGuests(held, s, t.ID, h.ev.Call, own, opts, mode)
+	if mode == engine.SettleSuspect && own != nil && len(own.Guests) > 0 {
+		// Its window closes, but its tool runs on: its own suspect
+		// keeps its targets, so its late end settles them.
+		lease := engine.Lease{ID: own.Lease, PID: own.PID, Start: own.Start, Seen: own.Opened}
+		if err := h.eng.AddSuspectHeld(held, t.ID, engine.Suspect{Thread: t.ID, Session: s.ID, Agent: own.Agent,
+			Call: h.ev.Call, Lease: lease, Since: h.now(), Guests: own.Guests}); err != nil {
+			return err
+		}
+	}
+	// Its late end shows a tool captured as abandoned has stopped,
+	// unless it says it runs on.
+	if !h.ev.Running {
+		if err := h.eng.ClearSuspectHeld(held, t.ID, s.Agent, s.ID, h.ev.Call); err != nil {
+			return err
+		}
+	}
+	if kept {
+		return nil
 	}
 	if err := h.closeWindow(held, s, t); err != nil {
 		return err
@@ -1471,11 +1609,19 @@ func (h *handler) closeWindow(held *store.Locks, s *engine.Session, t *engine.Th
 	if err != nil {
 		return err
 	}
-	if _, ok := turn.Windows[h.ev.Call]; !ok {
+	w, ok := turn.Windows[h.ev.Call]
+	if !ok {
 		return nil
 	}
 	delete(turn.Windows, h.ev.Call)
-	return h.eng.SaveTurnHeld(held, t.ID, turn)
+	if err := h.eng.SaveTurnHeld(held, t.ID, turn); err != nil {
+		return err
+	}
+	// Its guest windows, if a tool.end didn't settle them (skipped).
+	if h.ev.Outcome == OutcomeSkipped {
+		h.dropGuests(held, s, h.ev.Call, w)
+	}
+	return nil
 }
 
 // matchesTurn reports whether a turn.end or turn.aborted is about the
@@ -1667,8 +1813,14 @@ func (h *handler) endBackground(held *store.Locks, s *engine.Session, thread, pr
 	}
 	credit, _ := h.backgroundCredit(turn, s, "", nil)
 	models, _ := agentWindows(turn)
-	if err := h.syncThread(held, thread, engine.SyncOptions{Agent: h.agentName(), Model: engine.CommonModel(models), Event: credit}); err != nil {
+	opts := engine.SyncOptions{Agent: h.agentName(), Model: engine.CommonModel(models), Event: credit}
+	if err := h.syncThread(held, thread, opts); err != nil {
 		return err
+	}
+	// Their guest checkouts, settled before their windows close.
+	for _, id := range ids {
+		w := turn.Windows[id]
+		h.settleGuests(held, s, thread, id, &w, opts, engine.SettleClose)
 	}
 	if turn, err = h.eng.Turn(thread); err != nil {
 		return err

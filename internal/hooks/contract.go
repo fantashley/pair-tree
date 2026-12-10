@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"github.com/fantashley/pair-tree/internal/store"
 )
@@ -83,6 +84,12 @@ type Event struct {
 	LaunchesSubagents bool      `json:"launches_subagents,omitempty"`
 	Outcome           string    `json:"outcome,omitempty"`
 	Launched          *Launched `json:"launched,omitempty"`
+	// Paths are the files the tool writes (absolute, or relative to
+	// Cwd), and Scoped says it writes nothing else: they decide the
+	// checkouts it may write in as a guest (docs/DESIGN.md, "Guest
+	// checkouts").
+	Paths  []string `json:"paths,omitempty"`
+	Scoped bool     `json:"scoped,omitempty"`
 	// turn.end.
 	Reply string `json:"reply,omitempty"`
 	// turn.aborted: the agent says the turn's tools have stopped, or
@@ -161,6 +168,14 @@ func (ev *Event) Validate() error {
 	}
 	if ev.Stopped && ev.Running {
 		return fmt.Errorf("turn.aborted: stopped and running both set")
+	}
+	for _, p := range ev.Paths {
+		if p == "" || !filepath.IsAbs(p) && !filepath.IsAbs(ev.Cwd) {
+			return fmt.Errorf("paths: %q isn't absolute, and cwd isn't either", p)
+		}
+	}
+	if (len(ev.Paths) > 0 || ev.Scoped) && ev.Event != EventToolStart && ev.Event != EventToolEnd {
+		return fmt.Errorf("%s: paths and scoped are for tool.start and tool.end", ev.Event)
 	}
 	switch ev.Event {
 	case EventToolEnd:

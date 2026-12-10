@@ -263,15 +263,22 @@ as hidden.`,
 				}
 				out = append(out, shown{ev, !visible[ev.Seq]})
 			}
+			var guests []engine.GuestEdits
+			if format == formatJSON || format == formatTranscript {
+				if guests, err = a.eng.GuestEditsOf(id, time.Time{}); err != nil {
+					return err
+				}
+			}
 			if format == formatJSON {
 				if out == nil {
 					out = []shown{}
 				}
 				return a.printJSON(struct {
-					Thread    *engine.Thread `json:"thread"`
-					Reverting bool           `json:"reverting,omitempty"`
-					Events    []shown        `json:"events"`
-				}{t, reverting, out})
+					Thread    *engine.Thread      `json:"thread"`
+					Reverting bool                `json:"reverting,omitempty"`
+					Events    []shown             `json:"events"`
+					Guests    []engine.GuestEdits `json:"guests,omitempty"`
+				}{t, reverting, out, guests})
 			}
 			var b strings.Builder
 			if format == formatTranscript {
@@ -305,6 +312,16 @@ as hidden.`,
 					}
 					role := strings.ToUpper(s.Role[:1]) + s.Role[1:]
 					fmt.Fprintf(&b, "%s%s%s%s: %s", role, byAuthor(s.Author, s.Model), subagentOf(s.Event), hidden, withNewline(s.Text))
+				}
+			}
+			if len(guests) > 0 {
+				b.WriteString("\nedits recorded in other threads' (or detached) worktrees, as a guest:\n")
+				for _, g := range guests {
+					turn := "in no turn"
+					if g.Event > 0 {
+						turn = fmt.Sprintf("in turn #%d", g.Event)
+					}
+					fmt.Fprintf(&b, "  worktree %s: %d %s %s (records %d to %d)\n", g.Worktree, g.Edits, plural(g.Edits, "edit", "edits"), turn, g.First, g.Last)
 				}
 			}
 			_, err = io.WriteString(a.stdout, b.String())
@@ -378,6 +395,9 @@ func writeTranscriptEvent(b *strings.Builder, ev engine.Event, hidden string) {
 		fmt.Fprintf(b, "#%d reverted to #%d · %s · heads %s%s\n", ev.Seq, ev.Target, when, formatHeads(ev.Heads), hidden)
 		if len(ev.Detached) > 0 {
 			fmt.Fprintf(b, "    detached %s\n", strings.Join(ev.Detached, ", "))
+		}
+		if len(ev.Guests) > 0 {
+			fmt.Fprintf(b, "    guest edits left in %s\n", strings.Join(ev.Guests, ", "))
 		}
 		if len(ev.Left) > 0 {
 			fmt.Fprintf(b, "    left alone %s\n", strings.Join(ev.Left, ", "))
@@ -555,6 +575,9 @@ the thread can't change otherwise.`,
 			}
 			for _, w := range res.Left {
 				fmt.Fprintf(&b, "left %s alone: the thread no longer owns it\n", w)
+			}
+			for _, w := range res.Guests {
+				fmt.Fprintf(&b, "left %s alone: the thread wrote there as a guest after #%d, and its edits stay\n", w, res.Target)
 			}
 			b.WriteString("sessions started before the revert are revoked; start a new one to continue\n")
 			_, err = io.WriteString(a.stdout, b.String())

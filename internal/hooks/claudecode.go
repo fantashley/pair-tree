@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -57,8 +58,9 @@ type Input struct {
 	Cwd            string `json:"cwd"`
 	HookEventName  string `json:"hook_event_name"`
 	// PreToolUse, PostToolUse, PostToolUseFailure.
-	ToolName  string `json:"tool_name"`
-	ToolUseID string `json:"tool_use_id"`
+	ToolName  string          `json:"tool_name"`
+	ToolUseID string          `json:"tool_use_id"`
+	ToolInput json.RawMessage `json:"tool_input"`
 	// UserPromptSubmit.
 	Prompt string `json:"prompt"`
 	// SessionStart: startup, resume, clear, compact or fork.
@@ -189,8 +191,10 @@ func ClaudeCodeEvent(in *Input) *Event {
 		}
 	case PreToolUse:
 		ev.Event, ev.Call, ev.Tool, ev.LaunchesSubagents = EventToolStart, in.ToolUseID, in.ToolName, AgentTools[in.ToolName]
+		ev.Paths, ev.Scoped = claudeCodePaths(in)
 	case PostToolUse, PostToolUseFailure, PermissionDenied:
 		ev.Event, ev.Call, ev.Tool = EventToolEnd, in.ToolUseID, in.ToolName
+		ev.Paths, ev.Scoped = claudeCodePaths(in)
 		switch in.HookEventName {
 		case PostToolUse:
 			ev.Outcome = OutcomeCompleted
@@ -320,4 +324,44 @@ func ParseTaskNotification(prompt string) *TaskNotification {
 	}
 	return &TaskNotification{TaskID: fields["task-id"], ToolUseID: fields["tool-use-id"],
 		Status: fields["status"], Summary: fields["summary"]}
+}
+
+// claudeCodeWriters are the tools that write only the file their input
+// names, in the field named; claudeCodeReaders write nothing.
+var (
+	claudeCodeWriters = map[string]string{
+		"Write": "file_path", "Edit": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path",
+	}
+	claudeCodeReaders = map[string]bool{
+		"Read": true, "Glob": true, "Grep": true, "LS": true, "WebFetch": true, "WebSearch": true, "TodoWrite": true,
+	}
+)
+
+// claudeCodePaths returns the files a tool writes and whether it writes
+// only those (see docs/DESIGN.md, "Guest checkouts").
+func claudeCodePaths(in *Input) ([]string, bool) {
+	if claudeCodeReaders[in.ToolName] {
+		return nil, true
+	}
+	field, ok := claudeCodeWriters[in.ToolName]
+	if !ok {
+		return nil, false
+	}
+	var input map[string]json.RawMessage
+	if err := json.Unmarshal(in.ToolInput, &input); err != nil {
+		return nil, false
+	}
+	var path string
+	if err := json.Unmarshal(input[field], &path); err != nil || path == "" {
+		return nil, false
+	}
+	return []string{absPath(in.Cwd, path)}, true
+}
+
+// absPath makes path absolute against dir.
+func absPath(dir, path string) string {
+	if filepath.IsAbs(path) || dir == "" {
+		return filepath.Clean(path)
+	}
+	return filepath.Join(dir, path)
 }

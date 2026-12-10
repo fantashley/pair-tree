@@ -77,8 +77,43 @@ type AntigravityInput struct {
 // AntigravityToolCall is a tool call in a PreToolUse or PostToolUse
 // hook's input.
 type AntigravityToolCall struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID   string          `json:"id"`
+	Name string          `json:"name"`
+	Args json.RawMessage `json:"args"`
+}
+
+// antigravityWriters write only the file their args name;
+// antigravityReaders write nothing.
+var (
+	antigravityWriters = map[string]bool{
+		"write_file": true, "write_to_file": true, "replace_file_content": true, "multi_replace_file_content": true,
+	}
+	antigravityReaders = map[string]bool{"read_file": true}
+)
+
+// antigravityTool sets the event's paths, scoped and cwd from the tool
+// call's args (see docs/DESIGN.md, "Guest checkouts").
+func antigravityTool(ev *Event, tc *AntigravityToolCall) {
+	var args struct {
+		Path       string `json:"Path"`
+		TargetFile string `json:"TargetFile"`
+		Cwd        string `json:"Cwd"`
+	}
+	_ = json.Unmarshal(tc.Args, &args)
+	switch {
+	case antigravityReaders[tc.Name]:
+		ev.Scoped = true
+	case antigravityWriters[tc.Name]:
+		path := args.Path
+		if path == "" {
+			path = args.TargetFile
+		}
+		if path != "" {
+			ev.Paths, ev.Scoped = []string{absPath(ev.Cwd, path)}, true
+		}
+	case tc.Name == "run_command" && args.Cwd != "":
+		ev.Cwd = absPath(ev.Cwd, args.Cwd)
+	}
 }
 
 // AntigravityLaunchTool is the tool that starts a subagent.
@@ -119,11 +154,13 @@ func AntigravityEvent(in *AntigravityInput, warn func(string, ...any)) *Event {
 		}
 		ev.Event, ev.Call, ev.Tool = EventToolStart, in.ToolCall.ID, in.ToolCall.Name
 		ev.LaunchesSubagents = in.ToolCall.Name == AntigravityLaunchTool
+		antigravityTool(ev, in.ToolCall)
 	case PostToolUse:
 		if in.ToolCall == nil {
 			return nil
 		}
 		ev.Event, ev.Call, ev.Tool, ev.Outcome = EventToolEnd, in.ToolCall.ID, in.ToolCall.Name, OutcomeCompleted
+		antigravityTool(ev, in.ToolCall)
 		switch {
 		case in.Error != "":
 			ev.Outcome = OutcomeFailed

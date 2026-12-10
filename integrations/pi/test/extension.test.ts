@@ -9,7 +9,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 
-import { AGENT, describeEntry, lastReply, type Options, pairtree, sessionKey, textOf } from "../extension.ts";
+import { AGENT, describeEntry, lastReply, type Options, pairtree, scopeOf, sessionKey, textOf } from "../extension.ts";
 import { findBinary } from "../hook.ts";
 import { makeStub, type Stub } from "./stub.ts";
 
@@ -351,6 +351,35 @@ describe("a turn", () => {
 		await pi.emit("tool_call", { toolCallId: "c1/1", parentToolCallId: "c1", toolName: "read", input: {} }, ctx);
 		assert.equal(stub.events()[0].parent_call, "c1");
 		assert.equal(stub.events()[0].call, "c1/1");
+	});
+});
+
+describe("scopes", () => {
+	it("names the files write and edit write, on start and end", async () => {
+		const { pi, ctx, stub } = setup();
+		await pi.emit("session_start", { reason: "startup" }, ctx);
+		await pi.emit("before_agent_start", { messageType: "user", prompt: "Write" }, ctx);
+		await pi.emit("message_end", { message: user("Write") }, ctx);
+		await pi.emit("tool_call", { toolCallId: "c1", toolName: "write", input: { path: "a/b.txt" } }, ctx);
+		await pi.emit("tool_execution_end", { toolCallId: "c1", toolName: "write", isError: false, durationMs: 5 }, ctx);
+		await pi.emit("tool_call", { toolCallId: "c2", toolName: "read", input: { path: "x" } }, ctx);
+		await pi.emit("tool_call", { toolCallId: "c3", toolName: "bash", input: { command: "ls" } }, ctx);
+		const tools = stub.events().filter((e) => e.call);
+		assert.deepEqual(tools[0].paths, [join(ctx.cwd, "a/b.txt")]);
+		assert.equal(tools[0].scoped, true);
+		assert.deepEqual(tools[1].paths, [join(ctx.cwd, "a/b.txt")]);
+		assert.equal(tools[1].scoped, true);
+		assert.equal(tools[2].paths, undefined);
+		assert.equal(tools[2].scoped, true);
+		assert.equal(tools[3].paths, undefined);
+		assert.equal(tools[3].scoped, undefined);
+	});
+
+	it("resolves paths", () => {
+		assert.deepEqual(scopeOf("edit", { path: "/abs/f" }, "/w"), { paths: ["/abs/f"], scoped: true });
+		assert.deepEqual(scopeOf("edit", { path: "~/f" }, "/w"), { paths: [join(homedir(), "f")], scoped: true });
+		assert.deepEqual(scopeOf("write", {}, "/w"), {});
+		assert.deepEqual(scopeOf("ls", undefined, "/w"), { scoped: true });
 	});
 });
 

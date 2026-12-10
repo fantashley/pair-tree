@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"regexp"
 	"strconv"
 	"strings"
@@ -228,9 +229,13 @@ func (e *Engine) SearchThreads(q *Query) ([]ThreadSummary, error) {
 	}
 	var repos map[string]*Project
 	var wts map[string]*Worktree
+	var guests map[string]map[string]bool
 	if len(q.Repo) > 0 {
 		all, err := e.listWorktrees("", true)
 		if err != nil {
+			return nil, err
+		}
+		if guests, err = e.guestWorktrees(all); err != nil {
 			return nil, err
 		}
 		wts = map[string]*Worktree{}
@@ -272,7 +277,7 @@ func (e *Engine) SearchThreads(q *Query) ([]ThreadSummary, error) {
 		if !matchText(t, events, q) || !matchTime(t, events, q) {
 			continue
 		}
-		if len(q.Repo) > 0 && !matchRepo(t, events, q.Repo, wts, repos) {
+		if len(q.Repo) > 0 && !matchRepo(t, events, q.Repo, wts, repos, guests[t.ID]) {
 			continue
 		}
 		keep = append(keep, t)
@@ -346,8 +351,11 @@ func matchTime(t Thread, events []Event, q *Query) bool {
 	return false
 }
 
-func matchRepo(t Thread, events []Event, subs []string, wts map[string]*Worktree, projects map[string]*Project) bool {
-	ids := map[string]bool{}
+func matchRepo(t Thread, events []Event, subs []string, wts map[string]*Worktree, projects map[string]*Project, guests map[string]bool) bool {
+	ids := maps.Clone(guests)
+	if ids == nil {
+		ids = map[string]bool{}
+	}
 	for id, w := range wts {
 		if w.Owner == t.ID {
 			ids[id] = true
@@ -503,4 +511,39 @@ func splitLines(data []byte) [][]byte {
 		lines = lines[:len(lines)-1]
 	}
 	return lines
+}
+
+// guestWorktrees scans the worktrees' edits for guest edits and returns,
+// for each thread, the worktrees it has guest edits in.
+func (e *Engine) guestWorktrees(all []Worktree) (map[string]map[string]bool, error) {
+	out := map[string]map[string]bool{}
+	for _, w := range all {
+		log, err := e.s.WorktreeLog(w.ID, EditsLog)
+		if err != nil {
+			return nil, err
+		}
+		err = log.ReadBatches(func(b store.Batch) error {
+			for _, raw := range b.Records {
+				var h struct {
+					Kind   string `json:"kind"`
+					Thread string `json:"thread"`
+					Guest  bool   `json:"guest"`
+				}
+				if err := json.Unmarshal(raw, &h); err != nil {
+					return fmt.Errorf("worktree %s: %w", w.ID, err)
+				}
+				if h.Kind == KindEdit && h.Guest && h.Thread != "" {
+					if out[h.Thread] == nil {
+						out[h.Thread] = map[string]bool{}
+					}
+					out[h.Thread][w.ID] = true
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }

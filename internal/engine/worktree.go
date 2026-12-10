@@ -364,6 +364,9 @@ func (e *Engine) setOwnerHeld(held *store.Locks, w *Worktree, thread string, att
 	if err := e.checkAgentIdle(thread, !attach); err != nil {
 		return nil, false, err
 	}
+	if err := e.CheckNoGuests(w); err != nil {
+		return nil, false, err
+	}
 	head, err := e.Head(w.ID)
 	if err != nil {
 		return nil, false, err

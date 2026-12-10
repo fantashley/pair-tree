@@ -274,6 +274,12 @@ func (e *Engine) DeleteThread(ctx context.Context, thread string, force bool) (*
 				return err
 			}
 		}
+		// Another session writing in one of its checkouts as a guest.
+		for _, id := range append(slices.Clone(p.Deleted), p.Tombstoned...) {
+			if err := e.checkLiveGuests(id); err != nil {
+				return err
+			}
+		}
 		plan = p
 		if !force {
 			return nil

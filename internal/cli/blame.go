@@ -99,6 +99,9 @@ func writeBlame(a *app, res *engine.BlameResult) error {
 			if ed.Thread != "" && ed.Event != nil {
 				r.where = fmt.Sprintf("%s#%d", ed.Thread, *ed.Event)
 			}
+			if ed.Guest {
+				r.who += " (guest)"
+			}
 			r.when = ed.Time.Local().Format("2006-01-02 15:04")
 		case l.Status == engine.BlameUnrecorded:
 			r.who, r.where, r.when = "unrecorded", "-", "-"

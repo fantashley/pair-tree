@@ -122,6 +122,15 @@
           ],
           "description": "tool.start, tool.end: whose tool it is (default agent)."
         },
+        "paths": {
+          "type": "array",
+          "items": {"type": "string"},
+          "description": "tool.start, tool.end: the files the tool writes (absolute), where the agent says; with scoped, it writes only these. Each is recorded in the checkout it is in, a guest's if another thread's (see Guest checkouts)."
+        },
+        "scoped": {
+          "type": "boolean",
+          "description": "tool.start, tool.end: the tool writes only its paths (none: it writes nothing). Without it, the tool may write anywhere: its targets are the checkout of cwd and those its session joined."
+        },
         "launches_subagents": {
           "type": "boolean",
           "description": "tool.start: the tool can launch subagents."

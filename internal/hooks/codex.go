@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -67,8 +69,9 @@ type CodexInput struct {
 	// UserPromptSubmit.
 	Prompt string `json:"prompt"`
 	// PreToolUse, PostToolUse.
-	ToolName  string `json:"tool_name"`
-	ToolUseID string `json:"tool_use_id"`
+	ToolName  string          `json:"tool_name"`
+	ToolUseID string          `json:"tool_use_id"`
+	ToolInput json.RawMessage `json:"tool_input"`
 	// Set when the hook runs inside a subagent, and for SubagentStart
 	// and SubagentStop: the subagent's ID and type.
 	AgentID   string `json:"agent_id"`
@@ -95,12 +98,14 @@ func CodexEvent(in *CodexInput) *Event {
 		ev.Event, ev.Text = EventPrompt, in.Prompt
 	case PreToolUse:
 		ev.Event, ev.Call, ev.Tool, ev.LaunchesSubagents = EventToolStart, in.ToolUseID, in.ToolName, codexLaunches(in.ToolName)
+		ev.Paths, ev.Scoped = codexPaths(in)
 	case PostToolUse:
 		// Codex runs PostToolUse after a shell command that exits non-zero
 		// too, and none after a tool that fails before it runs (an
 		// apply_patch that doesn't apply): a failure syncs as a success
 		// does, so every PostToolUse is completed.
 		ev.Event, ev.Call, ev.Tool, ev.Outcome = EventToolEnd, in.ToolUseID, in.ToolName, OutcomeCompleted
+		ev.Paths, ev.Scoped = codexPaths(in)
 	case SubagentStart:
 		// Codex's subagents run on beside the tool that spawned them,
 		// which returns at once: they are background subagents, whose
@@ -206,4 +211,33 @@ func codexOutput(hook string, res Result) *Output {
 // codexContext are the Codex hooks whose output can add context.
 var codexContext = map[string]bool{
 	SessionStart: true, UserPromptSubmit: true, PreToolUse: true, PostToolUse: true, SubagentStart: true,
+}
+
+// codexPatchFile matches the lines of an apply_patch patch that name
+// the files it writes.
+var codexPatchFile = regexp.MustCompile(`(?m)^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$`)
+
+// codexPaths returns the files a Codex tool writes and whether it
+// writes only those: apply_patch's are the files its patch names (see
+// docs/DESIGN.md, "Guest checkouts").
+func codexPaths(in *CodexInput) ([]string, bool) {
+	if in.ToolName != "apply_patch" {
+		return nil, false
+	}
+	var input struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal(in.ToolInput, &input); err != nil || input.Command == "" {
+		return nil, false
+	}
+	var paths []string
+	for _, m := range codexPatchFile.FindAllStringSubmatch(input.Command, -1) {
+		if p := absPath(in.Cwd, m[1]); !slices.Contains(paths, p) {
+			paths = append(paths, p)
+		}
+	}
+	if len(paths) == 0 {
+		return nil, false
+	}
+	return paths, true
 }

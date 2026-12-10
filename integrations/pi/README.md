@@ -57,7 +57,7 @@ installed).
 |---|---|
 | `session_start` | Binds the session to the checkout's owner thread (making one for a detached worktree), with a lease on pi's process. After a revert, the conversation as it stands goes to the model with the next run (`before_agent_start`); a revoked session is told so. |
 | `message_end` of a user message | Syncs your edits, then records the message as a prompt and opens a turn for it. Every message pi hands the model counts once: a typed prompt, and steering and follow-up messages you queued while pi was working. A message queued after pi replied ends the turn before with that reply. |
-| `tool_call` | Opens a tool window (syncing your edits first). Blocks the tool if a revert of the thread revoked this session, or while the thread is being reverted. |
+| `tool_call` | Opens a tool window (syncing your edits first). Blocks the tool if a revert of the thread revoked this session, or while the thread is being reverted. A `write` or `edit` of a file in another adopted repository opens a guest window there too, so the edit is recorded in that repository's worktree, credited to this thread (see the main README, "Guest checkouts"). |
 | `tool_execution_end` | Records the tool's changes as pi's, with its model, and closes its window. A call that never ran (blocked, unknown tool, bad arguments) closes its window without a sync. |
 | `agent_end`, `agent_settled` | When pi has settled, syncs your edits, then records pi's reply and closes the turn; if you interrupted it (Esc), closes the turn without a reply, recording what its tools left as `unknown`. |
 | `model_select` | Later edits and replies name the new model, as `provider/id`. |

@@ -518,7 +518,8 @@ func TestClaudeCodeTranslation(t *testing.T) {
 	for _, name := range []string{"background-command", "subagent-background", "subagent-nested"} {
 		t.Run(name, func(t *testing.T) {
 			var b bytes.Buffer
-			for _, in := range payloads(t, name+".jsonl", "@CWD@") {
+			// An absolute folder, so tools' paths resolve as they would.
+			for _, in := range payloads(t, name+".jsonl", "/@CWD@") {
 				data, _ := json.Marshal(in)
 				var input Input
 				if err := json.Unmarshal(data, &input); err != nil {
@@ -533,7 +534,7 @@ func TestClaudeCodeTranslation(t *testing.T) {
 					t.Fatalf("%s: %v", input.HookEventName, err)
 				}
 				out, _ := json.Marshal(ev)
-				b.Write(out)
+				b.Write(bytes.ReplaceAll(out, []byte("/@CWD@"), []byte("@CWD@")))
 				b.WriteByte('\n')
 			}
 			golden := filepath.Join("testdata", "golden", "claude-code", name+".jsonl")

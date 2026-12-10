@@ -59,7 +59,7 @@ To remove it: `claude plugin uninstall pair-tree@pair-tree`, then
 |---|---|
 | `SessionStart` | Binds the session to the checkout's owner thread (making one for a detached worktree), with a lease on the Claude Code process. A second live session on the same thread isn't recorded, and says so, naming `pair-tree workspace add` for a folder of its own (with `"shared_checkout": "deny"` in `.pairtree/settings.json`, its tools are denied instead). |
 | `UserPromptSubmit` | Syncs your edits, then records the prompt. A background task's notification, which Claude Code submits as a prompt, is recorded as a system message, not as yours. |
-| `PreToolUse` | Opens a tool window (syncing your edits first). Denies the tool if a revert of the thread revoked this session, or while the thread is being reverted. |
+| `PreToolUse` | Opens a tool window (syncing your edits first). Denies the tool if a revert of the thread revoked this session, or while the thread (or a checkout it writes in) is being reverted. A `Write`, `Edit`, `MultiEdit` or `NotebookEdit` of a file in another adopted repository opens a guest window there too, so the edit is recorded in that repository's worktree, credited to this thread (see the main README, "Guest checkouts"). |
 | `PostToolUse`, `PostToolUseFailure` | Records the tool's changes as Claude's and closes its window. |
 | `PermissionDenied` | Closes the window of a tool that didn't run. |
 | `Stop` | Syncs your edits, then records Claude's reply. |

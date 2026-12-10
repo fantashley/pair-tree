@@ -145,6 +145,10 @@ func (e *Engine) mergeHeld(ctx context.Context, held *store.Locks, src, dest str
 	if err != nil {
 		return nil, err
 	}
+	// Another session writing in one of its checkouts as a guest.
+	if err := e.checkNoGuestsHeld(held, dw); err != nil {
+		return nil, err
+	}
 	syncOpts := SyncOptions{Author: opts.Author, Agent: opts.Agent, IfChanged: true}
 	// Sync every checkout first, so the merge sees what is on disk.
 	for _, w := range []*Worktree{sw, dw} {

@@ -67,7 +67,7 @@ To remove it: `codex plugin remove pair-tree@pair-tree`, then
 |---|---|
 | `SessionStart` | Binds the session to the checkout's owner thread (making one for a detached worktree), with a lease on the Codex process that runs it. A new session from the same process (`/new`, `/clear`, `/resume`) takes the lease over if the one before is idle (no turn open, no subagent or tool running); a session from another process, or while the one before is still working, isn't recorded, and says so, naming `pair-tree workspace add` for a folder of its own. |
 | `UserPromptSubmit` | Syncs your edits, then records the prompt. |
-| `PreToolUse` | Opens a tool window (syncing your edits first). Denies the tool if a revert of the thread revoked this session, or while the thread is being reverted. |
+| `PreToolUse` | Opens a tool window (syncing your edits first). Denies the tool if a revert of the thread revoked this session, or while the thread (or a checkout it writes in) is being reverted. An `apply_patch` of files in another adopted repository opens a guest window there too, so its edits are recorded in that repository's worktree, credited to this thread (see the main README, "Guest checkouts"). Shell commands are recorded in another repository only once the session joined it (`pair-tree session join DIR`). |
 | `PostToolUse` | Records the tool's changes as Codex's, with its model, and closes its window. |
 | `SubagentStart`, `SubagentStop` | Credits a subagent's edits to the turn whose spawn tool launched it (even if that turn has ended; to no turn when spawns from several turns are pending and Codex doesn't say which one it came from), and records its final report as an agent message. |
 | `Stop` | Syncs your edits, then records Codex's reply. |

@@ -97,8 +97,11 @@ type Event struct {
 	Target   int64     `json:"target,omitempty"`
 	Detached []string  `json:"detached,omitempty"`
 	Left     []string  `json:"left,omitempty"`
-	Subagent string    `json:"subagent,omitempty"`
-	Turn     int64     `json:"turn,omitempty"`
+	// Guests, for a revert, are the worktrees the thread wrote in as a
+	// guest after the target, which the revert left alone.
+	Guests   []string `json:"guests,omitempty"`
+	Subagent string   `json:"subagent,omitempty"`
+	Turn     int64    `json:"turn,omitempty"`
 	// Model is the model behind an agent's message, when its
 	// integration reported it.
 	Model string `json:"model,omitempty"`

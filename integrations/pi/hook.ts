@@ -28,6 +28,8 @@ export interface HookEvent {
 	call?: string;
 	tool?: string;
 	parent_call?: string;
+	paths?: string[];
+	scoped?: boolean;
 	actor?: "agent" | "human";
 	outcome?: "completed" | "failed" | "skipped" | "unknown";
 	reply?: string;

@@ -1,20 +1,20 @@
 {"v":1,"event":"session.start","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","transcript":"@TRANSCRIPTS@/866bb5c1-6775-48a1-9544-056186324964.jsonl"}
 {"v":1,"event":"prompt","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","turn":"0","model":"gemini-4-neon-high","text":"Create a.txt containing 'a'. Do not run shell commands. Reply with just: one"}
-{"v":1,"event":"tool.start","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_12736773015114770298","tool":"write_file"}
-{"v":1,"event":"tool.end","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_12736773015114770298","tool":"write_file","outcome":"completed"}
+{"v":1,"event":"tool.start","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_12736773015114770298","tool":"write_file","paths":["@CWD@/a.txt"],"scoped":true}
+{"v":1,"event":"tool.end","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_12736773015114770298","tool":"write_file","outcome":"completed","paths":["@CWD@/a.txt"],"scoped":true}
 null
 {"v":1,"event":"turn.end","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high"}
 {"v":1,"event":"prompt","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","turn":"4","model":"gemini-4-neon-high","text":"Create a.txt containing 'a'. Do not run shell commands. Reply with just: one"}
-{"v":1,"event":"tool.start","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_10309674513807295964","tool":"write_file"}
-{"v":1,"event":"tool.end","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_10309674513807295964","tool":"write_file","outcome":"completed"}
+{"v":1,"event":"tool.start","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_10309674513807295964","tool":"write_file","paths":["@CWD@/a.txt"],"scoped":true}
+{"v":1,"event":"tool.end","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_10309674513807295964","tool":"write_file","outcome":"completed","paths":["@CWD@/a.txt"],"scoped":true}
 null
 {"v":1,"event":"turn.end","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high"}
 {"v":1,"event":"prompt","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","turn":"8","model":"gemini-4-neon-high","text":"Read the file missing.txt with your file reading tool (it does not exist; that is expected), then create b.txt containing 'b'. Do not run shell commands. Reply with just: two"}
-{"v":1,"event":"tool.start","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_17246554153400995774","tool":"read_file"}
-{"v":1,"event":"tool.end","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_17246554153400995774","tool":"read_file","outcome":"failed"}
+{"v":1,"event":"tool.start","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_17246554153400995774","tool":"read_file","scoped":true}
+{"v":1,"event":"tool.end","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_17246554153400995774","tool":"read_file","outcome":"failed","scoped":true}
 null
-{"v":1,"event":"tool.start","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_9732000084139971656","tool":"write_file"}
-{"v":1,"event":"tool.end","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_9732000084139971656","tool":"write_file","outcome":"completed"}
+{"v":1,"event":"tool.start","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_9732000084139971656","tool":"write_file","paths":["@CWD@/b.txt"],"scoped":true}
+{"v":1,"event":"tool.end","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_9732000084139971656","tool":"write_file","outcome":"completed","paths":["@CWD@/b.txt"],"scoped":true}
 null
 {"v":1,"event":"turn.end","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high"}
 {"v":1,"event":"prompt","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","turn":"14","model":"gemini-4-neon-high","text":"Run exactly this shell command and wait for it to finish: sleep 12 \u0026\u0026 echo bg \u003e bg.txt   Then reply: bg done"}
@@ -30,8 +30,8 @@ null
 null
 null
 {"v":1,"event":"turn.end","agent":"antigravity","session":"866bb5c1-6775-48a1-9544-056186324964","cwd":"@CWD@","model":"gemini-4-neon-high","running":true}
-{"v":1,"event":"tool.start","agent":"antigravity","session":"c40cc6b5-ecb8-4eea-820d-c27b68d0003f","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_12956799512572051112","tool":"write_file"}
-{"v":1,"event":"tool.end","agent":"antigravity","session":"c40cc6b5-ecb8-4eea-820d-c27b68d0003f","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_12956799512572051112","tool":"write_file","outcome":"completed"}
+{"v":1,"event":"tool.start","agent":"antigravity","session":"c40cc6b5-ecb8-4eea-820d-c27b68d0003f","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_12956799512572051112","tool":"write_file","paths":["@CWD@/sub.txt"],"scoped":true}
+{"v":1,"event":"tool.end","agent":"antigravity","session":"c40cc6b5-ecb8-4eea-820d-c27b68d0003f","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_12956799512572051112","tool":"write_file","outcome":"completed","paths":["@CWD@/sub.txt"],"scoped":true}
 null
 {"v":1,"event":"tool.start","agent":"antigravity","session":"c40cc6b5-ecb8-4eea-820d-c27b68d0003f","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_16813449174311292896","tool":"send_message"}
 {"v":1,"event":"tool.end","agent":"antigravity","session":"c40cc6b5-ecb8-4eea-820d-c27b68d0003f","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_16813449174311292896","tool":"send_message","outcome":"completed"}

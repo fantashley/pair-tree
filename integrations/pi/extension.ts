@@ -9,7 +9,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import type {
@@ -160,6 +160,9 @@ export function pairtree(pi: ExtensionAPI, opts: Options = {}) {
 		// dispatched model on the assistant message, which differs from the
 		// selection behind a virtual model).
 		callModels: new Map<string, string>(),
+		// The files each running tool call writes (scopeOf), sent with its
+		// tool.end too.
+		callScopes: new Map<string, Scope>(),
 		seen: new WeakSet<object>(),
 		warned: new Set<string>(),
 	};
@@ -397,6 +400,8 @@ export function pairtree(pi: ExtensionAPI, opts: Options = {}) {
 
 	pi.on("tool_call", (event, ctx) =>
 		guard(ctx, async () => {
+			const scope = scopeOf(event.toolName, (event as { input?: unknown }).input, ctx.cwd);
+			state.callScopes.set(event.toolCallId, scope);
 			const res = await send(ctx, {
 				event: "tool.start",
 				call: event.toolCallId,
@@ -404,6 +409,7 @@ export function pairtree(pi: ExtensionAPI, opts: Options = {}) {
 				parent_call: event.parentToolCallId,
 				turn: state.turn,
 				model: modelOf(event.toolCallId, event.parentToolCallId),
+				...scope,
 			});
 			if (res.deny) {
 				return { block: true, reason: res.deny };
@@ -419,6 +425,8 @@ export function pairtree(pi: ExtensionAPI, opts: Options = {}) {
 			const outcome = event.durationMs === undefined ? "skipped" : event.isError ? "failed" : "completed";
 			const model = modelOf(event.toolCallId, event.parentToolCallId);
 			state.callModels.delete(event.toolCallId);
+			const scope = state.callScopes.get(event.toolCallId) ?? {};
+			state.callScopes.delete(event.toolCallId);
 			await send(ctx, {
 				event: "tool.end",
 				call: event.toolCallId,
@@ -427,6 +435,7 @@ export function pairtree(pi: ExtensionAPI, opts: Options = {}) {
 				outcome,
 				turn: state.turn,
 				model,
+				...scope,
 			});
 		}),
 	);
@@ -570,4 +579,30 @@ export function shellPathOf(pi: Pick<ExtensionAPI, "getSettings">): string | und
 		}
 	}
 	return p;
+}
+
+/** The files a tool call writes, and whether it writes only those. */
+export interface Scope {
+	paths?: string[];
+	scoped?: boolean;
+}
+
+const WRITERS = new Set(["write", "edit"]);
+const READERS = new Set(["read", "grep", "find", "ls"]);
+
+/**
+ * The files a pi tool writes (see docs/DESIGN.md, "Guest checkouts"):
+ * `write` and `edit` write only `input.path` (relative to `cwd`), the
+ * readers nothing; any other tool may write anywhere.
+ */
+export function scopeOf(tool: string, input: unknown, cwd: string): Scope {
+	if (READERS.has(tool)) {
+		return { scoped: true };
+	}
+	const path = (input as { path?: unknown } | undefined)?.path;
+	if (!WRITERS.has(tool) || typeof path !== "string" || path === "") {
+		return {};
+	}
+	const p = path === "~" || path.startsWith("~/") ? join(homedir(), path.slice(1)) : path;
+	return { paths: [isAbsolute(p) ? p : resolve(cwd, p)], scoped: true };
 }

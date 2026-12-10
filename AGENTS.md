@@ -237,6 +237,11 @@ to set it up.
    * jj stays the tool for commits, bookmarks and pushing.
    * `"$PT" workspace add NAME` / `workspace remove NAME` for a parallel
      agent (stage 2 above), not `jj workspace add` by hand.
+   * Editing another adopted repository from a session (your dotfiles,
+     another project): file tools are recorded there as the session's
+     guest edits; run `"$PT" session join DIR` from the agent's shell
+     first if shell commands will change files there. Don't attach that
+     repository's worktree to your thread.
 
 Anything that breaks, loses an edit or gets in the way while dog-fooding
 is a bug: open an issue labelled `dogfood` with what you ran and what
@@ -1080,6 +1085,80 @@ add|remove`); hooks' `refuse`, `sharedDenied`, `displacedDenied`
   (`DenyShared`: `warn` | `deny`). The refusal names `pair-tree
   workspace add`; a same-process session while the holder has a
   `LaunchesSubagents` window open (Antigravity's subagents) isn't marked.
+
+Guest checkouts (#67), `internal/engine/guest.go`, `guest_join.go`;
+`internal/hooks/guest.go`; CLI `session join|leave`
+(`internal/cli/hook.go`); DESIGN.md, "Guest checkouts":
+
+* Contract: `Event.Paths` (absolute) and `Event.Scoped` on `tool.start`
+  and `tool.end` (`Validate` checks both). Adapters fill them:
+  `claudeCodePaths` (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`;
+  readers scoped with none), `codexPaths` (`apply_patch`'s `*** Add/
+  Update/Delete File:` and `*** Move to:` lines), `antigravityTool`
+  (file tools' `Path`/`TargetFile`, `read_file`, `run_command`'s `Cwd`),
+  pi's `scopeOf` (`write`, `edit`; readers), kept per call for
+  `tool.end` (`callScopes`). The translation goldens use `/@CWD@` as the
+  folder so relative paths resolve, written back as `@CWD@`.
+* `worktrees/<wt>/guests.json` = `Guests{Windows map[key]GuestWindow,
+  Suspects map[key]Suspect, Dirty []checkout}` (`e.Guests`,
+  `saveGuestsHeld` under the worktree lock; removed when empty; no
+  blobs, so gc ignores it). Key `GuestKey(checkout, agent, session,
+  call)`. `GuestWindow{Checkout, Thread, Session, Agent, Call, Lease,
+  Actor, Model, Turn, Opened}`; its session's own `Window.Guests`
+  (`[]GuestRef{Worktree, Checkout}`) is written first. `guestStatus`
+  judges a guest window by that window (gone or abandoned: abandoned).
+  `Window.PID`/`Start` record the lease's process at open.
+* Suspects (`Suspect{…, Lease, Since, Guests}`): an abandoned agent
+  window whose recorded process still runs, unless abandoned by a
+  turn's end (`reasonTurnEnded`; a next prompt uses
+  `CloseReplacedHeld`, `reasonTurnReplaced`, which leaves suspects).
+  Owner suspects in `Turn.Suspects` (dropped by `SyncThreadHeld` only
+  after every checkout synced), guest ones in `guests.json` (retired
+  into `Dirty`). A late `tool.end` without `running` clears its own
+  (`ClearSuspectHeld`). `Turn.Settled` remembers the last 64
+  `agent/session/call`s whose guest windows settled (`GuestSettled`,
+  `MarkGuestSettledHeld`), so a repeated end syncs no guest target;
+  `Guests.Settled` keeps the last 64 settled guest keys, written with
+  the window's removal (`settleGuestKeyHeld`), and `GuestWindow.Ending`
+  is set before an end's sync, so a retried end credits nothing
+  (`Engine.Fail` point `guest-settle` stops between them).
+  `SettleGuestHeld(…, SettleMode)`: `SettleClose`, `SettleKeep` (a kept
+  background window), `SettleSuspect` (a running end whose window can't
+  stay: guest suspects, plus the session's own suspect with the targets,
+  `AddSuspectHeld`).
+* Attribution: `SyncHeld` → `decideGuests` (fast path when no guest
+  window, suspect or dirty mark is in play) → `writerView`/`writer`
+  (`owns`: same session under a lease its windows opened under);
+  `guestSync.finish` marks dirty when a sync with guests in play fails.
+  `SyncOptions.GuestThread`/`Session` (a guest's sync), `Edit.Guest`,
+  `SyncResult.Guest`. A non-hook sync refuses (`ErrToolRunning`) while
+  a live guest window is open.
+* Hooks: `prepareTargets(s, adopt, joins)` → `h.targets`
+  (`ResolveTargets`; adopts a repository whose settings say `adopt`;
+  else `warnUnadopted` once per repository, `Session.GuestWarned`);
+  `guestKeys` adds `GuestLocks` to the hook's set; `toolStart` denies
+  for reserved/reverting targets and strict mode (`OtherWriters`,
+  `denyGuestsOpen`, again under the locks with `revalidateTargets`;
+  `strictUnrecorded` denies when the windows couldn't be recorded),
+  pre-syncs (`openGuests`, crediting the windows already open), saves
+  the window, then `recordGuests`; `toolEnd` → `settleGuests` (`SettleGuestHeld`
+  credits only a guest window present under the lease, else unknown);
+  `endBackground` settles first; `closeGuestsOfHeld` in captures.
+* `session join|leave`: `e.JoinGuest(ctx, dir, JoinOptions{Session,
+  PID, Leave})` → `Joined`; `JoinSession` finds the live session whose
+  lease process is an ancestor (`ErrSessionAmbiguous`, `ErrNoSession`);
+  joins in `Session.Guests` (`GuestJoin{…, Lease}`,
+  `Session.JoinedGuests()` = those under the current lease).
+* Refusals while a live guest window is open: attach/detach
+  (`CheckNoGuests`), delete (`checkLiveGuests`), merge into the worktree
+  and the owner's revert (`checkNoGuestsHeld`), `workspace remove`.
+  `Status`: `Guests`, `Suspects`, `Dirty`; `ToolRunning`/`Abandoning`
+  count guest windows, so `watch` waits.
+* History: `GuestEditsOf(thread, since)` → `[]GuestEdits` (`thread
+  show`, and the revert's `RevertPlan.Guests` / `Event.Guests`: guest
+  edits after the target's time in worktrees it neither restores nor
+  detaches); `thread search repo:` matches guest worktrees
+  (`guestWorktrees`); `BlameEdit.Guest`.
 
 ## How to work
 

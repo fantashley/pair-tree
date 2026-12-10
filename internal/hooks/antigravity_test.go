@@ -192,7 +192,7 @@ func TestAntigravityTranslation(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			tdir := t.TempDir()
 			var b bytes.Buffer
-			for _, line := range agFixture(t, name, "@CWD@", tdir) {
+			for _, line := range agFixture(t, name, "/@CWD@", tdir) {
 				if line["@write"] != nil {
 					continue
 				}
@@ -214,6 +214,7 @@ func TestAntigravityTranslation(t *testing.T) {
 					t.Fatalf("%s: %v", in.HookEventName, err)
 				}
 				out, _ := json.Marshal(ev)
+				out = bytes.ReplaceAll(out, []byte("/@CWD@"), []byte("@CWD@"))
 				b.Write(bytes.ReplaceAll(out, []byte(tdir), []byte("@TRANSCRIPTS@")))
 				b.WriteByte('\n')
 			}

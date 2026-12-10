@@ -42,6 +42,15 @@ type Turn struct {
 	// them (Codex): a subagent's start is credited to their turn if they
 	// all name one, else to none.
 	Launches []Launch `json:"launches,omitempty"`
+	// Suspects are the thread's agent tools that may still be writing
+	// although their windows were captured as abandoned (see Suspect):
+	// a sync crediting a guest in one of the thread's checkouts records
+	// unknown while one lasts.
+	Suspects []Suspect `json:"suspects,omitempty"`
+	// Settled are the thread's latest tool calls whose guest windows
+	// were settled (at most maxSettled), so a repeated tool.end syncs
+	// none of their guest checkouts.
+	Settled []string `json:"settled,omitempty"`
 }
 
 // Launch is a tool call that launches subagents: the session and lease
@@ -273,7 +282,24 @@ type Window struct {
 	// (OpenTurn.PromptID), if it gave one: a turn.end naming that turn
 	// settles the window if it is a background one, another's doesn't.
 	PromptID string `json:"prompt_id,omitempty"`
+	// PID and Start name the process of the lease the window opened
+	// under: an abandoned window leaves a suspect while it runs.
+	PID   int    `json:"pid,omitempty"`
+	Start string `json:"start,omitempty"`
+	// Guests are the checkouts of other threads' (or detached)
+	// worktrees the tool may write in, each with a guest window there
+	// (see GuestWindow), written before them.
+	Guests []GuestRef `json:"guests,omitempty"`
 }
+
+// reasonTurnEnded is why a window is abandoned when its session's turn
+// ended: the agent said its tools had stopped.
+const reasonTurnEnded = "the turn ended while it was open"
+
+// reasonTurnReplaced is why a window is abandoned when its session
+// starts a new turn without having ended the last one: unlike a turn's
+// end, that says nothing about whether its tool stopped.
+const reasonTurnReplaced = "a new turn started while it was open"
 
 // ActorHuman is Window.Actor for the person's own tool.
 const ActorHuman = "human"
@@ -385,7 +411,7 @@ func (e *Engine) SaveTurnHeld(held *store.Locks, thread string, t *Turn) error {
 	if err != nil {
 		return err
 	}
-	if t.Open == nil && len(t.Windows) == 0 && t.Closing == nil && len(t.Subagents) == 0 && len(t.Launches) == 0 {
+	if t.Open == nil && len(t.Windows) == 0 && t.Closing == nil && len(t.Subagents) == 0 && len(t.Launches) == 0 && len(t.Suspects) == 0 && len(t.Settled) == 0 {
 		return e.s.RemoveFile(p)
 	}
 	return e.s.WriteJSON(p, t)
@@ -431,10 +457,10 @@ func (e *Engine) Windows(thread string, endTurn string) ([]WindowStatus, []Sessi
 	if err != nil {
 		return nil, nil, err
 	}
-	return e.windowStatuses(thread, t, endTurn)
+	return e.windowStatuses(thread, t, endTurn, reasonTurnEnded)
 }
 
-func (e *Engine) windowStatuses(thread string, t *Turn, endTurn string) ([]WindowStatus, []Session, error) {
+func (e *Engine) windowStatuses(thread string, t *Turn, endTurn, endReason string) ([]WindowStatus, []Session, error) {
 	now := e.now()
 	type seen struct {
 		s      *Session
@@ -492,7 +518,7 @@ func (e *Engine) windowStatuses(thread string, t *Turn, endTurn string) ([]Windo
 		ws := WindowStatus{ToolUse: id, Window: w}
 		switch {
 		case endTurn != "" && w.Session == endTurn && !t.runsSubagent(w) && !w.Interrupted && !w.Background:
-			ws.Abandoned = "the turn ended while it was open"
+			ws.Abandoned = endReason
 		case now.Sub(w.Opened) > w.LimitDuration():
 			ws.Abandoned = fmt.Sprintf("it was open longer than %s", w.LimitDuration())
 		default:
@@ -544,6 +570,18 @@ type Capture struct {
 // unfinished revert or delete, it closes nothing, and fails if a window
 // is abandoned. The caller holds ThreadLocks(thread).
 func (e *Engine) CloseAbandonedHeld(ctx context.Context, held *store.Locks, thread string, endTurn string) (*Capture, []WindowStatus, error) {
+	return e.closeAbandonedFor(ctx, held, thread, endTurn, reasonTurnEnded)
+}
+
+// CloseReplacedHeld is CloseAbandonedHeld for a new prompt of session
+// endTurn: its windows from the turn it didn't end are abandoned, but,
+// since that says nothing about whether their tools stopped, they leave
+// suspects (see docs/DESIGN.md, "Guest checkouts").
+func (e *Engine) CloseReplacedHeld(ctx context.Context, held *store.Locks, thread string, endTurn string) (*Capture, []WindowStatus, error) {
+	return e.closeAbandonedFor(ctx, held, thread, endTurn, reasonTurnReplaced)
+}
+
+func (e *Engine) closeAbandonedFor(ctx context.Context, held *store.Locks, thread, endTurn, endReason string) (*Capture, []WindowStatus, error) {
 	want, err := e.ThreadLocks(thread)
 	if err != nil {
 		return nil, nil, err
@@ -554,7 +592,7 @@ func (e *Engine) CloseAbandonedHeld(ctx context.Context, held *store.Locks, thre
 	var c *Capture
 	// At most two rounds: an interrupted capture, then a new one.
 	for range 2 {
-		round, open, more, err := e.closeAbandonedHeld(ctx, held, thread, endTurn)
+		round, open, more, err := e.closeAbandonedHeld(ctx, held, thread, endTurn, endReason)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -587,12 +625,15 @@ func mergeCaptures(a, b *Capture) *Capture {
 // closeAbandonedHeld runs one capture: an interrupted one if turn.json
 // has one (more is then true: other windows may be abandoned too), else
 // a new one.
-func (e *Engine) closeAbandonedHeld(ctx context.Context, held *store.Locks, thread string, endTurn string) (c *Capture, open []WindowStatus, more bool, err error) {
+func (e *Engine) closeAbandonedHeld(ctx context.Context, held *store.Locks, thread, endTurn, endReason string) (c *Capture, open []WindowStatus, more bool, err error) {
 	t, err := e.Turn(thread)
-	if err != nil || len(t.Windows) == 0 && t.Closing == nil {
+	if err != nil {
 		return nil, nil, false, err
 	}
-	statuses, stale, err := e.windowStatuses(thread, t, endTurn)
+	if len(t.Windows) == 0 && t.Closing == nil {
+		return nil, nil, false, nil
+	}
+	statuses, stale, err := e.windowStatuses(thread, t, endTurn, endReason)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -727,9 +768,32 @@ func (e *Engine) closeAbandonedHeld(ctx context.Context, held *store.Locks, thre
 	}
 	for _, ws := range cl.Windows {
 		delete(t.Windows, ws.ToolUse)
+		if !ws.IsAgent() || ws.Abandoned == reasonTurnEnded {
+			continue
+		}
+		var lease *Lease
+		if ws.PID != 0 {
+			lease = &Lease{ID: ws.Lease, PID: ws.PID, Start: ws.Start, Seen: ws.Opened}
+		}
+		su, err := e.suspectOf(thread, ws.Agent, ws.Session, ws.ToolUse, lease, "")
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if su != nil {
+			su.Guests = ws.Guests
+			t.Suspects = append(slices.DeleteFunc(t.Suspects, func(x Suspect) bool {
+				return x.Session == su.Session && x.Agent == su.Agent && x.Call == su.Call
+			}), *su)
+		}
 	}
 	t.Closing = nil
 	if err := e.SaveTurnHeld(held, thread, t); err != nil {
+		return nil, nil, false, err
+	}
+	// The guest windows of the windows it closed, where the caller holds
+	// their locks (a hook of the thread's session): they are abandoned as
+	// their windows were.
+	if err := e.closeGuestsOfHeld(ctx, held, thread, cl.Windows); err != nil {
 		return nil, nil, false, err
 	}
 	if c.Released, err = e.releaseStaleHeld(held, thread, stale); err != nil {
@@ -875,6 +939,19 @@ func (e *Engine) SyncThreadHeld(ctx context.Context, held *store.Locks, thread s
 				continue
 			}
 			results = append(results, *sr)
+		}
+	}
+	// Every checkout synced: what the thread's stopped suspects wrote is
+	// recorded, so they go.
+	if len(failed) == 0 {
+		if t, err := e.Turn(thread); err == nil && len(t.Suspects) > 0 {
+			if pruned, err := e.pruneSuspects(t); err != nil {
+				return results, failed, err
+			} else if pruned {
+				if err := e.SaveTurnHeld(held, thread, t); err != nil {
+					return results, failed, err
+				}
+			}
 		}
 	}
 	return results, failed, nil

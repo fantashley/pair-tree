@@ -33,6 +33,10 @@ type RevertPlan struct {
 	// Left are the worktrees the thread owned at Target but has since
 	// detached: the revert leaves them alone.
 	Left []string `json:"left"`
+	// Guests are the worktrees the thread has guest edits in, recorded
+	// after Target, that the revert neither restores nor detaches: it
+	// leaves them alone (see docs/DESIGN.md, "Guest checkouts").
+	Guests []string `json:"guests,omitempty"`
 	// Epoch is the thread's new revert epoch.
 	Epoch int64 `json:"epoch"`
 	// Author is the person the revert's edits and syncs are attributed
@@ -95,6 +99,7 @@ type RevertResult struct {
 	Heads    Heads    `json:"heads"`
 	Detached []string `json:"detached"`
 	Left     []string `json:"left"`
+	Guests   []string `json:"guests,omitempty"`
 	Warnings []string `json:"warnings,omitempty"`
 }
 
@@ -322,7 +327,7 @@ func (e *Engine) revertHeld(ctx context.Context, held *store.Locks, thread strin
 	}
 	res.Op, res.Target = p.Op, p.Target
 	res.Failed = slices.Clone(p.Failed)
-	res.Heads, res.Detached, res.Left = Heads{}, nonNil(p.Detach), nonNil(p.Left)
+	res.Heads, res.Detached, res.Left, res.Guests = Heads{}, nonNil(p.Detach), nonNil(p.Left), p.Guests
 	// The plan's locks, which a new plan's worktrees and their pending
 	// owner events may add to; a resumed revert takes them first.
 	keys, err := e.revertLocks(thread)
@@ -438,6 +443,12 @@ func (e *Engine) checkRevertable(ctx context.Context, held *store.Locks, thread 
 	if err != nil {
 		return c, err
 	}
+	// Another session writing in one of its checkouts as a guest.
+	for i := range owned {
+		if err := e.checkNoGuestsHeld(held, &owned[i]); err != nil {
+			return c, fmt.Errorf("%w: %v", ErrToolWindowOpen, err)
+		}
+	}
 	for i := range owned {
 		cos, err := e.Checkouts(&owned[i])
 		if err != nil {
@@ -540,6 +551,24 @@ func (e *Engine) planRevert(ctx context.Context, t *Thread, target int64, author
 		if !now[id] {
 			p.Left = append(p.Left, id)
 		}
+	}
+	// The worktrees it wrote in as a guest after the target, which it
+	// leaves alone.
+	var since time.Time
+	for _, ev := range events {
+		if ev.Seq == target {
+			since = ev.Time
+		}
+	}
+	guests, err := e.GuestEditsOf(t.ID, since)
+	if err != nil {
+		return nil, err
+	}
+	for _, ge := range guests {
+		if _, ok := p.Heads[ge.Worktree]; ok || slices.Contains(p.Detach, ge.Worktree) || slices.Contains(p.Guests, ge.Worktree) {
+			continue
+		}
+		p.Guests = append(p.Guests, ge.Worktree)
 	}
 	// Each target head must be in the worktree's log.
 	for id, h := range p.Heads {
@@ -758,7 +787,7 @@ func (e *Engine) runRevert(ctx context.Context, held *store.Locks, p *RevertPlan
 		res.Heads[id] = head.Seq
 	}
 	res.Event = &Event{Kind: EventRevert, Op: p.Op, Target: p.Target, Heads: res.Heads,
-		Detached: p.Detach, Left: p.Left, Batch: p.Batch}
+		Detached: p.Detach, Left: p.Left, Guests: p.Guests, Batch: p.Batch}
 	evs := []*Event{res.Event}
 	if len(res.Failed) > 0 {
 		res.System = &Event{Kind: EventMessage, Role: RoleSystem, Author: "pair-tree", Heads: res.Heads,

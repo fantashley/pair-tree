@@ -84,6 +84,8 @@ type BlameEdit struct {
 	// for an edit made outside any turn.
 	Event *int64    `json:"event,omitempty"`
 	Time  time.Time `json:"time"`
+	// Guest says Thread made it as a guest: the worktree isn't its own.
+	Guest bool `json:"guest,omitempty"`
 }
 
 // BlameCommit is the Git commit of a line, as git blame gives it.
@@ -1074,7 +1076,7 @@ func (b *blamer) finish(res *BlameResult, attrs []lineAttr, repo *gitx.Repo) err
 		case o.edit != nil:
 			ed := o.edit
 			l.Edit = &BlameEdit{Worktree: o.wt, Seq: ed.Seq, Path: ed.Path, Line: a.line + 1, Op: ed.Op, Origin: ed.Origin,
-				Author: ed.Author, Thread: ed.Thread, Event: b.event(ed, o.wt), Time: ed.Time}
+				Author: ed.Author, Thread: ed.Thread, Event: b.event(ed, o.wt), Time: ed.Time, Guest: ed.Guest}
 		case o.commit != nil:
 			if l.Commit == nil || l.Commit.Commit != o.commit.Commit {
 				l.Commit = o.commit

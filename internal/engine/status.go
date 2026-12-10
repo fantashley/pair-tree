@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"slices"
 	"time"
 
@@ -86,7 +87,15 @@ type CheckoutStatus struct {
 	Shared []Session `json:"shared,omitempty"`
 	// Released are sessions whose stale leases status released.
 	Released []string `json:"released,omitempty"`
-	Warnings []string `json:"warnings,omitempty"`
+	// Guests are the guest windows on the checkout (see docs/DESIGN.md,
+	// "Guest checkouts"): sync and watch don't capture while one that
+	// isn't abandoned is open. Suspects are the guest tools that may
+	// still be writing there, and Dirty says the next sync records as
+	// unknown.
+	Guests   []GuestStatus `json:"guests,omitempty"`
+	Suspects []Suspect     `json:"suspects,omitempty"`
+	Dirty    bool          `json:"dirty,omitempty"`
+	Warnings []string      `json:"warnings,omitempty"`
 }
 
 // ToolRunning reports whether a tool window that isn't abandoned is open:
@@ -94,6 +103,11 @@ type CheckoutStatus struct {
 func (st *CheckoutStatus) ToolRunning() bool {
 	for _, w := range st.Windows {
 		if w.Abandoned == "" {
+			return true
+		}
+	}
+	for _, g := range st.Guests {
+		if g.Abandoned == "" {
 			return true
 		}
 	}
@@ -105,6 +119,11 @@ func (st *CheckoutStatus) ToolRunning() bool {
 func (st *CheckoutStatus) Abandoning() bool {
 	for _, w := range st.Windows {
 		if w.Abandoned != "" {
+			return true
+		}
+	}
+	for _, g := range st.Guests {
+		if g.Abandoned != "" {
 			return true
 		}
 	}
@@ -161,6 +180,9 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 	}
 	if p := co.Pending; p != nil {
 		st.Pending = &PendingSummary{Batch: p.Batch, Ops: len(p.Ops)}
+	}
+	if err := e.guestStatusOf(w, co.ID, st); err != nil {
+		return nil, err
 	}
 	if err := e.localStatus(ctx, co, w, head, repo, st); err != nil {
 		return nil, err
@@ -499,7 +521,7 @@ func (e *Engine) threadStatus(ctx context.Context, thread string, st *CheckoutSt
 		return err
 	}
 	st.Subagents = turn.Subagents
-	st.Windows, _, err = e.windowStatuses(thread, turn, "")
+	st.Windows, _, err = e.windowStatuses(thread, turn, "", reasonTurnEnded)
 	return err
 }
 
@@ -524,4 +546,27 @@ func resolvesOnDisk(top, p string, ent *Entry) (bool, error) {
 		return false, err // changed since: the next look decides
 	}
 	return !HasConflictMarkers(data), nil
+}
+
+// guestStatusOf fills in st the guest windows, suspects and dirty mark
+// of the checkout co of w.
+func (e *Engine) guestStatusOf(w *Worktree, co string, st *CheckoutStatus) error {
+	g, err := e.Guests(w.ID)
+	if err != nil {
+		return err
+	}
+	if st.Guests, err = e.GuestWindowsAt(w, co); err != nil {
+		return err
+	}
+	for _, key := range slices.Sorted(maps.Keys(g.Suspects)) {
+		if su := g.Suspects[key]; su.Checkout == co {
+			if live, err := e.suspectLive(su); err != nil {
+				return err
+			} else if live {
+				st.Suspects = append(st.Suspects, su)
+			}
+		}
+	}
+	st.Dirty = slices.Contains(g.Dirty, co)
+	return nil
 }

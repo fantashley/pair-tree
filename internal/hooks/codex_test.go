@@ -111,7 +111,7 @@ func TestCodexTranslation(t *testing.T) {
 	for _, name := range codexFixtures {
 		t.Run(name, func(t *testing.T) {
 			var b bytes.Buffer
-			for _, line := range fixture(t, "codex", name, "@CWD@") {
+			for _, line := range fixture(t, "codex", name, "/@CWD@") {
 				if _, ok := line["@write"]; ok {
 					continue
 				}
@@ -129,7 +129,7 @@ func TestCodexTranslation(t *testing.T) {
 					t.Fatalf("%s: %v", in.HookEventName, err)
 				}
 				out, _ := json.Marshal(ev)
-				b.Write(out)
+				b.Write(bytes.ReplaceAll(out, []byte("/@CWD@"), []byte("@CWD@")))
 				b.WriteByte('\n')
 			}
 			golden := filepath.Join("testdata", "golden", "codex", name+".jsonl")

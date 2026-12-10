@@ -295,6 +295,36 @@ sess-1   claude-code  thread_qtbp5xngbksg  live   pid 176258  2026-12-09 07:18
 A lease whose process is gone is released by the next hook, sync or
 status; `pair-tree session release SESSION` frees a thread by hand.
 
+### Editing another repository: guest checkouts
+
+A session often edits a second repository too (your dotfiles beside the
+project, say). If that repository is adopted, what the session writes
+there is recorded in its own worktree, credited to the session's thread
+and turn, while the worktree keeps its owner: an agent started in that
+repository still binds to its own thread. File-writing tools (Claude
+Code's `Write` and `Edit`, Codex's `apply_patch`, pi's `write` and
+`edit`, Antigravity's file tools) are recorded in the checkout of the
+file they write. Shell commands are recorded only in the checkout the
+command runs in and the ones the session joined:
+
+```console
+$ pair-tree session join ~/dotfiles      # from the agent's own shell
+session sess-1 joined /home/me/dotfiles (checkout co_…): its tools are recorded there from its next call
+$ pair-tree session leave ~/dotfiles
+```
+
+`--adopt` adopts the folder first; `--session ID` names the session when
+it can't be found from the command's process. A repository that isn't
+adopted isn't recorded: the session warns once, unless its
+`.pairtree/settings.json` has `"adopt": true`, which adopts it on the
+first write. When two sessions write in one checkout at once, what
+changes there is recorded as `unknown` rather than credited to either;
+`pair-tree status` there lists the guest windows. `thread show` lists a
+thread's guest edits, `thread search repo:` finds them, and `blame`
+marks them `(guest)`. Reverting a thread leaves its guest edits where
+they are (the revert names those worktrees); reverting the owner
+rewinds them like any edit.
+
 ## Recording Codex
 
 The Codex plugin in [integrations/codex](integrations/codex/README.md)

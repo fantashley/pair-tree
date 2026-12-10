@@ -875,7 +875,9 @@ window is interrupted.
   `turn.end` that settles a background window), the hook first syncs each
   of its targets and removes its guest windows, in the same lock set;
   then it closes its own window. With `running`, the guest windows stay
-  open with the background window. `skipped` removes them without a sync.
+  open with the background window; where its window can't stay open (a
+  subagent's, an interrupted one), each becomes a suspect instead.
+  `skipped` removes them without a sync.
 * Where the session's own hooks capture its window as abandoned (they
   hold its targets' locks), they remove its guest windows in the same
   lock set, with the reason the window was abandoned for (below), and
@@ -979,7 +981,13 @@ target as `unknown`, crediting nothing there. A call whose guest windows
 were settled is remembered (the guest thread's `turn.json` keeps its
 last 64 settled calls, `settled`, each `agent/session/call`), so a repeated `tool.end` syncs none
 of its guest targets (its own thread's checkouts sync again, as at any
-repeated end). What such a tool wrote
+repeated end); so is each target it settled (`guests.json` keeps its
+last 64 settled keys, `settled`, written with the window's removal), so
+an end interrupted between targets, resumed, syncs only those left; and
+before its sync an end marks the guest window `ending`, so an end
+retried after a stop between that sync and the settlement credits
+nothing there.
+Relative `paths` resolve against the event's `cwd`. What such a tool wrote
 before another writer's sync of that checkout can still be credited to
 that writer; the guarantee covers tools whose starts were recorded. In
 strict mode (below) a guest `tool.start` that can't record every guest

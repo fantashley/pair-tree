@@ -210,7 +210,79 @@ unknown.`,
 			return err
 		},
 	}
-	cmd.AddCommand(list, release)
+	cmd.AddCommand(list, release, a.joinCommand(false), a.joinCommand(true))
+	return cmd
+}
+
+// joinCommand is session join, or with leave, session leave.
+func (a *app) joinCommand(leave bool) *cobra.Command {
+	var session string
+	var adopt bool
+	cmd := &cobra.Command{
+		Use:   "join [DIR] [--adopt] [--session ID]",
+		Short: "Record a session's shell commands in another checkout too",
+		Long: `Join the checkout around DIR (default: the current folder) for an agent
+session: from its next tool call, what the session's shell commands (and
+other tools not scoped to files) change there is recorded in that
+checkout's worktree, credited to the session's thread and turn, while the
+worktree keeps its owner. File-writing tools need no join: they are
+recorded in the checkout of the file they write. The join lasts as long
+as the session's current lease.
+
+The session is --session, else the live session whose agent runs this
+command (an ancestor process). If several live sessions share that
+process, give --session.
+
+A folder that isn't a checkout exits 3, unless --adopt adopts it first
+(as pair-tree adopt does).`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			dir, err := dirArg(args)
+			if err != nil {
+				return err
+			}
+			if adopt && !leave {
+				res, err := a.eng.AdoptFolder(cmd.Context(), dir)
+				if err != nil {
+					return err
+				}
+				for _, w := range res.Warnings {
+					a.diag("warning: %s", w)
+				}
+			}
+			res, err := a.eng.JoinGuest(cmd.Context(), dir, engine.JoinOptions{Session: session, Leave: leave})
+			if err != nil {
+				return err
+			}
+			if a.json {
+				return a.printJSON(res)
+			}
+			var msg string
+			switch {
+			case res.Own:
+				msg = fmt.Sprintf("%s is a checkout of thread %s, session %s's own: its edits there are recorded anyway", res.Path, res.Thread, res.Session)
+			case leave && res.Changed:
+				msg = fmt.Sprintf("session %s left %s", res.Session, res.Path)
+			case leave:
+				msg = fmt.Sprintf("session %s hadn't joined %s", res.Session, res.Path)
+			case res.Changed:
+				msg = fmt.Sprintf("session %s joined %s (checkout %s): its tools are recorded there from its next call", res.Session, res.Path, res.Checkout)
+			default:
+				msg = fmt.Sprintf("session %s has joined %s already", res.Session, res.Path)
+			}
+			_, err = fmt.Fprintln(a.stdout, msg)
+			return err
+		},
+	}
+	if leave {
+		cmd.Use = "leave [DIR] [--session ID]"
+		cmd.Short = "Stop recording a session's shell commands in a checkout it joined"
+		cmd.Long = `Leave the checkout around DIR (default: the current folder), which the
+session joined with pair-tree session join, from its next tool call.`
+	} else {
+		cmd.Flags().BoolVar(&adopt, "adopt", false, "adopt DIR first if it isn't a checkout")
+	}
+	cmd.Flags().StringVar(&session, "session", "", "the session (default: the one running this command)")
 	return cmd
 }
 
@@ -309,3 +381,36 @@ func writeThreadStatus(b *strings.Builder, st *engine.CheckoutStatus) {
 // isToolRunning reports whether err is a sync's refusal while a tool
 // window is open.
 func isToolRunning(err error) bool { return errors.Is(err, engine.ErrToolRunning) }
+
+// writeGuestStatus writes the guest windows, suspects and dirty mark of
+// a status's checkout.
+func writeGuestStatus(b *strings.Builder, st *engine.CheckoutStatus) {
+	if len(st.Guests) > 0 {
+		fmt.Fprintf(b, "guest tool windows (other threads' sessions writing here):\n")
+		for _, g := range st.Guests {
+			tool := g.Call
+			state := "open: sync and watch wait for it"
+			if g.Interrupted {
+				state = "left running after its turn was interrupted: syncs record what changes meanwhile as unknown"
+			}
+			if g.Abandoned != "" {
+				state = "abandoned (" + g.Abandoned + "): the next sync closes it, recording what changed as unknown"
+			}
+			who := g.Agent
+			if g.Model != "" {
+				who += " (" + g.Model + ")"
+			}
+			if g.Actor == engine.ActorHuman {
+				who = "the person, through " + g.Agent
+			}
+			fmt.Fprintf(b, "  %s, %s session %s of thread %s, since %s, %s\n", tool, who, g.Session, g.Thread, g.Opened.Local().Format(time.TimeOnly), state)
+		}
+	}
+	for _, su := range st.Suspects {
+		fmt.Fprintf(b, "a guest tool (%s, %s session %s of thread %s) may still be writing here since %s: syncs record what changes as unknown until it ends\n",
+			su.Call, su.Agent, su.Session, su.Thread, su.Since.Local().Format(time.TimeOnly))
+	}
+	if st.Dirty {
+		fmt.Fprintf(b, "changes here can't be credited to anyone: the next sync records them as unknown\n")
+	}
+}

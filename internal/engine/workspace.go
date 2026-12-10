@@ -1584,6 +1584,9 @@ func (e *Engine) checkRemoveHeld(ctx context.Context, held *store.Locks, w *Work
 			return refuse("thread %s has a tool window open (or a capture unfinished): `pair-tree sync %s` once the tool is done", t, ref.Path)
 		}
 	}
+	if err := e.checkLiveGuests(w.ID); err != nil {
+		return refuse("%v", err)
+	}
 	if err := e.checkSettled(*ref); err != nil {
 		return refuse("%v", err)
 	}

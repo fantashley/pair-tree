@@ -525,6 +525,7 @@ sessions whose process is gone.`,
 				fmt.Fprintf(&b, "the worktree is held by an unfinished revert (%s) until it finishes\n", st.ReservedBy)
 			}
 			writeThreadStatus(&b, st)
+			writeGuestStatus(&b, st)
 			fmt.Fprintf(&b, "last synced at seq %d; the worktree is at seq %d\n", st.SyncedSeq, st.HeadSeq)
 			if p := st.Pending; p != nil {
 				fmt.Fprintf(&b, "an interrupted sync (batch %s, %d %s): the next sync finishes it\n",

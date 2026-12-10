@@ -68,6 +68,22 @@ type SyncOptions struct {
 	// Model is the model behind the agent's edits (Author.Model), if
 	// known; only with Agent.
 	Model string
+	// GuestThread, set by a hook of a session whose thread doesn't own
+	// the worktree, is that thread: the sync credits it (with
+	// Edit.Guest) when the session is the checkout's one writer. See
+	// docs/DESIGN.md, "Guest checkouts".
+	GuestThread string
+	// Session is the hook's session, agent/id: whose windows are its own
+	// among the checkout's writers.
+	Session string
+
+	// thread, when set, is the thread the edits credit instead of the
+	// owner ("" for none), and guest says it is a guest's.
+	thread *string
+	// settling is the guest window key whose closing end runs this
+	// sync (see SettleGuestHeld).
+	settling string
+	guest    bool
 }
 
 // SyncResult is what a sync did.
@@ -75,9 +91,11 @@ type SyncResult struct {
 	Checkout string `json:"checkout"`
 	Worktree string `json:"worktree"`
 	Path     string `json:"path"`
-	// Thread is the worktree's owner, which the edits name; "" if the
-	// worktree is detached.
+	// Thread is the thread the edits name: the worktree's owner, or a
+	// guest's (Guest); "" if the worktree is detached or no one could be
+	// credited.
 	Thread string `json:"thread,omitempty"`
+	Guest  bool   `json:"guest,omitempty"`
 	Author Author `json:"author"`
 	// Recovered is the interrupted sync this one found, if any.
 	Recovered *Recovered `json:"recovered,omitempty"`
@@ -334,6 +352,15 @@ func (e *Engine) Sync(ctx context.Context, dir string, opts SyncOptions) (*SyncR
 // The context can stop a sync only before its transaction is saved;
 // after that it runs to the end.
 func (e *Engine) SyncHeld(ctx context.Context, held *store.Locks, checkout string, opts SyncOptions) (*SyncResult, error) {
+	var gs *guestSync
+	res, err := e.syncHeldGuests(ctx, held, checkout, opts, &gs)
+	if ferr := gs.finish(e, held, err != nil); ferr != nil && err == nil {
+		err = ferr
+	}
+	return res, err
+}
+
+func (e *Engine) syncHeldGuests(ctx context.Context, held *store.Locks, checkout string, opts SyncOptions, gsp **guestSync) (*SyncResult, error) {
 	co, err := e.Checkout(checkout)
 	if err != nil {
 		return nil, err
@@ -360,6 +387,15 @@ func (e *Engine) SyncHeld(ctx context.Context, held *store.Locks, checkout strin
 	if err := e.checkSyncAllowed(w, opts); err != nil {
 		return nil, err
 	}
+	// Guests in the checkout: whom the sync credits. See docs/DESIGN.md,
+	// "Guest checkouts".
+	if *gsp, err = e.decideGuests(held, w, co.ID, &opts); err != nil {
+		return nil, err
+	}
+	thread := w.Owner
+	if opts.thread != nil {
+		thread = *opts.thread
+	}
 	repo, err := gitx.Open(ctx, co.Path)
 	if err != nil {
 		return nil, fmt.Errorf("checkout %s: %w", co.ID, err)
@@ -368,7 +404,7 @@ func (e *Engine) SyncHeld(ctx context.Context, held *store.Locks, checkout strin
 	if err != nil {
 		return nil, err
 	}
-	res := &SyncResult{Checkout: co.ID, Worktree: w.ID, Path: co.Path, Thread: w.Owner, Author: author, Batches: []BatchResult{}}
+	res := &SyncResult{Checkout: co.ID, Worktree: w.ID, Path: co.Path, Thread: thread, Guest: opts.guest, Author: author, Batches: []BatchResult{}}
 
 	// While a tool window is open, only the hooks capture: see
 	// docs/DESIGN.md, "Attribution".
@@ -429,7 +465,7 @@ func (e *Engine) SyncHeld(ctx context.Context, held *store.Locks, checkout strin
 		if round > 0 {
 			r = nil
 		}
-		br, err := e.transact(ctx, held, co, w, repo, author, opts.IfChanged && r == nil || round > 0, opts.InTurn, opts.Event, r, res)
+		br, err := e.transact(ctx, held, co, w, repo, author, thread, opts.guest, opts.IfChanged && r == nil || round > 0, opts.InTurn, opts.Event, r, res)
 		if err != nil {
 			return res, err
 		}
@@ -576,7 +612,7 @@ func (e *Engine) saveCheckout(co *Checkout) error {
 // transact runs one sync transaction: scan, plan, save the plan, append
 // the batch, write back, make it durable, finish. With ifChanged, a sync
 // with nothing to record or write back returns nil and changes nothing.
-func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo, author Author, ifChanged, inTurn bool, credit *int64, resolve map[string]string, res *SyncResult) (*BatchResult, error) {
+func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, w *Worktree, repo *gitx.Repo, author Author, thread string, guest, ifChanged, inTurn bool, credit *int64, resolve map[string]string, res *SyncResult) (*BatchResult, error) {
 	head, err := e.Head(w.ID)
 	if err != nil {
 		return nil, err
@@ -596,12 +632,19 @@ func (e *Engine) transact(ctx context.Context, held *store.Locks, co *Checkout, 
 	}
 	res.Warnings = append(res.Warnings, sc.warnings...)
 	batch := store.NewID(store.PrefixBatch)
-	pending, edits, info, err := e.plan(ctx, co, head, sc, blobs, batch, author, w.Owner, resolve)
+	pending, edits, info, err := e.plan(ctx, co, head, sc, blobs, batch, author, thread, resolve)
 	if err != nil {
 		return nil, err
 	}
-	if err := e.setTurnEvent(w.Owner, inTurn, credit, edits); err != nil {
+	if err := e.setTurnEvent(thread, inTurn, credit, edits); err != nil {
 		return nil, err
+	}
+	if guest {
+		for i := range edits {
+			if edits[i].Thread == thread {
+				edits[i].Guest = true
+			}
+		}
 	}
 	res.Warnings = append(res.Warnings, info.warnings...)
 	res.Unrecorded = info.unrecorded

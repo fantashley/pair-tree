@@ -1,6 +1,6 @@
 {"v":1,"event":"session.start","agent":"antigravity","session":"0168eded-1391-49b4-8ad6-3713a2dee51c","cwd":"@CWD@","model":"gemini-4-neon-high","transcript":"@TRANSCRIPTS@/0168eded-1391-49b4-8ad6-3713a2dee51c.jsonl"}
 {"v":1,"event":"prompt","agent":"antigravity","session":"0168eded-1391-49b4-8ad6-3713a2dee51c","cwd":"@CWD@","turn":"0","model":"gemini-4-neon-high","text":"Create c.txt containing 'c'. Do not run shell commands. Reply with just: four"}
-{"v":1,"event":"tool.start","agent":"antigravity","session":"0168eded-1391-49b4-8ad6-3713a2dee51c","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_14839228494115505582","tool":"write_file"}
-{"v":1,"event":"tool.end","agent":"antigravity","session":"0168eded-1391-49b4-8ad6-3713a2dee51c","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_14839228494115505582","tool":"write_file","outcome":"completed"}
+{"v":1,"event":"tool.start","agent":"antigravity","session":"0168eded-1391-49b4-8ad6-3713a2dee51c","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_14839228494115505582","tool":"write_file","paths":["@CWD@/c.txt"],"scoped":true}
+{"v":1,"event":"tool.end","agent":"antigravity","session":"0168eded-1391-49b4-8ad6-3713a2dee51c","cwd":"@CWD@","model":"gemini-4-neon-high","call":"call_14839228494115505582","tool":"write_file","outcome":"completed","paths":["@CWD@/c.txt"],"scoped":true}
 null
 {"v":1,"event":"turn.end","agent":"antigravity","session":"0168eded-1391-49b4-8ad6-3713a2dee51c","cwd":"@CWD@","model":"gemini-4-neon-high"}
