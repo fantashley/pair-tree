@@ -1293,8 +1293,9 @@ Shared worktrees (#12), `internal/engine/share.go`, `undo.go`;
   reviewed change. A macOS job **cancelled** (or left waiting) because no
   runner was available is not a failure: don't rerun it or wait for it;
   Linux passing is enough. A real failure on either OS still gets fixed.
-  The engine tests take minutes under `-race` on macOS, so CI runs
-  `go test` with `-timeout 20m`. A common macOS trap: `t.TempDir()` is under `/var`, a
+  The engine tests take minutes under `-race` on macOS (about 17 on a
+  good runner, over 20 on a slow one), so CI runs `go test -race` with
+  `-timeout 40m`. A common macOS trap: `t.TempDir()` is under `/var`, a
   link to `/private/var`, so compare paths after `filepath.EvalSymlinks`.
 * **Design changes:** if the implementation needs the design to change,
   change `docs/DESIGN.md` in the same commit and say why in the message.
