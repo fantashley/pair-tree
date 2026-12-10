@@ -135,6 +135,20 @@ while T is reverting or being deleted.
   don't show as owned gets an `attach` event at sequence 0 after them.
   `thread.json` names the parent thread and event (`parent`), and the
   title is `--name`, else T's title marked as a fork.
+* **Sessions.** The first agent session bound to a fork as the owner of
+  the checkout it starts in (a fork's mounted worktree, or a `workspace
+  add --fork` folder) gets the fork's conversation as context, as a
+  session after a revert does: the visible transcript, its latest
+  entries up to a size bound, after an introduction saying whose fork it
+  is and what the folder holds (the parent's files at the fork point,
+  for a forked worktree; for a workspace, the base commit without the
+  parent's uncommitted edits). "First" means no session record names
+  the thread yet (records are never deleted). After a revert of the
+  fork, the revert's context is given instead. The context is the hook's
+  answer: a hook stopped after saving the binding leaves the session
+  bound without it (`thread show` gives it). Later sessions get none, as
+  for any thread. A shared fork's sessions get theirs through claims
+  (below).
 * **Order and locks.** The fork holds T's lock, the locks of the worktrees
   it forks (forking now: `ThreadLocks(T)`, since it syncs), and the new
   thread's. It writes each new worktree's `start.json` and `head.json`,
@@ -245,8 +259,8 @@ and model (see [Guest checkouts](#guest-checkouts)).
   that finds it. Blame shows its edits as guest edits. A claim holds no
   blob: garbage collection ignores `claims/`.
 * **Workspaces.** A shared fork shares the parent's checkout folder.
-  A fork that needs a folder of its own is an ordinary fork, mounted
-  (or, later, `workspace add --fork`).
+  A fork that needs a folder of its own is an ordinary fork, mounted,
+  or `workspace add --fork` (see [Workspaces](#workspaces-a-folder-per-agent-session)).
 
 ## PairDB layout
 
@@ -289,7 +303,8 @@ $PAIRTREE_HOME/
                             binds to, until when (see Sharing worktrees)
   adopt/<folder-key>.json   an unfinished adopt: the folder and its worktree's id
   workspaces/<folder-key>.json   an unfinished `workspace add` or `remove`
-                            of the folder (see Workspaces)
+                            of the folder (see Workspaces); an add with
+                            `--fork` keeps its fork's plan and events here
   locks/                    advisory lock files; locks/gc/gc.lock is the blob
                             guard (see Garbage collection)
 ```
@@ -2198,7 +2213,7 @@ repository, else a Git worktree), adopted as a checkout, so the first
 agent session there records it in a thread of its own.
 
 ```
-pair-tree workspace add [NAME] [--dir DIR] [--revision REV] [--git]
+pair-tree workspace add [NAME] [--dir DIR] [--revision REV] [--git] [--fork]
 pair-tree workspace remove NAME|DIR [--force]
 ```
 
@@ -2251,11 +2266,116 @@ nothing else, so `cd "$(pair-tree workspace add)"` works; the next step
 * **The worktree.** The folder is adopted as `pair-tree adopt` does, so
   its worktree is recorded from its working copy (the base commit's tree)
   and is detached: the first agent session started there makes its
-  thread, through the integrations' usual SessionStart. Forking the
-  current thread into it (`--fork`) is left for later: a fork's
-  worktrees start from the source's head, uncommitted edits included,
-  and a new agent session wouldn't see the forked conversation anyway.
-  `.pairtree/linked` and `prepare` aren't run.
+  thread, through the integrations' usual SessionStart. With `--fork`
+  it is instead owned by a fork of the current thread from the start
+  (below). `.pairtree/linked` and `prepare` aren't run.
+
+**Fork.** `workspace add --fork` starts the new folder's session from
+the current thread's conversation: a new thread F that copies the
+conversation of T, the owner of the checkout around the folder `add`
+runs in, and owns the workspace's worktree W. It is refused, before
+anything is written, if that folder isn't a checkout, its worktree has
+no owner, or T is reverting or being deleted. stdout is still only the
+folder; `--json` adds `thread` (F) and `forked_from` (T and the event).
+
+* **What F is.** F copies T's events up to its last one, numbered as
+  they were, hidden ones and reverts included, as `thread fork` does,
+  with `parent` naming T and that event, and T's title marked as a
+  fork. W is not a fork of a worktree: it is recorded from the folder,
+  the base commit's tree (no `fork_origin`: its start isn't a state of
+  T's worktree, and merges with T's worktrees find their base through
+  the base commit, which is in T's history). W's start is the base
+  commit's tree read from Git's objects, as `worktree create REV`
+  records it, not the folder's files: whatever differs in the folder
+  when it is adopted (an edit made meanwhile, a file Git converts on
+  checkout) is a local change its first sync records. In the copies the source
+  checkout's worktree WT stands for W at sequence 0 (`forkEvents` with
+  WT mapped to W), so reverting F to an event before the fork point
+  rewinds its conversation and leaves W at its start, as for any fork,
+  wherever the copies show WT owned by T. A revert of F to an event
+  where they don't (before T attached WT, or while T had it detached)
+  detaches W and leaves its files, as a revert does with any worktree
+  attached after its target. T's other worktrees aren't forked: the copies keep them as history
+  without heads, as a shared fork's copies do, and stderr names them
+  (`thread fork` and `worktree mount` fork them). If the copies don't
+  show W owned, an `attach` of W at sequence 0 follows them.
+* **Uncommitted edits.** They stay in T's folder, as for any workspace:
+  W starts at the base commit (`--revision`, jj's `@-`, or Git's
+  `HEAD`). A `system` event after the copies says so: it names the
+  base commit, the folder, and the paths where T's folder differed from
+  the base commit when F was planned (tracked files changed, staged or
+  not, and untracked files Git doesn't ignore; at most 50 listed, then
+  how many more), or that it didn't. For a fork that starts from the
+  exact in-progress state, `thread fork` and `worktree mount` make a
+  managed checkout, whose first session gets the conversation too
+  (see [Forking a thread](#forking-a-thread)).
+* **Order.** Under the folder's lock, as every add: step 1 also plans
+  the fork. Holding `ThreadLocks(T)` (taken in turn, as an adopt takes a
+  create's sets; the set is worked out from the source checkout, so
+  `WithLocks` takes it again if WT changed owner meanwhile), it checks
+  again that the source checkout is still registered, of WT, owned by T,
+  and T is settled (`CheckThreadSettled`), else refuses; syncs T's
+  checkouts as `thread fork` does (a sync that fails, while T's agent's
+  tool runs say, leaves that checkout's unsynced edits out, with a
+  warning); pins T's last event; works out the copies and the `system`
+  event; picks the IDs of F, W and the events' batch B; and writes the
+  record with them: `fork` = `from` (T), `from_worktree` (WT), `at`,
+  `thread` (F), `worktree` (W), `batch` (B), `title` (F's), and
+  `events`, the batch in full. The record holds the whole of F, so a
+  retry builds the same F even if T is renamed or deleted meanwhile.
+  Step 2 makes the workspace as before. Then F is written, under F's
+  lock, **log first**: batch B is appended to F's `events.jsonl` (a
+  retry that finds the batch there makes the log durable instead, as
+  `EventRecordedHeld` does), and only then `thread.json`, which
+  publishes F: every reader, appends and deletes included, takes a
+  thread folder without it for no thread, so F is never seen without its
+  conversation and nothing else can write to its log before. Step 3
+  adopts the folder with W's ID, recorded from the base commit, and F as
+  its owner in W's first `worktree.json`, so W is never published
+  detached, and no session can bind to it before F's conversation is
+  there. **While the record exists, `thread delete F` refuses**, naming
+  the add (finish it, or cancel it): delete looks for an add record
+  whose fork names F under F's lock, and the record is written before F
+  exists and removed only after W is published, so F can't be deleted
+  between its publication and W's, nor deleted and then written again
+  by a retry. Steps for tests: `workspace-fork-plan`,
+  `workspace-fork-events`, `workspace-fork-thread`, then the adopt's.
+* **Sessions.** The first agent session started in the folder binds to
+  W's owner, F, through the integrations' usual SessionStart (no claim:
+  F owns the checkout), and, as the first session bound to a fork, gets
+  F's conversation as context (see [Forking a thread](#forking-a-thread)).
+  Antigravity, whose session start doesn't say why it starts, needs
+  nothing more: a session after `/clear` binds to F as the owner. A
+  SessionStart that finds, at the folder it starts in or a folder above
+  it, the record of an add with a fork waits for that add (it takes the
+  folder's lock) before it looks for a checkout or adopts anything, even
+  where `adopt` is off, so a session started early never binds to a
+  checkout around the new folder nor adopts it as a detached worktree;
+  if the record is still there once it has the lock (the add stopped),
+  the session isn't recorded, and its warning says to run the add again.
+  `pair-tree adopt` and `worktree mount --existing-checkout` refuse such
+  a folder too, naming the add.
+* **Retries.** A retry runs the record's plan: F is written as above
+  where it is missing (batch B only if the log lacks it; `thread.json`
+  only if missing, else its `parent` must be the record's). An adopt's
+  intent reuses W's ID (a W left unpublished is
+  created again with that ID, owned by F; a published one must be owned
+  by F, with no checkout and no records, as the add left it). A retry
+  without `--fork` of an add that began with it, or with `--fork` of one
+  that didn't, is refused, like a contradicting `--revision`.
+* **Cancel.** `workspace remove --force` of an unfinished add with a
+  fork removes F's folder, under the folder's and F's locks, only while
+  F is unpublished (no `thread.json`): nothing but the add has seen or
+  written it, whatever its log holds; that removal is repeatable, and
+  happens before the record is removed or turned into a remove's. A
+  published F is left as it is, with W if W was published (owned by F,
+  with or without a checkout): F's conversation may be in use, and a
+  warning names `pair-tree thread delete F`. The cancel never deletes
+  a published thread.
+* **Remove.** Removing the finished workspace is unchanged: F and W
+  stay as history (`thread show F`, blame), and the remove refuses while
+  a session holds a live lease on F, as for any owner. `thread delete F`
+  frees them.
 
 Add runs under the new folder's lock (`FolderLock`), the lock adopts
 take, so an agent session started in the folder early waits for it and
@@ -2263,9 +2383,10 @@ then finds the checkout. Its steps:
 
 1. Read the folder's record, `workspaces/<folder-key>.json`. Without
    one, resolve the base and write it (`op: add`, the folder, the main
-   working copy, `name`, `vcs`, `base`, `time`); the folder must not
-   exist then, nor be registered with jj or Git, as listed again under
-   the lock. A new add never cleans up a registration.
+   working copy, `name`, `vcs`, `base`, `time`, and with `--fork` the
+   fork's plan: see Fork, above); the folder must not exist then, nor
+   be registered with jj or Git, as listed again under the lock. A new
+   add never cleans up a registration.
 2. Unless it is there already: save `phase: creating`, create the
    workspace with jj or Git, write a new token to the file
    `pairtree-workspace` in the Git registration they made (the
@@ -2274,8 +2395,9 @@ then finds the checkout. Its steps:
    registration (`git_dir`) and the token (`git_dir_id`). jj and Git
    register the folder and create it before they finish checking its
    files out, so a folder found in `creating` may be half made.
-3. Adopt the folder (`AdoptFolder`'s steps, under the lock already held,
-   with its own intent).
+3. With `--fork`, write F (see Fork, above). Adopt the folder
+   (`AdoptFolder`'s steps, under the lock already held, with its own
+   intent; with `--fork`, W's ID and F as its owner).
 4. Remove the record.
 
 An add interrupted after step 1 leaves its record. Running `workspace add
@@ -2943,12 +3065,14 @@ pair-tree adopt [DIR] [--check]          adopt DIR (default .), a repository's t
                                         from its working copy; a checkout already
                                         is a no-op; --check only says (exit 0: a
                                         checkout, 3: not), writing nothing
-pair-tree workspace add [NAME] [--dir DIR] [--revision REV] [--git]
+pair-tree workspace add [NAME] [--dir DIR] [--revision REV] [--git] [--fork]
                                         another working copy of the repository
                                         (jj workspace or Git worktree) beside
                                         the main one, adopted as a checkout:
                                         a folder for a parallel agent session;
-                                        prints the folder
+                                        prints the folder; --fork makes it a
+                                        fork of the current thread, whose
+                                        first session gets its conversation
 pair-tree workspace remove NAME|DIR [--force]
                                         remove a workspace's folder and its
                                         registration, keeping its history
@@ -3389,7 +3513,7 @@ whole run, so hooks, `sync`, `watch` and revert never interleave.
 
 | Hook | Effect |
 |---|---|
-| `SessionStart` | In a checkout, bind the session to the checkout's owner thread, creating one if the worktree is detached. A revoked session is never rebound. If another session holds a live lease on the thread, warn and leave this one unbound, naming `pair-tree workspace add` for a folder of its own (and, with `"shared_checkout": "deny"`, deny its tools). See [Session leases](#session-leases) for resume, `/clear` and `/compact`. In a plain project folder, do nothing unless `.pairtree/settings.json` sets `"adopt": true`. After a revert, add the transcript as context. |
+| `SessionStart` | In a checkout, bind the session to the checkout's owner thread, creating one if the worktree is detached. A revoked session is never rebound. If another session holds a live lease on the thread, warn and leave this one unbound, naming `pair-tree workspace add` for a folder of its own (and, with `"shared_checkout": "deny"`, deny its tools). See [Session leases](#session-leases) for resume, `/clear` and `/compact`. In a plain project folder, do nothing unless `.pairtree/settings.json` sets `"adopt": true`. After a revert, add the transcript as context; so for the first session bound to a fork (see [Forking a thread](#forking-a-thread)). In or below the folder of an unfinished `workspace add --fork`, wait for it first. |
 | `UserPromptSubmit` | Close an abandoned tool window (changes become `unknown`), forget subagents whose session's lease ended, sync every checkout of the thread's worktrees as the person (as the agent while a running subagent's window is open), append the prompt as a `user` message with heads taken after that sync, then open a turn, recording the hook's `prompt_id`. A turn still open from this session was interrupted; it is closed first. A thread without a title takes the prompt's first line. A task notification (see below) is recorded as a `system` message instead, and still opens the turn. |
 | `PreToolUse` (matcher `*`) | A revoked session, a thread being reverted (the session's, or the thread of the checkout the hook's `cwd` is in), or, in strict mode, a session refused for sharing a thread (or run by a process its live lease doesn't name): deny the tool. Otherwise open a window for this `tool_use_id`, syncing as the person first if no other window is open. |
 | `PostToolUse`, `PostToolUseFailure` (matcher `*`) | Sync as the agent and close this `tool_use_id`'s window. A failed tool can still have written files. A running subagent's tool (the hook's `agent_id`) credits its edits to the turn that launched it. The `Agent` tool's `PostToolUse` whose `tool_response` has `status: "async_launched"` marks the subagent it names (`agentId`) as running in the background, recording it if `SubagentStart` didn't. |
