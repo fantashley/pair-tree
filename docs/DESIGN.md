@@ -142,6 +142,9 @@ while T is reverting or being deleted.
   then the copied events in one batch. An interrupted fork leaves a
   thread with fewer worktrees or events than planned, or unpublished
   folders, which every reader ignores; deleting the thread removes it.
+* **Sharing instead of copying.** `thread fork T --share` copies the
+  conversation but no worktree: the new thread works in T's worktrees
+  as a guest (see [Sharing worktrees](#sharing-worktrees)).
 
 ### Ownership
 
@@ -151,12 +154,87 @@ detach it first. Because of this, a checkout always resolves to a single
 thread, and reverting or deleting a thread can only touch worktrees that
 thread owns. A session can still record what its agent writes in another
 thread's checkout, as a guest, without owning it (see [Guest
-checkouts](#guest-checkouts)). Sharing one worktree between threads is a roadmap item; it needs
-per-thread revert rules that the single-owner model avoids.
+checkouts](#guest-checkouts)), and that is how threads share a
+worktree: there is no co-ownership (see [Sharing
+worktrees](#sharing-worktrees)).
 
 Ownership is stored in one place, the `owner` field of `worktree.json`.
 The thread's list of worktrees is derived from it. Attach and detach events
 in the thread log are history only.
+
+### Sharing worktrees
+
+A subthread or fork that works on its parent's files, rather than on a
+copy of them, is a **shared fork**: a thread that owns no worktree and
+records in its parent's as a guest. Co-ownership is not supported: two
+threads' `heads` naming one worktree would make a revert of either
+rewind the other's edits, which is what single ownership prevents. So
+the owner's history, revert and delete work as before, and the shared
+fork's edits are guest edits, credited to its own thread, turn, agent
+and model (see [Guest checkouts](#guest-checkouts)).
+
+* **Fork.** `pair-tree thread fork T --share [--name N]` forks now
+  (`--at` is refused: an earlier conversation would describe other
+  files than the ones shared). It syncs T's checkouts and copies T's
+  events as any fork does, but forks no worktree: every worktree in
+  the copies is one the new thread doesn't own (it leaves `heads` and a
+  revert's lists, and attaches and detaches lose their heads), so the
+  fork's revert never rewinds T's worktrees. `thread.json` gets `shares`:
+  the worktrees T owns, and those T itself shares, at that moment (IDs
+  only). `shares` gives no ownership, adds no reachability edge, and
+  names worktrees that may later be detached, change owner or be
+  deleted; a share of a worktree that is gone or tombstoned counts for
+  nothing.
+* **Claims.** A session binds to the owner of the checkout it starts in,
+  so a session of the shared fork needs to be pointed at it: a
+  **claim**, `claims/<checkout-id>.json` (the thread, the time, and an
+  expiry 10 minutes later), written under the checkout's lock. `thread
+  fork --share` writes one for the checkout around the current folder
+  when that checkout's worktree is shared; `pair-tree thread claim F
+  [DIR]` writes one for the checkout around `DIR` (default: the current
+  folder), whose worktree must be in `F`'s `shares`, replacing any
+  claim there. Both print the checkout's folder and that the next
+  agent session started there will be `F`'s. `pair-tree status`
+  shows an unexpired claim on the checkout.
+* **Binding.** A SessionStart that binds a session (one not already
+  bound: a new session, or one unbound) in a checkout with an
+  unexpired claim, holding that checkout's lock and the claimed
+  thread's locks, binds it to the claimed thread instead of the owner,
+  if that thread exists, isn't reverting or being deleted, has the
+  checkout's worktree in its `shares`, didn't revoke the session, and
+  has no other live session. It removes the claim first, then saves the
+  session's binding, in the same lock set, and gives the agent the
+  thread's transcript as context. A claim is used once: a SessionStart
+  stopped between the two writes leaves the claim gone and the session
+  unbound (it binds as usual at its next SessionStart; claim again for
+  the fork), never two sessions bound by one claim. The context is the
+  hook's answer, as the transcript after a revert is: a hook stopped
+  after saving the binding leaves the session bound without it (`thread
+  show F` gives it). If the claim can't be used, it stays, and the
+  session binds as it would without one, with a warning naming the
+  reason. Any new session in that checkout can take the claim while it
+  lasts, the owner's too: run the agent right after claiming. An
+  expired claim is removed by the next SessionStart that finds it.
+* **Recording.** The session's checkout is a guest target of every tool
+  of the session that runs in it (its `cwd`) or writes to it (its
+  `paths`), as for any guest, with guest windows, attribution (`unknown`
+  while sessions of the owner and the fork write at once), strict mode
+  and the revert guard unchanged. A resumed session, or one whose lease
+  ended, stays bound while its checkout's worktree is owned by its
+  thread or is in its thread's `shares`.
+* **Revert.** Reverting the shared fork rewinds its conversation and
+  revokes its sessions, like any revert; its guest edits are left as
+  they are and listed in the event's `guests`. `pair-tree thread undo F`
+  undoes them (see [Undoing guest edits](#undoing-guest-edits)).
+* **Fork, delete, blame, gc.** A fork of the shared fork owns nothing
+  (`--share` shares what it shares). Deleting it leaves its guest edits
+  and removes nothing from the shared worktrees; a claim naming a
+  thread that is gone is ignored and removed by the next SessionStart
+  that finds it. Blame shows its edits as guest edits. A claim holds no
+  blob: garbage collection ignores `claims/`.
+* **Workspaces.** A shared fork shares the parent's checkout folder.
+  A fork that needs a folder of its own is an ordinary fork, mounted
+  (or, later, `workspace add --fork`).
 
 ## PairDB layout
 
@@ -172,7 +250,8 @@ $PAIRTREE_HOME/
     commits.jsonl           commit SHA → worktree and record (blame index, rebuildable)
     commits-index.json      per worktree, the last log sequence indexed
   threads/<thread-id>/
-    thread.json             title, parent, archived, revert epoch, created time
+    thread.json             title, parent, archived, revert epoch, created time,
+                            the worktrees a shared fork shares
     events.jsonl            messages, attaches, detaches, reverts (append-only)
     turn.json               the open turn, tool windows and running subagents, if any
     revert.json             an unfinished revert's plan, if any
@@ -194,6 +273,8 @@ $PAIRTREE_HOME/
                                  commit HEAD was at when a sync last looked,
                                  submodules awaiting the worktree's commit
   sessions/<agent>/<session-id>.json   binding, epoch, lease, current model, start folder
+  claims/<checkout-id>.json the thread the next session started in the checkout
+                            binds to, until when (see Sharing worktrees)
   adopt/<folder-key>.json   an unfinished adopt: the folder and its worktree's id
   workspaces/<folder-key>.json   an unfinished `workspace add` or `remove`
                             of the folder (see Workspaces)
@@ -303,6 +384,9 @@ Every change to a worktree is a record in `edits.jsonl`.
   `revert`, `resolve` or `conflict`. A `merge` edit also names its source
   state (`src`: worktree and sequence), and a `revert` edit that writes a
   path names the state it restores (`src`, in its own worktree), for blame.
+  A `revert` edit made by `thread undo` also lists the sequences of the
+  guest edits it compensates (`undo`; see [Undoing guest
+  edits](#undoing-guest-edits)).
 * `event` is the turn the edit was made in: the event of the user message
   that opened `thread`'s turn (`turn.json`'s open turn). Only the syncs
   that capture a turn's work name it: a hook's sync, the capture of
@@ -1039,7 +1123,9 @@ window denies the tool instead.
   neither restores nor detaches; the result and the `revert` event name
   them, left as they are. A worktree the thread attached after
   guest-editing it is handled as any attached worktree. The revert
-  revokes the session, so its guest windows are abandoned.
+  revokes the session, so its guest windows are abandoned. `thread
+  undo` undoes those edits, when wanted (see [Undoing guest
+  edits](#undoing-guest-edits)).
 * Reverting the owner rewinds the guest edits like any other edit of its
   worktree; it refuses while a guest window is open on one of its
   checkouts.
@@ -1274,7 +1360,9 @@ Ownership can change between `EVENT` and now:
   no one or to another thread. Revert leaves it alone.
 * A worktree the thread only wrote in as a guest (see [Guest
   checkouts](#guest-checkouts)) was never its own: revert leaves it
-  alone and names it in the event's `guests`.
+  alone and names it in the event's `guests`; the result names `thread
+  undo T --since EVENT` as the way to undo those edits (see [Undoing
+  guest edits](#undoing-guest-edits)).
 
 ### Revert and agent sessions
 
@@ -1293,6 +1381,75 @@ before a revert must not continue the rewound thread.
 * A new session started in the checkout binds at the current epoch, and the
   SessionStart hook gives the agent the transcript as it stands after the
   revert. This is the supported way to continue from a rewound point.
+
+### Undoing guest edits
+
+A revert rewinds only the worktrees a thread owns. A thread's guest
+edits in other threads' worktrees (a shared fork's are all of its
+edits) are undone separately, path by path, and only where no one else
+has changed the path since:
+
+```
+pair-tree thread undo T [--since EVENT] [--worktree W] [--edit SEQ]... [--author NAME]
+```
+
+* **Selection.** In each worktree with guest edits of `T` (`--worktree`
+  picks one), the edits with `thread` = `T` and `guest: true` recorded
+  after event `EVENT` (an edit's batch time later than the event's, the
+  rule revert uses for its `guests`; every one without `--since`), or
+  only the sequences `--edit` names (with `--worktree`). Undo edits
+  themselves are never selected. A worktree `T` owns is refused: revert
+  it instead.
+* **Walk.** For each path a selected edit touches (a rename touches its
+  `from` and its path), the path's edits are walked back from the
+  head. A selected edit is undone, and the walk goes on. An undo edit
+  of `T` (one with `undo`) is passed over, and so are the edits it
+  lists: that pair left the path as it found it. Any other edit, by
+  anyone (the owner, another guest, `T` itself outside the selection),
+  ends the walk. The path's result is the entry before the earliest
+  edit undone: since nothing else changed the path after it, that is
+  the state the path had before `T` changed it.
+* **Refusals.** If a selected edit of the path lies before the point
+  where the walk ended, someone else changed the path after `T` did,
+  and undoing would silently drop or entangle their change: the
+  worktree's undo is refused, naming the path and the edit that
+  stopped it. So is the undo of a rename one of whose ends is refused.
+  An undo that a later revert rewound (the walk meets the revert's edit
+  first) is refused the same way, not taken as done. The whole result
+  is then checked as a checkout would have to hold it: a file where
+  the result has paths below it (or a gitlink with paths below it),
+  two paths spelled alike but for letter case that the head didn't
+  already have, and a restored path below a nested repository in one
+  of the worktree's checkouts are refused too. All or nothing per
+  worktree: a refusal records nothing there; the command names the
+  paths and why, carries on with the other worktrees, and exits 1. It
+  never merges, so it never writes a conflict into another thread's
+  worktree; merging an undo through others' later changes to the same
+  file is left for later.
+* **Recording.** One batch per worktree, holding the worktree's lock, its
+  checkouts' and its owner thread's (what a merge into it holds) and
+  `T`'s. First, as a merge into it does, it refuses while the worktree is
+  reserved, its owner or `T` is reverting or being deleted, or a guest
+  window is open on one of its checkouts, and syncs every checkout (a
+  sync that fails is reported, as in a merge). Then it appends, for each
+  path whose result differs from its head entry, one `revert` edit
+  (`thread` = `T`, `guest: true`, the person as author, event 0) naming
+  the sequences of the edits it undid (`undo`) and, as `src`, the
+  worktree just before the earliest of them; a path whose result is
+  its head entry (`T` wrote a file and then put it back) records
+  nothing, and its edits stay as they were, so the next undo finds the
+  same. A rename's two ends must both record an undo edit, or the
+  worktree's undo is refused (`T` renamed `a` to `b` and then wrote
+  `a` again, say): otherwise one end would count as undone and the
+  other not. Then it writes the checkouts back by syncing them. The batch is
+  the only record, and nothing is reserved, since nothing else can
+  write the worktree while its locks are held: an undo interrupted
+  before its append did nothing, and after it, running it again finds
+  each undone edit paired with its undo edit and only syncs.
+* **History.** The undo edits are guest edits of `T`, listed by `thread
+  show T`; blame credits the lines an undo edit restored to their first
+  authors through `src` (see [Agent blame](#agent-blame)). The owner's
+  revert rewinds them like any edit.
 
 ## Session leases
 
@@ -2661,7 +2818,8 @@ a line diff (`internal/difftext`).
   credited to the edits that first wrote them; only lines found nowhere
   there are the revert's. (A revert undoes; it doesn't author.) Revert
   edits recorded before `src` existed fall back to the last earlier
-  version with the same entry.
+  version with the same entry. An undo edit (one with `undo`) restores
+  its `src` the same way.
 * Lines from the import have no Pairtree record: they are reported as
   `git-only`, with the commit from `git blame` of the worktree's base commit
   (run with the start's contents, so lines a working copy had uncommitted
@@ -2807,7 +2965,13 @@ pair-tree thread append T --role user|agent [--author NAME] [TEXT]   (stdin if T
 pair-tree thread search QUERY            title:, repo:, body:, model:, is:archived,
                                          after:, before:, wrote:PATH#La-Lb
 pair-tree thread revert T [--to EVENT]     without --to, resume an interrupted revert
-pair-tree thread fork T [--name N] [--at EVENT] [--author NAME]
+pair-tree thread fork T [--name N] [--at EVENT | --share] [--author NAME]
+                                        --share: work in T's worktrees as a guest,
+                                        claiming the current checkout
+pair-tree thread claim F [DIR]           the next session started in DIR's checkout
+                                        binds to F, a shared fork
+pair-tree thread undo T [--since EVENT] [--worktree W] [--edit SEQ]... [--author NAME]
+                                        undo T's guest edits, leaving others' edits
 pair-tree thread rename T TITLE
 pair-tree thread archive|unarchive T
 pair-tree thread delete T [--force]      without --force, print what would go
@@ -3652,8 +3816,9 @@ leases, and a revoked session trying to run a tool.
 * **Local-first.** PairDB is a single-machine store with no hosted service,
   so sharing and cross-machine sync are roadmap items, and a Git remote is
   optional.
-* **One owning thread per worktree.** Sharing a worktree between threads is a
-  roadmap item.
+* **One owning thread per worktree.** Other threads share it as guests (a
+  shared fork, a session's guest checkout), and undo their own edits there
+  with `thread undo`.
 * **Mount, then sync.** `worktree mount` materializes a checkout and exits;
   `pair-tree watch` is the long-running sync, and hooks sync on each tool
   call.
@@ -3665,6 +3830,6 @@ leases, and a revoked session trying to run a tool.
 
 ## Out of scope for now
 
-Hosted sync between machines, sharing and organizations, shared worktrees,
+Hosted sync between machines, sharing and organizations, co-owned worktrees,
 what [Submodules](#submodules) leaves out, cloud runners, review threads and LLM-backed
 commands (`thread ask`, summaries) are tracked as roadmap issues on GitHub.
