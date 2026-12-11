@@ -692,6 +692,32 @@ the folder or `worktree create` once (so the project has a folder here),
 then `pair-tree worktree mount WT DIR`. A pulled edit reaches an existing
 checkout at its next sync.
 
+**One project, whatever the URL's spelling.** A clone finds its project
+by its origin URL's canonical form, so `git@github.com:o/r`,
+`git@github.com:o/r.git`, `https://github.com/o/r` and
+`ssh://git@github.com/o/r` are one project on every machine (on GitHub,
+GitLab, Bitbucket and Codeberg; elsewhere only trivially different
+spellings are). An SSH host alias from `~/.ssh/config`
+(`github-personal:o/r`) isn't resolved by itself: say what it stands for
+before the clone is first adopted:
+
+```console
+$ pair-tree project endpoint ~/dotfiles --ssh    # ssh -G resolves the alias
+folder: /home/me/dotfiles
+identity: remote github-personal:o/r
+canonical: https://github.com/o/r
+endpoint: https://github.com/o/r (ssh)
+project: proj_2d4tn0xk8wqa
+$ pair-tree project endpoint ~/dotfiles --url https://github.com/o/r   # or by hand
+```
+
+Projects recorded before this keep their IDs: a clone finds the project
+recorded under its own spelling first, else the canonical URL's, else
+the only project whose URL is the same repository. Where several are,
+`adopt` and `worktree create` refuse, naming them, and `--project ID`
+chooses one. `remote pull` and `remote status` name a remote's project
+that is a local project's repository under another ID.
+
 **Pushing part of your history.** `--all` publishes every thread and
 worktree. To publish only what a project, thread or worktree needs, so
 unrelated (private) threads stay on this machine, select it instead:

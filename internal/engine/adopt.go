@@ -19,9 +19,13 @@ import (
 // adopt that was interrupted in between is finished by the next one
 // with the same worktree. See docs/DESIGN.md, "Adopting a folder".
 type adoptIntent struct {
-	Path     string    `json:"path"`
-	Worktree string    `json:"worktree"`
-	Time     time.Time `json:"time"`
+	Path     string `json:"path"`
+	Worktree string `json:"worktree"`
+	// Project is the project the adopt was given (--project), kept so a
+	// retry makes the same choice; empty otherwise (and in an older
+	// version's intent).
+	Project string    `json:"project,omitempty"`
+	Time    time.Time `json:"time"`
 }
 
 // Adopted is the result of AdoptFolder.
@@ -49,6 +53,18 @@ type Adopted struct {
 // worktree up meanwhile (then it is left as it is, and the adopt starts
 // afresh).
 func (e *Engine) AdoptFolder(ctx context.Context, dir string) (*Adopted, error) {
+	return e.AdoptFolderWith(ctx, dir, AdoptOptions{})
+}
+
+// AdoptOptions are AdoptFolderWith's options.
+type AdoptOptions struct {
+	// Project chooses the project among the repository's (docs/DESIGN.md,
+	// "One repository, many spellings").
+	Project string
+}
+
+// AdoptFolderWith is AdoptFolder with options.
+func (e *Engine) AdoptFolderWith(ctx context.Context, dir string, opts AdoptOptions) (*Adopted, error) {
 	// A folder that is a checkout already needs nothing of Git: an adopt
 	// of it says so even if its repository can't be read just now.
 	real, err := ResolveFolder(dir)
@@ -71,7 +87,7 @@ func (e *Engine) AdoptFolder(ctx context.Context, dir string) (*Adopted, error) 
 		return nil, err
 	}
 	defer held.Release()
-	return e.adoptHeld(ctx, repo, adoptAs{})
+	return e.adoptHeld(ctx, repo, adoptAs{project: opts.Project})
 }
 
 // adoptAs is how a `workspace add --fork` adopts its folder: as the
@@ -80,6 +96,8 @@ func (e *Engine) AdoptFolder(ctx context.Context, dir string) (*Adopted, error) 
 // an ordinary adopt: a new detached worktree from the working copy.
 type adoptAs struct {
 	worktree, owner, rev string
+	// project is the project chosen (--project), if any.
+	project string
 }
 
 // adoptHeld is AdoptFolder once the folder's lock is held: workspace
@@ -113,6 +131,34 @@ func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo, as adoptAs) (*A
 	if as.worktree != "" && hasIntent && intent.Worktree != as.worktree {
 		return nil, fmt.Errorf("%s: an adopt of it planned worktree %s, not the fork's %s; `pair-tree workspace remove --force %s` cancels the add", top, intent.Worktree, as.worktree, top)
 	}
+	if hasIntent && intent.Project != "" || as.project != "" {
+		look, _, err := e.folderLookup(ctx, repo)
+		if err != nil {
+			return nil, err
+		}
+		if hasIntent && intent.Project != "" && look.Member(intent.Project) {
+			// The interrupted adopt's choice holds once its worktree is
+			// published; before, another choice replaces it.
+			_, werr := e.Worktree(intent.Worktree)
+			published := werr == nil
+			if werr != nil && !errors.Is(werr, ErrNotFound) {
+				return nil, werr
+			}
+			switch {
+			case as.project == "":
+				as.project = intent.Project
+			case as.project != intent.Project && published:
+				return nil, fmt.Errorf("%s: an interrupted adopt of it chose project %s, not %s, and recorded worktree %s there: run pair-tree adopt --project %s to finish it", top, intent.Project, as.project, intent.Worktree, intent.Project)
+			}
+		}
+		// Checked before an intent records it, so a choice that isn't
+		// the folder's never sticks.
+		if as.project != "" {
+			if _, _, _, err := look.choose(as.project); err != nil {
+				return nil, err
+			}
+		}
+	}
 	if hasIntent {
 		// The interrupted adopt may have stopped before its intent was
 		// durable: make it so before anything relies on it.
@@ -120,7 +166,7 @@ func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo, as adoptAs) (*A
 			return nil, err
 		}
 		var warning string
-		reuse, warning, err = e.resumeAdopt(ctx, repo, intent, as.owner)
+		reuse, warning, err = e.resumeAdopt(ctx, repo, intent, as.owner, as.project)
 		if err != nil {
 			return nil, err
 		}
@@ -135,7 +181,7 @@ func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo, as adoptAs) (*A
 	}
 	for attempt := 0; ; attempt++ {
 		if !reuse {
-			intent = adoptIntent{Path: top, Worktree: store.NewID(store.PrefixWorktree), Time: e.now()}
+			intent = adoptIntent{Path: top, Worktree: store.NewID(store.PrefixWorktree), Project: as.project, Time: e.now()}
 			if as.worktree != "" {
 				intent.Worktree = as.worktree
 			}
@@ -145,9 +191,9 @@ func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo, as adoptAs) (*A
 			if err := e.s.WriteJSON(intentPath, &intent); err != nil {
 				return nil, err
 			}
-			copts := CreateOptions{Repo: top, FromWorkingCopy: true, id: intent.Worktree}
+			copts := CreateOptions{Repo: top, FromWorkingCopy: true, Project: as.project, id: intent.Worktree}
 			if as.worktree != "" {
-				copts = CreateOptions{Repo: top, Rev: as.rev, id: intent.Worktree, owner: as.owner}
+				copts = CreateOptions{Repo: top, Rev: as.rev, Project: as.project, id: intent.Worktree, owner: as.owner}
 			}
 			created, err := e.CreateWorktree(ctx, copts)
 			if err != nil {
@@ -406,7 +452,7 @@ func (e *Engine) adoptedAlready(ctx context.Context, top, intentPath string, int
 // took the worktree up since (an owner, a checkout, a revert holding
 // it), or it belongs to another project now, it is left alone: warning
 // says so, and the adopt starts afresh too.
-func (e *Engine) resumeAdopt(ctx context.Context, repo *gitx.Repo, intent adoptIntent, owner string) (reuse bool, warning string, err error) {
+func (e *Engine) resumeAdopt(ctx context.Context, repo *gitx.Repo, intent adoptIntent, owner, project string) (reuse bool, warning string, err error) {
 	w, err := e.Worktree(intent.Worktree)
 	if errors.Is(err, ErrNotFound) {
 		return false, "", e.removeUnpublished(ctx, intent.Worktree)
@@ -422,11 +468,14 @@ func (e *Engine) resumeAdopt(ctx context.Context, repo *gitx.Repo, intent adoptI
 	if err != nil {
 		return false, "", err
 	}
-	kind, ident := ProjectIdentity(root, remotes)
+	look, err := e.lookupProject(root, remotes)
+	if err != nil {
+		return false, "", err
+	}
 	switch {
 	case w.Tombstone || w.Owner != owner || len(w.Checkouts) > 0 || w.PendingEvent != nil || w.Handover != nil || w.ReservedBy != "":
 		return false, fmt.Sprintf("worktree %s, from an interrupted adopt of %s, is in use elsewhere now; left as it is", w.ID, repo.Dir), nil
-	case w.Project != ProjectID(kind, ident):
+	case !look.Member(w.Project) || project != "" && w.Project != project:
 		return false, fmt.Sprintf("worktree %s, from an interrupted adopt of %s, belongs to another project now; left as it is", w.ID, repo.Dir), nil
 	}
 	return true, "", nil

@@ -73,7 +73,7 @@ func DefaultHome() (string, error) {
 }
 
 // topDirs are PairDB's top-level folders.
-var topDirs = []string{"blobs", "projects", "threads", "worktrees", "checkouts", "sessions", "adopt", "workspaces", "claims", "locks", "remotes"}
+var topDirs = []string{"blobs", "projects", "threads", "worktrees", "checkouts", "sessions", "adopt", "workspaces", "claims", "locks", "remotes", "endpoints"}
 
 // Open opens the PairDB folder at root, creating it and its top-level
 // folders durably if they don't exist.
@@ -313,6 +313,13 @@ func (s *Store) AdoptPath(key string) (string, error) {
 // FolderKey is key.
 func (s *Store) WorkspacePath(key string) (string, error) {
 	return s.objectPath(key, "workspaces", key+".json")
+}
+
+// EndpointPath returns endpoints/<key>.json, the canonical URL a clone's
+// origin stands for on this machine (pair-tree project endpoint), for the
+// project folder whose FolderKey is key.
+func (s *Store) EndpointPath(key string) (string, error) {
+	return s.objectPath(key, "endpoints", key+".json")
 }
 
 // ClaimPath returns claims/<checkout-id>.json, the claim that binds the

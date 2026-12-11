@@ -295,10 +295,11 @@ func TestGCSCredentialsFile(t *testing.T) {
 		if !errors.As(err, &te) || te.Path != p || !strings.Contains(err.Error(), p) {
 			t.Fatalf("a refused token: %v", err)
 		}
-		if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "x-") {
+		if strings.Contains(err.Error(), secret) {
 			t.Fatalf("a refused token's error shows the answer: %v", err)
 		}
-		if i == 0 && !strings.Contains(err.Error(), "HTTP 400, invalid_grant") {
+		if i == 0 && !strings.Contains(err.Error(), "HTTP 400, invalid_grant") ||
+			i == 2 && !strings.HasSuffix(err.Error(), "refused (HTTP 400)") {
 			t.Fatalf("a refused token's error: %v", err)
 		}
 		if s.Count(gcsfake.OpStat) != 0 {

@@ -87,6 +87,10 @@ type workspaceRecord struct {
 	// Fork is an add's fork of the current thread (--fork), planned
 	// before the workspace is made.
 	Fork *workspaceFork `json:"fork,omitempty"`
+	// Project is the project an add records the workspace's worktree
+	// into: the forked worktree's, else the source folder's checkout's,
+	// if it is one (docs/DESIGN.md, "One repository, many spellings").
+	Project string `json:"project,omitempty"`
 	// Force says a remove began with --force: its retries need it too.
 	Force bool      `json:"force,omitempty"`
 	Time  time.Time `json:"time"`
@@ -483,6 +487,11 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 		}
 		out.Base = base
 		rec = &workspaceRecord{Op: workspaceAdd, Path: target, Main: main, Name: name, VCS: out.VCS, Base: base, Time: e.now()}
+		if w, _, err := e.CheckoutAt(src.Dir); err == nil {
+			rec.Project = w.Project
+		} else if !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
 		writeRecord := func() error {
 			if err := e.atStep("workspace-record"); err != nil {
 				return err
@@ -494,6 +503,9 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 			// forked thread's locks.
 			warnings, err := e.planWorkspaceFork(ctx, dir, target, base, func(f *workspaceFork) error {
 				rec.Fork = f
+				if w, err := e.Worktree(f.FromWorktree); err == nil {
+					rec.Project = w.Project
+				}
 				return writeRecord()
 			})
 			out.Warnings = append(out.Warnings, warnings...)
@@ -610,6 +622,9 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 		}
 		repo, err := gitx.Open(ctx, target)
 		if err != nil {
+			return nil, err
+		}
+		if as.project, err = e.workspaceProject(ctx, repo, rec); err != nil {
 			return nil, err
 		}
 		adopted, err := e.adoptHeld(ctx, repo, as)
@@ -1541,7 +1556,9 @@ func (e *Engine) moveProjectRoot(ctx context.Context, held *store.Locks, wt stri
 	if err != nil {
 		return err
 	}
-	if ProjectID(ProjectIdentity(main.Dir, remotes)) != p.ID {
+	if in, err := e.memberAt(main.Dir, remotes, p.ID); err != nil {
+		return err
+	} else if !in {
 		out.Warnings = append(out.Warnings, fmt.Sprintf("project %s's folder is %s, which this removes, and its main working copy %s isn't a folder of the project: adopt or create a worktree from a folder of the project before mounting its worktrees", p.ID, rec.Path, rec.Main))
 		return nil
 	}
@@ -2421,6 +2438,36 @@ func (e *Engine) ownProject(ctx context.Context, dir string, w *Worktree) (bool,
 	if err != nil {
 		return false, err
 	}
-	return root != repo.Dir && ProjectID(ProjectIdentity(root, remotes)) != w.Project &&
-		ProjectID(ProjectIdentity(repo.Dir, remotes)) == w.Project, nil
+	if root == repo.Dir {
+		return false, nil
+	}
+	inRoot, err := e.memberAt(root, remotes, w.Project)
+	if err != nil || inRoot {
+		return false, err
+	}
+	return e.memberAt(repo.Dir, remotes, w.Project)
+}
+
+// workspaceProject returns the project an add records the workspace
+// folder repo's worktree into: the record's (for an older record of a
+// fork, the forked worktree's) if it is one of the folder's projects,
+// else "" (the folder's own lookup).
+func (e *Engine) workspaceProject(ctx context.Context, repo *gitx.Repo, rec *workspaceRecord) (string, error) {
+	p := rec.Project
+	if p == "" && rec.Fork != nil {
+		if w, err := e.Worktree(rec.Fork.FromWorktree); err == nil {
+			p = w.Project
+		}
+	}
+	if p == "" {
+		return "", nil
+	}
+	look, _, err := e.folderLookup(ctx, repo)
+	if err != nil {
+		return "", err
+	}
+	if !look.Member(p) {
+		return "", nil
+	}
+	return p, nil
 }

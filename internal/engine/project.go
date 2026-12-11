@@ -42,10 +42,11 @@ type Project struct {
 }
 
 // ProjectIdentity returns the identity of the project at root with the
-// given remotes: the URL of the remote named origin; else the URL of the
-// only remote; else root. A URL's credentials are removed first
-// (gitx.StripUserinfo), so a clone with them and one without are the same
-// project.
+// given remotes, as written: the URL of the remote named origin; else
+// the URL of the only remote; else root. A URL's credentials are removed
+// first (gitx.StripUserinfo), so a clone with them and one without are
+// the same project. A folder finds its project by the URL's canonical
+// form (lookupProject), and a new project takes that as its identity.
 func ProjectIdentity(root string, remotes []gitx.Remote) (kind, identity string) {
 	for _, r := range remotes {
 		if r.Name == "origin" {
@@ -115,20 +116,21 @@ func (e *Engine) Project(id string) (*Project, error) {
 	return &p, nil
 }
 
-// findProject returns the project with the given identity, creating it
-// with root and remotes if it doesn't exist. The caller holds the
-// project's lock in held.
-func (e *Engine) findProject(held *store.Locks, kind, ident, root string, remotes []gitx.Remote) (*Project, bool, error) {
-	id := ProjectID(kind, ident)
+// findProject returns the project id, creating it with the identity
+// kind and ident, root and remotes if it doesn't exist; a project pulled
+// without an identity gets ident if its ID is ident's. The caller looked
+// id up (lookupProject) and holds its lock in held.
+func (e *Engine) findProject(held *store.Locks, id, kind, ident, root string, remotes []gitx.Remote) (*Project, bool, error) {
 	if !held.HoldsIn(e.s, store.ProjectLock(id)) {
 		return nil, false, fmt.Errorf("project %s: %w", id, store.ErrLockNotHeld)
 	}
+	own := ProjectID(kind, ident) == id
 	p, err := e.Project(id)
 	switch {
 	case errors.Is(err, ErrNotFound):
 	case err != nil:
 		return nil, false, err
-	case p.IdentityKind == kind && p.Identity == "":
+	case own && p.IdentityKind == kind && p.Identity == "":
 		// Pulled from a remote, which doesn't carry an identity that
 		// names a local path (docs/DESIGN.md, "What replicates"): the
 		// ID matches, so this is it.
@@ -142,6 +144,9 @@ func (e *Engine) findProject(held *store.Locks, kind, ident, root string, remote
 		return nil, false, fmt.Errorf("project %s belongs to %s %q, not %s %q", id, p.IdentityKind, p.Identity, kind, ident)
 	default:
 		return p, false, nil
+	}
+	if !own {
+		return nil, false, fmt.Errorf("project %s: %s %q doesn't give its ID", id, kind, ident)
 	}
 	p = &Project{ID: id, IdentityKind: kind, Identity: ident, Root: root, Remotes: storedRemotes(remotes), Created: e.now()}
 	if err := e.writeProject(p); err != nil {

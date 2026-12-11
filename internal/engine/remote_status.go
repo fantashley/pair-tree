@@ -54,6 +54,9 @@ type RemoteStatusResult struct {
 	Projects []string             `json:"projects,omitempty"`
 	LeftOut  int                  `json:"left_out,omitempty"`
 	Objects  []RemoteObjectStatus `json:"objects"`
+	// Duplicates are the remote's projects whose canonical URL is a
+	// local project's under another ID.
+	Duplicates []ProjectDuplicate `json:"duplicates,omitempty"`
 }
 
 // Counts returns how many objects are in each state other than in sync.
@@ -194,6 +197,18 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 			}
 		}
 		res.Objects = append(res.Objects, o)
+	}
+	projs := []string{}
+	for k := range view.Docs {
+		if scope != nil {
+			if v, err := scope.check(k); err != nil || !v.in {
+				continue
+			}
+		}
+		projs = append(projs, k)
+	}
+	if res.Duplicates, err = e.projectDuplicates(view, projs); err != nil {
+		return nil, err
 	}
 	return res, nil
 }

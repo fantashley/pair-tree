@@ -80,7 +80,10 @@ demand (#101, done), and a remote can be limited to chosen projects
 (`remote add --only-project`, `remote projects`, #103, done), and a GCS
 remote can name a credentials file of its own instead of Application
 Default Credentials (`remote add --credentials`, `remote credentials
-NAME --file|--adc`, #102, done). The rest are
+NAME --file|--adc`, #102, done), and a clone finds its project by its
+URL's canonical form, so spellings of one repository are one project
+on every machine (`project endpoint`, `adopt --project`, #104, done).
+The rest are
 follow-up issues: other backends #84, remote gc and
 delete propagation #79,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
@@ -2029,6 +2032,47 @@ DESIGN.md, "Restricted remotes":
   / `LeftOut`.
 * Tests: `remote_scope_test.go` (`newScopeScene`: projects P and Q, a
   guest edit of Q's thread in P; `guestEdit`), `TestRemoteProjectsCLI`.
+
+Project spellings (#104), `internal/gitx/canonical.go`,
+`internal/engine/project_lookup.go`; CLI `internal/cli/project.go`
+(`project endpoint [DIR] [--ssh|--url URL|--remove]`), `adopt
+--project`, `worktree create --project`; DESIGN.md, "One repository,
+many spellings":
+
+* gitx: `ParseRemoteURL` → `RemoteURL{Scheme, User, Host, Port, Path,
+  SCP, Resolved}`, `Canonical()`, `CanonicalRemote(raw)` (forges →
+  `https://HOST/PATH` only with no port written, or `Resolved` 22, or
+  ssh.github.com:443; elsewhere a conservative URL; none for paths,
+  helpers, queries, relative scp paths off forges), `ResolveSSH` (`ssh
+  -G`, `SSHTimeout`).
+* engine: `lookupProject(root, remotes)` → `ProjectLookup{Root, Kind,
+  Identity, Canonical, Endpoint, StaleEndpoint, Candidates, Project,
+  New, Ambiguous}` (own spelling unless an endpoint applies, the
+  canonical URL's ID, the only equivalent by stored identity; reads
+  every `project.json`, runs nothing); `Member(id)` replaces
+  `ProjectID(ProjectIdentity(…)) == w.Project` everywhere a folder is
+  checked against a project (`memberAt`); `choose(project)`;
+  `lockIDs` (a create locks the chosen and the canonical ID, then looks
+  again). New projects take the canonical URL as identity;
+  `findProject(held, id, kind, ident, …)`. `CreateOptions.Project`,
+  `AdoptFolderWith(ctx, dir, AdoptOptions{Project})`, `adoptIntent.Project`
+  (checked before it is recorded; a retry keeps it; another
+  `--project` replaces it until the worktree is published, then is
+  refused); `workspaceRecord.Project` (the source checkout's, or the
+  forked worktree's; `workspaceProject`). `RemoteURL.Escaped`: a git or
+  HTTP(S) URL's path is kept as written; an ssh:// URL's is decoded.
+  `ErrProjectAmbiguous`, `ErrNotCandidate`. Endpoints:
+  `endpoints/<folder-key>.json` (`store.EndpointPath`), `Endpoint{Path,
+  Origin, URL, Via, Time}`, `e.ProjectEndpoint`, `e.SetProjectEndpoint(ctx,
+  dir, EndpointOptions{SSH, URL, Remove})` (folder lock; `ErrNoEndpoint`
+  refusals: not SSH, `GIT_SSH_COMMAND`/`GIT_SSH`/`core.sshCommand`, ssh
+  failing, no canonical form), `resolveSSH` (a var for tests).
+  Duplicates: `ProjectDuplicate{Remote, Local, Canonical}` in
+  `PullResult.Duplicates` (imported projects) and
+  `RemoteStatusResult.Duplicates` (`projectDuplicates`). Tests:
+  `canonical_test.go` (a fake `ssh` on PATH), `project_lookup_test.go`
+  (legacy identities, ambiguity, endpoint, adopt intent interrupted,
+  two machines), `TestProjectEndpointCLI`.
 
 ## How to work
 

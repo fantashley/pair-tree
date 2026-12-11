@@ -23,8 +23,9 @@ func (a *app) worktreeCommand() *cobra.Command {
 
 func (a *app) worktreeCreateCommand() *cobra.Command {
 	var fromWC bool
+	var project string
 	cmd := &cobra.Command{
-		Use:   "create [REPO] [REV]",
+		Use:   "create [REPO] [REV] [--project ID]",
 		Short: "Record a worktree from REV (default HEAD) of the repository at REPO (default .)",
 		Long: `Record a new worktree from a Git repository's top-level folder.
 
@@ -40,11 +41,15 @@ repository has no commits yet.
 Symbolic links are recorded as links, never followed. Submodules and
 special files are not recorded.
 
+The repository's project is found by its remote URL's canonical form;
+where several local projects are the repository, --project ID chooses
+one (see pair-tree project endpoint).
+
 Prints the new worktree's ID.`,
 		Args: cobra.MaximumNArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			var opts engine.CreateOptions
-			opts.FromWorkingCopy = fromWC
+			opts.FromWorkingCopy, opts.Project = fromWC, project
 			if len(args) > 0 {
 				opts.Repo = args[0]
 			}
@@ -84,6 +89,7 @@ Prints the new worktree's ID.`,
 		},
 	}
 	cmd.Flags().BoolVar(&fromWC, "from-working-copy", false, "record the files on disk instead of a commit")
+	cmd.Flags().StringVar(&project, "project", "", "the project to record into, where several are the repository")
 	return cmd
 }
 

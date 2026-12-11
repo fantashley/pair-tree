@@ -13,8 +13,9 @@ import (
 
 func (a *app) adoptCommand() *cobra.Command {
 	var check bool
+	var project string
 	cmd := &cobra.Command{
-		Use:   "adopt [DIR] [--check]",
+		Use:   "adopt [DIR] [--check] [--project ID]",
 		Short: "Adopt a Git repository's folder as a checkout, in one step",
 		Long: `Adopt DIR (default: the current folder), the top level of a Git
 repository, as a checkout of a new worktree recorded from its working
@@ -28,6 +29,12 @@ already, it changes nothing and says so (exit 0). Adopts of one folder
 take turns, so of two running at once only one records a worktree. An
 adopt that was interrupted (or failed) is finished by the next one, with
 the worktree it recorded.
+
+The folder's project is found by its remote URL's canonical form, so
+git@github.com:o/r and https://github.com/o/r are one project. When
+several local projects are the repository (recorded under different
+spellings before), the adopt is refused, naming them: --project ID
+chooses one. An interrupted adopt keeps its choice.
 
 With --check it only says whether DIR is a checkout, reading PairDB
 without writing anything (not even creating it), and exits 0 if it is
@@ -53,7 +60,7 @@ command that works in one (sync, status, add, resolve, watch, blame), and
 				return err
 			}
 			a.eng = newEngine(s)
-			res, err := a.eng.AdoptFolder(cmd.Context(), dir)
+			res, err := a.eng.AdoptFolderWith(cmd.Context(), dir, engine.AdoptOptions{Project: project})
 			if err != nil {
 				return err
 			}
@@ -77,6 +84,7 @@ command that works in one (sync, status, add, resolve, watch, blame), and
 		},
 	}
 	cmd.Flags().BoolVar(&check, "check", false, "only say whether DIR is a checkout (exit 0) or not (exit 3), writing nothing")
+	cmd.Flags().StringVar(&project, "project", "", "the project to record into, where several are the repository")
 	return cmd
 }
 

@@ -973,16 +973,15 @@ func (e *Engine) projectOfRepo(ctx context.Context, top string, repo *gitx.Repo)
 	if w, ref, err := e.FindCheckout(top); err == nil && ref.Path == top {
 		return w.Project, w, ref, nil
 	}
-	remotes, err := repo.Remotes(ctx)
+	look, _, err := e.folderLookup(ctx, repo)
 	if err != nil {
 		return "", nil, nil, err
 	}
-	root, err := ProjectRoot(ctx, repo)
+	id, _, _, err := look.choose("")
 	if err != nil {
 		return "", nil, nil, err
 	}
-	kind, ident := ProjectIdentity(root, remotes)
-	return ProjectID(kind, ident), nil, nil, nil
+	return id, nil, nil, nil
 }
 
 // revision blames the file as it is in a commit: git blame says which

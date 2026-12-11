@@ -622,6 +622,7 @@ Objects are downloaded --jobs at a time (16 by default).`,
 			for _, al := range res.Aliases {
 				fmt.Fprintf(a.stdout, "commit %s: both sides changed its alias; this machine's %s stands\n", al.To, al.Kind)
 			}
+			a.printDuplicates(res.Duplicates)
 			return nil
 		},
 	}
@@ -694,6 +695,7 @@ remote and writes nothing.`,
 				}
 				fmt.Fprintln(a.stdout, line)
 			}
+			a.printDuplicates(res.Duplicates)
 			return nil
 		},
 	}
@@ -739,6 +741,14 @@ func (a *app) remoteError(err error) error {
 		a.diag("settle fields with --ours SPEC or --theirs SPEC (an owner or epoch with --fork)")
 	}
 	return quietError{err}
+}
+
+// printDuplicates lists the remote's projects that are a local
+// project's repository under another ID.
+func (a *app) printDuplicates(ds []engine.ProjectDuplicate) {
+	for _, d := range ds {
+		fmt.Fprintf(a.stdout, "project %s is %s, as local project %s is: choose one with --project (adopt, worktree create)\n", d.Remote, d.Canonical, d.Local)
+	}
 }
 
 // printWithheld lists the threads a restricted remote's credits left as

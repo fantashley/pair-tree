@@ -448,10 +448,13 @@ func (e *Engine) adopt(ctx context.Context, w *Worktree, dir string, fresh bool,
 	if err != nil {
 		return nil, err
 	}
-	kind, ident := ProjectIdentity(root, remotes)
-	if id := ProjectID(kind, ident); id != w.Project {
+	look, err := e.lookupProject(root, remotes)
+	if err != nil {
+		return nil, err
+	}
+	if !look.Member(w.Project) {
 		return nil, fmt.Errorf("%s belongs to project %s (%s %s), not to worktree %s's project %s",
-			repo.Dir, id, kind, ident, w.ID, w.Project)
+			repo.Dir, look.listMembers(), look.Kind, look.describe(), w.ID, w.Project)
 	}
 	co := Checkout{ID: store.NewID(store.PrefixCheckout), Worktree: w.ID, Path: repo.Dir, Kind: CheckoutAdopted}
 	keys := []store.LockKey{store.CheckoutLock(co.ID), store.WorktreeLock(w.ID), store.ProjectLock(w.Project)}
@@ -578,7 +581,19 @@ func (e *Engine) projectFolder(ctx context.Context, w *Worktree, p *Project) (*g
 		// A worktree recorded in a linked worktree of a repository
 		// without remotes before linked worktrees shared their main's
 		// project has the linked folder's identity.
-		if ProjectID(ProjectIdentity(root, remotes)) != w.Project && ProjectID(ProjectIdentity(repo.Dir, remotes)) != w.Project {
+		inRoot, err := e.memberAt(root, remotes, w.Project)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		inDir := inRoot
+		if !inRoot && root != repo.Dir {
+			if inDir, err = e.memberAt(repo.Dir, remotes, w.Project); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+		}
+		if !inRoot && !inDir {
 			errs = append(errs, fmt.Errorf("%s is no longer a repository of project %s", repo.Dir, w.Project))
 			continue
 		}

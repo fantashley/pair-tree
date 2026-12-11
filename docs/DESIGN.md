@@ -119,7 +119,10 @@ ID never changes once recorded.
   another), `git+ssh` and `ssh+git` written `ssh`, an HTTP URL's
   userinfo dropped (as PairDB always does), and an absolute scp-style
   path written as its `ssh://` URL (`me@host:/srv/r` is
-  `ssh://me@host/srv/r`).
+  `ssh://me@host/srv/r`). A `git://`, `http://` or `https://` URL's
+  path is kept as written, escapes included and never decoded (a server
+  may tell `%2F` from `/`); an `ssh://` URL's path is decoded, as Git
+  sends it to the server, and an scp-style path is literal.
 * **Nothing** for a local path, a `file:` URL, a remote helper
   (`foo::…`), a URL with a query or fragment, or a relative scp-style
   path on a host other than a forge (`me@host:r` is relative to a home
@@ -186,11 +189,16 @@ recovery, `--project DIR` and `--only-project DIR`, blame by folder,
 
 `--project REF` accepts only one of these candidates (the folder's
 spelling, the canonical URL's project, or an equal canonical form). An
-adopt records the project it was given in its intent (`project`), so a
-retry of an interrupted adopt keeps that choice: a retry without
-`--project` uses it, and one with another `--project` is refused,
-naming it. An intent an older version wrote has none and resumes as
-before, its worktree, once published, checked as below. A
+adopt checks the project it was given before anything records it, then
+records it in its intent (`project`), so a retry of an interrupted adopt
+keeps that choice: a retry without `--project` uses it (while it is
+still a candidate), and one with another `--project` replaces it until
+the adopt's worktree is published there, and is refused, naming it,
+after. An intent an older version wrote has none and resumes as before,
+its worktree, once published, checked as below. `workspace add` records
+the workspace's worktree into the source checkout's project (with
+`--fork`, the forked worktree's), kept in its record, while that is a
+candidate of the new folder. A
 create takes the lock of the project it picked and of the canonical
 URL's project ID, then looks again, and starts over if the pick changed,
 so two creates of one repository under different spellings agree.

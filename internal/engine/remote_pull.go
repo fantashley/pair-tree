@@ -78,6 +78,10 @@ type PullResult struct {
 	// Included lists a selection's objects and what brought each in
 	// (none for a whole pull).
 	Included []PushInclusion `json:"included,omitempty"`
+	// Duplicates are the projects it brings in whose canonical URL is a
+	// local project's under another ID (docs/DESIGN.md, "One repository,
+	// many spellings").
+	Duplicates []ProjectDuplicate `json:"duplicates,omitempty"`
 	// Held is how long the pull held the blob guard exclusive.
 	Held time.Duration `json:"held_ns,omitempty"`
 }
@@ -520,6 +524,9 @@ func (e *Engine) pullHeld(ctx context.Context, ex *store.Locks, name string, nv 
 	plan.journal.Auto = opts.Auto != nil
 	res.Appended, res.Imported, res.Docs, res.Skipped, res.Blobs = plan.appended, plan.imported, plan.docs, plan.skipped, len(plan.blobs)
 	res.Settled, res.Aliases = plan.settled, plan.aliases
+	if res.Duplicates, err = e.projectDuplicates(nv, append([]string{}, plan.imported...)); err != nil {
+		return false, err
+	}
 	if sp := plan.split; sp != nil {
 		res.Forked, res.Rewritten, res.Moved = sp.result, sp.rewritten, sp.moved
 	}

@@ -26,6 +26,10 @@ type CreateOptions struct {
 	// FromWorkingCopy records the files on disk instead: tracked files and
 	// untracked files Git doesn't ignore. It can't be combined with Rev.
 	FromWorkingCopy bool
+	// Project, if set, is the project to record into: one of the
+	// repository's (docs/DESIGN.md, "One repository, many spellings"),
+	// chosen where several are.
+	Project string
 	// id, if set, is the new worktree's ID, chosen beforehand by an adopt
 	// (see AdoptFolder), which records it in its intent first. A create
 	// refuses an ID that is already published.
@@ -182,10 +186,42 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 	if err != nil {
 		return nil, err
 	}
-	kind, ident := ProjectIdentity(root, remotes)
-	held, err := e.s.Lock(ctx, store.WorktreeLock(w.ID), store.ProjectLock(ProjectID(kind, ident)))
-	if err != nil {
-		return nil, err
+	// The project: looked up, locked (with the canonical URL's, so two
+	// creates of one repository agree), and looked up again, until the
+	// choice holds under the locks.
+	var held *store.Locks
+	var pid, kind, ident string
+	for attempt := 0; ; attempt++ {
+		look, err := e.lookupProject(root, remotes)
+		if err != nil {
+			return nil, err
+		}
+		if pid, kind, ident, err = look.choose(opts.Project); err != nil {
+			return nil, err
+		}
+		keys := []store.LockKey{store.WorktreeLock(w.ID)}
+		for _, id := range look.lockIDs(pid) {
+			keys = append(keys, store.ProjectLock(id))
+		}
+		if held, err = e.s.Lock(ctx, keys...); err != nil {
+			return nil, err
+		}
+		again, err := e.lookupProject(root, remotes)
+		if err != nil {
+			held.Release()
+			return nil, err
+		}
+		id2, _, _, err := again.choose(opts.Project)
+		if err == nil && id2 == pid && slices.Equal(again.lockIDs(pid), look.lockIDs(pid)) {
+			break
+		}
+		held.Release()
+		if attempt >= 3 {
+			if err == nil {
+				err = fmt.Errorf("%s: its project keeps changing (%s, then %s)", root, pid, id2)
+			}
+			return nil, err
+		}
 	}
 	defer held.Release()
 	if err := e.atStep("project"); err != nil {
@@ -206,7 +242,7 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 			return nil, err
 		}
 	}
-	p, created, err := e.findProject(held, kind, ident, root, remotes)
+	p, created, err := e.findProject(held, pid, kind, ident, root, remotes)
 	if err != nil {
 		return nil, err
 	}
