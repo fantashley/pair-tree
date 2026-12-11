@@ -238,7 +238,8 @@ and model (see [Guest checkouts](#guest-checkouts)).
   expired claim is removed by the next SessionStart that finds it, and
   a delete that unregisters a checkout removes its claim. A session a
   claim bound continues the fork when it resumes or compacts under its
-  own ID. A new session ID (`/clear`, `startup`, `new`) is a new
+  own ID, or under a new ID whose `session.start` names it in
+  `continues` (see [New conversations](#new-conversations)). Any other new session ID (`/clear`, `startup`, `new`) is a new
   conversation: without a claim it binds to the owner, and becomes a
   thread of its own at its first prompt (see [New
   conversations](#new-conversations)); to give it to the fork, claim
@@ -343,7 +344,10 @@ planned. It is written under the thread's lock, and removed when all four
 are empty. A session record holds the agent, the session id, the thread it
 is bound to and the epoch it was bound at (kept once it is unbound, with
 `unbound` saying why), the checkout, the agent's transcript path, the
-last `model` its own events reported, `shared` (while it is refused
+last `model` its own events reported, `continues` (the session it
+continues under a new ID, if its start said so), `return` (while it is
+**returning**: the worktree its first prompt hands back to its thread,
+and the process that resumed it; see New conversations), `shared` (while it is refused
 because another session's live lease holds the thread: that session,
 the checkout and the refused process; see Session leases), and `lease` (`id`,
 new for each lease taken, `pid`, `start`, and `seen`, the time of the hook
@@ -1596,7 +1600,8 @@ Ownership can change between `EVENT` and now:
   thread owns it again now: a `detach` event of the worktree after
   `EVENT`, or a later revert that detached it, means that between the
   two another thread (another conversation, after a
-  [handover](#new-conversations)) may have written it, and restoring
+  [handover](#new-conversations), or before a resumed conversation's
+  return) may have written it, and restoring
   the head at `EVENT` would rewind that work. It is named in `left`, and
   the thread keeps it.
 * A worktree the thread only wrote in as a guest (see [Guest
@@ -1744,7 +1749,8 @@ the process by walking up its parent processes to the agent's executable.
   A session whose lease ended (released by hand or at `SessionEnd`, or
   stale while it was in fact running) takes a **new** lease at its next
   hook, so the windows it opened under the old one stay abandoned, unless
-  its checkout no longer belongs to the thread: then it is unbound, and
+  its checkout no longer belongs to the thread: then it is unbound
+  (returning or displaced: see [New conversations](#new-conversations)), and
   stays so (a session Pairtree has bound never binds to another thread
   but by a claim: see [New conversations](#new-conversations)). While another live
   session holds the thread it takes none, and records nothing, but stays
@@ -1824,12 +1830,47 @@ edits.
   before the folder was recorded, and Antigravity's, whose
   `SessionStart` names no source and runs only for a new conversation.
   A session Pairtree has bound before (`resume`, `compact` or `reload`
-  of the same ID) continues its own thread. Nothing in a session start
-  says which session a new ID replaces (an agent process may run
-  several conversations), so a conversation an agent went on under a
-  new ID (a compaction that changed it, say: none of the integrated
-  agents does) would be a new conversation too: split into a thread of
-  its own, never mixed into another's.
+  of the same ID) continues its own thread. A process may run several
+  conversations, so Pairtree never guesses which session a new ID
+  replaces: only the agent can say, with `session.start`'s `continues`
+  (below). Without it a conversation an agent went on under a new ID is
+  a new conversation: split into a thread of its own, never mixed into
+  another's.
+* **A continuation under a new ID.** `session.start` may name, in
+  `continues`, another session ID of the same agent that this new ID
+  continues: the same conversation, going on under a new ID (a
+  compaction or a restart that changes the ID). A fork (a branch of a
+  conversation that can still go on under its old ID) is not a
+  continuation, and never names one: it is a new conversation. It counts
+  only for a session Pairtree has no record of (a known session's own
+  record decides, and `continues` is ignored), and one naming the
+  session itself is ignored. If the named session C has no record or was
+  never bound, or is still pending (it never recorded a prompt) and not
+  revoked, the new session N is a new conversation, bound as any.
+  Otherwise (a revoked C included, pending or not) N takes C's place,
+  under the locks of C's thread T: N's record gets C's thread,
+  epoch, checkout and label (with no `label_next`) and `continues: C`,
+  and N then goes through the same path a resumed C would. So a revoked
+  C gives a revoked N (a new ID never escapes a revert); a thread being
+  reverted refuses it with a warning; a thread that lost the checkout
+  makes N returning or displaced (below); a live lease of C in another
+  process refuses N as a second live session (the rules of [Session
+  leases](#session-leases)); otherwise C's lease, live in this process,
+  stale or released, is taken over: C's lease is cleared, its open turn
+  closed, as a same-process takeover does (its open windows are then
+  abandoned, their changes captured as no one's), and C is marked
+  unbound (`unbound`: continued by N), so C's late hooks record nothing;
+  N takes a new lease. N gets no context: its conversation is C's. A
+  later SessionStart of C's own ID resumes C by the ordinary rules. No
+  integrated agent's payloads say this today (see each integration's
+  section): Claude Code, Codex and pi keep the session ID on resume and
+  compaction, Antigravity on resume; Claude Code's `--fork-session`,
+  Codex's `fork` and pi's `/fork` and `/clone` make branches (pi's are
+  cancelled in a recorded session), and pi's `previousSessionFile` names
+  the session active before the switch (for `new`, the conversation
+  left behind), not one continued. So no adapter sends `continues`; it
+  is for integrations through `hook event` whose agent changes a
+  conversation's ID.
 * **Binding is unchanged.** SessionStart binds a new conversation to the
   checkout's owner thread as it binds any session: a live session
   holding that thread refuses it, a same-process session is taken over,
@@ -1925,28 +1966,117 @@ edits.
   local (it never replicates), like `pending_event`. Steps for tests:
   `handover-commit`, `handover-detach`, `handover-attach`,
   `handover-prompt`, `handover-thread`, `handover-session`,
-  `handover-turn`, `handover-clear`.
-* **A continuation whose thread lost the checkout** (a session resumed
-  after another conversation took the worktree over, or after it was
-  detached, or whose thread was deleted) stays unbound, keeping its
-  thread and epoch, with a warning naming the checkout's owner and how
-  to go on recorded: `pair-tree thread fork T --at E` (E the last event
+  `handover-turn`, `handover-clear` (and, for a return, below,
+  `handover-leases` first).
+* **A continuation whose thread lost the checkout** (a session S bound
+  to thread T, resumed after another conversation took the worktree W
+  of S's checkout over, or after W was detached, or whose thread was
+  deleted) is never bound to the checkout's owner, which would record
+  one conversation in another's thread. A revoked session is told it is
+  revoked first, as before, and a thread being reverted or deleted
+  refuses it with a warning. A session still pending (it never recorded
+  a prompt) isn't a continuation: it binds afresh, pending, to the
+  checkout's owner. Otherwise S is **returning** when all of these hold:
+  its SessionStart runs in that registered checkout (its folder is in
+  it); W exists, isn't tombstoned or reserved, and is owned by a thread
+  O; and W left T only by handovers. That last is read from the events
+  (an ownership event of W: an `attach` or `detach` of W, or a `revert`
+  that detached it), walking back through time from O, keeping for each
+  thread the point in its log the walk has reached (at first its end).
+  At the owner Y (O first), Y's last ownership event of W before its
+  point must be an `attach` with `from` X; X's last ownership event of
+  W before its point must be the paired `detach` (`to` Y, the same
+  `head`); both points move back to those events, and the walk goes on
+  at X, until X is T (T's latest loss of W, since the walk is unbroken
+  from now). A thread may come up more than once (A to B to C to B
+  returns to A); the walk gives up after 64 steps. A manual attach or
+  detach, a revert's detach, or a thread or log that is gone breaks it.
+  A returning session's record keeps T and its epoch, holds no lease,
+  and has `unbound` (returning) and `return`: W, and the process the
+  SessionStart found (none if it found none); it takes no other
+  session's lease yet (a session restored in the background, as Codex's
+  app server does after a restart, must not move anything or evict
+  anyone). Like any unbound session it records nothing and its tools
+  are denied where any session's are; its warning says that its first
+  prompt hands the checkout back to T from O. While a live session
+  records the checkout (one of its owner thread's), a returning session
+  is marked `shared` with it, as a session refused for sharing a thread
+  is: at its SessionStart, and again at each of its hooks, so a holder
+  that appears later counts too (and the mark is cleared once none
+  does). In strict mode its agent tools are then denied, from the
+  process the mark names (see [Session leases](#session-leases)). Any other such session is
+  **displaced**: it stays unbound, keeping its thread and epoch, with a
+  warning naming the checkout's owner, why it can't be handed back (the
+  checkout's worktree was detached or attached by hand, say), and how to
+  go on recorded: `pair-tree thread fork T --at E` (E the last event
   before T's detach of the worktree, where the fork still owns it) and
   `pair-tree worktree mount`, then a new session in the mounted folder,
   which gets T's conversation as context; if T is gone, it says to start
-  a new session. A session still pending (it never recorded a prompt)
-  isn't a continuation: it binds afresh, pending, to the checkout's
-  owner. It is never bound to the checkout's owner,
-  which would record one conversation in another's thread. Handing the
-  worktree back to its thread is left for later: the old thread would
-  then own it both at an earlier target and now, and its revert would
-  rewind the other conversation's edits, unless revert's continuity rule
-  (below) left it alone. A revoked session is told it is revoked first,
-  as before. A claim still binds an unbound session to a
-  shared fork.
+  a new session. An agent that runs no SessionStart on resume
+  (Antigravity) gets the same judgement at the session's first hook
+  after its lease ended, where it is unbound today: a returning session
+  then, if that hook is a prompt, goes on to the return at once. A
+  claim still binds an unbound session to a shared fork.
+* **The return** runs at a returning session's first user `prompt`
+  (not a notification) from the process its `return` names (or, if it
+  names none, from a hook that finds none either), holding T's locks
+  (every checkout of its worktrees, those worktrees, the thread), O's,
+  and those of W's pending owner event. It judges the return again
+  first. If S is revoked now, it is told so, as any revoked session.
+  If W is T's again (another session of T returned it), S is returning
+  no longer: `return` is cleared, it binds to T by the ordinary lease
+  rules (another live session of T refuses it, as a shared session),
+  and its prompt is recorded as any. If T or O is being reverted or
+  deleted, or W is reserved, the return is blocked (below): that
+  passes. If W is gone or tombstoned, or the walk from W's current
+  owner (which may have changed by more handovers since) no longer
+  reaches T, S is displaced, as above, and the prompt isn't recorded.
+  Then a check that writes nothing: a live session of T or O other than
+  S blocks the return, unless the adapter's rules let a new session of
+  the same process take its lease over (Claude Code: any; Codex: an
+  idle one; see [Processes](#processes)) and it has no tool window open
+  and no subagent running; and a tool window of T or O that isn't
+  abandoned, or a capture in progress, blocks it, whoever's it is. No
+  lease changes before the commit. The rest is a handover from O to T:
+  T's and O's abandoned windows are closed (their changes captured), a
+  live guest window blocks, W's checkouts are synced as the person into
+  O (the boundary) and T's other checkouts as the person into T (the
+  prompt's own sync), and the prompt's heads are taken over every
+  worktree T owns after the move. One write of `worktree.json` commits
+  it: owner T, and `handover` with `back`, the head, both events' batch
+  IDs, the session, the lease it takes, the sessions whose leases it
+  takes over (`takeover`), and the prompt (its text, author, model,
+  time, prompt ID, the batch ID of its message, and its `heads`).
+  Finishing it, by whoever finds it, follows a handover's steps, each
+  skipped when done: the taken-over sessions' leases cleared and their
+  open turns closed (step `handover-leases`), O's `detach` (`to` T),
+  T's `attach` (`from` O), both at that head, the prompt as T's `user`
+  message with its recorded heads, no `thread.json` (T keeps its
+  title), the session's record (when it still names T with this
+  `return`: `return`, `unbound` and `shared` cleared, the recorded lease
+  taken), and its turn: a turn of T still open that isn't this
+  prompt's (its session and its message's event) is left by a session
+  whose lease is gone by now, and is closed, and the prompt's turn
+  opened; then the record is cleared. A return that is blocked (a live
+  session, a tool, an unsettled thread, a failed sync) records nothing
+  and changes no lease, as a handover: the hook tries again a moment
+  later while its lock wait lasts, then warns that the prompt wasn't
+  recorded, and the session stays returning, trying again at its next
+  prompt. A returning session that ends without a prompt leaves nothing
+  behind; resumed again, it is judged afresh. The other conversation's
+  session, resumed later, returns the same way: each conversation
+  resumed takes its checkout back at its first prompt.
+* **Reverting either thread** after a return follows the rules of
+  [Revert](#revert): T's log holds its `detach` (to O) and later its `attach` (from
+  O). A revert of T to before that detach leaves W alone (detached
+  since the target; named in `left`); to an event between the two, W
+  wasn't T's then, so it was attached after the target: detached, its
+  files left; to an event after the attach, it is rewound as any
+  worktree. A revert of O finds W no longer O's and leaves it alone. A
+  revert of T while S is returning revokes S, as any of its sessions.
 * **What it shows.** A session records its **label**, the first line of
   its first recorded prompt (shortened as a title is; a notification or
-  a hand-back is no prompt), kept by a continuation of the same session
+  a subagent's hand-back is no prompt), kept by a continuation of the same session
   ID. Only a session's first binding marks its next prompt as the one
   that labels it (`label_next`): a session bound before labels existed
   keeps none, so a later prompt never labels it, and a label an earlier
@@ -1954,10 +2084,12 @@ edits.
   is dropped at the session's next prompt.
   `session list` shows it as the session's title, else "(new
   conversation)" while the session is pending, else its thread's title;
-  `--json` keeps the thread's ID and title too. `thread show` says
-  "handed over to T" and "handed over from T" for a handover's events,
-  and `status` says that a pending session's first prompt starts a
-  thread of its own.
+  `--json` keeps the thread's ID and title too, and `continues`.
+  `thread show` says "handed over to T" and "handed over from T" for a
+  handover's events, a return's included, and `status` says that a
+  pending session's first prompt starts a thread of its own, and that a
+  returning session's first prompt hands the checkout back to its
+  thread.
 * **No setting.** The waiting owner covers the cases where a new
   session should continue a thread (forks, reverts, new threads).
 
@@ -5254,9 +5386,9 @@ Every event is one JSON object with these fields:
 
 | Event | Its own fields | Effect |
 |---|---|---|
-| `session.start` | `source`: `startup`, `resume`, `clear`, `compact`, `new`, `fork` or `reload`; optional `transcript` (the agent's transcript file, kept in the session record) | Bind the session (Claude Code's `SessionStart`); a session never bound before is a new conversation, pending a thread of its own (see [New conversations](#new-conversations)). The result's `context` (the transcript after a revert, or that the session is revoked) is for the agent's next model call: an integration that can only add context to a prompt keeps it until then (pi returns it from `before_agent_start`). |
+| `session.start` | `source`: `startup`, `resume`, `clear`, `compact`, `new`, `fork` or `reload`; optional `transcript` (the agent's transcript file, kept in the session record); optional `continues` (another session ID of the same agent that this new one continues: the same conversation under a new ID, never a fork) | Bind the session (Claude Code's `SessionStart`); a session never bound before is a new conversation, pending a thread of its own, unless `continues` names a session it takes the place of; a session bound before whose thread lost the checkout is returning or displaced (see [New conversations](#new-conversations)). The result's `context` (the transcript after a revert, or that the session is revoked) is for the agent's next model call: an integration that can only add context to a prompt keeps it until then (pi returns it from `before_agent_start`). |
 | `session.end` | `reason` | Release the lease, close the session's turn, forget its subagents. |
-| `prompt` | `text` | Sync as the person, append a `user` message, open a turn (`UserPromptSubmit`). A pending session's first one runs its handover first, and is recorded in the new thread. |
+| `prompt` | `text` | Sync as the person, append a `user` message, open a turn (`UserPromptSubmit`). A pending session's first one runs its handover first, and is recorded in the new thread; a returning session's first one runs its return first, and is recorded in its own thread. |
 | `notification` | `text`; optional `task`, `status`, `summary`; `opens_turn`; `stopped`; `handback` | A message the agent generated (a background task finished): a `system` message by the agent. With `stopped`, the task has stopped: a subagent of the session it names is marked stopped once the message is recorded (see [Subagents](#subagents)). `handback` says `text` is the final report of the subagent `task` names, handed back to its session. With `opens_turn` it is handled as a prompt that doesn't title the thread (Claude Code's task notifications); without, it is appended with no sync and no turn. When `task` names a background subagent of the session whose report is already recorded, the core records a short note naming the task, `status`, `summary` and the report's event instead of `text` (for a `handback`, which carries its `report` unframed, one naming the subagent and the report's event, and only if the recorded report is that one), deciding under the thread's locks so a concurrent `subagent.end` can't record the report twice. |
 | `tool.start` | `call`, `tool`; optional `parent_call` (kept on the window, shown by `status`); `actor`: `agent` (default) or `human`; `launches_subagents`; `paths` (files the tool writes, absolute or relative to `cwd`) and `scoped` (the tool writes nothing but `paths`) | Deny the tool to a revoked session, while a thread is being reverted, or in strict mode to a session refused for sharing a thread (see [Results](#results)); else open a window for `call`, recording its actor, model and whether it launches subagents, syncing as the person first if no other window is open (`PreToolUse`), and a guest window on each other checkout it targets (see [Guest checkouts](#guest-checkouts)). |
 | `tool.end` | `call`, `tool`, `outcome`: `completed`, `failed`, `skipped` or `unknown`; `actor`, `paths` and `scoped` as for `tool.start`; optional `launched` `{subagent, background}`, `running` | `completed` and `failed` sync as the agent, whether or not `call`'s window is still open (its `tool.start` may have found the locks busy, or the window been abandoned meanwhile), then close the window if it is; a failed tool can still have written files (`PostToolUse`, `PostToolUseFailure`). With `running` (the tool returned, but what it started runs on, as a subagent the integration can't follow), the window isn't closed but kept as a **background** window (see `turn.end`). `skipped` (the tool never ran) closes the window without a sync (`PermissionDenied`); `unknown` leaves it to be abandoned. `launched` says which subagent a tool launched and whether in the background, when the agent says so at the tool's end: `background: true` marks it running in the background (recording it if `subagent.start` didn't); `background: false` means it ran in the foreground and has finished, its report being the tool's result, so it is forgotten. |
@@ -5271,7 +5403,10 @@ nothing for any event but `prompt`, which runs its handover first, and
 `session.end`: its `tool.start` opens no window (its tools are still
 denied where any session's are), its `tool.end` syncs nothing, its
 `notification`s are dropped, its `turn.end` and `turn.aborted` change
-nothing, and its subagents aren't recorded.
+nothing, and its subagents aren't recorded. **A returning session**
+(one whose first prompt hands its checkout back to its thread) is
+unbound until then: it records nothing for any event but that
+`prompt`, which runs its return first.
 
 **Matching a turn's end.** `turn.end` and `turn.aborted` act on the
 session's open turn. One that carries `turn` matches only if the thread
@@ -5507,7 +5642,9 @@ versions before each adapter ships:
 `pair-tree hook claude-code`, the `claude-code` adapter of the [agent
 integration contract](#agent-integrations). Each hook below is one
 contract event: `SessionStart` → `session.start` (`transcript` =
-`transcript_path`); `UserPromptSubmit` → `prompt`, or, for a task
+`transcript_path`; no `continues`: resume and `/compact` keep the
+session ID, and the payload names no other session; `--fork-session`
+branches a conversation under a new ID, a new conversation); `UserPromptSubmit` → `prompt`, or, for a task
 notification the adapter recognizes by its text, `notification` with
 `opens_turn`, `stopped` and the parsed `task`, `status` and `summary`,
 and for a subagent hand-back, also recognized by its text,
@@ -5532,8 +5669,8 @@ whole run, so hooks, `sync`, `watch` and revert never interleave.
 
 | Hook | Effect |
 |---|---|
-| `SessionStart` | In a checkout, bind the session to the checkout's owner thread, creating one if the worktree is detached; a new conversation is pending a thread of its own unless that thread is waiting for one (see [New conversations](#new-conversations)), and a session bound before whose thread lost the checkout stays unbound. A revoked session is never rebound. If another session holds a live lease on the thread, warn and leave this one unbound, naming `pair-tree workspace add` for a folder of its own (and, with `"shared_checkout": "deny"`, deny its tools). See [Session leases](#session-leases) for resume, `/clear` and `/compact`. In a plain project folder, do nothing unless `.pairtree/settings.json` sets `"adopt": true`. After a revert, add the transcript as context; so for the first session bound to a fork (see [Forking a thread](#forking-a-thread)); never for a pending session. In or below the folder of an unfinished `workspace add --fork`, wait for it first. |
-| `UserPromptSubmit` | A pending session's first prompt hands the checkout's worktree over to its new thread first, and is recorded there (see [New conversations](#new-conversations)). Close an abandoned tool window (changes become `unknown`), forget subagents whose session's lease ended, sync every checkout of the thread's worktrees as the person (as the agent while a running subagent's window is open), append the prompt as a `user` message with heads taken after that sync, then open a turn, recording the hook's `prompt_id`. A turn still open from this session was interrupted; it is closed first. A thread without a title takes the prompt's first line. A task notification or a subagent hand-back (see below) is recorded as a `system` message instead, still opens the turn, and marks the subagent it names stopped. A session's first prompt since its first binding labels it. Subagents silent past the idle limit are treated as stopped, and long-stopped ones forgotten (see [Subagents](#subagents)). |
+| `SessionStart` | In a checkout, bind the session to the checkout's owner thread, creating one if the worktree is detached; a new conversation is pending a thread of its own unless that thread is waiting for one (see [New conversations](#new-conversations)), and a session bound before whose thread lost the checkout is returning, if the checkout's worktree left it only by handovers, else displaced (both unbound). A revoked session is never rebound. If another session holds a live lease on the thread, warn and leave this one unbound, naming `pair-tree workspace add` for a folder of its own (and, with `"shared_checkout": "deny"`, deny its tools). See [Session leases](#session-leases) for resume, `/clear` and `/compact`. In a plain project folder, do nothing unless `.pairtree/settings.json` sets `"adopt": true`. After a revert, add the transcript as context; so for the first session bound to a fork (see [Forking a thread](#forking-a-thread)); never for a pending session. In or below the folder of an unfinished `workspace add --fork`, wait for it first. |
+| `UserPromptSubmit` | A pending session's first prompt hands the checkout's worktree over to its new thread first, and is recorded there; a returning session's hands it back to the session's thread first, and is recorded there (see [New conversations](#new-conversations)). Close an abandoned tool window (changes become `unknown`), forget subagents whose session's lease ended, sync every checkout of the thread's worktrees as the person (as the agent while a running subagent's window is open), append the prompt as a `user` message with heads taken after that sync, then open a turn, recording the hook's `prompt_id`. A turn still open from this session was interrupted; it is closed first. A thread without a title takes the prompt's first line. A task notification or a subagent hand-back (see below) is recorded as a `system` message instead, still opens the turn, and marks the subagent it names stopped. A session's first prompt since its first binding labels it. Subagents silent past the idle limit are treated as stopped, and long-stopped ones forgotten (see [Subagents](#subagents)). |
 | `PreToolUse` (matcher `*`) | A revoked session, a thread being reverted (the session's, or the thread of the checkout the hook's `cwd` is in), or, in strict mode, a session refused for sharing a thread (or run by a process its live lease doesn't name): deny the tool. Otherwise, unless the session is pending a handover (it records nothing), open a window for this `tool_use_id`, syncing as the person first if no other window is open. |
 | `PostToolUse`, `PostToolUseFailure` (matcher `*`) | Sync as the agent and close this `tool_use_id`'s window (nothing for a session pending a handover). A failed tool can still have written files. A running subagent's tool (the hook's `agent_id`) credits its edits to the turn that launched it. The `Agent` tool's `PostToolUse` whose `tool_response` has `status: "async_launched"` marks the subagent it names (`agentId`) as running in the background, recording it if `SubagentStart` didn't. |
 | `SubagentStart` | Record the subagent (`agent_id`, `agent_type`) as running, credited to the turn of the hook's `prompt_id` (see [Subagents](#subagents)). |
@@ -5633,7 +5770,11 @@ its parent's), `cwd`, `hook_event_name` and, but for `SessionEnd`,
 
 * `SessionStart` → `session.start` (`source`; `transcript` =
   `transcript_path`, kept in the session record only: Codex's rollout
-  format isn't a stable interface, so no reply is read from it).
+  format isn't a stable interface, so no reply is read from it). No
+  `continues`: resume and compaction keep the session ID, and the
+  payload names no other session (`codex fork` makes a new ID that
+  branches a conversation, whose rollout records `forked_from_id`; a
+  fork is a new conversation).
 * `UserPromptSubmit` → `prompt` (`text` = `prompt`).
 * `PreToolUse` → `tool.start` (`call` = `tool_use_id`, `tool` =
   `tool_name`: `Bash`, `apply_patch`, MCP and other function tools;
@@ -5745,8 +5886,9 @@ the session. Consequences:
   minutes; the daemon's restart (after an update) ends its sessions and
   resumes them (`resume`), which binds them again, each to its own
   thread: a session whose thread lost the checkout to a newer
-  conversation meanwhile stays unbound, so a restart never moves a
-  worktree. Until then the
+  conversation meanwhile is at most returning, taking no lease, so a
+  restart never moves a worktree: only a prompt the person sends to
+  that session does. Until then the
   session's lease stays live, since the daemon does; `session release`
   frees it.
 * Hooks get the daemon's environment, not the TUI's, so
@@ -5793,7 +5935,9 @@ it (its `provider` and `model`, the model a virtual model dispatched to,
 which `ctx.model` doesn't show), and a nested call its parent's):
 
 * `session_start` → `session.start` (`reason` as `source`; `transcript` =
-  the session file). `startup` and `new` start a new conversation, a
+  the session file; no `continues`: `previousSessionFile` names the
+  session active before the switch, not one this one continues, and
+  compaction and `/reload` keep the session). `startup` and `new` start a new conversation, a
   thread of its own from its first prompt; `resume` and `reload`
   continue the session's thread (see [New
   conversations](#new-conversations)). The result's `context` is kept for the next run:
@@ -5885,7 +6029,8 @@ session end. The plugin registers `SessionStart`, `PreInvocation`,
 The mapping:
 
 * `SessionStart` → `session.start` (`transcript` = `transcriptPath`; no
-  `source`: Antigravity gives none). It runs when a conversation gets
+  `source`: Antigravity gives none; no `continues`: a resumed
+  conversation keeps its `conversationId`). It runs when a conversation gets
   its first message, not when the CLI starts; `/clear` starts a new
   conversation, whose `SessionStart` comes with its first prompt. Each
   conversation is a session Pairtree hasn't bound before, so it is a
