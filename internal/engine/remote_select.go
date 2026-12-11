@@ -51,6 +51,9 @@ type publication struct {
 	// deferred counts the references and roots a pull left for a later
 	// round, their scope waiting on events still to download.
 	deferred int
+	// skip are the objects deleted on the remote, never published
+	// again.
+	skip map[string]bool
 }
 
 // pubWhy is what brought an object into a publication: from the object
@@ -59,10 +62,13 @@ type pubWhy struct {
 	from, ref string
 }
 
-func (p *publication) has(k string) bool { return p.all || p.objs[k] }
+func (p *publication) has(k string) bool { return !p.skip[k] && (p.all || p.objs[k]) }
 
 // publishesLog reports whether the log lk is published.
 func (p *publication) publishesLog(lk string) bool {
+	if p.skip[objectOfLog(lk)] {
+		return false
+	}
 	if p.all {
 		return true
 	}
@@ -132,6 +138,8 @@ const (
 	refTie                      // a restricted remote's: a worktree tied to a thread
 	refParent                   // a thread's parent at its event
 	refRevert                   // a revert's edit names its thread at its revert event
+	refHandover                 // a handover's other thread: as refOwnership, but an ID once deleted on the remote
+	refAlias                    // a commit alias span's worktree: as refHead, but an ID once deleted on the remote
 )
 
 // selector computes a publication from a snapshot of PairDB and the
@@ -152,6 +160,9 @@ type selector struct {
 	changes map[string][]string
 	crossed map[string]bool // worktrees already refused as another project's
 	scope   *remoteScope    // a restricted remote's, else nil
+	// onlyDeleted checks a whole push's references to objects deleted
+	// on the remote, and nothing else.
+	onlyDeleted bool
 }
 
 // ProjectOfFolder returns the project of the repository around dir: its
@@ -179,17 +190,43 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 		if sel, err = scope.selection(false); err != nil {
 			return nil, err
 		}
+		// What the remote deleted isn't its list's any more.
+		sel.Threads = slices.DeleteFunc(sel.Threads, func(t string) bool { return view.isDeleted(threadKey(t)) })
+		sel.Worktrees = slices.DeleteFunc(sel.Worktrees, func(w string) bool { return view.isDeleted(worktreeKey(w)) })
 		if sel.everything() {
 			return emptyPublication(scope), nil // nothing of the list here
 		}
 		listed = &sel
 	}
+	for _, t := range sel.Threads {
+		if view.isDeleted(threadKey(t)) {
+			return nil, fmt.Errorf("thread %s is %w: it can't be pushed there again", t, ErrDeletedOnRemote)
+		}
+	}
+	for _, w := range sel.Worktrees {
+		if view.isDeleted(worktreeKey(w)) {
+			return nil, fmt.Errorf("worktree %s is %w: it can't be pushed there again", w, ErrDeletedOnRemote)
+		}
+	}
+	var skip map[string]bool
+	if len(view.Deleted) > 0 {
+		skip = map[string]bool{}
+		for k := range view.Deleted {
+			skip[k] = true
+		}
+	}
 	if sel.everything() {
-		return &publication{all: true}, nil
+		pub := &publication{all: true, skip: skip}
+		if skip != nil {
+			if err := e.checkDeletedRefs(db, view, pub); err != nil {
+				return nil, err
+			}
+		}
+		return pub, nil
 	}
 	s := &selector{
 		e: e, db: db, view: view, scope: scope,
-		pub:     emptyPublication(scope),
+		pub:     emptyPublication(scope, skip),
 		ref:     &RemoteRefusal{Op: "push"},
 		allowed: map[string]bool{},
 		reach:   map[string]int64{},
@@ -203,6 +240,9 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 	// The roots.
 	var roots []string
 	root := func(k string) {
+		if view.isDeleted(k) {
+			return // never published again
+		}
 		if !s.pub.objs[k] {
 			s.pub.objs[k] = true
 			roots = append(roots, k)
@@ -305,8 +345,59 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 }
 
 // emptyPublication returns a selection's publication before its roots.
-func emptyPublication(scope *remoteScope) *publication {
-	return &publication{objs: map[string]bool{}, aliases: map[string]bool{}, why: map[string]pubWhy{}, withheld: map[string]string{}, scope: scope}
+func emptyPublication(scope *remoteScope, skip ...map[string]bool) *publication {
+	p := &publication{objs: map[string]bool{}, aliases: map[string]bool{}, why: map[string]pubWhy{}, withheld: map[string]string{}, scope: scope}
+	if len(skip) > 0 {
+		p.skip = skip[0]
+	}
+	return p
+}
+
+// checkDeletedRefs refuses a whole push (pub) whose new parts refer to
+// an object deleted on the remote in a way that can't stay an ID.
+func (e *Engine) checkDeletedRefs(db *localDB, view *remoteView, pub *publication) error {
+	s := &selector{
+		e: e, db: db, view: view, onlyDeleted: true,
+		pub:     emptyPublication(nil, pub.skip),
+		ref:     &RemoteRefusal{Op: "push"},
+		allowed: map[string]bool{},
+		reach:   map[string]int64{},
+		reverts: map[string]*threadReverts{},
+		binds:   map[string]map[string]int64{},
+		crossed: map[string]bool{},
+	}
+	if err := s.indexChanges(); err != nil {
+		return err
+	}
+	var keys []string
+	for id := range db.projects {
+		keys = append(keys, projectKey(id))
+		s.pub.aliases[id] = true
+	}
+	for id := range db.threads {
+		keys = append(keys, threadKey(id))
+	}
+	for id := range db.worktrees {
+		keys = append(keys, worktreeKey(id))
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if !view.isDeleted(k) {
+			s.pub.objs[k] = true
+		}
+	}
+	for _, k := range keys {
+		if !s.pub.objs[k] {
+			continue
+		}
+		if err := s.follow(k); err != nil {
+			return err
+		}
+	}
+	if !s.ref.empty() {
+		return s.ref
+	}
+	return nil
 }
 
 // scopeRoots checks a selection's roots against a restricted remote's
@@ -462,6 +553,20 @@ func (s *selector) refer(from, k string, pos int64, kind refKind, desc string) e
 	if s.pub.objs[k] {
 		return nil
 	}
+	if s.view.isDeleted(k) {
+		// Deleted on the remote: never published again. What stays an
+		// ID for any object the push leaves out stays one; anything
+		// else would need it (docs/DESIGN.md, "Deleting on a remote").
+		switch kind {
+		case refCredit, refHandover, refAlias:
+		default:
+			s.ref.DeletedRemote = append(s.ref.DeletedRemote, fmt.Sprintf("%s (%s ← %s)", k, desc, s.pub.chain(from)))
+		}
+		return nil
+	}
+	if s.onlyDeleted {
+		return nil
+	}
 	if !s.db.has(k) {
 		if kind == refReplay {
 			s.ref.Missing = append(s.ref.Missing, fmt.Sprintf("%s (%s, gone here)", k, desc))
@@ -479,7 +584,7 @@ func (s *selector) refer(from, k string, pos int64, kind refKind, desc string) e
 			return err
 		}
 	}
-	if kind != refOwnership {
+	if kind != refOwnership && kind != refHandover {
 		ok, err := s.covered(k, pos)
 		if err != nil || ok {
 			return err
@@ -664,22 +769,36 @@ func (s *selector) followThread(k, id string) error {
 			return err
 		}
 	}
-	if s.scope != nil {
+	if s.scope != nil || len(s.view.Deleted) > 0 {
 		// What places the thread on a restricted remote goes with it,
 		// so the other side can tell its scope: its shares, and every
-		// worktree its whole log names.
+		// worktree its whole log names. Any remote refuses a thread
+		// naming one so that it deleted, for the same reason
+		// (docs/DESIGN.md, "Deleting on a remote").
+		tie := func(w, desc string) error {
+			if s.scope == nil && !s.view.isDeleted(worktreeKey(w)) {
+				return nil
+			}
+			return s.refer(k, worktreeKey(w), 0, refTie, desc)
+		}
 		for _, w := range t.Shares {
-			if err := s.refer(k, worktreeKey(w), 0, refTie, "a share of "+k); err != nil {
+			if err := tie(w, "a share of "+k); err != nil {
 				return err
 			}
 		}
-		err := eachRecord(s.db.logs[k], func(raw json.RawMessage) error {
+		// The remote's copy named none that it deleted (a delete
+		// refuses that): only the new part can.
+		log := s.newBatches(k)
+		if s.scope != nil {
+			log = s.db.logs[k]
+		}
+		err := eachRecord(log, func(raw json.RawMessage) error {
 			var ev Event
 			if err := json.Unmarshal(raw, &ev); err != nil {
 				return fmt.Errorf("%s: %w", k, err)
 			}
 			for _, w := range tiedTo(ev) {
-				if err := s.refer(k, worktreeKey(w), 0, refTie, fmt.Sprintf("a worktree %s event %d names", k, ev.Seq)); err != nil {
+				if err := tie(w, fmt.Sprintf("a worktree %s event %d names", k, ev.Seq)); err != nil {
 					return err
 				}
 			}
@@ -714,7 +833,7 @@ func (s *selector) followThread(k, id string) error {
 			// A copy without a head is no ownership change: its
 			// handover's other thread stays an ID.
 			if o != "" && ownershipChange(ev) {
-				if err := s.refer(k, threadKey(o), 0, refOwnership, "a handover in "+at); err != nil {
+				if err := s.refer(k, threadKey(o), 0, refHandover, "a handover in "+at); err != nil {
 					return err
 				}
 			}
@@ -741,7 +860,7 @@ func (s *selector) followProject(k, id string) error {
 				if err != nil {
 					return err
 				}
-				if err := s.refer(k, worktreeKey(sp.Worktree), pos, refHead, fmt.Sprintf("an alias of %s in %s", a.To, aliasesKey(id))); err != nil {
+				if err := s.refer(k, worktreeKey(sp.Worktree), pos, refAlias, fmt.Sprintf("an alias of %s in %s", a.To, aliasesKey(id))); err != nil {
 					return err
 				}
 			}

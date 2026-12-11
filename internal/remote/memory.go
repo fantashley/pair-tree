@@ -75,6 +75,20 @@ func (m *Memory) Exists(ctx context.Context, key string) (bool, error) {
 	return ok, nil
 }
 
+// Delete implements Remote.
+func (m *Memory) Delete(ctx context.Context, key string) error {
+	if err := CheckKey(key); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.objs, key)
+	return nil
+}
+
 // List implements Remote.
 func (m *Memory) List(ctx context.Context, prefix string) ([]string, error) {
 	if err := checkPrefix(prefix); err != nil {

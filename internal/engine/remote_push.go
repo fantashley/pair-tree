@@ -51,6 +51,10 @@ type PushResult struct {
 	// Included lists a selection's objects and what brought each in
 	// (none for --all).
 	Included []PushInclusion `json:"included,omitempty"`
+	// DeletedRemote are objects here that a remote delete removed from
+	// the remote: never published again (docs/DESIGN.md, "Deleting on a
+	// remote").
+	DeletedRemote []string `json:"deleted_remote,omitempty"`
 	// Held is how long the push held the blob guard exclusive.
 	Held time.Duration `json:"held_ns,omitempty"`
 }
@@ -73,6 +77,19 @@ func (p *pushPlan) empty() bool {
 // "Push selections".
 func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) (*PushResult, error) {
 	res, err := e.remotePush(ctx, name, opts)
+	// An object gone that a later generation moved: read the remote
+	// again (docs/DESIGN.md, "Remote garbage collection", Stale readers).
+	for stale := 0; stale < maxStale; stale++ {
+		var m *movedError
+		if !errors.As(err, &m) {
+			break
+		}
+		res, err = e.remotePush(ctx, name, opts)
+	}
+	var m *movedError
+	if errors.As(err, &m) {
+		err = m.err
+	}
 	if errors.Is(err, errLocalChanged) && !errors.Is(err, ErrPushChanged) {
 		// A batch the snapshot named was cut or removed since (a split,
 		// a delete): what the push planned can't be published.
@@ -128,6 +145,9 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 			return nil, err
 		}
 		if idx, err = e.loadOwners(ctx, name, r, view, opts.Jobs, st, !opts.DryRun); err != nil {
+			if e.movedOn(ctx, name, r, rec, err) {
+				return nil, &movedError{err}
+			}
 			return nil, err
 		}
 	}
@@ -163,6 +183,11 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 		return nil, err
 	}
 	res.Included, res.Withheld = pub.inclusions(), pub.withheldList()
+	for _, k := range slices.Sorted(mapsKeys(pub.skip)) {
+		if db.has(k) {
+			res.DeletedRemote = append(res.DeletedRemote, k)
+		}
+	}
 
 	// 3. Compare: nothing it publishes over may be behind.
 	sel := opts.Select
@@ -214,7 +239,7 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 	jobs := remoteJobs(opts.Jobs)
 	var present, uploaded atomic.Int64
 	err = transfer(ctx, jobs, slices.Sorted(mapsKeys(plan.blobs)), func(ctx context.Context, h string) error {
-		ok, err := r.Exists(ctx, blobKey(h))
+		ok, err := r.Exists(ctx, view.loc(blobKey(h)))
 		if err != nil {
 			return fmt.Errorf("looking for blob %s on the remote: %w", h, err)
 		}
@@ -237,14 +262,17 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 		if err := zw.Close(); err != nil {
 			return err
 		}
-		if _, err := r.PutIfAbsent(ctx, blobKey(h), &buf); err != nil {
-			return fmt.Errorf("uploading blob %s: %w", h, err)
+		if _, err := r.PutIfAbsent(ctx, view.loc(blobKey(h)), &buf); err != nil {
+			return fmt.Errorf("uploading blob %s: %w", h, notFound(blobKey(h), view.loc(blobKey(h)), err))
 		}
 		uploaded.Add(1)
 		return nil
 	})
 	res.Present, res.Blobs = int(present.Load()), int(uploaded.Load())
 	if err != nil {
+		if e.movedOn(ctx, name, r, rec, err) {
+			return nil, &movedError{err}
+		}
 		return nil, err
 	}
 	if err := e.atStep("remote-push-blobs"); err != nil {
@@ -270,12 +298,17 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 		if err != nil {
 			return err
 		}
-		if err := putImmutable(ctx, r, u.key, data); err != nil {
+		if err := putImmutable(ctx, r, u.key, view.loc(u.key), data); err != nil {
 			return fmt.Errorf("uploading %s: %w", u.key, err)
 		}
 		return nil
 	})
 	if err != nil {
+		// A remote gc retired and removed what was found there: read
+		// the remote again (docs/DESIGN.md, "Remote garbage collection").
+		if e.movedOn(ctx, name, r, rec, err) {
+			return nil, &movedError{err}
+		}
 		return nil, err
 	}
 	if err := e.atStep("remote-push-objects"); err != nil {
@@ -469,7 +502,13 @@ func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, r
 	have, err := remote.ReadAll(ctx, r, genKey(g.Gen))
 	switch {
 	case errors.Is(err, remote.ErrNotFound):
-		ok, err := genComplete(ctx, r, &g, jobs)
+		// The objects are at their locations in the generation the
+		// push read: the receipt's.
+		view, err := e.loadView(ctx, name, r, rec)
+		if err != nil {
+			return nil, err
+		}
+		ok, err := genComplete(ctx, r, &g, jobs, view.loc)
 		if err != nil {
 			return nil, err
 		}
@@ -502,7 +541,7 @@ func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, r
 // genComplete reports whether the remote holds every object g names, and
 // the blobs those name, with the digests g gives. It reads jobs objects
 // at once.
-func genComplete(ctx context.Context, r remote.Remote, g *generation, jobs int) (bool, error) {
+func genComplete(ctx context.Context, r remote.Remote, g *generation, jobs int, loc func(string) string) (bool, error) {
 	type object struct {
 		key, sha string
 		batch    string // a batch object's ID, "" for a start object
@@ -524,7 +563,7 @@ func genComplete(ctx context.Context, r remote.Remote, g *generation, jobs int) 
 	var mu sync.Mutex
 	hashes := map[string]bool{}
 	err := transfer(ctx, jobs, objs, func(ctx context.Context, o object) error {
-		data, err := remote.ReadAll(ctx, r, o.key)
+		data, err := remote.ReadAll(ctx, r, loc(o.key))
 		if errors.Is(err, remote.ErrNotFound) {
 			return errIncomplete
 		}
@@ -569,7 +608,7 @@ func genComplete(ctx context.Context, r remote.Remote, g *generation, jobs int) 
 		return false, err
 	}
 	err = transfer(ctx, jobs, slices.Sorted(mapsKeys(hashes)), func(ctx context.Context, h string) error {
-		ok, err := r.Exists(ctx, blobKey(h))
+		ok, err := r.Exists(ctx, loc(blobKey(h)))
 		if err != nil {
 			return fmt.Errorf("looking for blob %s on the remote: %w", h, err)
 		}
@@ -586,17 +625,18 @@ func genComplete(ctx context.Context, r remote.Remote, g *generation, jobs int) 
 
 // putImmutable creates key with data, or checks that the object there
 // already holds data (an earlier, interrupted push's).
-func putImmutable(ctx context.Context, r remote.Remote, key string, data []byte) error {
-	created, err := r.PutIfAbsent(ctx, key, bytes.NewReader(data))
+func putImmutable(ctx context.Context, r remote.Remote, key, loc string, data []byte) error {
+	created, err := r.PutIfAbsent(ctx, loc, bytes.NewReader(data))
 	if err != nil || created {
-		return err
+		return notFound(key, loc, err)
 	}
-	have, err := remote.ReadAll(ctx, r, key)
+	have, err := remote.ReadAll(ctx, r, loc)
 	if err != nil {
-		return err
+		// Gone since: a remote gc retired and removed it.
+		return notFound(key, loc, err)
 	}
 	if !bytes.Equal(have, data) {
-		return fmt.Errorf("%w: %s holds other contents", ErrRemoteChanged, key)
+		return fmt.Errorf("%w: %s holds other contents", ErrRemoteChanged, loc)
 	}
 	return nil
 }

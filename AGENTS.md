@@ -82,10 +82,13 @@ remote can name a credentials file of its own instead of Application
 Default Credentials (`remote add --credentials`, `remote credentials
 NAME --file|--adc`, #102, done), and a clone finds its project by its
 URL's canonical form, so spellings of one repository are one project
-on every machine (`project endpoint`, `adopt --project`, #104, done).
-The rest are
-follow-up issues: other backends #84, remote gc and
-delete propagation #79,
+on every machine (`project endpoint`, `adopt --project`, #104, done),
+and threads and worktrees are deleted from a remote and its unreachable
+objects collected (`remote delete`, `remote gc`, #79, done; applying a
+remote delete to other machines' copies #107, history kept objects
+refer to #108, compacting the generations and automatic gc #109). **Never run `remote delete` or `remote gc`
+against the lead's real remotes.** The rest are
+follow-up issues: other backends #84,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
 the default `$PAIRTREE_HOME`** while trying remotes: use temporary
 PairDBs (`PAIRTREE_HOME=$(mktemp -d)`).
@@ -2081,6 +2084,70 @@ many spellings":
   `canonical_test.go` (a fake `ssh` on PATH), `project_lookup_test.go`
   (legacy identities, ambiguity, endpoint, adopt intent interrupted,
   two machines), `TestProjectEndpointCLI`.
+
+Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
+`remote delete [NAME] (--thread T | --worktree W)... [--dry-run]`,
+`remote gc [NAME] [--grace DUR] [--dry-run] [--jobs N]`; DESIGN.md,
+"Deleting on a remote" and "Remote garbage collection":
+
+* `remote.Remote.Delete(ctx, key)` (exact, idempotent, durable; folder:
+  each folder from `DIR/o` down opened with `O_NOFOLLOW` (`unix.Openat`),
+  `Unlinkat` + that folder's fsync even when already gone, a folder key deletes
+  nothing; `exists` opens the file once, and a put makes the object
+  durable through its temp file, so a delete meanwhile is absence; GCS: `DELETE` retried as a read, 404 done; memory);
+  conformance subtest `Delete`. gcsfake's `OpDelete` faults apply.
+* Format 2 (`RemoteFormat2`): `generation.Deleted`
+  (`map[objectKey]deletedObject{Logs map[log]logPos{Batches, SHA},
+  Start}`) and `generation.Retire` (locations). `remoteView.Deleted`
+  (with the deleting `Gen`), `Retired` (key → retiring generations),
+  `RetireTimes`; `apply` → `applyDeleted` (drops logs, doc, start; later
+  generations naming it are ignored for it), `applyRetire` (each must be
+  the key's current location). `v.loc(key)` (`rehomeKey(gen, key)`,
+  `rehome/<%012d>/<key>`, `parseRehome`, `ParseRehome`), `isDeleted`,
+  `format2`, `retiredBy(key, loc)`, `payloadKind`. The view cache is
+  `view-2.json` once `format2()` (`saveView` removes the other file;
+  `loadView` tries both).
+* Every payload read or write goes through `loc`: push's blob checks
+  and uploads, `putImmutable`, `genComplete(…, loc)` (`finishPush`
+  loads the receipt's view), `download(…, loc)`, `fetchObject(…, key,
+  loc, …)`, `fetchBlob(…, h, loc)`. A missing object is a `staleError`
+  (`notFound`); `e.movedOn(ctx, name, r, rec, err)` reads the
+  generations again and says whether its key moved: `RemotePull` reruns
+  `pullFrom`, `RemotePush` reruns `remotePush` (`movedError` from
+  `loadOwners`), delete and gc rerun, at most `maxStale` (3) times;
+  otherwise it is damage.
+* `e.RemoteDelete(ctx, name, RemoteDeleteOptions{Threads, Worktrees,
+  DryRun, Jobs})` → `RemoteDeleteResult{Read, Gen, Objs
+  []RemoteDeleted{Key, Batches, Here}, PushPending}`;
+  `*RemoteDeleteRefusal{Needed}`; `ErrDeletedOnRemote`,
+  `ErrRemoteRestricted`. `remoteMaintenance` (lock, unrestricted, no
+  journal, `finishPush` or, dry, `livePushIntent`). `remoteReader`
+  (`newRemoteReader`, `fetch`, `each`, `start`: local batches by ID and
+  digest, else staged). Step `remote-delete-gen`.
+  `putImmutable(ctx, r, key, loc, data)` reports an object gone after
+  `PutIfAbsent` found it as a `staleError`, and push's uploads rerun
+  through `movedOn`. Push checks a thread's shares and the worktrees its
+  new events name (`tiedTo`) against the remote's deletions on any
+  remote, not only a restricted one.
+* `e.RemoteGC(ctx, name, RemoteGCOptions{Grace, DryRun, Jobs})` →
+  `RemoteGCResult{Read, Gen, Reachable, Retired, Deleted, Kept
+  []RemoteGCKept{Key, Until}, Unknown, PushPending}`;
+  `remoteReachable` (live batches, starts and the blobs they name, at
+  their locations); `DefaultRemoteGCGrace` (24h). Steps
+  `remote-gc-retire`, `remote-gc-delete`.
+* Push: `publication.skip` (deleted objects: `has`/`publishesLog`
+  false), roots skip them, `--thread`/`--worktree` naming one is
+  `ErrDeletedOnRemote`, `selector.refer` lets `refCredit`, the new
+  `refHandover` and `refAlias` stay IDs and refuses the rest
+  (`RemoteRefusal.DeletedRemote`); a whole push with deletions runs
+  `checkDeletedRefs` (a selector with `onlyDeleted`).
+  `PushResult.DeletedRemote`. Status: `RemoteDeletedRemote` ("deleted on
+  the remote").
+* Tests: `remote_gc_test.go` (delete and gc round trip with the grace,
+  refusals, an unpublished push's objects retired under it, a pull made
+  stale by a delete and gc, every step interrupted, gc concurrent with
+  two machines' pushes and pulls on a folder and the GCS fake, a lost
+  delete answer on GCS, format-2 view rules), `TestRemoteDeleteGCCLI`.
 
 ## How to work
 

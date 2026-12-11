@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -51,6 +52,9 @@ const (
 	remoteConfigFile  = "remote.json"
 	remoteReceiptFile = "receipt.json"
 	remoteViewFile    = "view.json"
+	// remoteView2File caches a view holding format-2 state, which an
+	// older version mustn't read.
+	remoteView2File = "view-2.json"
 )
 
 // Errors of remote commands.
@@ -91,16 +95,19 @@ type RemoteRefusal struct {
 	// that the push or pull would need, each with why and the chain that
 	// reached it (docs/DESIGN.md, "Restricted remotes").
 	OutOfScope []string `json:"out_of_scope,omitempty"`
+	// DeletedRemote are objects deleted on the remote that what the push
+	// would publish needs, each with the reference and its chain.
+	DeletedRemote []string `json:"deleted_remote,omitempty"`
 }
 
 func (r *RemoteRefusal) empty() bool {
-	return len(r.Diverged)+len(r.Conflicts)+len(r.Busy)+len(r.Missing)+len(r.Damaged)+len(r.Crossing)+len(r.OutOfScope) == 0
+	return len(r.Diverged)+len(r.Conflicts)+len(r.Busy)+len(r.Missing)+len(r.Damaged)+len(r.Crossing)+len(r.OutOfScope)+len(r.DeletedRemote) == 0
 }
 
 // onlyBusy reports whether the refusal is for busy objects alone, which
 // a later try may not meet.
 func (r *RemoteRefusal) onlyBusy() bool {
-	return len(r.Busy) > 0 && len(r.Diverged)+len(r.Conflicts)+len(r.Missing)+len(r.Damaged)+len(r.Crossing)+len(r.OutOfScope) == 0
+	return len(r.Busy) > 0 && len(r.Diverged)+len(r.Conflicts)+len(r.Missing)+len(r.Damaged)+len(r.Crossing)+len(r.OutOfScope)+len(r.DeletedRemote) == 0
 }
 
 func (r *RemoteRefusal) Error() string {
@@ -117,6 +124,7 @@ func (r *RemoteRefusal) Error() string {
 	add("damaged", r.Damaged)
 	add("other projects' worktrees", r.Crossing)
 	add("outside the remote's projects", r.OutOfScope)
+	add("deleted on the remote", r.DeletedRemote)
 	return fmt.Sprintf("remote %s %s; %s", r.Op, ErrRemoteRefused, strings.Join(parts, "; "))
 }
 
@@ -211,13 +219,20 @@ type viewBatch struct {
 
 // remoteView is the remote's state at a generation: generations 1 to Gen
 // applied in order. remotes/<name>/view.json caches it at the receipt's
-// generation.
+// generation (view-2.json once it holds format-2 state).
 type remoteView struct {
 	Gen    int64                  `json:"gen"`
 	Digest string                 `json:"digest,omitempty"`
 	Logs   map[string][]viewBatch `json:"logs"`
 	Docs   map[string]doc         `json:"docs"`
 	Starts map[string]string      `json:"starts"`
+	// Deleted are the objects generations deleted, for good.
+	Deleted map[string]deletedObject `json:"deleted,omitempty"`
+	// Retired maps a payload key to the generations that retired its
+	// locations, oldest first; RetireTimes gives those generations'
+	// times.
+	Retired     map[string][]int64  `json:"retired,omitempty"`
+	RetireTimes map[int64]time.Time `json:"retire_times,omitempty"`
 }
 
 func newView() *remoteView {
@@ -235,6 +250,16 @@ func (v *remoteView) clone() *remoteView {
 	for k, s := range v.Starts {
 		c.Starts[k] = s
 	}
+	if v.Deleted != nil {
+		c.Deleted = maps.Clone(v.Deleted)
+	}
+	if v.Retired != nil {
+		c.Retired = map[string][]int64{}
+		for k, rs := range v.Retired {
+			c.Retired[k] = slices.Clone(rs)
+		}
+		c.RetireTimes = maps.Clone(v.RetireTimes)
+	}
 	return c
 }
 
@@ -247,6 +272,10 @@ type generation struct {
 	Logs   map[string]genLog `json:"logs,omitempty"`
 	Docs   map[string]doc    `json:"docs,omitempty"`
 	Starts map[string]string `json:"starts,omitempty"`
+	// Deleted and Retire are format 2's: the objects it deletes, and
+	// the locations it retires.
+	Deleted map[string]deletedObject `json:"deleted,omitempty"`
+	Retire  []string                 `json:"retire,omitempty"`
 }
 
 type genLog struct {
@@ -256,8 +285,14 @@ type genLog struct {
 
 // apply applies generation g, whose bytes hash to digest, to v.
 func (v *remoteView) apply(g *generation, digest string) error {
-	if g.Format != RemoteFormat {
-		return fmt.Errorf("%w: generation %d has format %d, not %d", ErrRemoteChanged, g.Gen, g.Format, RemoteFormat)
+	switch g.Format {
+	case RemoteFormat:
+		if len(g.Deleted) > 0 || len(g.Retire) > 0 {
+			return fmt.Errorf("%w: generation %d of format %d deletes or retires", ErrRemoteChanged, g.Gen, g.Format)
+		}
+	case RemoteFormat2:
+	default:
+		return fmt.Errorf("%w: generation %d has format %d, which this version doesn't read", ErrRemoteChanged, g.Gen, g.Format)
 	}
 	if g.Gen != v.Gen+1 || g.Prev != v.Digest {
 		return fmt.Errorf("%w: generation %d doesn't follow generation %d", ErrRemoteChanged, g.Gen, v.Gen)
@@ -266,13 +301,16 @@ func (v *remoteView) apply(g *generation, digest string) error {
 		if _, _, err := parseLogKey(k); err != nil {
 			return fmt.Errorf("%w: generation %d: %v", ErrRemoteChanged, g.Gen, err)
 		}
-		if len(v.Logs[k]) != l.From {
-			return fmt.Errorf("%w: generation %d extends %s from batch %d, but it has %d", ErrRemoteChanged, g.Gen, k, l.From, len(v.Logs[k]))
-		}
 		for _, b := range l.Batches {
 			if err := remote.CheckKey(b.ID); err != nil || !validSHA(b.SHA) {
 				return fmt.Errorf("%w: generation %d names batch %q", ErrRemoteChanged, g.Gen, b.ID)
 			}
+		}
+		if v.isDeleted(objectOfLog(k)) {
+			continue // a deleted object stays deleted
+		}
+		if len(v.Logs[k]) != l.From {
+			return fmt.Errorf("%w: generation %d extends %s from batch %d, but it has %d", ErrRemoteChanged, g.Gen, k, l.From, len(v.Logs[k]))
 		}
 		v.Logs[k] = append(v.Logs[k], l.Batches...)
 	}
@@ -280,16 +318,28 @@ func (v *remoteView) apply(g *generation, digest string) error {
 		if _, _, err := parseObjectKey(k); err != nil {
 			return fmt.Errorf("%w: generation %d: %v", ErrRemoteChanged, g.Gen, err)
 		}
+		if v.isDeleted(k) {
+			continue
+		}
 		v.Docs[k] = d
 	}
 	for wt, sha := range g.Starts {
 		if !store.HasPrefix(wt, store.PrefixWorktree) || store.CheckObjectID(wt) != nil || !validSHA(sha) {
 			return fmt.Errorf("%w: generation %d names start %q", ErrRemoteChanged, g.Gen, wt)
 		}
+		if v.isDeleted(worktreeKey(wt)) {
+			continue
+		}
 		if old, ok := v.Starts[wt]; ok && old != sha {
 			return fmt.Errorf("%w: generation %d replaces the start of %s", ErrRemoteChanged, g.Gen, wt)
 		}
 		v.Starts[wt] = sha
+	}
+	if err := v.applyDeleted(g); err != nil {
+		return err
+	}
+	if err := v.applyRetire(g); err != nil {
+		return err
 	}
 	v.Gen, v.Digest = g.Gen, digest
 	return nil
@@ -957,11 +1007,24 @@ func (e *Engine) saveReceipt(name string, r *receipt) error {
 	return e.s.WriteJSON(p, r)
 }
 
-// saveView caches the remote's state; a failure only costs a rebuild.
+// saveView caches the remote's state; a failure only costs a rebuild. A
+// view holding format-2 state goes to view-2.json, and view.json is
+// removed, so an older version finds no cache it could use past the
+// first format-2 generation.
 func (e *Engine) saveView(name string, v *remoteView) {
-	p, err := e.remoteFile(name, remoteViewFile)
-	if err == nil {
-		_ = e.s.WriteJSON(p, v)
+	file, other := remoteViewFile, remoteView2File
+	if v.format2() {
+		file, other = other, file
+	}
+	p, err := e.remoteFile(name, file)
+	if err != nil {
+		return
+	}
+	if e.s.WriteJSON(p, v) != nil {
+		return
+	}
+	if q, err := e.remoteFile(name, other); err == nil {
+		_ = e.s.RemoveFile(q)
 	}
 }
 
@@ -984,10 +1047,6 @@ func readGen(ctx context.Context, r remote.Remote, n int64) (*generation, string
 // loadView returns the remote's state at the receipt's generation read
 // to: the cache if it matches, else replayed from generation 1.
 func (e *Engine) loadView(ctx context.Context, name string, r remote.Remote, rec *receipt) (*remoteView, error) {
-	p, err := e.remoteFile(name, remoteViewFile)
-	if err != nil {
-		return nil, err
-	}
 	gen, want := rec.readTo()
 	// The remote must still hold the generation this machine last read:
 	// a folder replaced by another remote mustn't pass for this one.
@@ -1003,9 +1062,15 @@ func (e *Engine) loadView(ctx context.Context, name string, r remote.Remote, rec
 			return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, gen)
 		}
 	}
-	var v remoteView
-	if err := store.ReadJSON(p, &v); err == nil && v.Gen == gen && v.Digest == want && v.Logs != nil && v.Docs != nil && v.Starts != nil {
-		return &v, nil
+	for _, file := range []string{remoteView2File, remoteViewFile} {
+		p, err := e.remoteFile(name, file)
+		if err != nil {
+			return nil, err
+		}
+		var v remoteView
+		if err := store.ReadJSON(p, &v); err == nil && v.Gen == gen && v.Digest == want && v.Logs != nil && v.Docs != nil && v.Starts != nil {
+			return &v, nil
+		}
 	}
 	nv := newView()
 	for n := int64(1); n <= gen; n++ {

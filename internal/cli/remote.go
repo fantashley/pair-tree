@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -26,14 +27,14 @@ A remote is a folder, on this machine or a shared or network file
 system, or a Google Cloud Storage bucket (or a prefix in one), reached
 with Application Default Credentials or a credentials file of its own.
 Its objects are written once and
-never changed;
+never changed (remote gc removes those nothing can name any more);
 numbered generations order the changes. Two machines that both record in
 the same thread or worktree between a push and a pull diverge: pull
 refuses, naming what diverged, and both histories stay as they were.
 See docs/DESIGN.md, "Remotes".`,
 	}
 	cmd.AddCommand(a.remoteAddCommand(), a.remoteListCommand(), a.remoteRemoveCommand(), a.remoteProjectsCommand(),
-		a.remoteCredentialsCommand(), a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand(), a.remoteAutoCommand(), a.remoteAutoRunCommand())
+		a.remoteCredentialsCommand(), a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand(), a.remoteDeleteCommand(), a.remoteGCCommand(), a.remoteAutoCommand(), a.remoteAutoRunCommand())
 	return cmd
 }
 
@@ -423,6 +424,9 @@ the remote.`,
 				}
 			}
 			a.printWithheld(res.Withheld)
+			for _, k := range res.DeletedRemote {
+				fmt.Fprintf(a.stdout, "left out, deleted on the remote: %s\n", k)
+			}
 			return nil
 		},
 	}
@@ -646,7 +650,8 @@ func (a *app) remoteStatusCommand() *cobra.Command {
 		Short: "Compare PairDB with a remote",
 		Long: `Compare every thread, worktree and project with the remote NAME (the
 only remote if there is one): in sync, ahead (push), behind (pull),
-local only (never pushed), diverged, or deleted here. It reads the
+local only (never pushed), diverged, deleted here, or deleted on the
+remote (by pair-tree remote delete, a copy kept here). It reads the
 remote and writes nothing.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -719,7 +724,7 @@ func (a *app) remoteError(err error) error {
 	for _, g := range []struct {
 		what  string
 		items []string
-	}{{"diverged", ref.Diverged}, {"conflicting field", ref.Conflicts}, {"busy", ref.Busy}, {"missing", ref.Missing}, {"damaged", ref.Damaged}, {"another project's worktree", ref.Crossing}, {"out of the remote's projects", ref.OutOfScope}} {
+	}{{"diverged", ref.Diverged}, {"conflicting field", ref.Conflicts}, {"busy", ref.Busy}, {"missing", ref.Missing}, {"damaged", ref.Damaged}, {"another project's worktree", ref.Crossing}, {"out of the remote's projects", ref.OutOfScope}, {"deleted on the remote", ref.DeletedRemote}} {
 		for _, it := range slices.Compact(slices.Sorted(slices.Values(g.items))) {
 			a.diag("  %s: %s", g.what, it)
 		}
@@ -757,4 +762,198 @@ func (a *app) printWithheld(ws []engine.PushInclusion) {
 	for _, w := range ws {
 		fmt.Fprintf(a.stdout, "withheld, out of the remote's projects: %s (%s)\n", w.Key, w.Why)
 	}
+}
+
+func (a *app) remoteDeleteCommand() *cobra.Command {
+	var opts engine.RemoteDeleteOptions
+	cmd := &cobra.Command{
+		Use:   "delete [NAME] (--thread T | --worktree W)... [--dry-run]",
+		Short: "Delete threads and worktrees from a remote, not from this machine",
+		Long: `Delete threads, with the worktrees the remote says they own, and
+worktrees from the remote NAME (the only remote if there is one), so a
+later pair-tree remote gc can remove their history from it.
+
+Nothing changes in this PairDB, and other machines keep their copies:
+afterwards no machine pushes those objects there again (a push leaves
+them out, and refuses one that names them or needs them), pull ignores
+them, and remote status shows a copy as "deleted on the remote". To
+delete a copy too, use pair-tree thread delete.
+
+Delete refuses, naming each reference, while anything the remote keeps
+would need what it deletes: a fork of it, a merge from it, a worktree
+its threads owned or restored, a thread whose events name its
+worktrees. Add those to what it deletes, or leave the object.
+
+--dry-run lists what would go and whether this machine holds history of
+it the remote doesn't, writing nothing. Delete reads every project's
+history, so it refuses on a remote this machine restricts to some
+projects. See docs/DESIGN.md, "Deleting on a remote".`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if opts.Jobs < 1 {
+				return fmt.Errorf("--jobs must be at least 1")
+			}
+			if len(opts.Threads)+len(opts.Worktrees) == 0 {
+				return fmt.Errorf("name what to delete: --thread T or --worktree W")
+			}
+			name, err := a.eng.RemoteName(optName(args))
+			if err != nil {
+				return err
+			}
+			res, err := a.eng.RemoteDelete(cmd.Context(), name, opts)
+			var ref *engine.RemoteDeleteRefusal
+			if errors.As(err, &ref) {
+				if a.json {
+					if perr := a.printJSON(ref); perr != nil {
+						return perr
+					}
+					return quietError{err}
+				}
+				a.diag("remote delete refused, changing nothing: what the remote keeps needs what it would delete")
+				for _, n := range ref.Needed {
+					a.diag("  %s", n)
+				}
+				a.diag("add those to what it deletes, or leave them")
+				return quietError{err}
+			}
+			if err != nil {
+				return a.remoteError(err)
+			}
+			if a.json {
+				return a.printJSON(res)
+			}
+			if res.PushPending {
+				fmt.Fprintf(a.stdout, "an interrupted push is waiting: remote delete (not --dry-run) settles it first\n")
+			}
+			verb := "deleted"
+			if res.DryRun {
+				verb = "would delete"
+			}
+			for _, o := range res.Objs {
+				here := ""
+				switch o.Here {
+				case "same":
+					here = "; kept here"
+				case "more":
+					here = "; kept here, with history the remote doesn't have"
+				case "other":
+					here = "; kept here, with another history"
+				}
+				fmt.Fprintf(a.stdout, "%s %s (%s%s)\n", verb, o.Key, countBatches(o.Batches), here)
+			}
+			if !res.DryRun {
+				fmt.Fprintf(a.stdout, "generation %d of %s deletes them; pair-tree remote gc removes their history\n", res.Gen, name)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringArrayVar(&opts.Threads, "thread", nil, "delete a thread and the worktrees it owns on the remote")
+	cmd.Flags().StringArrayVar(&opts.Worktrees, "worktree", nil, "delete a worktree")
+	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "report what would be deleted, writing nothing")
+	cmd.Flags().IntVar(&opts.Jobs, "jobs", engine.DefaultRemoteJobs, "how many objects to download at once")
+	return cmd
+}
+
+func (a *app) remoteGCCommand() *cobra.Command {
+	var opts engine.RemoteGCOptions
+	cmd := &cobra.Command{
+		Use:   "gc [NAME] [--grace DUR] [--dry-run] [--jobs N]",
+		Short: "Remove from a remote what no generation can name any more",
+		Long: `Remove from the remote NAME (the only remote if there is one) the
+objects no generation can name any more: the history of threads and
+worktrees pair-tree remote delete removed, and what a push uploaded but
+never published.
+
+gc holds no lock on the remote, and other machines push and pull
+meanwhile: it first retires the locations it will remove, with a new
+generation, so nothing reads or writes them again, then removes them.
+A location stays --grace after the generation that retired it (24h by
+default), so a pull that read the remote before then finds what it was
+downloading; one that finds it gone reads the remote again.
+
+--dry-run lists what would be retired, removed and kept, writing
+nothing on the remote. gc reads every project's history, so it refuses
+on a remote this machine restricts to some projects. On Google Cloud
+Storage it needs permission to delete objects, which push and pull
+don't: a second remote name for the same bucket with
+--credentials can carry it. See docs/DESIGN.md, "Remote garbage
+collection".`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if opts.Jobs < 1 {
+				return fmt.Errorf("--jobs must be at least 1")
+			}
+			if opts.Grace < 0 {
+				return fmt.Errorf("--grace can't be negative")
+			}
+			name, err := a.eng.RemoteName(optName(args))
+			if err != nil {
+				return err
+			}
+			res, err := a.eng.RemoteGC(cmd.Context(), name, opts)
+			if err != nil {
+				return a.remoteError(err)
+			}
+			if a.json {
+				return a.printJSON(res)
+			}
+			if res.PushPending {
+				fmt.Fprintf(a.stdout, "an interrupted push is waiting: remote gc (not --dry-run) settles it first\n")
+			}
+			retire, remove := "retired", "removed"
+			if res.DryRun {
+				retire, remove = "would retire", "would remove"
+			}
+			fmt.Fprintf(a.stdout, "%s at generation %d: %d reachable %s\n", name, res.Read, res.Reachable, plural(res.Reachable, "object", "objects"))
+			if len(res.Retired) > 0 {
+				fmt.Fprintf(a.stdout, "%s %s (%s)", retire, objectKinds(res.Retired), plural(len(res.Retired), "location", "locations"))
+				if res.Gen > 0 {
+					fmt.Fprintf(a.stdout, " in generation %d", res.Gen)
+				}
+				fmt.Fprintln(a.stdout)
+			}
+			fmt.Fprintf(a.stdout, "%s %s\n", remove, objectKinds(res.Deleted))
+			if len(res.Kept) > 0 {
+				until := res.Kept[0].Until
+				for _, k := range res.Kept {
+					if k.Until.After(until) {
+						until = k.Until
+					}
+				}
+				var keys []string
+				for _, k := range res.Kept {
+					keys = append(keys, k.Key)
+				}
+				fmt.Fprintf(a.stdout, "kept for the grace: %s (all can go by %s)\n", objectKinds(keys), until.Local().Format(time.RFC3339))
+			}
+			for _, k := range res.Unknown {
+				fmt.Fprintf(a.stdout, "left alone: %s\n", k)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().DurationVar(&opts.Grace, "grace", engine.DefaultRemoteGCGrace, "keep a retired location this long after the generation that retired it")
+	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "report what would be retired and removed, writing nothing on the remote")
+	cmd.Flags().IntVar(&opts.Jobs, "jobs", engine.DefaultRemoteJobs, "how many objects to download or remove at once")
+	return cmd
+}
+
+// objectKinds counts remote objects by kind: "3 blobs, 1 start, 2
+// batches".
+func objectKinds(keys []string) string {
+	var blobs, starts, batches int
+	for _, k := range keys {
+		if _, key, ok := engine.ParseRehome(k); ok {
+			k = key
+		}
+		switch {
+		case strings.HasPrefix(k, "blobs/"):
+			blobs++
+		case strings.HasSuffix(k, "/start"):
+			starts++
+		default:
+			batches++
+		}
+	}
+	return fmt.Sprintf("%d %s, %d %s, %d %s", blobs, plural(blobs, "blob", "blobs"), starts, plural(starts, "start", "starts"), batches, plural(batches, "batch", "batches"))
 }

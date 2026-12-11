@@ -1,6 +1,7 @@
 // Package remote is the storage interface behind PairDB remotes: a flat
-// namespace of immutable objects that are created once and never changed
-// or removed. The replication model on top of it (generations, batch
+// namespace of immutable objects that are created once and never
+// changed; only remote garbage collection removes one, once nothing can
+// name it. The replication model on top of it (generations, batch
 // objects, receipts) lives in the engine; see docs/DESIGN.md, "Remotes".
 //
 // A backend implements Remote. Every backend runs the conformance suite
@@ -40,6 +41,10 @@ type Remote interface {
 	// segments: "w/a" lists "w/a/x", not "w/ab/x"), sorted. An empty
 	// prefix lists every key.
 	List(ctx context.Context, prefix string) ([]string, error)
+	// Delete removes the object key, if it exists: a missing key isn't
+	// an error, and nothing below key is touched. Once it returns, the
+	// removal is durable.
+	Delete(ctx context.Context, key string) error
 }
 
 // MaxKeyLen bounds a key's length.

@@ -13,7 +13,10 @@ const (
 	RemoteBoth        = "ahead, behind" // both, without diverging: pull, then push
 	RemoteDiverged    = "diverged"
 	RemoteDeletedHere = "deleted here"
-	RemoteLocalOnly   = "local only" // the remote has never held it: push (or keep it private)
+	// RemoteDeletedRemote is an object a remote delete removed from the
+	// remote that this machine still holds.
+	RemoteDeletedRemote = "deleted on the remote"
+	RemoteLocalOnly     = "local only" // the remote has never held it: push (or keep it private)
 )
 
 // RemoteObjectStatus is one thread, worktree or project compared with a
@@ -144,6 +147,8 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 		local := db.has(k)
 		var ahead, behind bool
 		switch {
+		case !onRemote && view.isDeleted(k):
+			o.State = RemoteDeletedRemote
 		case !onRemote:
 			o.State = RemoteLocalOnly
 		case !local:

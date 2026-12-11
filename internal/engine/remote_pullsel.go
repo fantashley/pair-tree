@@ -205,7 +205,7 @@ func (e *Engine) loadOwners(ctx context.Context, name string, r remote.Remote, n
 		work = append(work, todo{id: id, from: len(ot.Batches), local: local[:c]})
 	}
 	if len(need.batches) > 0 {
-		if err := e.download(ctx, r, need, dl, jobs); err != nil {
+		if err := e.download(ctx, r, need, dl, jobs, nv.loc); err != nil {
 			return nil, err
 		}
 	}
@@ -253,7 +253,7 @@ func (e *Engine) loadOwners(ctx context.Context, name string, r remote.Remote, n
 					}
 				}
 				if len(more.batches) > 0 {
-					if err := e.download(ctx, r, more, dl, jobs); err != nil {
+					if err := e.download(ctx, r, more, dl, jobs, nv.loc); err != nil {
 						return nil, err
 					}
 				}

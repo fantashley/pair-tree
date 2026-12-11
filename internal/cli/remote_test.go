@@ -344,3 +344,52 @@ func TestCredentialsPath(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoteDeleteGCCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	r.Git("remote", "add", "origin", "https://example.com/team/proj.git")
+	shared := filepath.Join(t.TempDir(), "shared")
+	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "a"))
+	out, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt := strings.TrimSpace(out)
+	out, _ = mustRun(t, "thread", "create", "--title", "to delete", "--worktree", wt)
+	thread := strings.TrimSpace(out)
+	out, _ = mustRun(t, "thread", "create", "--title", "kept")
+	kept := strings.TrimSpace(out)
+	mustRun(t, "remote", "add", "shared", shared)
+	mustRun(t, "remote", "push", "--all")
+
+	mustFail(t, "--thread T or --worktree W", "remote", "delete")
+	out, _ = mustRun(t, "remote", "delete", "--thread", thread, "--dry-run")
+	if !strings.Contains(out, "would delete t/"+thread) || !strings.Contains(out, "would delete w/"+wt) || !strings.Contains(out, "kept here") {
+		t.Fatalf("dry run:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "delete", "--thread", thread)
+	if !strings.Contains(out, "deleted t/"+thread) || !strings.Contains(out, "generation 2") {
+		t.Fatalf("delete:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "status", "-v")
+	if !strings.Contains(out, "deleted on the remote") || !strings.Contains(out, kept) {
+		t.Fatalf("status:\n%s", out)
+	}
+	mustFail(t, "deleted on the remote", "remote", "push", "--thread", thread)
+	out, _ = mustRun(t, "remote", "push", "--all")
+	if !strings.Contains(out, "left out, deleted on the remote: t/"+thread) {
+		t.Fatalf("push:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "gc", "--dry-run")
+	if !strings.Contains(out, "would retire") || !strings.Contains(out, "would remove 0 blobs") {
+		t.Fatalf("gc dry run:\n%s", out)
+	}
+	out, _ = mustRun(t, "--json", "remote", "gc", "--grace", "0s")
+	var res engine.RemoteGCResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil || res.Gen != 3 || len(res.Deleted) == 0 || len(res.Deleted) != len(res.Retired) {
+		t.Fatalf("gc: %s (%v)", out, err)
+	}
+	out, _ = mustRun(t, "remote", "gc")
+	if !strings.Contains(out, "removed 0 blobs, 0 starts, 0 batches") {
+		t.Fatalf("gc again:\n%s", out)
+	}
+	mustFail(t, "negative", "remote", "gc", "--grace", "-1s")
+}

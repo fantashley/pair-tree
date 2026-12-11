@@ -448,15 +448,15 @@ func (st *pullStage) sync() error {
 	return nil
 }
 
-// fetchObject downloads the object at key into objects/, checking it
-// against digest as it arrives.
-func (st *pullStage) fetchObject(ctx context.Context, r remote.Remote, key, digest, what string) error {
+// fetchObject downloads the object at key, from its location loc, into
+// objects/, checking it against digest as it arrives.
+func (st *pullStage) fetchObject(ctx context.Context, r remote.Remote, key, loc, digest, what string) error {
 	if !validSHA(digest) {
 		return fmt.Errorf("%w: %s has an invalid digest", ErrRemoteChanged, what)
 	}
-	rc, err := r.Get(ctx, key)
+	rc, err := r.Get(ctx, loc)
 	if err != nil {
-		return fmt.Errorf("reading %s: %w", what, err)
+		return notFound(key, loc, fmt.Errorf("reading %s: %w", what, err))
 	}
 	defer rc.Close()
 	f, err := st.temp()
@@ -530,13 +530,13 @@ func (t *teeReader) ReadByte() (byte, error) {
 // fetchBlob downloads the blob named h into blobs/: its stored form, as
 // received, inflated as it arrives into a SHA-256 that must give h, the
 // zlib stream ending cleanly with nothing after it.
-func (st *pullStage) fetchBlob(ctx context.Context, r remote.Remote, h string) error {
+func (st *pullStage) fetchBlob(ctx context.Context, r remote.Remote, h, loc string) error {
 	if !validHash(h) {
 		return fmt.Errorf("%w: invalid blob hash %q", ErrRemoteChanged, h)
 	}
-	rc, err := r.Get(ctx, blobKey(h))
+	rc, err := r.Get(ctx, loc)
 	if err != nil {
-		return fmt.Errorf("reading blob %s: %w", h, err)
+		return notFound(blobKey(h), loc, fmt.Errorf("reading blob %s: %w", h, err))
 	}
 	defer rc.Close()
 	f, err := st.temp()
@@ -597,9 +597,10 @@ func (st *pullStage) fetchBlob(ctx context.Context, r remote.Remote, h string) e
 	return nil
 }
 
-// download stages what need names, jobs objects at once, verifying each
-// digest and blob hash: see docs/DESIGN.md, "Staging".
-func (e *Engine) download(ctx context.Context, r remote.Remote, need *pullNeed, st *pullStage, jobs int) error {
+// download stages what need names, jobs objects at once, each from its
+// location (loc), verifying each digest and blob hash: see
+// docs/DESIGN.md, "Staging".
+func (e *Engine) download(ctx context.Context, r remote.Remote, need *pullNeed, st *pullStage, jobs int, loc func(string) string) error {
 	type object struct {
 		kind byte // 'b' batch, 's' start, 'o' blob
 		key  string
@@ -622,18 +623,18 @@ func (e *Engine) download(ctx context.Context, r remote.Remote, need *pullNeed, 
 			if st.hasObject(d) {
 				return nil
 			}
-			err = st.fetchObject(ctx, r, o.key, d, o.key)
+			err = st.fetchObject(ctx, r, o.key, loc(o.key), d, o.key)
 		case 's':
 			d := need.starts[o.key]
 			if st.hasObject(d) {
 				return nil
 			}
-			err = st.fetchObject(ctx, r, startKey(o.key), d, "the start of "+o.key)
+			err = st.fetchObject(ctx, r, startKey(o.key), loc(startKey(o.key)), d, "the start of "+o.key)
 		default:
 			if st.hasBlob(o.key) {
 				return nil
 			}
-			err = st.fetchBlob(ctx, r, o.key)
+			err = st.fetchBlob(ctx, r, o.key, loc(blobKey(o.key)))
 		}
 		if err != nil {
 			return err

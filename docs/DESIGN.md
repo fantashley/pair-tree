@@ -5216,8 +5216,10 @@ that is a segment prefix of another (`a` and `a/b`); a folder can't hold
 both and refuses the second, while a backend that can (GCS) may accept
 it.
 
-* **Folder backend**: objects at `DIR/o/<key>`. A delete unlinks the
-  file and fsyncs its folder, also when the file is already gone and the
+* **Folder backend**: objects at `DIR/o/<key>`. A delete opens each
+  folder from `DIR/o` down to the object's without following a link (a
+  link swapped in for one can't send it outside the remote or to
+  another object), unlinks the file there and fsyncs that folder, also when the file is already gone and the
   folder exists (an earlier delete may have stopped before its fsync);
   empty folders stay, and a key that is a folder of other objects is no
   object, and deletes nothing. A put writes a temporary
@@ -5457,8 +5459,10 @@ nothing in this PairDB, and other machines keep their copies:
    folder](#staging)), and refuses, naming each, when
    * a kept object names a worktree of the set: a `fork_origin`; an
      edit's or merge record's `src` or merge `base`; any thread event's
-     `worktree`, `heads` key, or a revert's `detached` or `left` entry;
-     or a thread's `shares`;
+     `worktree` (with a `head` or without: a restricted remote places a
+     thread in a project by the worktrees its events name), `heads` key,
+     or a revert's `detached` or `left` entry; or a thread's `shares`;
+   * a worktree of the set is owned on the remote by a thread it keeps;
    * a kept thread's `parent` is a thread of the set;
    * a thread of the set changed the ownership of a kept worktree, or
      restored one: an attach or detach of it with a `head`, a `heads` key
@@ -5473,8 +5477,7 @@ nothing in this PairDB, and other machines keep their copies:
    elsewhere) is placed in a project by deleted history. What already
    stays an ID ([Push selections](#push-selections)) stays one: an other
    edit's or merge record's credit (`thread`), a handover's `from` and
-   `to`, a fork's copied events (a `worktree` without a `head`), a
-   revert's `guests`, and commit-alias spans (a span naming a deleted
+   `to`, a revert's `guests`, and commit-alias spans (a span naming a deleted
    worktree no longer resolves, as for any alias whose record is gone).
    A refusal names what to add (a fork, the other conversations of a
    worktree, a worktree no thread owns now) or leave.
@@ -5488,8 +5491,9 @@ nothing in this PairDB, and other machines keep their copies:
 5. Save the receipt's `read` at `M+1`, as a push does.
 
 A delete is one generation: no intent, journal or local write but the
-receipt. `--dry-run` writes nothing, here or on the remote: it doesn't
-settle an interrupted push (it says one is waiting, and reads the
+receipt (and what it downloads into the staging folder, which a later
+pull uses or removes). `--dry-run` writes nothing on the remote, and
+here only those downloads: it doesn't settle an interrupted push (it says one is waiting, and reads the
 generations from the receipt's), and prints the generation read, the
 set with each log's batches, the references that refuse it, and, for
 each object of the set this machine holds, whether its copy here has
@@ -5569,15 +5573,14 @@ the receipt's `read`, which recovery would take for a finished pull):
    generation made a location there: an upload that arrived after its
    key moved).
 3. **Retire.** If any listed object is an unreachable location, create
-   generation `M+1`, of format 2, retiring every one of them. If another
+   generation `M+1`, of format 2, retiring every one of them, and save
+   the receipt's `read` there (as a push does) and the view. If another
    machine took the number, go back to step 1 (at most eight times).
    Then each of them is dead.
 4. **Sweep**: delete the dead objects, `--jobs` at a time, except those
    a generation retired less than `--grace` ago (24 hours by default; its
    `time`); a dead object no generation retired goes at once. Deleting
    one that is already gone is done.
-5. Save the receipt's `read` at the generation it created (as a push
-   does), and the view.
 
 **Why nothing live is deleted.** Every generation is created with one
 create-if-absent of the next number, by a writer that read every

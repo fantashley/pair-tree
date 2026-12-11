@@ -11,6 +11,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/fantashley/pair-tree/internal/remote"
 	"github.com/fantashley/pair-tree/internal/store"
 )
 
@@ -328,6 +329,21 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 			return nil, err
 		}
 	}
+	// A pull that finds an object gone that a later generation moved
+	// (a remote gc after a delete) reads the remote again
+	// (docs/DESIGN.md, "Remote garbage collection", Stale readers).
+	for stale := 0; ; stale++ {
+		out := *res
+		got, err := e.pullFrom(ctx, name, c, r, rec, opts, &out)
+		if err != nil && stale < maxStale && e.movedOn(ctx, name, r, rec, err) {
+			continue
+		}
+		return got, err
+	}
+}
+
+// pullFrom runs a pull from the remote's state on, once: see RemotePull.
+func (e *Engine) pullFrom(ctx context.Context, name string, c *RemoteConfig, r remote.Remote, rec *receipt, opts PullOptions, res *PullResult) (*PullResult, error) {
 	view, err := e.loadView(ctx, name, r, rec)
 	if err != nil {
 		return nil, err
@@ -474,7 +490,7 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 			if dl.has(need) {
 				return nil, fmt.Errorf("pulling from %s: the plan needs what it has downloaded", name)
 			}
-			if err := e.download(ctx, r, need, dl, opts.Jobs); err != nil {
+			if err := e.download(ctx, r, need, dl, opts.Jobs, nv.loc); err != nil {
 				return nil, err
 			}
 		}

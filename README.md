@@ -765,6 +765,34 @@ pull cover, so other projects' history on the remote doesn't stop it. Remote obj
 and never changed, so a push interrupted anywhere is finished by running
 it again.
 
+**Deleting from a remote.** Deleting a thread here never touches a
+remote. `remote delete` removes threads (with the worktrees they own
+there) or worktrees from the remote, leaving every machine's copy alone;
+`remote gc` then removes their history, and anything a push uploaded but
+never published, from the remote:
+
+```console
+$ pair-tree remote delete --thread thread_4h7d2k9m1x0q --dry-run
+would delete t/thread_4h7d2k9m1x0q (12 batches in 1 log; kept here)
+would delete w/wt_5p2n8r3c6v1b (40 batches in 1 log; kept here)
+$ pair-tree remote delete --thread thread_4h7d2k9m1x0q
+$ pair-tree remote gc --dry-run
+$ pair-tree remote gc
+```
+
+After a delete, no machine pushes those objects there again (`remote
+status` shows a copy as `deleted on the remote`), and pull ignores
+them. Delete refuses while what the remote keeps needs what it would
+delete (a fork of the thread, a merge from its worktree): it names each,
+so you can add them or leave the thread. gc runs while other machines
+push and pull: it first retires what it will remove, with a new
+generation, then removes it once `--grace` (24 hours by default) has
+passed, so a pull that read the remote just before still finds what it
+downloads. Both need a version of Pairtree with remote delete on every
+machine using the remote: an older one refuses the remote from the first
+delete or gc on (update it, then push and pull as usual). Neither runs on
+a remote this machine restricts to some projects.
+
 **Divergence is never merged silently.** If both machines record in the
 same thread or worktree between a push and a pull, their logs diverge:
 pull refuses, naming them, and changes nothing; each machine keeps its
@@ -807,7 +835,8 @@ removed once a pull completes.
 change. Push and pull transfer 16 objects at a time; `--jobs N` changes
 that. `remote list` and `remote remove NAME` manage the remotes
 (removing one leaves its folder or bucket alone). `pair-tree gc` doesn't
-delete the remote's copy of anything. See [docs/DESIGN.md, "Remotes"](docs/DESIGN.md#remotes).
+delete the remote's copy of anything (`remote delete` and `remote gc`
+do). See [docs/DESIGN.md, "Remotes"](docs/DESIGN.md#remotes).
 
 ### Following your code: automatic push and pull
 
@@ -879,14 +908,20 @@ $ gcloud storage buckets create gs://my-pairtree --location=us-central1 \
 ```
 
 Threads hold your conversations, so keep it private, and keep the prefix
-out of any lifecycle rule that deletes objects: a remote never deletes,
-and a missing object breaks every machine's pull. Object versioning,
-soft delete and the storage class don't matter.
+out of any lifecycle rule that deletes objects: only `remote gc` may
+delete, and an object missing otherwise breaks every machine's pull. The
+storage class doesn't matter; object versioning and soft delete (on by
+default, for seven days) keep what `remote gc` removes, and bill for it,
+until their retention ends.
 
 **Permissions.** Whoever uses the remote needs to create, read and list
 objects: `roles/storage.objectCreator` and `roles/storage.objectViewer`
 on the bucket. Neither can delete or overwrite, so a principal holding
-only these can add to the remote but never damage it.
+only these can add to the remote but never damage it. `remote gc` also
+needs to delete objects (`storage.objects.delete`, in
+`roles/storage.objectAdmin`): give that to one principal, and on the
+machine that runs gc, add the bucket a second time under another name
+with that principal's `--credentials`, used only for `remote gc`.
 
 ```console
 $ gcloud storage buckets add-iam-policy-binding gs://my-pairtree \

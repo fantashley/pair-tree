@@ -87,3 +87,101 @@ func TestFolderCreate(t *testing.T) {
 		t.Fatal("put below an object succeeded")
 	}
 }
+
+// A link swapped in for an object's folder never sends a delete outside
+// the remote.
+func TestFolderDeleteNoFollow(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.Join(t.TempDir(), "remote")
+	f, err := remote.CreateFolder(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.PutIfAbsent(ctx, "w/a/b", bytes.NewReader([]byte("b"))); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "b")
+	if err := os.WriteFile(victim, []byte("not the remote's"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := filepath.Join(dir, "o", "w", "a")
+	if err := os.RemoveAll(a); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, a); err != nil {
+		t.Fatal(err)
+	}
+	// It removes nothing outside: the link is no folder of objects.
+	_ = f.Delete(ctx, "w/a/b")
+	if _, err := os.Stat(victim); err != nil {
+		t.Fatalf("the file outside the remote is gone: %v", err)
+	}
+	// A link higher up, with the folder below it outside.
+	if err := os.Mkdir(filepath.Join(outside, "a"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	deeper := filepath.Join(outside, "a", "b")
+	if err := os.WriteFile(deeper, []byte("not the remote's"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w := filepath.Join(dir, "o", "w")
+	if err := os.RemoveAll(w); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, w); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Delete(ctx, "w/a/b")
+	if _, err := os.Stat(deeper); err != nil {
+		t.Fatalf("the file outside the remote is gone: %v", err)
+	}
+	// A link to another object's folder, inside the remote.
+	g, err := remote.CreateFolder(filepath.Join(t.TempDir(), "remote"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{"w/a/b", "w/x/b"} {
+		if _, err := g.PutIfAbsent(ctx, k, bytes.NewReader([]byte(k))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ga := filepath.Join(g.Dir(), "o", "w", "a")
+	if err := os.RemoveAll(ga); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("x", ga); err != nil {
+		t.Fatal(err)
+	}
+	_ = g.Delete(ctx, "w/a/b")
+	if ok, err := g.Exists(ctx, "w/x/b"); err != nil || !ok {
+		t.Fatalf("w/x/b deleted through a link: %v, %v", ok, err)
+	}
+	// DIR/o itself replaced by a link.
+	h, err := remote.CreateFolder(filepath.Join(t.TempDir(), "remote"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.PutIfAbsent(ctx, "w/a/b", bytes.NewReader([]byte("b"))); err != nil {
+		t.Fatal(err)
+	}
+	elsewhere := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(elsewhere, "w", "a"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	far := filepath.Join(elsewhere, "w", "a", "b")
+	if err := os.WriteFile(far, []byte("not the remote's"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ho := filepath.Join(h.Dir(), "o")
+	if err := os.RemoveAll(ho); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, ho); err != nil {
+		t.Fatal(err)
+	}
+	_ = h.Delete(ctx, "w/a/b")
+	if _, err := os.Stat(far); err != nil {
+		t.Fatalf("the file outside the remote is gone: %v", err)
+	}
+}

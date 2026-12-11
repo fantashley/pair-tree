@@ -1001,24 +1001,52 @@ func (g *GCS) Occupied(ctx context.Context) (bool, error) {
 	return len(names) > 0, err
 }
 
-// deleteObject removes the object at key (tests only: the remote is
-// append-only).
-func (g *GCS) deleteObject(ctx context.Context, key string) error {
+// Delete implements Remote: DELETE on the object, retried as a read is.
+// A 404, also after an attempt whose answer was lost, means it is gone.
+func (g *GCS) Delete(ctx context.Context, key string) error {
 	name, err := g.name(key)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, g.objectURL(name, url.Values{}), nil)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	resp, err := g.client.Do(req)
-	if err != nil {
-		return err
+	u := g.objectURL(name, url.Values{})
+	rt := retrier{p: g.retry}
+	var last error
+	for {
+		resp, cancel, err := g.attempt(ctx, g.retry.Attempt, func(actx context.Context) (*http.Request, error) {
+			return http.NewRequestWithContext(actx, http.MethodDelete, u, nil)
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if !transientErr(err) {
+				return fmt.Errorf("gcs delete %s: %w", name, err)
+			}
+			last = err
+		} else {
+			switch {
+			case resp.StatusCode/100 == 2, resp.StatusCode == http.StatusNotFound:
+				drain(resp)
+				cancel()
+				return nil
+			case retryableStatus(resp.StatusCode):
+				last = answerError("delete", name, resp)
+				cancel()
+			default:
+				gerr := answerError("delete", name, resp)
+				cancel()
+				return gerr
+			}
+		}
+		more, err := rt.next(ctx)
+		if err != nil {
+			return err
+		}
+		if !more {
+			return fmt.Errorf("gcs delete %s: giving up after %d attempts: %w", name, rt.n, last)
+		}
 	}
-	if resp.StatusCode/100 != 2 && resp.StatusCode != http.StatusNotFound {
-		return answerError("delete", name, resp)
-	}
-	drain(resp)
-	return nil
 }

@@ -210,6 +210,72 @@ func Run(t *testing.T, newRemote func(t *testing.T) remote.Remote) {
 		check("t", "t/x/b/1")
 	})
 
+	t.Run("Delete", func(t *testing.T) {
+		r := newRemote(t)
+		put(t, r, "w/a/b", []byte("b"))
+		put(t, r, "w/a/bc", []byte("bc"))
+		put(t, r, "w/x/y/z", []byte("z"))
+		if err := r.Delete(ctx, "w/a/b"); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		if _, err := r.Get(ctx, "w/a/b"); !errors.Is(err, remote.ErrNotFound) {
+			t.Fatalf("Get after Delete: %v", err)
+		}
+		if ok, err := r.Exists(ctx, "w/a/b"); err != nil || ok {
+			t.Fatalf("Exists after Delete = %v, %v", ok, err)
+		}
+		if got, err := r.List(ctx, "w"); err != nil || !slices.Equal(got, []string{"w/a/bc", "w/x/y/z"}) {
+			t.Fatalf("List after Delete = %q, %v", got, err)
+		}
+		// Missing keys, and a key with objects below it, are no objects:
+		// deleting them succeeds and removes nothing.
+		for _, k := range []string{"w/a/b", "w/nothing", "w/x/y", "w/x", "w/a/bc/under"} {
+			if err := r.Delete(ctx, k); err != nil {
+				t.Fatalf("Delete(%q): %v", k, err)
+			}
+		}
+		if got := get(t, r, "w/x/y/z"); string(got) != "z" {
+			t.Fatalf("w/x/y/z = %q", got)
+		}
+		if got := get(t, r, "w/a/bc"); string(got) != "bc" {
+			t.Fatalf("w/a/bc = %q", got)
+		}
+		// A put after a delete creates the object again.
+		if !put(t, r, "w/a/b", []byte("again")) {
+			t.Fatal("put after Delete didn't create")
+		}
+		if got := get(t, r, "w/a/b"); string(got) != "again" {
+			t.Fatalf("w/a/b = %q", got)
+		}
+		if err := r.Delete(ctx, "A"); !errors.Is(err, remote.ErrBadKey) {
+			t.Fatalf("Delete(A): %v", err)
+		}
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		if err := r.Delete(cctx, "w/a/b"); err == nil {
+			t.Fatal("Delete with a cancelled context succeeded")
+		}
+		// Concurrent deletes of one key all succeed.
+		var wg sync.WaitGroup
+		errs := make([]error, 8)
+		for i := range errs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[i] = r.Delete(ctx, "w/a/b")
+			}()
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				t.Fatalf("concurrent Delete: %v", err)
+			}
+		}
+		if ok, err := r.Exists(ctx, "w/a/b"); err != nil || ok {
+			t.Fatalf("Exists after concurrent deletes = %v, %v", ok, err)
+		}
+	})
+
 	t.Run("InvalidKeys", func(t *testing.T) {
 		r := newRemote(t)
 		for _, k := range []string{"", "/a", "a/", "a//b", "A", "a/../b", "./a", "a b", "a\\b", "é"} {
