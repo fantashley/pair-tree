@@ -3842,9 +3842,11 @@ selections](#pull-selections) choose), as one transaction:
 
 1. **Download**, holding no PairDB lock: the new generations (checking
    their `prev`), then the batch objects, start objects and blobs the
-   objects it brings in name that PairDB lacks, verifying each digest and
-   blob hash, `--jobs` at a time (16 by default); the first that fails
-   cancels the others and stops the pull, writing nothing. This slice keeps them in memory.
+   objects it brings in name that PairDB lacks, `--jobs` at a time (16 by
+   default), each streamed into the remote's [staging
+   folder](#staging) and verified before it is used; the first that fails
+   cancels the others and stops the pull, writing nothing but staged
+   objects. What an earlier attempt staged isn't downloaded again.
 2. **Plan**, holding the blob guard **exclusive**: no lock set, hook, sync,
    watch iteration or gc runs meanwhile, and commands that read blobs wait.
    * **Logs.** For each log of an object it brings in, the local log must
@@ -3885,12 +3887,17 @@ selections](#pull-selections) choose), as one transaction:
    `--theirs`), busy object or failed check refuses the whole pull,
    writing nothing, and names the IDs (and fields); see
    [Divergence](#divergence) and [Conflicting fields](#conflicting-fields).
-3. **Store the blobs** downloaded (durable before the journal names
+3. **Stage and store.** Make the staging folder durable: every batch and
+   start the journal will name is a staged object (the plan stages those
+   it makes itself, a split's forks and rewrites and a combined alias
+   log's re-encoded batches, as it makes them). Then move the staged
+   blobs the plan needs into `blobs/` (durable before the journal names
    records that need them).
 4. **Write the journal**, `remotes/pull-pending.json`: the remote, the
-   generation it pulls to, and the whole plan, the new batches' records and
-   start objects included, so finishing it needs neither the remote nor
-   anything but PairDB. It is written and fsynced like any document.
+   generation it pulls to, and the whole plan, naming each new batch and
+   start object by its ID and digest (the staged object holding it), so
+   finishing it needs neither the remote nor anything but PairDB. It is
+   written and fsynced like any document.
 5. **Apply**: write `start.json` of each new worktree; append each log's
    new batches in order, each with its own batch ID and records; write the
    merged fields, a new worktree's `worktree.json` and a new thread's
@@ -3898,9 +3905,9 @@ selections](#pull-selections) choose), as one transaction:
    with no `root`).
 6. **Make it durable**: fsync every log it appended to and its folder
    (`Log.Sync`), as sync's recovery does for a batch it finds; then save
-   the receipt and remove the journal. Blobs the plan found already in
-   PairDB are fsynced with those it stored (step 3), since a writer that
-   died may have left one not yet durable.
+   the receipt and remove the journal, and then the staging folder. Blobs
+   the plan found already in PairDB are fsynced with those it stored
+   (step 3), since a writer that died may have left one not yet durable.
 
 **An interrupted pull** leaves the journal. While it exists, every command
 that takes PairDB's locks or the blob guard (every lock set, hook, sync,
@@ -3922,8 +3929,10 @@ the guard, or look for the journal, holding the remote's lock, which a
 pull writing one holds too.) Otherwise
 it fsyncs the journal's folder first, then, for each log, the local
 batches from the planned starting position must be a prefix of the
-planned ones (same IDs and digests), which it completes; anything else
-is damage, and it stops. Then steps 5 and 6. So no local writer ever appends to a half-pulled log, and no reader
+planned ones (same IDs and digests), which it completes, reading each
+batch from the staging folder and checking its digest; anything else (a
+staged object missing or different included) is damage, and it stops.
+Then steps 5 and 6. So no local writer ever appends to a half-pulled log, and no reader
 that takes locks sees half a pull; commands that read without locks
 (`status`, `thread show`, `thread list`) may, as they may see a revert half
 done.
@@ -3943,6 +3952,101 @@ What else pull leaves alone:
   the sessions bound to it on this machine at the next hook (see [Revert and
   agent sessions](#revert-and-agent-sessions)); pull refuses while one holds
   a live lease, so none is cut off mid-turn.
+
+### Staging
+
+A pull's downloads go to disk, not memory, so a pull of any size runs in
+bounded memory, and an interrupted or refused one is resumed without
+downloading again what arrived.
+
+**The folder** is `remotes/<name>/staging/`, one per remote, used only
+while the remote's lock is held: by a pull of that remote (automatic ones
+included) and the recovery of its journal, which hold it throughout, and
+by a selected push indexing ownership ([Pull
+selections](#pull-selections)):
+
+```
+staging/blobs/<sha256>      a blob, in its stored form (zlib), as received
+staging/objects/<sha256>    a batch or start object, named by its digest
+staging/tmp/                objects being written
+```
+
+Both kinds are content-addressed: a batch object is named by the digest
+the generations give it (the SHA-256 of its bytes), a start object by its
+start digest, a blob by its hash. So a staged object can be shared by
+attempts, and a stale one is harmless.
+
+**Download.** Each object is streamed from the remote into a file in
+`tmp/`, read to its end (so a backend that checks a checksum at the end,
+as GCS does, has checked it), and verified while it is written: a batch or
+start object by the SHA-256 of its bytes; a blob by inflating it as it
+arrives into a SHA-256 that must give its name, the zlib stream ending
+cleanly (its checksum included) with no byte after it. Only then is the
+file fsynced and renamed to its name, so a staged name is always whole and
+verified. A failure removes its temporary file. Each transfer holds a copy
+buffer and an inflate window, whatever the object's size; no PairDB lock
+is held.
+
+**Planning reads the staged objects.** A log's new remote batches are
+known by ID and digest; their records are read from `objects/` one batch
+at a time (and the digest checked again) by whatever needs them: the
+ownership index (Pull selections), a selection's references, combining
+alias logs, the references, blobs and event numbers the plan checks, and
+the replay check, which holds one worktree's state at a time. Blobs are
+never read: the plan only asks whether one is staged, or already in
+`blobs/`. The batches and starts a plan derives from local history (a
+split's forks and rewrites, a combined alias log's re-encoded batches)
+are written to `objects/` as each is made, and kept only by ID and
+digest: every plan stages its own, a dry run's and one that is refused
+or planned again included; they are content-addressed like the rest,
+and go with the folder.
+
+**Into PairDB.** Holding the guard exclusive, after the plan (step 3):
+`objects/` and the folders above it are fsynced. Each
+staged blob the plan needs and PairDB lacks is renamed into `blobs/` (its
+bytes were fsynced when staged), and the shards are fsynced as for any
+stored blob: no copy, and no second footprint. A blob enters `blobs/` only
+here, in the hold that writes the journal naming its records; if the pull
+stops between the two, the blobs moved are unreferenced, and gc collects
+them as any (a rerun finds them in `blobs/`, or downloads them again).
+
+**The journal** names every batch by its ID and digest and every start by
+its digest, the staged object holding each; applying it, and recovering
+it, read each from `objects/`, checking its digest, without the remote. A
+journal written before staging (the batches' records and the starts
+inline) still reads and applies. The staged form's `logs` is an object
+(`{"staged": [...]}`), which an older version refuses to read, so it
+never applies a journal it can't finish; its commands still refuse while
+the journal exists.
+
+**Cleanup.** A pull that applies a journal (its own, or an interrupted
+one it finishes) removes the staging folder once the journal's removal
+is durable (its folder fsynced), still holding the remote's lock. A pull
+that finds nothing to bring in removes it only after reading, under the
+remote's lock, that no journal of that remote exists: one a pull of it
+left (it may have stopped after applying enough that nothing is behind)
+names staged objects, and the folder stays until that journal is
+finished. A dry run never removes it. At
+the start of a pull, `tmp/` is cleared, and the rest kept: after a failed
+download, an interruption, a refusal (an automatic pull that met a busy
+thread retries later; a diverged one is run again with `--fork`) or a dry
+run, the next pull uses what is staged and downloads only the rest.
+`remote status` shows a staging folder that isn't empty (its objects and
+bytes), and `remote remove` removes it with the rest of the remote's
+folder.
+
+**gc** never reads `remotes/`: staged objects are neither roots nor
+candidates, and staging needs no guard, since nothing names a staged blob.
+gc still refuses while a journal exists.
+
+**Memory.** Downloads hold `--jobs` transfers' buffers; planning and
+applying hold one batch's records and one worktree's state at a time;
+file contents never enter memory, and the journal names its payloads
+instead of holding them. What still grows with the number of objects
+rather than their size: the remote's view and the ownership index (IDs and
+digests), and the snapshot of local history that push, pull and status
+take (every local log's records), which is PairDB-wide and not read on
+demand yet (Later).
 
 ### Divergence
 
@@ -4260,8 +4364,11 @@ It is a cache, like
 `view.json`: a thread whose indexed batches are no longer a prefix of the
 remote's log is indexed again, and a missing or damaged file is rebuilt.
 Indexing reads a batch from the local log when the local log has it, and
-downloads it otherwise; batches downloaded only to index them are never
-written to PairDB. Only selections (pulled or pushed) use it.
+otherwise from the remote's [staging folder](#staging), downloading it
+there first (a selected push too, under the same remote lock), one batch
+at a time; batches downloaded only to index them are never appended to
+PairDB's logs, and a later pull that brings them in finds them staged.
+Only selections (pulled or pushed) use it.
 
 **Roots.** What each selects before references are followed:
 
@@ -4840,7 +4947,8 @@ library would bring in about a hundred.
 ### Garbage collection and remotes
 
 Pulled history is ordinary history: gc's roots are unchanged, and gc
-refuses while a pull's journal exists. Local gc never needs a remote. The
+refuses while a pull's journal exists; it never reads a remote's staging
+folder ([Staging](#staging)). Local gc never needs a remote. The
 remote is append-only: nothing is deleted from it, and deleting a thread
 locally doesn't remove it there. Remote garbage collection, retention and
 delete propagation are follow-ups.
@@ -4876,7 +4984,9 @@ pair-tree remote auto [NAME] [--project[=REF]] [--git-remote R]... [--push] [--p
 pair-tree remote status [NAME]     per thread, worktree and project: in sync,
                                    ahead (to push), behind (to pull), local
                                    only (never pushed), deleted here or
-                                   diverged; reads the remote, writes nothing
+                                   diverged; and a staging folder an
+                                   unfinished pull left (Staging); reads
+                                   the remote, writes nothing
 ```
 
 `NAME` may be left out when there is one remote. `--json` gives
@@ -4892,7 +5002,9 @@ shared remote needn't refuse other projects' history); sharing threads with othe
 audience, so a generation chain never names what its readers can't read,
 with the backend's own access control); claims that stop two people writing
 one worktree before they diverge; settling diverged project alias logs;
-streaming large pulls through a staging folder; remote garbage collection; and live
+a snapshot of local history for push, pull and status that reads each
+log's records on demand instead of holding them; remote garbage
+collection; and live
 collaboration, which needs notifications that a generation chain alone
 doesn't give.
 
