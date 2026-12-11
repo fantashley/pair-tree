@@ -3794,7 +3794,8 @@ reached it (`w/wt_q ← heads of t/thread_s event 12 ← credit in w/wt_p seq
 there, and its own events name its project's worktrees. Add that project
 or worktree to the selection to publish it. Threads belong to no project,
 and credits bring them freely. `--all` publishes everything and needs no
-such check.
+such check. On a [restricted remote](#restricted-remotes) threads belong
+to projects too, and `--all` is everything the list allows.
 
 **What published history promises.** Every reference in published
 history is covered on the remote, except those that stay IDs. This
@@ -4462,7 +4463,8 @@ is neither a selected project nor the project of a root worktree refuses
 the pull, writing nothing, and names the chain of references that
 reached it, as push does (`w/wt_q ← heads of t/thread_s event 12 ←
 credit in w/wt_p seq 40`): add that project, or the worktree, to the selection. Threads belong to no
-project and come freely.
+project and come freely (except on a [restricted
+remote](#restricted-remotes)).
 
 **Divergence, conflicts and busy objects** are the pull set's only:
 another project's diverged log or conflicting field doesn't stop a
@@ -4495,6 +4497,155 @@ elsewhere doesn't stop it. Pulling the same selection, together with the
 threads and worktrees the refusal names (a publication object can be
 outside the selection's pull roots, as a guest's thread one of its
 edits credits), settles it.
+
+### Restricted remotes
+
+A remote can be limited to chosen projects, so a machine whose PairDB
+records several projects' work (work repositories and personal ones on
+one laptop) never sends the others' history to it, nor takes theirs
+from it:
+
+```
+pair-tree remote add NAME TARGET --only-project REF...
+pair-tree remote projects NAME [--only-project REF]... [--unrestricted] [--discard-intent]
+```
+
+REF is a project, as `--project=REF` takes it (an ID, or a folder in a
+clone of the project); an ID only the remote has is accepted. The list
+is kept in `remotes/<name>/remote.json` (`projects`, sorted project
+IDs), never on the remote: another machine pushing to the same remote
+decides for itself. A remote without `projects` is unrestricted and
+behaves as every section above says; nothing below applies to it.
+
+**What belongs to a project.** A worktree belongs to its `project`; a
+project's document and alias log to it. A thread belongs to the
+projects of every worktree tied to it, which a restricted remote works
+out from everything either side knows of it:
+
+* its whole event log, reverted events included: any event's
+  `worktree`, with or without a `head` (a fork's copies of its parent's
+  attaches and detaches name the parent's worktrees without one), the
+  keys of its `heads`, and a revert's `detached` and `left`;
+* the worktrees whose `owner` it is, here or on the remote;
+* its `shares`, here or on the remote;
+* its `parent`'s, recursively: a fork's copied events keep its parent's
+  conversation even where the copy dropped what tied it to a worktree.
+
+A thread is **in scope** when that set names at least one project,
+every project it names is on the list, and its parent, if it has one,
+is in scope too. It is out of scope otherwise, failing closed: a
+worktree whose project neither side knows, a parent neither side has,
+or a parent chain that loops makes it out of scope.
+So a conversation that handed its worktree over stays its project's (its
+attach and detach name the worktree), a shared fork is its shares'
+projects', and a thread that owned worktrees of two projects, or none
+ever, is out of scope. Guest edits tie nothing: a work thread whose
+session edited the dotfiles as a guest stays a work thread; its guest
+edits live in the dotfiles worktree's log, crediting it.
+
+This scopes recorded objects by where they came from: it can't tell
+that a person pasted work material into an in-scope conversation.
+
+**References.** A selection on a restricted remote follows references as
+[Push selections](#push-selections) and [Pull
+selections](#pull-selections) say, and checks each target against the
+list before it asks whether the target is covered (so a target the other
+side already holds is checked too):
+
+* A **credit** (an edit's or merge record's `thread` at its event, guest
+  edits included) to an out-of-scope thread stays an ID, as a credit to
+  a deleted thread does, unless the other side holds that thread with
+  another history: the credit would name another conversation's event
+  there. So push withholds it when the remote doesn't hold the thread,
+  or holds it covering the event as this machine has it (Push
+  selections, References), and refuses it otherwise; pull withholds it
+  when this machine doesn't hold the thread (or deleted it), or holds it
+  as the remote does up to the event, and refuses it otherwise. The
+  result lists withheld threads, with the reference that named them
+  (`--dry-run` shows them). This is what lets a project's history go
+  after a session of another project edited it as a guest: blame
+  elsewhere shows the edit credited to a thread it doesn't have. (A
+  history the other side gets later, as for any ID that stays one, may
+  still disagree.)
+* Every other reference (replay, ownership, revert, numbered heads,
+  alias spans, a thread's parent) to an out-of-scope thread, or to a worktree, project or
+  alias log of a project off the list, refuses, naming the chain and
+  why (`w/wt_d ← owner of … (thread_x belongs to proj_a and proj_w,
+  and remote NAME allows only proj_a)`). Ownership and reverts travel
+  whole or not at all, so a dotfiles worktree whose owner also owned a
+  work worktree can't be published there; leave it out, or fork it.
+* So that a restricted pull elsewhere can tell the scope of every
+  thread a push publishes, everything that places it is a reference the
+  push must cover, whether or not the batch naming it is new: its
+  parent, and every worktree its whole log ties it to (any event's
+  `worktree`, `heads`, a revert's `detached` and `left`) and its
+  `shares` name, each at no position. Uncovered, they come into the
+  publication (they are in scope, or the thread wouldn't be).
+* The existing rule that a selection doesn't reach into a project it
+  didn't select still holds inside the list.
+
+**What push and pull select.** `--all` (and, for pull, no selection)
+selects each listed project as `--project` would (those this machine
+has, for push; those either side has, for pull; a listed project
+neither has is skipped), plus threads no project root names, each only
+if it is in scope (an out-of-scope one among them is left out, not
+refused): for push, every other thread here; for pull, the threads
+either side has that share one of the listed projects' worktrees
+(shared forks), and the remote's forks of a thread the pull brings
+in, transitively. A remote thread tied to the list some other
+way (a fork of a thread the pull doesn't bring in) comes when named
+(`--thread`) or referenced: telling the scope of every thread on the
+remote would download every thread's events on every pull.
+Ownership still ties a project's worktrees to every thread that owned
+them: an out-of-scope one refuses. An explicit `--project`, `--thread`
+or `--worktree` out of scope refuses, naming it. Push then checks its whole plan (every document,
+start object, batch and alias log) against the list before it uploads a
+blob.
+
+A restricted pull is always a selected pull ([Pull
+selections](#pull-selections)): the list acts as the automatic pull's
+`Allow` does, as a ceiling (an automatic pull's own `Allow`, its
+mapping's project unless `--pull-all`, stays, within the list), the receipt's `read` moves and its `gen` doesn't, and other
+projects' history on the remote is left there, neither brought in nor
+refused. To tell a remote thread's scope, pull reads its batches past
+the common prefix with the local log into the staging folder, as
+selections do; that imports nothing. What the journal would write is
+checked last: a document, start, log, fork or rewrite of an object out
+of scope (a split's fork, follower or rewrite included) refuses the
+whole pull.
+
+**Changing the list.** `remote projects` replaces the whole list
+(`--unrestricted` removes it) under the remote's lock, so no push or
+pull of that remote runs meanwhile, and with no flag prints it. It
+refuses while a pull journal names the remote (finish it with `remote
+pull`). It refuses while the remote has an interrupted push's intent,
+whose generation was planned under the old list, unless given
+`--discard-intent`: then it looks for the intent's generation on the
+remote, finishes the intent if it was created (the generation is
+published: the receipt advances, as any push or pull would), and
+otherwise removes it, publishing nothing (its blobs and batches stay on
+the remote, unreferenced). If that check can't reach the remote, the
+intent and the list both stay as they were. Narrowing deletes nothing,
+here or on the remote. It turns off the automatic push and pull
+mappings that name this remote for the projects it drops (removing them
+before it writes the list, so an interruption leaves at worst no
+mapping), and lists them: allowing a project again needs a fresh
+`remote auto`.
+
+**Automatic push and pull.** `remote auto` refuses a project the
+remote's list leaves out, checked under the remote's lock. The worker
+checks again in the transfer's consent, under the same lock, so a
+mapping whose project the list no longer allows is skipped as stale;
+`status` says why it does nothing. `--pull-all` on a restricted remote
+is the restricted pull above, never more than the list.
+
+**`remote list` and `remote status`** show the list (or nothing for an
+unrestricted remote; `projects` in JSON). On a restricted remote,
+`status` lists only in-scope objects, working the scope out from the
+local logs and the remote's documents, downloading nothing: a thread
+whose remote log isn't a prefix of the local one (its events there
+aren't all here) can't be classified, and is left out with the
+out-of-scope objects; it counts what it left out.
 
 ### Automatic push and pull
 
@@ -4530,7 +4681,9 @@ ID**, and records the PairDB remote's kind and location as they were
 then; `remote auto` takes that remote's lock (and the previous mapping's
 remote's), so it waits for a transfer in flight there. `--pull-all`
 makes an automatic pull a whole one, bringing in other projects' history
-too (below). The command says what the
+too (below). A [restricted remote](#restricted-remotes) takes a mapping
+only for a project on its list, and its whole pull never goes past the
+list. The command says what the
 push switch publishes: the project's whole recorded history,
 conversations and uncommitted edits included. A mapping whose PairDB
 remote is missing (removed, or never added on this machine), or whose
@@ -4801,7 +4954,8 @@ gaps.
 $PAIRTREE_HOME/remotes/
   <name>/remote.json      its kind and where it is: "folder" and its
                           folder (path), or "gcs" with bucket and
-                          prefix; never credentials
+                          prefix; never credentials; and the projects
+                          it is limited to, if any (Restricted remotes)
   <name>/receipt.json     the generations pulled and read to, and the
                           agreed fields
   <name>/view.json        the remote's state at that generation (a cache,
@@ -4820,7 +4974,8 @@ $PAIRTREE_HOME/locks/auto-state.lock  around auto-state.json's updates
 ```
 
 A remote's lock serializes everything that reads or writes its
-configuration, receipt and view: `remote add`, `remove`, `push`, `pull`.
+configuration, receipt and view: `remote add`, `remove`, `projects`,
+`push`, `pull`.
 It is taken first, before the blob guard, and nothing holds another lock
 while taking it; like every lock file it is never deleted. A pull that
 finds a journal for another remote takes that remote's lock to finish it,
@@ -4997,13 +5152,19 @@ delete propagation are follow-ups.
 ### Commands
 
 ```
-pair-tree remote add [--kind folder|gcs] NAME DIR|gs://BUCKET[/PREFIX]
+pair-tree remote add [--kind folder|gcs] NAME DIR|gs://BUCKET[/PREFIX] [--only-project REF]...
                                    a folder remote: creates DIR and its
                                    format.json if missing or empty, refuses
                                    a folder that isn't a remote; a gs://
                                    URL is a GCS remote (GCS backend). The
                                    kind follows from the target; --kind,
-                                   if given, must agree
+                                   if given, must agree. --only-project
+                                   limits it to those projects
+                                   (Restricted remotes)
+pair-tree remote projects NAME [--only-project REF]... [--unrestricted] [--discard-intent]
+                                   replaces (or removes) the list of
+                                   projects a remote is limited to; with
+                                   no flag, prints it
 pair-tree remote list
 pair-tree remote remove NAME       forgets the remote here; the remote keeps
                                    everything
