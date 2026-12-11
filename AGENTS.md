@@ -159,7 +159,9 @@ to set it up.
    a thread of its own: a new session (a fresh start, `/clear`, `/new`)
    binds to the owner thread pending, and its first prompt hands the
    checkout's worktree over to a new thread titled by that prompt; a
-   resumed or compacted session continues its own thread, and one whose
+   resumed or compacted session continues its own thread (so does a
+   new ID whose agent says it continues one, `continues` in the hook
+   contract: no integrated agent does), and one whose
    thread lost the checkout meanwhile isn't recorded (it says how to
    fork). One live session at a time. In a fresh clone, or a Git or jj
    worktree of this repository, the first session adopts the folder
@@ -1459,6 +1461,24 @@ DESIGN.md, "New conversations":
   `engine.NewConversation` while pending, else the thread's title;
   `thread show` says "handed over to/from"; `status` marks a pending
   session.
+* Continuations under a new ID (#94): the contract's `session.start`
+  takes `continues` (`Event.Continues`, validated with `store.CheckID`,
+  only on `session.start`; in `schema.json`). No adapter sends it (no
+  agent's payloads say so: DESIGN.md, "New conversations"). The hooks'
+  `continueSession` (from `sessionStart`, for a session with no record)
+  copies the predecessor's thread, epoch, checkout, label and model into
+  the new record (`Session.Continues`), under the thread's locks, unless
+  the predecessor is unknown, never bound, or pending and not revoked
+  (finishing the predecessor's committed handover first; retrying if
+  one moves it). That record commits it; `resume` then judges the new
+  session as it would the predecessor, and `retirePredecessor` (in
+  `resume` and `holdLease`, once the lease rules let it take a lease,
+  every time; before them when `predecessorHere`: the predecessor's
+  lease is this process's) unbinds the predecessor, clearing its lease
+  in the same write, then closes its open turn: so a refused
+  continuation changes nothing and an interrupted one is finished at
+  the next binding. Tests:
+  `continues_test.go`, `testdata/event/continues.jsonl`.
 
 PairDB remotes, first slice of #11 (a folder backend only),
 `internal/remote` (+ `remotetest`), `internal/engine/remote.go`,

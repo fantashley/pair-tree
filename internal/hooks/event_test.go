@@ -599,7 +599,7 @@ func TestSchema(t *testing.T) {
 			t.Errorf("schema lacks %s", n)
 		}
 	}
-	for _, f := range []string{"v", "agent", "session", "cwd", "pid", "turn", "subagent", "model", "call", "outcome", "actor", "launched", "running_subagents"} {
+	for _, f := range []string{"v", "agent", "session", "cwd", "pid", "turn", "subagent", "model", "call", "outcome", "actor", "launched", "running_subagents", "continues"} {
 		if _, ok := doc.Defs.Event.Properties[f]; !ok {
 			t.Errorf("schema lacks %s", f)
 		}

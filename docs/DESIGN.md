@@ -1848,18 +1848,27 @@ edits.
   never bound, or is still pending (it never recorded a prompt) and not
   revoked, the new session N is a new conversation, bound as any.
   Otherwise (a revoked C included, pending or not) N takes C's place,
-  under the locks of C's thread T: N's record gets C's thread,
+  under the locks of C's thread T (a handover of C committed but
+  unfinished is finished first, and one that moves C meanwhile makes it
+  look again): N's record gets C's thread,
   epoch, checkout and label (with no `label_next`) and `continues: C`,
-  and N then goes through the same path a resumed C would. So a revoked
+  and N then goes through the same path a resumed C would. That record
+  alone commits the continuation; C is changed only when N takes a
+  lease (below), every time, so a refused or interrupted continuation
+  is finished at N's next binding, and nothing of C changes when N is
+  refused (revoked, reverting, displaced). So a revoked
   C gives a revoked N (a new ID never escapes a revert); a thread being
   reverted refuses it with a warning; a thread that lost the checkout
   makes N returning or displaced (below); a live lease of C in another
   process refuses N as a second live session (the rules of [Session
   leases](#session-leases)); otherwise C's lease, live in this process,
-  stale or released, is taken over: C's lease is cleared, its open turn
-  closed, as a same-process takeover does (its open windows are then
-  abandoned, their changes captured as no one's), and C is marked
-  unbound (`unbound`: continued by N), so C's late hooks record nothing;
+  stale or released, is taken over, once the lease rules let N take the
+  lease (a live lease of C in this process counts as N's own; any other
+  live session refuses N, leaving C as it was) and just before N takes
+  it: C's lease is cleared and C marked unbound in one write, then its
+  open turn closed, as a same-process takeover does (its open windows are then
+  abandoned, their changes captured as no one's); C's `unbound`
+  (continued by N) means C's late hooks record nothing;
   N takes a new lease. N gets no context: its conversation is C's. A
   later SessionStart of C's own ID resumes C by the ordinary rules. No
   integrated agent's payloads say this today (see each integration's

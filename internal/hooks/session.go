@@ -35,6 +35,16 @@ func (h *handler) sessionStart() error {
 	if s, err = h.session(); err != nil {
 		return err
 	}
+	if s == nil && h.ev.Continues != "" && h.ev.Continues != h.ev.Session {
+		// A new ID the agent says continues another session's
+		// conversation takes that session's place.
+		if err := h.continueSession(); err != nil {
+			return err
+		}
+		if s, err = h.session(); err != nil {
+			return err
+		}
+	}
 	if s != nil && s.Thread != "" && (s.Unbound == "" || !h.claimedHere() || h.revokedQuietly(s)) {
 		done, err := h.resume(s.Thread)
 		for attempt := 0; errors.Is(err, errSessionMoved) && attempt < 2; attempt++ {
@@ -58,6 +68,117 @@ func (h *handler) sessionStart() error {
 		}
 	}
 	return h.bind()
+}
+
+// continueSession makes this new session take the place of the session
+// its start says it continues (session.start's continues), unless that
+// one has no record, was never bound, or is a new conversation still
+// (pending, not revoked): this one's record, saved under the thread's
+// locks, gets its thread, epoch, checkout and label, and `continues`,
+// with no lease. That record commits the continuation: the session is
+// then judged as its predecessor resumed would be, and whenever it takes
+// a lease, the predecessor is retired first (retirePredecessor). A
+// committed handover of the predecessor is finished first, and one that
+// moves it while this waits for locks makes it try again. See
+// docs/DESIGN.md, "New conversations".
+func (h *handler) continueSession() error {
+	for attempt := 0; attempt < 3; attempt++ {
+		c, err := h.eng.Session(h.agentName(), h.ev.Continues)
+		if errors.Is(err, engine.ErrNotFound) {
+			return nil
+		}
+		if err != nil || c.Thread == "" {
+			return err
+		}
+		if err := h.finishHandovers(c); err != nil {
+			return err
+		}
+		if c, err = h.eng.Session(h.agentName(), h.ev.Continues); err != nil || c.Thread == "" {
+			return err
+		}
+		thread := c.Thread
+		err = h.withThreadLocks(thread, func(held *store.Locks) error {
+			if s, err := h.session(); err != nil || s != nil {
+				return err
+			}
+			if err := h.eng.FinishOwnerEventsHeld(held, thread); err != nil {
+				return err
+			}
+			c, err := h.eng.Session(h.agentName(), h.ev.Continues)
+			if err != nil {
+				return err
+			}
+			if c.Thread != thread {
+				return errSessionMoved // by a handover meanwhile
+			}
+			t, err := h.eng.Thread(thread)
+			if err != nil && !errors.Is(err, engine.ErrNotFound) {
+				return err
+			}
+			if c.Handover != "" && (t == nil || !engine.Revoked(c, t)) {
+				return nil // a new conversation still
+			}
+			n := &engine.Session{ID: h.ev.Session, Agent: h.agentName(), Started: h.now(), Bound: h.now(),
+				Thread: thread, Epoch: c.Epoch, Checkout: c.Checkout, Label: c.Label, Model: c.Model, Continues: c.ID}
+			return h.eng.SaveSession(n)
+		})
+		if !errors.Is(err, errSessionMoved) {
+			return err
+		}
+	}
+	return nil
+}
+
+// predecessorHere reports whether s continues, under a new ID, a session
+// of its thread whose lease this process holds.
+func (h *handler) predecessorHere(s *engine.Session) (bool, error) {
+	if s.Continues == "" {
+		return false, nil
+	}
+	c, err := h.eng.Session(s.Agent, s.Continues)
+	if errors.Is(err, engine.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return c.Thread == s.Thread && c.Lease != nil && h.ownsLease(c.Lease), nil
+}
+
+// retirePredecessor, for a session that continues another under a new
+// ID and is about to take its thread's lease (the lease rules having
+// found no live session it can't take over: so the predecessor's lease,
+// if any, is stale, released or this process's), retires that other
+// one: it loses its lease and is unbound, in one write, so its late
+// hooks record nothing; then its open turn is closed. It runs whenever
+// the session takes a lease, so it finishes one that was interrupted.
+// The caller holds the thread's locks.
+func (h *handler) retirePredecessor(held *store.Locks, s *engine.Session, t *engine.Thread) error {
+	if s.Continues == "" {
+		return nil
+	}
+	c, err := h.eng.Session(s.Agent, s.Continues)
+	if errors.Is(err, engine.ErrNotFound) {
+		return nil
+	}
+	if err != nil || c.Thread != t.ID {
+		return err
+	}
+	if c.Lease != nil || c.Unbound == "" {
+		c.Lease, c.Unbound = nil, fmt.Sprintf("session %s continues it", s.ID)
+		if err := h.eng.SaveSession(c); err != nil {
+			return err
+		}
+	}
+	turn, err := h.eng.Turn(t.ID)
+	if err != nil {
+		return err
+	}
+	if turn.Open != nil && turn.Open.Session == c.ID && turn.Open.Agent == c.Agent {
+		turn.Open = nil
+		return h.eng.SaveTurnHeld(held, t.ID, turn)
+	}
+	return nil
 }
 
 // lastOwnedEvent returns the last event of the thread before it lost the
@@ -250,12 +371,27 @@ func (h *handler) resume(thread string) (done bool, err error) {
 		// The lease ended, or another process holds it: the session was
 		// resumed elsewhere, and this process takes it over, as a new
 		// lease, so the other process's hooks and windows stop counting.
+		// A continuation whose predecessor's lease is this very
+		// process's takes it over, as the predecessor resumed here
+		// would keep it.
+		if mine, err := h.predecessorHere(s); err != nil {
+			return err
+		} else if mine {
+			if err := h.retirePredecessor(held, s, t); err != nil {
+				return err
+			}
+		}
 		other, takeover, err := h.liveHolder(held, t, s.ID, p, true)
 		if err != nil {
 			return err
 		}
 		if other != nil && !takeover {
 			return h.refuse(s, t, other, s.Checkout)
+		}
+		// It takes the lease: a continuation under a new ID retires its
+		// predecessor first.
+		if err := h.retirePredecessor(held, s, t); err != nil {
+			return err
 		}
 		s.Lease, s.Unbound = h.eng.NewLease(p), ""
 		return h.eng.SaveSession(s)

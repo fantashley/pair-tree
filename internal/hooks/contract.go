@@ -67,6 +67,10 @@ type Event struct {
 	// reload, and the agent's transcript file.
 	Source     string `json:"source,omitempty"`
 	Transcript string `json:"transcript,omitempty"`
+	// session.start: another session ID of the same agent that this new
+	// session ID continues (the same conversation under a new ID, never
+	// a fork). See docs/DESIGN.md, "New conversations".
+	Continues string `json:"continues,omitempty"`
 	// session.end, turn.aborted.
 	Reason string `json:"reason,omitempty"`
 	// prompt, notification.
@@ -180,6 +184,14 @@ func (ev *Event) Validate() error {
 	}
 	if ev.Stopped && ev.Running {
 		return fmt.Errorf("turn.aborted: stopped and running both set")
+	}
+	if ev.Continues != "" {
+		if ev.Event != EventSessionStart {
+			return fmt.Errorf("%s: continues is for session.start", ev.Event)
+		}
+		if err := store.CheckID(ev.Continues); err != nil {
+			return fmt.Errorf("continues: %w", err)
+		}
 	}
 	if ev.Handback && (ev.Event != EventNotification || ev.Task == "") {
 		return fmt.Errorf("handback is for a notification that names its task")

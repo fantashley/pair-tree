@@ -79,6 +79,10 @@
           "type": "string",
           "description": "session.start: the agent's transcript file."
         },
+        "continues": {
+          "type": "string",
+          "description": "session.start: another session ID of the same agent that this new session ID continues (the same conversation under a new ID, never a fork)."
+        },
         "reason": {
           "type": "string",
           "description": "session.end, turn.aborted: why."

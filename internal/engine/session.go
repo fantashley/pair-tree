@@ -71,6 +71,10 @@ type Session struct {
 	// first prompt hands the checkout's worktree over to that thread.
 	// See docs/DESIGN.md, "New conversations".
 	Handover string `json:"handover,omitempty"`
+	// Continues is the session this one continues under a new ID, when
+	// its start said so (session.start's continues). See docs/DESIGN.md,
+	// "New conversations".
+	Continues string `json:"continues,omitempty"`
 	// Label is the first line of the session's first recorded prompt.
 	Label string `json:"label,omitempty"`
 	// LabelNext says the session's next recorded prompt (not a

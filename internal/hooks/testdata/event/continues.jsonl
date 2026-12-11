@@ -1,0 +1,14 @@
+{"v": 1, "event": "session.start", "agent": "pi", "session": "s-first", "cwd": "@CWD@", "source": "startup", "model": "model-a"}
+{"v": 1, "event": "prompt", "agent": "pi", "session": "s-first", "cwd": "@CWD@", "turn": "p1", "text": "Write one file"}
+{"v": 1, "event": "tool.start", "agent": "pi", "session": "s-first", "cwd": "@CWD@", "turn": "p1", "call": "c1", "tool": "write"}
+{"@write": "one.txt", "content": "one\n"}
+{"v": 1, "event": "tool.end", "agent": "pi", "session": "s-first", "cwd": "@CWD@", "turn": "p1", "call": "c1", "tool": "write", "outcome": "completed"}
+{"v": 1, "event": "session.start", "agent": "pi", "session": "s-second", "cwd": "@CWD@", "source": "compact", "continues": "s-first", "model": "model-a"}
+{"v": 1, "event": "prompt", "agent": "pi", "session": "s-second", "cwd": "@CWD@", "turn": "p2", "text": "Write another"}
+{"v": 1, "event": "tool.start", "agent": "pi", "session": "s-second", "cwd": "@CWD@", "turn": "p2", "call": "c2", "tool": "write"}
+{"@write": "two.txt", "content": "two\n"}
+{"v": 1, "event": "tool.end", "agent": "pi", "session": "s-second", "cwd": "@CWD@", "turn": "p2", "call": "c2", "tool": "write", "outcome": "completed"}
+{"v": 1, "event": "turn.end", "agent": "pi", "session": "s-second", "cwd": "@CWD@", "turn": "p2", "reply": "Wrote two.txt."}
+{"v": 1, "event": "turn.end", "agent": "pi", "session": "s-first", "cwd": "@CWD@", "turn": "p1", "reply": "late"}
+{"v": 1, "event": "tool.start", "agent": "pi", "session": "s-first", "cwd": "@CWD@", "call": "c3", "tool": "write"}
+{"v": 1, "event": "session.end", "agent": "pi", "session": "s-second", "cwd": "@CWD@", "reason": "quit"}

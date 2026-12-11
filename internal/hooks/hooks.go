@@ -626,6 +626,15 @@ func (h *handler) holdLease(held *store.Locks, s *engine.Session, t *engine.Thre
 		h.unbind(s, fmt.Sprintf("its checkout %s no longer belongs to thread %s", s.Checkout, t.ID))
 		return false, h.eng.SaveSession(s)
 	}
+	// A continuation whose predecessor's lease is this very process's
+	// takes it over, as a resume would.
+	if mine, err := h.predecessorHere(s); err != nil {
+		return false, err
+	} else if mine {
+		if err := h.retirePredecessor(held, s, t); err != nil {
+			return false, err
+		}
+	}
 	other, _, err := h.liveHolder(held, t, s.ID, nil, false)
 	if err != nil {
 		return false, err
@@ -648,6 +657,11 @@ func (h *handler) holdLease(held *store.Locks, s *engine.Session, t *engine.Thre
 			return false, h.eng.SaveSession(s)
 		}
 		return false, nil
+	}
+	// It takes the lease: a continuation under a new ID retires its
+	// predecessor first.
+	if err := h.retirePredecessor(held, s, t); err != nil {
+		return false, err
 	}
 	s.Lease = h.eng.NewLease(h.findAgent())
 	return true, h.eng.SaveSession(s)
