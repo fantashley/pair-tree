@@ -65,8 +65,9 @@ Copilot CLI (no tool call IDs) and a `pair-tree run` wrapper are deferred;
 **Remotes** (#11, roadmap umbrella): the replication model and the
 `remote.Remote` storage interface are designed (DESIGN.md, "Remotes")
 and built against a folder backend (`pair-tree remote`); divergence is
-split into forks and conflicting fields settled (#78, done). The rest are
-follow-up issues: backends #84, push selections #85, remote gc and
+split into forks and conflicting fields settled (#78, done); a Google
+Cloud Storage backend is built (`remote add NAME gs://BUCKET[/PREFIX]`,
+#84). The rest are follow-up issues: other backends #84, push selections #85, remote gc and
 delete propagation #79, streaming pulls #80,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
 the default `$PAIRTREE_HOME`** while trying remotes: use temporary
@@ -1484,6 +1485,38 @@ Checked-out commits (#76), `internal/engine/move.go`; DESIGN.md,
   (`finder`) commits with only brought records.
 * Tests: `move_test.go` (`moveScene`, `upstream` for another
   committer's commits; Git, jj, fallbacks, every step interrupted).
+
+GCS backend (#84), `internal/remote/gcs.go`, `internal/remote/gcsfake`;
+DESIGN.md, "GCS backend":
+
+* `remote.OpenGCS(ctx, GCSOptions{Bucket, Prefix, Client, Endpoint,
+  Retry})` → `*GCS` (nil `Client` finds Application Default
+  Credentials, `ErrNoCredentials`); the JSON API over `net/http` with
+  `golang.org/x/oauth2/google` (the only new modules: x/oauth2 and
+  `cloud.google.com/go/compute/metadata`). `CheckBucket`,
+  `ParseGCSURL`, `GCSURL`, `GCSMaxPrefix` (256), `GCSError`,
+  `GCSRetry` / `DefaultGCSRetry`, `Occupied` (a raw one-name listing,
+  for `remote add`). Uploads: spooled to an unlinked temp file, one
+  multipart request with `ifGenerationMatch=0`, `crc32c`, `md5Hash` and
+  a per-call ID in metadata `pairtree-put`; a 412 after an attempt whose
+  answer was lost is created true only if the object's ID is the
+  call's (`ownObject`); a 403 counts as a 412 only if the object exists.
+  Downloads: a watchdog (start, then idle per read) and CRC32C checked
+  against `x-goog-hash`. `export_test.go`'s `DeleteGCSObject` cleans up
+  live tests.
+* engine: `RemoteKindGCS`, `RemoteKindOf(target)`, `RemoteConfig.Bucket`
+  / `Prefix` / `Location()`; `RemoteAdd` dispatches to `addFolder` /
+  `addGCS` (`ErrRemoteOccupied`); `Engine.gcsOptions` (unexported) points
+  tests at the fake (`useGCSFake`, `twoMachinesGCS` in
+  `remote_gcs_test.go`). CLI `remote add [--kind folder|gcs]`.
+* `gcsfake.New(t)`: an `httptest` server (multipart uploads with
+  preconditions and checksums, stat, media, list with `PageSize` and
+  `EmptyPages`, delete; `ForbidOverwrite`) with `Inject(Fault{Op,
+  Object, Times, Status, Drop, Hang, Truncate, Corrupt, Slow, Before})`,
+  `Count`, `Pending`, `Put`, `Object`, `Names`. `TestGCSLive` runs
+  `remotetest.Run` against a real bucket only with
+  `PAIRTREE_TEST_GCS_BUCKET=BUCKET[/PREFIX]` (README, "Google Cloud
+  Storage remotes"); never point it at a bucket holding real PairDB data.
 
 ## How to work
 

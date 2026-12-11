@@ -3703,14 +3703,20 @@ library would bring in about a hundred.
   minutes of waiting. An attempt's timeout is 60 s plus 1 s per MiB
   sent; a download's applies to the response's start, then to each read
   of its body (an idle timeout), so a large object that keeps arriving
-  is never cut off. A cancelled context stops at once. Every call is safe to repeat:
-  reads, and uploads under the precondition. Anything else (`400`, `401`,
-  `403`, `404` where it isn't an answer) is returned at once.
+  is never cut off (nor one the caller pauses between reads). A token
+  request has the same timeout, so a stalled token endpoint fails the
+  attempt instead of hanging it, and a call stops waiting for its token
+  once its context ends. A cancelled context stops at once.
+  Every call is safe to repeat: reads, and uploads under the
+  precondition. Anything else (`400`, `401`, `403`, `404` where it isn't
+  an answer) is returned at once.
 * **Get** is `alt=media` (`404` is `ErrNotFound`), retried until the
   response starts; a failure in the middle of the body is returned (pull
   checks every object's digest, and is rerun). The body's CRC32C is
-  checked against `x-goog-hash` at its end. **Exists** reads metadata
-  (`404` is false; `a` with an object `a/b` below it isn't an object).
+  checked against `x-goog-hash` at its end; an answer without a CRC32C
+  is refused, since nothing else checks the bytes of `format.json`.
+  **Exists** reads metadata (`404` is false; `a` with an object `a/b`
+  below it isn't an object).
 * **List** checks its prefix as every backend does (empty or a valid
   key), then follows every `nextPageToken` (an empty page with a token
   included) of `objects.list` with prefix `PREFIX/KEYPREFIX` (no trailing
@@ -3735,7 +3741,8 @@ library would bring in about a hundred.
   `format.json` there, or creates it when no object at all is under
   `PREFIX/` (in the whole bucket without a prefix): a raw listing of one
   name, not `List`, which leaves out names that aren't keys
-  (`PREFIX/Report.txt`). A prefix that holds objects and, read again,
+  (`PREFIX/Report.txt`), following tokens past empty pages until it finds
+  a name or runs out. A prefix that holds objects and, read again,
   still no `format.json` is refused, like a folder that isn't empty. The marker is checked before
   `remote.json` is saved.
 * **Setup**: the bucket stays private (uniform bucket-level access,

@@ -108,7 +108,7 @@
             };
             # Update whenever go.mod or go.sum change: set it to
             # lib.fakeHash, run `nix build`, and copy the hash it reports.
-            vendorHash = "sha256-GegMQ6/F8W4Rkpamv7xjJ8LnZPrltnMmoDZXfJq0sYw=";
+            vendorHash = "sha256-aHlAYgGxNYC3bfFaJY0iM0GcmEjv0f7IbYobRKTrvXM=";
             subPackages = [ "cmd/pair-tree" ];
             ldflags = [
               "-s"

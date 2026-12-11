@@ -39,6 +39,9 @@ type Engine struct {
 	// remoteOpener, if set, opens remotes instead of their backends.
 	// Tests set it.
 	remoteOpener func(*RemoteConfig) (remote.Remote, error)
+	// gcsOptions, if set, adjusts a GCS remote's options before it is
+	// opened (tests point it at a fake server). Never set from outside.
+	gcsOptions func(*remote.GCSOptions)
 }
 
 // failAt returns the failure Fail injects at name, if any.

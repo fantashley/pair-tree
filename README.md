@@ -648,10 +648,11 @@ M greet.py
 ## Carrying history between machines: remotes
 
 A PairDB remote holds a copy of your threads and worktrees, with the file
-contents they name, so another machine can pull them. The first kind of
-remote is a folder: on a shared or network file system, or a disk you
-carry. (It is a PairDB remote, not a Git remote; commits still travel
-with Git.)
+contents they name, so another machine can pull them. A remote is a
+folder (on a shared or network file system, or a disk you carry) or a
+Google Cloud Storage bucket (see [below](#google-cloud-storage-remotes)).
+(It is a PairDB remote, not a Git remote; commits still travel with
+Git.)
 
 ```console
 $ pair-tree remote add shared /mnt/team/pairtree
@@ -717,8 +718,70 @@ every other command until `pair-tree remote pull` finishes it.
 
 `remote push --dry-run` and `remote pull --dry-run` say what would
 change; `remote list` and `remote remove NAME` manage the remotes
-(removing one leaves its folder alone). `pair-tree gc` doesn't delete
-the remote's copy of anything. See [docs/DESIGN.md, "Remotes"](docs/DESIGN.md#remotes).
+(removing one leaves its folder or bucket alone). `pair-tree gc` doesn't
+delete the remote's copy of anything. See [docs/DESIGN.md, "Remotes"](docs/DESIGN.md#remotes).
+
+### Google Cloud Storage remotes
+
+A remote can be a bucket, or a prefix in one, that every machine can
+reach:
+
+```console
+$ pair-tree remote add shared gs://my-pairtree/ashley
+added remote shared at gs://my-pairtree/ashley
+```
+
+The prefix is optional (up to 256 bytes of lowercase letters, digits,
+`_`, `.`, `-` and `/`). A prefix with nothing under it becomes a remote;
+one that is a remote already (another machine's) is used as it is; one
+holding anything else is refused. `--kind gcs` may be given, but the
+`gs://` URL already says so. Objects are only ever created, with a
+condition that refuses an existing name, so no write replaces another.
+
+**The bucket.** Create it once, private, in a project you control:
+
+```console
+$ gcloud storage buckets create gs://my-pairtree --location=us-central1 \
+    --uniform-bucket-level-access --public-access-prevention
+```
+
+Threads hold your conversations, so keep it private, and keep the prefix
+out of any lifecycle rule that deletes objects: a remote never deletes,
+and a missing object breaks every machine's pull. Object versioning,
+soft delete and the storage class don't matter.
+
+**Permissions.** Whoever uses the remote needs to create, read and list
+objects: `roles/storage.objectCreator` and `roles/storage.objectViewer`
+on the bucket. Neither can delete or overwrite, so a principal holding
+only these can add to the remote but never damage it.
+
+```console
+$ gcloud storage buckets add-iam-policy-binding gs://my-pairtree \
+    --member=user:you@example.com --role=roles/storage.objectCreator
+$ gcloud storage buckets add-iam-policy-binding gs://my-pairtree \
+    --member=user:you@example.com --role=roles/storage.objectViewer
+```
+
+**Credentials** are Google's Application Default Credentials, found when
+a command uses the remote, and never written to PairDB (`remote.json`
+names only the bucket and prefix): run `gcloud auth application-default
+login` on each machine, or set `GOOGLE_APPLICATION_CREDENTIALS` to a
+service account's key file, or run on Google Cloud, where the metadata
+server provides them. Transient failures (rate limits, server errors,
+dropped connections, timeouts) are retried with backoff, and a create
+whose answer was lost is recognized as this machine's on the retry.
+
+**Trying it against your bucket.** The backend's tests run against an
+in-process fake; one more runs the conformance suite against a real
+bucket when you name one. It works under a fresh random prefix
+(`pairtree-test-…`) and deletes what it wrote afterwards, which needs
+delete permission (`roles/storage.objectUser`, or remove the objects
+yourself):
+
+```console
+$ gcloud auth application-default login
+$ PAIRTREE_TEST_GCS_BUCKET=my-pairtree/tests go test ./internal/remote -run TestGCSLive -v
+```
 
 ## Safety
 
@@ -757,7 +820,7 @@ Pairtree is built so that recording your work can't destroy it:
 
 The first full set of features (everything above) has landed and is used
 to develop Pairtree itself, but the formats may still change. Planned
-work, such as hosted remotes and sharing with other people, is tracked in the issues labelled
+work, such as more hosted remote backends and sharing with other people, is tracked in the issues labelled
 [`roadmap`](https://github.com/fantashley/pair-tree/issues?q=is%3Aopen+label%3Aroadmap).
 
 * [docs/DESIGN.md](docs/DESIGN.md): the model, the on-disk formats and

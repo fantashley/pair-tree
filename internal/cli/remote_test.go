@@ -32,7 +32,10 @@ func TestRemoteCLI(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustRun(t, "sync", "--agent", "claude-code", dir)
-	mustRun(t, "remote", "add", "shared", shared)
+	// --kind must agree with the target; neither reaches a bucket.
+	mustFail(t, "--kind gcs", "remote", "add", "--kind", "gcs", "shared", shared)
+	mustFail(t, "--kind folder", "remote", "add", "--kind", "folder", "shared", "gs://some-bucket/p")
+	mustRun(t, "remote", "add", "--kind", "folder", "shared", shared)
 	mustFail(t, "--all", "remote", "push")
 	out, _ = mustRun(t, "remote", "status")
 	if !strings.Contains(out, "ahead") || !strings.Contains(out, "t/"+thread) {

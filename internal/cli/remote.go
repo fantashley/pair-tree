@@ -20,8 +20,10 @@ file contents they name) outside this machine, so it can be carried to
 another one: push publishes local history, pull brings the remote's in.
 It is a PairDB remote, not a Git remote.
 
-The first kind of remote is a folder, on this machine or a shared or
-network file system. Its objects are written once and never changed;
+A remote is a folder, on this machine or a shared or network file
+system, or a Google Cloud Storage bucket (or a prefix in one), reached
+with Application Default Credentials. Its objects are written once and
+never changed;
 numbered generations order the changes. Two machines that both record in
 the same thread or worktree between a push and a pull diverge: pull
 refuses, naming what diverged, and both histories stay as they were.
@@ -33,14 +35,37 @@ See docs/DESIGN.md, "Remotes".`,
 }
 
 func (a *app) remoteAddCommand() *cobra.Command {
-	return &cobra.Command{
-		Use:   "add NAME DIR",
-		Short: "Add a folder remote",
-		Long: `Add a folder remote named NAME at DIR. A missing or empty folder becomes a
-remote; a folder that is one already (another machine's, on a shared
-file system) is used as it is; any other folder is refused.`,
+	var kind string
+	cmd := &cobra.Command{
+		Use:   "add NAME DIR|gs://BUCKET[/PREFIX]",
+		Short: "Add a folder or Google Cloud Storage remote",
+		Long: `Add a remote named NAME.
+
+With DIR, a folder remote: a missing or empty folder becomes a remote; a
+folder that is one already (another machine's, on a shared file system)
+is used as it is; any other folder is refused.
+
+With gs://BUCKET[/PREFIX], a Google Cloud Storage remote in an existing
+bucket: a prefix with no objects under it becomes a remote; one that is
+a remote already is used as it is; one holding other objects is refused.
+Credentials are Application Default Credentials (gcloud auth
+application-default login, GOOGLE_APPLICATION_CREDENTIALS, or the
+metadata server) and are never stored in PairDB; the principal needs to
+create, read and list objects in the bucket.
+
+The kind follows from the target; --kind, if given, must agree.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if got := engine.RemoteKindOf(args[1]); kind != "" && kind != got {
+				switch kind {
+				case engine.RemoteKindGCS:
+					return fmt.Errorf("--kind gcs needs a gs://BUCKET[/PREFIX] URL, not %q", args[1])
+				case engine.RemoteKindFolder:
+					return fmt.Errorf("--kind folder needs a folder, not %q (write ./%s for a folder of that name)", args[1], args[1])
+				default:
+					return fmt.Errorf("unknown --kind %q (folder or gcs)", kind)
+				}
+			}
 			c, err := a.eng.RemoteAdd(cmd.Context(), args[0], args[1])
 			if err != nil {
 				return err
@@ -48,10 +73,12 @@ file system) is used as it is; any other folder is refused.`,
 			if a.json {
 				return a.printJSON(c)
 			}
-			fmt.Fprintf(a.stdout, "added remote %s at %s\n", c.Name, c.Path)
+			fmt.Fprintf(a.stdout, "added remote %s at %s\n", c.Name, c.Location())
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&kind, "kind", "", "the kind of remote: folder or gcs")
+	return cmd
 }
 
 func (a *app) remoteListCommand() *cobra.Command {
@@ -71,7 +98,7 @@ func (a *app) remoteListCommand() *cobra.Command {
 				return a.printJSON(all)
 			}
 			for _, c := range all {
-				fmt.Fprintf(a.stdout, "%s\t%s\t%s\n", c.Name, c.Kind, c.Path)
+				fmt.Fprintf(a.stdout, "%s\t%s\t%s\n", c.Name, c.Kind, c.Location())
 			}
 			return nil
 		},

@@ -29,8 +29,22 @@ import (
 // RemoteFormat is the object format this version reads and writes.
 const RemoteFormat = 1
 
-// RemoteKindFolder is a folder remote.
-const RemoteKindFolder = "folder"
+// Remote kinds.
+const (
+	// RemoteKindFolder is a folder remote.
+	RemoteKindFolder = "folder"
+	// RemoteKindGCS is a Google Cloud Storage bucket, or a prefix in one.
+	RemoteKindGCS = "gcs"
+)
+
+// RemoteKindOf returns the kind of remote a remote add target names: a
+// gs:// URL is a GCS remote, anything else a folder.
+func RemoteKindOf(target string) string {
+	if strings.HasPrefix(target, "gs://") {
+		return RemoteKindGCS
+	}
+	return RemoteKindFolder
+}
 
 // Files in remotes/<name>/.
 const (
@@ -95,7 +109,20 @@ func (r *RemoteRefusal) Unwrap() error { return ErrRemoteRefused }
 type RemoteConfig struct {
 	Name string `json:"name"`
 	Kind string `json:"kind"`
-	Path string `json:"path"`
+	// Path is a folder remote's folder.
+	Path string `json:"path,omitempty"`
+	// Bucket and Prefix are a GCS remote's. No credentials are kept: they
+	// come from Application Default Credentials when it is opened.
+	Bucket string `json:"bucket,omitempty"`
+	Prefix string `json:"prefix,omitempty"`
+}
+
+// Location returns where the remote is: its folder, or its gs:// URL.
+func (c *RemoteConfig) Location() string {
+	if c.Kind == RemoteKindGCS {
+		return remote.GCSURL(c.Bucket, c.Prefix)
+	}
+	return c.Path
 }
 
 // doc is an object's portable fields, by JSON name: the values compare
@@ -532,6 +559,12 @@ func (e *Engine) openRemote(ctx context.Context, c *RemoteConfig) (remote.Remote
 			return nil, fmt.Errorf("remote %s: %w", c.Name, err)
 		}
 		r = f
+	case c.Kind == RemoteKindGCS:
+		g, err := e.openGCS(ctx, c.Bucket, c.Prefix)
+		if err != nil {
+			return nil, fmt.Errorf("remote %s: %w", c.Name, err)
+		}
+		r = g
 	default:
 		return nil, fmt.Errorf("remote %s has unknown kind %q", c.Name, c.Kind)
 	}
@@ -559,9 +592,25 @@ func formatObject() []byte {
 	return []byte(fmt.Sprintf("{\"format\":%d}\n", RemoteFormat))
 }
 
-// RemoteAdd adds a folder remote named name at dir, creating the folder
-// and its format if it is missing or empty.
-func (e *Engine) RemoteAdd(ctx context.Context, name, dir string) (*RemoteConfig, error) {
+// openGCS opens the GCS remote at bucket and prefix.
+func (e *Engine) openGCS(ctx context.Context, bucket, prefix string) (*remote.GCS, error) {
+	opts := remote.GCSOptions{Bucket: bucket, Prefix: prefix}
+	if e.gcsOptions != nil {
+		e.gcsOptions(&opts)
+	}
+	return remote.OpenGCS(ctx, opts)
+}
+
+// ErrRemoteOccupied is returned by RemoteAdd for a bucket prefix that
+// holds objects but no remote's format.
+var ErrRemoteOccupied = errors.New("holds objects but isn't a PairDB remote")
+
+// RemoteAdd adds a remote named name at target: a gs://BUCKET[/PREFIX]
+// URL is a GCS remote, anything else a folder. A missing or empty folder,
+// or a prefix with no objects under it, becomes a remote (its format is
+// written); one that is a remote already is used as it is; anything else
+// is refused.
+func (e *Engine) RemoteAdd(ctx context.Context, name, target string) (*RemoteConfig, error) {
 	unlock, err := e.s.LockRemote(ctx, name)
 	if err != nil {
 		return nil, err
@@ -578,6 +627,27 @@ func (e *Engine) RemoteAdd(ctx context.Context, name, dir string) (*RemoteConfig
 	} else if err := e.s.RemoveTree(old); err != nil {
 		return nil, err
 	}
+	var c *RemoteConfig
+	if RemoteKindOf(target) == RemoteKindGCS {
+		if c, err = e.addGCS(ctx, name, target); err != nil {
+			return nil, err
+		}
+	} else if c, err = e.addFolder(ctx, name, target); err != nil {
+		return nil, err
+	}
+	p, err := e.remoteFile(name, remoteConfigFile)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.s.WriteJSON(p, c); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// addFolder makes dir a folder remote, creating the folder and its
+// format if it is missing or empty.
+func (e *Engine) addFolder(ctx context.Context, name, dir string) (*RemoteConfig, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -599,15 +669,46 @@ func (e *Engine) RemoteAdd(ctx context.Context, name, dir string) (*RemoteConfig
 	if err := checkFormat(data); err != nil {
 		return nil, err
 	}
-	c := &RemoteConfig{Name: name, Kind: RemoteKindFolder, Path: f.Dir()}
-	p, err := e.remoteFile(name, remoteConfigFile)
+	return &RemoteConfig{Name: name, Kind: RemoteKindFolder, Path: f.Dir()}, nil
+}
+
+// addGCS opens the GCS remote at url, writing its format when nothing is
+// under its prefix.
+func (e *Engine) addGCS(ctx context.Context, name, url string) (*RemoteConfig, error) {
+	bucket, prefix, err := remote.ParseGCSURL(url)
 	if err != nil {
 		return nil, err
 	}
-	if err := e.s.WriteJSON(p, c); err != nil {
+	g, err := e.openGCS(ctx, bucket, prefix)
+	if err != nil {
 		return nil, err
 	}
-	return c, nil
+	data, err := remote.ReadAll(ctx, g, remoteFormatKey)
+	if errors.Is(err, remote.ErrNotFound) {
+		// Any object at all under the prefix, a key or not, makes it
+		// someone else's, unless another machine has just made it a
+		// remote: read the format again before refusing.
+		occupied, oerr := g.Occupied(ctx)
+		if oerr != nil {
+			return nil, oerr
+		}
+		if !occupied {
+			if _, err := g.PutIfAbsent(ctx, remoteFormatKey, bytes.NewReader(formatObject())); err != nil {
+				return nil, err
+			}
+		}
+		data, err = remote.ReadAll(ctx, g, remoteFormatKey)
+		if errors.Is(err, remote.ErrNotFound) && occupied {
+			return nil, fmt.Errorf("%s %w", g.URL(), ErrRemoteOccupied)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := checkFormat(data); err != nil {
+		return nil, fmt.Errorf("%s: %w", g.URL(), err)
+	}
+	return &RemoteConfig{Name: name, Kind: RemoteKindGCS, Bucket: bucket, Prefix: prefix}, nil
 }
 
 // ErrPullPendingHere is returned by RemoteRemove for the remote an

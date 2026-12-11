@@ -47,9 +47,10 @@ const MaxKeyLen = 1024
 
 // CheckKey returns an error wrapping ErrBadKey unless key is a valid
 // object key: segments of lowercase ASCII letters, digits, '_', '.' and
-// '-', joined by '/', none empty, "." or "..". No valid key set may hold
-// both a key and a key below it ("a" and "a/b"): a backend may refuse the
-// second.
+// '-', joined by '/', none empty, "." or "..". Each key is checked on its
+// own: PairDB never uses both a key and a key below it ("a" and "a/b"),
+// and whether a backend accepts the pair is its own (a folder refuses the
+// second, GCS accepts it).
 func CheckKey(key string) error {
 	if key == "" || len(key) > MaxKeyLen {
 		return fmt.Errorf("%w: %q", ErrBadKey, key)
