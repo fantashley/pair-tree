@@ -3661,8 +3661,10 @@ or its detaches.
 
 ### Objects
 
-A remote is a set of **objects**, each written once and never changed or
-removed (keys are slash-separated segments of `[a-z0-9_.-]`):
+A remote is a set of **objects**, each written once and never changed
+(keys are slash-separated segments of `[a-z0-9_.-]`); only a [remote
+gc](#remote-garbage-collection) removes one, and only one no generation
+can name any more:
 
 ```
 format.json                   {"format":1}
@@ -3672,6 +3674,8 @@ w/<worktree-id>/b/<batch-id>  one batch of edits.jsonl
 t/<thread-id>/b/<batch-id>    one batch of events.jsonl
 p/<project-id>/aliases/b/<batch-id>   one batch of commit-aliases.jsonl
 gen/<000000000001>            generation 1, 2, 3…: the commit points
+rehome/<000000000009>/<key>   where a payload key lives once generation 9
+                              retired it (Remote garbage collection)
 ```
 
 A **batch object** is `{"batch":ID,"records":[…]}`: the batch's record
@@ -3703,6 +3707,19 @@ whose name two writers compete for:
   order: for each log, its list of batch IDs (and their digests), and the
   latest document of each object. Heads are derived from it: nothing on
   the remote is a mutable head.
+* A generation of **format 2** may also carry `deleted` ([Deleting on a
+  remote](#deleting-on-a-remote)) and `retire` ([Remote garbage
+  collection](#remote-garbage-collection)); a generation carrying either
+  has `"format":2`, every other one stays format 1, and `format.json`
+  stays `{"format":1}`. A version that knows only format 1 refuses a
+  format-2 generation (as it refuses any generation it can't read), so
+  it can neither pull nor push past the first one: it can't miss a
+  delete or name a retired key. Generation numbers are still taken with
+  one create-if-absent, so an older version's push in flight loses its
+  number to a format-2 generation and refuses. Once a view holds
+  format-2 state its cache moves from `view.json` to `view-2.json` (the
+  old file is removed), so an older version, finding no cache, reads the
+  generations from the first one and stops at the format-2 one.
 
 A writer uploads everything a generation names (blobs before the batches
 and start objects that name them) and then **creates** the next generation's
@@ -3804,11 +3821,16 @@ steps 2 and 3 to the objects it publishes.
    IDs with the same digests in the same order up to the remote's end
    (else it diverged, and push refuses). The batches after the remote's
    end are the ones to publish. A document whose portable fields differ
-   from the remote's is published whole. Push then saves the receipt's
+   from the remote's is published whole. An object the remote deleted is
+   never published again ([Deleting on a remote](#deleting-on-a-remote)).
+   Push then saves the receipt's
    `read` at the generation it read (agreed values unchanged), so the
    generation it creates is the next after the receipt's `read`.
 4. **Upload** the blobs the new batches and start objects name (skipping
-   those the remote has), then the start objects and the batch objects.
+   those the remote has), then the start objects and the batch objects,
+   each at its key's location in the generation read (its key, or
+   `rehome/…` once a gc retired it: [Remote garbage
+   collection](#remote-garbage-collection)).
    Each of the two phases runs `--jobs` transfers at a time (16 by
    default), each object's bytes made only when it is sent, so no more
    than that many are held at once; the second phase starts once every
@@ -3969,8 +3991,9 @@ agreed fields are recorded when it is exchanged, and a push updates them
 only for the objects of its publication. `remote status` tells **local
 only** (the remote has never held the object: a private thread, or one not
 pushed yet) from **ahead** (on the remote, with changes here to push),
-from **behind** and from **deleted here** (the receipt agreed on it, and it
-is gone here).
+from **behind**, from **deleted here** (the receipt agreed on it, and it
+is gone here) and from **deleted on the remote** (a generation deleted
+it, and a copy is here).
 
 **Pull** brings in everything the remote holds, or a selection of it
 ([Pull selections](#pull-selections)). A remote written by selections
@@ -3995,10 +4018,16 @@ selections](#pull-selections) choose), as one transaction:
 1. **Download**, holding no PairDB lock: the new generations (checking
    their `prev`), then the batch objects, start objects and blobs the
    objects it brings in name that PairDB lacks, `--jobs` at a time (16 by
-   default), each streamed into the remote's [staging
+   default), each from its location and streamed into the remote's [staging
    folder](#staging) and verified before it is used; the first that fails
    cancels the others and stops the pull, writing nothing but staged
-   objects. What an earlier attempt staged isn't downloaded again.
+   objects. What an earlier attempt staged isn't downloaded again. An
+   object missing from its location is one a remote gc removed after the
+   generations read, if a later generation moved its key (a pull that
+   read the remote long ago, before a delete): pull reads on, and plans
+   again from there (at most three times); otherwise it is damage
+   ([Remote garbage collection](#remote-garbage-collection), Stale
+   readers).
 2. **Plan**, holding the blob guard **exclusive**: no lock set, hook, sync,
    watch iteration or gc runs meanwhile, and commands that read blobs wait.
    * **Logs.** For each log of an object it brings in, the local log must
@@ -4017,7 +4046,11 @@ selections](#pull-selections) choose), as one transaction:
      it refers to that is missing too. Pull downloads those (step 1 again,
      with the guard released) and plans afresh.
      A worktree tombstoned here takes its log but keeps `tombstone` and no
-     owner. Deletes don't propagate to the remote.
+     owner. A local delete doesn't reach the remote: `remote delete`
+     publishes one ([Deleting on a remote](#deleting-on-a-remote)).
+   * **Deleted on the remote.** An object a generation deleted is gone
+     from the remote's state: pull never brings it in, and a copy of it
+     here stays as it is (see Deleting on a remote).
    * **Busy.** Pull refuses when a thread it affects (one whose log or
      fields change, or the current or new owner of a worktree whose log or
      fields change) has an open turn, tool windows, running subagents or a
@@ -5163,12 +5196,17 @@ type Remote interface {
 	Exists(ctx context.Context, key string) (bool, error)
 	// List returns every key under prefix (whole segments), sorted.
 	List(ctx context.Context, prefix string) ([]string, error)
+	// Delete removes key if it exists; a missing key is not an error.
+	Delete(ctx context.Context, key string) error
 }
 ```
 
-No overwrite, delete or append: an object store with conditional writes, an
+No overwrite or append: an object store with conditional writes, an
 artifact repository that refuses redeploys, or a Git host's refs can each
-provide create-if-absent. **Durability**: an object `PutIfAbsent` created,
+provide create-if-absent. Only [remote gc](#remote-garbage-collection)
+deletes, and only objects no generation can name again, so a delete never
+races a reader or writer that needs the object; it is exact (one key,
+nothing below it) and idempotent, and durable when it returns. **Durability**: an object `PutIfAbsent` created,
 or reported existing (created false), and one `Get` or `Exists` reports,
 is complete and durable when the call returns, so nothing ever depends on
 an object a crash could take back. `List` promises neither, and push and
@@ -5178,7 +5216,11 @@ that is a segment prefix of another (`a` and `a/b`); a folder can't hold
 both and refuses the second, while a backend that can (GCS) may accept
 it.
 
-* **Folder backend**: objects at `DIR/o/<key>`. A put writes a temporary
+* **Folder backend**: objects at `DIR/o/<key>`. A delete unlinks the
+  file and fsyncs its folder, also when the file is already gone and the
+  folder exists (an earlier delete may have stopped before its fsync);
+  empty folders stay, and a key that is a folder of other objects is no
+  object, and deletes nothing. A put writes a temporary
   file in `DIR/tmp/`, fsyncs it, creates the missing folders on the way
   (fsyncing each one's parent), links it into place without replacing
   (`EEXIST` is "exists") and fsyncs the folder. Before reporting an object
@@ -5194,7 +5236,12 @@ it.
   many keys in folders none has made yet; `Exists` and `ErrNotFound`; `List`
   sorted and by whole segments (`w/a` doesn't list `w/ab/…`); a cancelled
   context; a put retried after it succeeded (a lost answer) sees created
-  false and the first bytes; invalid keys refused; a large object.
+  false and the first bytes; invalid keys refused; a large object; a
+  delete removes the object (`Get` is `ErrNotFound`, `Exists` false,
+  `List` leaves it out) and nothing else (its siblings stay, `a/bc` for
+  `a/b`; deleting `a/b` when only `a/b/c` exists leaves `a/b/c`), a
+  delete of a missing key succeeds, a put after a delete creates, and
+  concurrent deletes of one key all succeed.
 
 ### GCS backend
 
@@ -5256,7 +5303,9 @@ library would bring in about a hundred.
   checked against `x-goog-hash` at its end; an answer without a CRC32C
   is refused, since nothing else checks the bytes of `format.json`.
   **Exists** reads metadata (`404` is false; `a` with an object `a/b`
-  below it isn't an object).
+  below it isn't an object). **Delete** is `DELETE` on the object,
+  retried as a read is (a `404`, also after an attempt whose answer was
+  lost, is done).
 * **List** checks its prefix as every backend does (empty or a valid
   key), then follows every `nextPageToken` (an empty page with a token
   included) of `objects.list` with prefix `PREFIX/KEYPREFIX` (no trailing
@@ -5374,7 +5423,9 @@ library would bring in about a hundred.
   rules that delete objects. Using a remote needs object create, get and
   list (`roles/storage.objectCreator` and `roles/storage.objectViewer`);
   no permission to delete or overwrite is needed, so a principal without
-  one can only add to the remote.
+  one can only add to the remote. Only `remote gc` deletes, and needs
+  `storage.objects.delete` ([Remote garbage
+  collection](#remote-garbage-collection), Backends).
 * **Tests**: `internal/remote/gcsfake`, an in-process `httptest` server
   implementing these calls (preconditions, checksums, custom metadata,
   pages) with injected faults (transient errors, an answer dropped after
@@ -5387,14 +5438,213 @@ library would bring in about a hundred.
   `PAIRTREE_TEST_GCS_BUCKET=BUCKET[/PREFIX]` is set, under a fresh random
   prefix per run, deleting its objects afterwards when the principal may.
 
+### Deleting on a remote
+
+`pair-tree remote delete [NAME] (--thread T | --worktree W)... [--dry-run]`
+removes threads and worktrees from the remote, so a later [remote
+gc](#remote-garbage-collection) can reclaim their history. It changes
+nothing in this PairDB, and other machines keep their copies:
+
+1. Under the remote's lock: refuse while a pull's journal exists (`remote
+   pull` finishes it first), settle an interrupted push's intent (Push),
+   and read the generations to the last, `M`. Each named object must be
+   on the remote, and not deleted already.
+2. **The set** is the named threads and worktrees, and every worktree
+   whose `owner` in the remote's state is one of the named threads.
+3. **Nothing kept may need it, either way.** Delete reads every log of
+   every object the remote holds (from PairDB where a batch has the same
+   ID and digest here, else downloaded into the remote's [staging
+   folder](#staging)), and refuses, naming each, when
+   * a kept object names a worktree of the set: a `fork_origin`; an
+     edit's or merge record's `src` or merge `base`; any thread event's
+     `worktree`, `heads` key, or a revert's `detached` or `left` entry;
+     or a thread's `shares`;
+   * a kept thread's `parent` is a thread of the set;
+   * a thread of the set changed the ownership of a kept worktree, or
+     restored one: an attach or detach of it with a `head`, a `heads` key
+     or a revert's `detached` entry naming it (a machine that pulled the
+     worktree before that change must still be able to pull the event
+     that explains it);
+   * a kept worktree holds an edit a revert of a thread of the set wrote
+     (`origin: revert` without `undo`): it needs that revert event.
+
+   So no history the remote keeps replays from, is owned through, is
+   restored by, or (on a [restricted remote](#restricted-remotes)
+   elsewhere) is placed in a project by deleted history. What already
+   stays an ID ([Push selections](#push-selections)) stays one: an other
+   edit's or merge record's credit (`thread`), a handover's `from` and
+   `to`, a fork's copied events (a `worktree` without a `head`), a
+   revert's `guests`, and commit-alias spans (a span naming a deleted
+   worktree no longer resolves, as for any alias whose record is gone).
+   A refusal names what to add (a fork, the other conversations of a
+   worktree, a worktree no thread owns now) or leave.
+4. Create generation `M+1`, of format 2, with
+   `"deleted":{"t/thread_…":{"logs":{"t/thread_…":{"batches":N,"sha256":"<last batch's digest>"}}},"w/wt_…":{…,"start":"<start digest>"}}`:
+   each object and the position of each of its logs in the remote's
+   state at `M` (what a later local apply compares this machine's copy
+   with). If another machine took the number, delete refuses and says
+   to run it again: the set or its history may have changed, and is
+   shown again (`--dry-run`) before anything is deleted.
+5. Save the receipt's `read` at `M+1`, as a push does.
+
+A delete is one generation: no intent, journal or local write but the
+receipt. `--dry-run` writes nothing, here or on the remote: it doesn't
+settle an interrupted push (it says one is waiting, and reads the
+generations from the receipt's), and prints the generation read, the
+set with each log's batches, the references that refuse it, and, for
+each object of the set this machine holds, whether its copy here has
+history the remote doesn't (it stays here). Delete reads every project's history, so it
+refuses on a remote this machine [restricts](#restricted-remotes): run
+it where the remote isn't restricted.
+
+**The remote's state** drops a deleted object's logs, document and
+start, and keeps its ID, with the generation and positions that deleted
+it, for good: a later generation naming a deleted object (an older
+version's, or damaged) changes nothing for that object.
+
+**After a delete**, on every machine, this one included:
+
+* **Push** never publishes a deleted object again: `--all` and a
+  project's roots leave it out (listed in the result as deleted on the
+  remote); `--thread` or `--worktree` naming it refuses. A reference to
+  it from what a push publishes stays an ID when it would for a deleted
+  local object (a credit, a handover's other thread); any other
+  reference refuses, naming it. Work recorded since in a deleted thread
+  or worktree stays on the machines that hold it: a fork names its
+  origin (`parent`, `fork_origin`), so it can't be published there
+  either.
+* **Pull** ignores it: it isn't in the remote's state, so it is never
+  behind and never brought in.
+* **`remote status`** shows a copy here as **deleted on the remote**.
+* A copy here is never removed by a pull: deleting it here too is
+  `thread delete`. Applying a remote delete here automatically (only
+  where the copy matches the deleted positions exactly, with `thread
+  delete`'s checks) is left to later work.
+
+### Remote garbage collection
+
+`pair-tree remote gc [NAME] [--grace DUR] [--dry-run] [--jobs N]`
+removes from the remote the objects no generation can name any more:
+the history of deleted threads and worktrees, and what a push uploaded
+but never published (it lost the race for its number, or stopped). It
+holds no lock on the remote, and other machines push and pull
+meanwhile.
+
+**Reachable** at generation `M`: `format.json`, every generation, and,
+at its location, every batch of every log of an object the remote's
+state holds, every start of a worktree it holds, and every blob those
+batches' records and starts name. Selections and restricted remotes
+change nothing here: what is reachable is what the generations name,
+whichever machine published each part.
+
+**Locations and retirement.** A payload's **key** is what the
+generations name it by (`blobs/<sha>`, `w/<wt>/start`, a batch's key);
+its **location** is the key itself, or `rehome/<r>/<key>` once a
+generation `r` **retired** it (the latest such `r`). A format-2
+generation's `"retire":[…]` lists the locations it retires; the
+remote's state keeps, per key, the generations that retired it. Every
+reader and writer reaches a payload at its location in the generation
+it read: push's existence checks and uploads, the check of an
+interrupted push's objects (at the generation before the intent's), pull's
+downloads, the ownership index. A location once retired is never a
+location again: a later retirement of the same key gives it
+`rehome/<r2>/<key>`, with `r2` a later generation.
+
+**Steps.** Under the remote's lock, on an unrestricted configuration
+(gc reads every project's history, so a remote this machine restricts
+refuses it), and never while a pull's journal exists (gc and delete save
+the receipt's `read`, which recovery would take for a finished pull):
+
+1. Settle an interrupted push's intent (Push), and read the generations
+   to the last, `M`. Read every reachable batch and start, from PairDB
+   when it has the same batch (ID and digest) or start (digest), else
+   downloaded into the remote's staging folder, to collect the blobs
+   they name.
+2. **List** the remote's `blobs/`, `w/`, `t/`, `p/` and `rehome/`
+   objects. A key of no known shape is left alone, with a warning; so is
+   a `rehome/<r>/…` with `r > M` (a generation gc hasn't read may have
+   made it a location). Each listed object not reachable at `M` is
+   either a **location** (the current location of its key: it needs
+   retiring) or **dead** (a location a generation retired, or a key no
+   generation made a location there: an upload that arrived after its
+   key moved).
+3. **Retire.** If any listed object is an unreachable location, create
+   generation `M+1`, of format 2, retiring every one of them. If another
+   machine took the number, go back to step 1 (at most eight times).
+   Then each of them is dead.
+4. **Sweep**: delete the dead objects, `--jobs` at a time, except those
+   a generation retired less than `--grace` ago (24 hours by default; its
+   `time`); a dead object no generation retired goes at once. Deleting
+   one that is already gone is done.
+5. Save the receipt's `read` at the generation it created (as a push
+   does), and the view.
+
+**Why nothing live is deleted.** Every generation is created with one
+create-if-absent of the next number, by a writer that read every
+generation before it. A generation created before gc's retirement is
+among those gc read, so what it names is reachable and not retired. A
+writer that creates a generation after it read the retirement, so it
+uses the new locations: it uploads there, or finds there what another
+writer put there since. A writer that read less loses the number and
+reads on. An interrupted push's intent is created only as the next
+generation after the one its push read, so a retirement after it takes
+its number (the intent is dropped, as for any taken number) or comes
+after it (and reads it). gc deletes only dead objects, and a dead
+location never becomes a location again, so a delete that is slow,
+retried, repeated by another gc, or issued long after (a paused
+process) can only remove bytes nothing will name: no clock, version or
+completion marker matters to that, and an interrupted gc leaves a valid
+remote for the next to finish. Generations are never deleted, so a
+receipt's generation is always there.
+
+**Stale readers.** A pull reads every generation before it downloads
+anything, and downloads only before it writes a journal; a journal's
+objects are staged here and never read from the remote again. A pull
+whose generations are older than a delete and a gc that followed it
+(more than `--grace` old, with the default, unless gc ran with less)
+may find an object missing from its location: it reads on, and if a
+later generation retired that location it plans again from there,
+where the object is no longer needed (or has a new location); if not,
+it is damage. A push's existence checks and an interrupted push's
+check read locations of the generation the push read, and a
+retirement after it takes the number they would publish. The
+ownership index, `remote delete` and gc's own reading of reachable
+batches and starts (another machine's delete and gc may run between
+its reading the generations and the payloads) read the same way as a
+pull.
+
+**Dry run.** `remote gc --dry-run` reads and lists as step 1 and 2 do,
+without settling an interrupted push (it says one is waiting, and
+reads from the receipt's generation), and prints the generation it read, the reachable objects, the
+unreachable ones by kind (blobs, starts, batches) split into those it
+would retire, those it would delete, and those the grace keeps (with
+when they can go), and the unknown keys it leaves; it writes nothing on
+the remote (downloads still go to the staging folder, as a pull's dry
+run's do). `--json` prints the same.
+
+**Retention.** History an object the remote holds is kept whole, and so
+is every generation (small; the remote's state is their replay): what
+goes is what nothing can name. Compacting the generations themselves (a
+checkpoint from which old ones could go, and the per-key retirements
+with them) needs a new way for a receipt to recognize its remote, and
+is left to later work, as are deleting history kept objects still
+refer to and running gc automatically.
+
+**Backends.** Deleting needs the storage interface's `Delete`; on GCS
+the principal needs `storage.objects.delete` (`roles/storage.objectAdmin`
+on the bucket, or a custom role), which push and pull still don't: a
+machine whose usual principal may only create and read can run gc
+through a second remote name for the same bucket and prefix, with
+`--credentials` naming one that may delete. A bucket with soft delete
+(the default retention is seven days) or object versioning keeps
+deleted objects, and bills them, until its own retention ends.
+
 ### Garbage collection and remotes
 
 Pulled history is ordinary history: gc's roots are unchanged, and gc
 refuses while a pull's journal exists; it never reads a remote's staging
-folder ([Staging](#staging)). Local gc never needs a remote. The
-remote is append-only: nothing is deleted from it, and deleting a thread
-locally doesn't remove it there. Remote garbage collection, retention and
-delete propagation are follow-ups.
+folder ([Staging](#staging)). Local gc never needs a remote, and `remote
+gc` never touches PairDB's blobs: each collects only its own store.
 
 ### Commands
 
@@ -5431,14 +5681,23 @@ pair-tree remote pull [NAME] [--all | (--project[=REF] | --thread T | --worktree
                                          selections); --fork splits diverged
                                          logs (Divergence); --ours/--theirs
                                          settle conflicting fields
+pair-tree remote delete [NAME] (--thread T | --worktree W)... [--dry-run]
+                                   deletes threads (with the worktrees
+                                   they own) and worktrees from the
+                                   remote, not here (Deleting on a
+                                   remote)
+pair-tree remote gc [NAME] [--grace DUR] [--dry-run] [--jobs N]
+                                   removes from the remote what no
+                                   generation can name any more (Remote
+                                   garbage collection)
 pair-tree remote auto [NAME] [--project[=REF]] [--git-remote R]... [--push] [--pull] [--pull-all]
                        | --off     a project's automatic push and pull
                                    (Automatic push and pull); with no
                                    switch, prints the mapping
 pair-tree remote status [NAME]     per thread, worktree and project: in sync,
                                    ahead (to push), behind (to pull), local
-                                   only (never pushed), deleted here or
-                                   diverged; and a staging folder an
+                                   only (never pushed), deleted here,
+                                   deleted on the remote or diverged; and a staging folder an
                                    unfinished pull left (Staging); reads
                                    the remote, writes nothing
 ```
@@ -5455,8 +5714,9 @@ pulling a selection (a project's history only, so an automatic pull of a
 shared remote needn't refuse other projects' history); sharing threads with other people (a remote per
 audience, so a generation chain never names what its readers can't read,
 with the backend's own access control); claims that stop two people writing
-one worktree before they diverge; settling diverged project alias logs;
-remote garbage collection; and live
+one worktree before they diverge; applying a remote delete to the copies
+other machines hold, deleting history that kept objects still refer to,
+compacting the generations, and running remote gc automatically; and live
 collaboration, which needs notifications that a generation chain alone
 doesn't give.
 
@@ -5855,6 +6115,11 @@ pair-tree remote auto [NAME] [--project[=REF]] [--git-remote R]... [--push] [--p
                                         push and pull a project's history when
                                         its code is pushed and fetched (see
                                         Automatic push and pull)
+pair-tree remote delete [NAME] (--thread T | --worktree W)... [--dry-run]
+                                        delete history from the remote (see
+                                        Deleting on a remote)
+pair-tree remote gc [NAME] [--grace DUR] [--dry-run] [--jobs N]
+                                        see Remote garbage collection
 pair-tree remote status [NAME]
 
 pair-tree hook claude-code|codex|antigravity   an agent's native hook entry point (stdin JSON)
