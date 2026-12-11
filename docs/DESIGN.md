@@ -6316,8 +6316,126 @@ They name commits and hashes of committed files, never blobs, so they are
 no root for garbage collection, and they don't keep a deleted thread's
 worktrees: lines through a deleted worktree become `git-only`.
 
-Not covered: GitHub's API (a later, explicit `commit alias --github PR`
-that asks `gh` for a pull request's commits), fetching missing commits,
+**Pull requests.** `pair-tree commit alias --github PR` records the
+aliases a pull request merged on GitHub needs, asking the GitHub CLI
+(`gh`, with the person's own login) what was merged. PR is a number
+(`12` or `#12`) or a URL `https://github.com/OWNER/REPO/pull/12`. The
+repository is found among the remotes of the current folder's repository
+(any folder of the project, as above) whose canonical URL (see [One
+repository, many spellings](#one-repository-many-spellings)) is
+`https://github.com/OWNER/REPO`, owner and name compared without case; only
+github.com is covered. A number needs exactly one such repository among
+the remotes (in a fork's clone, the fork and the upstream are two: give
+the URL), and a URL must name one of them, else it refuses as the wrong
+repository. Only the repository and the number go to GitHub, never
+anything from PairDB, in two read-only calls, run with prompts, update
+checks and colour off and `GH_REPO` and `GH_HOST` removed:
+
+```sh
+gh api --hostname github.com repos/OWNER/REPO/pulls/N
+gh api --hostname github.com --paginate 'repos/OWNER/REPO/pulls/N/commits?per_page=100'
+```
+
+The first gives `number`, `state`, `merged`, `merge_commit_sha` (M, the
+commit the merge left on the base branch; while the pull request is open
+it names a test merge, so it is read only once `merged` is true),
+`commits` (the count), `head.sha`, `base.ref` and `base.repo.full_name`;
+the second the pull request's commits P1..Pn, oldest first (read as a
+stream of JSON arrays, one per page). Both are checked: the number and
+repository are the ones asked for, every id is a full commit id, the
+list has no repeat, has `commits` entries (GitHub lists at most 250: a
+longer pull request refuses, so `--from`/`--to` it by hand) and ends at
+`head.sha`. Refusals: `gh` not on `PATH`; `gh` exiting 4, or an HTTP
+401, as not logged in (`gh auth login --hostname github.com`); an HTTP
+404 as no such pull request, or one `gh`'s login can't see; an open pull
+request (nothing to alias until it is merged); one closed without being
+merged; anything else with `gh`'s own message.
+
+It needs M, its first-parent history and every listed commit in the
+repository, and never fetches: missing ones refuse with the commands to
+run, quoted for the shell, from the remote with that repository (`origin`
+first, else the first by name): `git fetch -- REMOTE refs/pull/N/head`
+(GitHub keeps that ref after a merge and after the branch is deleted) for
+the pull request's commits and `git fetch -- REMOTE refs/heads/BASE` for
+M. Two kinds of repository refuse before anything is looked at, since
+neither can be read without risk: a shallow one, whose cut history can
+make a merge look like a rewrite or give a wrong merge base (`git fetch
+--unshallow -- REMOTE`), and a partial clone (`extensions.partialClone`
+set, or a remote with `promisor` true), where Git may fetch a missing
+object by itself while it reads, which this command must not do.
+
+How it was merged is decided from the local commits, and each method
+needs positive evidence, since an alias takes precedence over the
+commit's own attribution:
+
+1. When the head is M or an ancestor of M (a merge commit, a
+   fast-forward, a push by hand), the pull request's own commits are on
+   the base branch: blame follows them through it, so it records nothing
+   and says so (`method` `merge` or `none`), successfully. M equal to an
+   earlier commit of the list alone isn't enough.
+2. Otherwise M must have one parent (else it refuses: unexplained). Two
+   independent tests:
+   * **Rebase**: the listed commits are linear by parent links (each with
+     one parent, P1's parent outside the list), M's first-parent chain has
+     n commits R1..Rn = M, each with one parent, and every Ri equals Pi in
+     author name, email, raw author date (with its zone) and message, byte
+     for byte (a rebase on GitHub keeps them; it changes the committer).
+     Some but not all equal: refuse as ambiguous (a commit already
+     upstream that the rebase dropped, say). When all equal, the window
+     must also be shown to be this merge's, not commits the base branch
+     already had (an earlier cherry-pick of P1 at the base's tip, with
+     P1 dropped from the rebase, would match too): no Ri is one of the
+     listed commits, and every Ri has M's committer (name and email) and
+     a committer time from ten minutes before M's to M's, as GitHub
+     writes all the commits of a rebase when it merges. Otherwise it
+     refuses as ambiguous. These checks pick the pairs, but GitHub
+     names only M, so nothing proves that an earlier Ri is this merge's
+     copy of Pi rather than an equal copy of another version of it (one
+     amended or recreated with the same author, date, message and
+     patch) that has attribution of its own.
+   * **Squash**: the commits reachable from the head and not from M's
+     parent are exactly the listed ones (so the list is the whole pull
+     request), the head and M's parent have a unique merge base B, and
+     M's change (from its parent) corresponds strictly, as inference
+     requires, to the change from B to the head, which is what GitHub
+     shows as the pull request's change; so a pull request that merged its
+     base branch in midway is covered.
+
+   Exactly one holding decides. Neither: refuse ("can't tell how #N was
+   merged: use --from and --to"). Both: with one listed commit the two
+   give the same alias, which is recorded; with more it refuses as
+   ambiguous.
+
+A squash records one alias: M rewrites the listed commits (`from`, the
+list as GitHub gives it; `base`, B), paired as `--from`/`--to` pairs
+B..head against M (so for a squash only, `from` needn't be a linear
+range). A rebase records the alias of M (Rn rewriting Pn^..Pn), paired
+as `--from`/`--to` pairs, so a rebase whose commits needed conflict
+resolution keeps what still corresponds. The earlier pairs (Ri
+rewriting Pi^..Pi, i < n) are only reported, each with the `commit alias
+--from Pi --to Ri` command that records it, unless the person vouches
+for them with `--all-rebased`: then they are recorded too, paired the
+same way, as their own statement (as `--from`/`--to` is), except that a
+pair whose Ri already has an alias naming other source commits is
+skipped, never replaced. A pair with no corresponding change or no line
+that resolves to a recorded edit is skipped and reported; if every pair
+to be recorded is skipped it refuses as `--from`/`--to` would. No
+alias's commit is among its own source commits. All records are
+planned before anything is written, so a refusal or an error while
+planning leaves the alias log untouched; then they are appended as one
+batch under the project lock, which readers see whole or not at all (an
+append that fails after its records are written, in an fsync, may have
+recorded them). Each replaces an existing alias of its commit, as
+`--from`/`--to` does, except as said for a rebase's earlier commits.
+`--github` excludes `--from` and `--to`; `--author` applies, and
+`--all-rebased` only with `--github`. `--json` gives the repository,
+number, URL, `method` (`squash`, `rebase`, `merge` or `none`), M, the
+aliases recorded (each as `--from`/`--to` reports it), the pairs
+skipped, with why, and the pairs left to the person, with their
+commands.
+
+Not covered: GitHub Enterprise hosts, pull requests with more than 250
+commits, fetching missing commits,
 aliases across projects, inexact attribution of lines a rewrite changed
 (conflict resolutions), and work brought into a checkout by checking out
 others' commits that a sync couldn't prove came from the move (see
@@ -6418,6 +6536,9 @@ pair-tree commit alias --from RANGE --to REV
                                         REV rewrites RANGE's commits (A^..A, or A):
                                         blame --revision credits REV's lines that
                                         match RANGE's changes to their edits
+pair-tree commit alias --github PR [--all-rebased] [--json]
+                                        record the aliases a pull request merged
+                                        on GitHub needs (asks gh; PR: N or URL)
 pair-tree commit alias list [--json]
 pair-tree commit alias remove --to REV
 
