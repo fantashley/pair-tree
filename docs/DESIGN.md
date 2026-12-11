@@ -5118,14 +5118,98 @@ library would bring in about a hundred.
   stored redundantly, and reads, metadata and lists are strongly
   consistent, so an object a call reports is complete and durable when it
   returns, with nothing more to do.
-* **Credentials** are Application Default Credentials only, found when
+* **Credentials** are Application Default Credentials (ADC), found when
   the remote is opened: `GOOGLE_APPLICATION_CREDENTIALS`, gcloud's
   application-default file, or the metadata server, with scope
-  `devstorage.read_write`. Nothing about them is stored in PairDB; a
-  missing one is an error naming the variable and `gcloud auth
-  application-default login`. The endpoint is fixed
+  `devstorage.read_write`; a missing one is an error naming the
+  variable, `gcloud auth application-default login` and
+  `--credentials`. The endpoint is fixed
   (`https://storage.googleapis.com`); tests reach a fake through an
   unexported engine hook, never an environment variable.
+* **A credentials file per remote** replaces ADC for one remote, so a
+  machine whose default Google identity is another account (a work
+  laptop syncing personal history) gives Pairtree alone another
+  identity, with no environment variable for every process that runs
+  `pair-tree` (agent hooks, the detached `remote auto-run` worker):
+
+  ```
+  pair-tree remote add NAME gs://BUCKET[/PREFIX] --credentials FILE
+  pair-tree remote credentials NAME [--file FILE | --adc]
+  ```
+
+  `remote.json` keeps the path only (`credentials_file`, absent for
+  ADC), never the file's contents, and nothing about it reaches the
+  remote. The path is stored absolute: a leading `~/` (or a bare `~`)
+  is expanded against `$HOME` (for `--credentials=~/…`, which no shell
+  expands) and a relative one is made absolute against the current
+  folder; symbolic links are kept as written, so a link a secret
+  manager or a configuration manager rotates keeps working. Folder
+  remotes refuse it, as does an empty path. `remote credentials NAME`
+  with no flag prints the setting; `--file` sets it, `--adc` removes
+  it. Both check the file locally (below), never the network, so a
+  broken or revoked file can be replaced offline or while a transfer is
+  interrupted, and write `remote.json` under the remote's lock; the
+  receipt, a push intent, a pull journal, the staging folder and
+  automatic mappings stay as they are (a mapping's consent is about the
+  remote's location and projects, which don't change). `remote add
+  --credentials` checks the file the same way and uses it for its own
+  format check.
+
+  The file is read again at every open of the remote: by `remote add`,
+  push, pull, status, `remote projects --discard-intent` and the
+  automatic worker's transfers (hooks only start the worker, which
+  reads `remote.json` itself). It is checked before use, and a failure
+  stops the operation, never falling back to ADC:
+
+  * It must be a regular file (links followed) with no group or other
+    write permission (`0600` is what to create; a read-only mount of a
+    secret is fine). The link, if any, and the folders above it aren't
+    checked: keep them the person's or their secret manager's.
+  * Its JSON `type` must be one of `authorized_user` (what `gcloud auth
+    application-default login` writes), `service_account` (a key), or
+    `impersonated_service_account` with an `authorized_user` source
+    (what `gcloud auth application-default login
+    --impersonate-service-account SA` writes). The required fields of
+    the type must be present. A file that also holds an OAuth client
+    (`installed` or `web`, which would start an interactive sign-in) is
+    refused even with a valid `type`; so are external-account
+    configurations and every other type, whose credential sources (URLs,
+    files, commands) would need their own validation.
+  * Its endpoints must be Google's. A `token_uri` (the file's, or its
+    source's) may be left out, as gcloud's files usually do: the loader
+    then uses Google's (`https://oauth2.googleapis.com/token`); one that
+    is given must be that or `https://accounts.google.com/o/oauth2/token`.
+    An impersonation file must name its URL, of the form
+    `https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/SA:generateAccessToken`.
+    (Tests replace the allowed endpoints through an unexported hook.)
+
+  Only then is it given to the typed loader
+  (`google.CredentialsFromJSONWithTypeAndParams`). Errors name the
+  remote and the path and say what is wrong (missing, unreadable, not
+  a regular file, writable by others, not JSON, an unsupported type, a
+  missing field, a foreign endpoint), never the contents or a token
+  answer's body; a missing file adds how to make one:
+
+  ```
+  remote personal: credentials file /home/me/.config/pairtree/gcloud/application_default_credentials.json is missing:
+  create it with CLOUDSDK_CONFIG=~/.config/pairtree/gcloud gcloud auth application-default login,
+  or run pair-tree remote credentials personal --file FILE
+  ```
+
+  A token request that fails later, while the remote is in use (a
+  revoked refresh token, a refused impersonation), fails the call as
+  any credential failure does, prefixed by the remote; for a
+  credentials file its error is reduced to the endpoint's status and
+  OAuth error code, since the loaders' errors can carry the answer's
+  body. `remote list` and `remote credentials NAME` show a GCS
+  remote's credentials, `ADC` or the path (`credentials_file` in JSON),
+  reading only the configuration, so they work while the file is
+  missing. `remote status` shows them too, but its comparison needs
+  the remote open: an unusable file fails it with the file's error, as
+  an unreachable remote does, and it prints no comparison. A quota project
+  (`x-goog-user-project`, which needs its own permission), a separate
+  impersonation option, requester-pays buckets and custom endpoints are
+  left to later work.
 * **Add**: `remote add NAME gs://BUCKET[/PREFIX]` opens a valid
   `format.json` there, or creates it when no object at all is under
   `PREFIX/` (in the whole bucket without a prefix): a raw listing of one
@@ -5164,7 +5248,7 @@ delete propagation are follow-ups.
 ### Commands
 
 ```
-pair-tree remote add [--kind folder|gcs] NAME DIR|gs://BUCKET[/PREFIX] [--only-project REF]...
+pair-tree remote add [--kind folder|gcs] NAME DIR|gs://BUCKET[/PREFIX] [--only-project REF]... [--credentials FILE]
                                    a folder remote: creates DIR and its
                                    format.json if missing or empty, refuses
                                    a folder that isn't a remote; a gs://
@@ -5172,11 +5256,16 @@ pair-tree remote add [--kind folder|gcs] NAME DIR|gs://BUCKET[/PREFIX] [--only-p
                                    kind follows from the target; --kind,
                                    if given, must agree. --only-project
                                    limits it to those projects
-                                   (Restricted remotes)
+                                   (Restricted remotes); --credentials
+                                   gives a GCS remote its own
+                                   credentials file (GCS backend)
 pair-tree remote projects NAME [--only-project REF]... [--unrestricted] [--discard-intent]
                                    replaces (or removes) the list of
                                    projects a remote is limited to; with
                                    no flag, prints it
+pair-tree remote credentials NAME [--file FILE | --adc]
+                                   a GCS remote's credentials file (GCS
+                                   backend); with no flag, prints it
 pair-tree remote list
 pair-tree remote remove NAME       forgets the remote here; the remote keeps
                                    everything
