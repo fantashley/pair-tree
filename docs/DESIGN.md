@@ -1811,7 +1811,8 @@ edits.
   `notification` is dropped, even one that opens a turn (a background
   task of the old conversation finishing), its `turn.end` appends no
   reply and its subagents aren't recorded. Its tools are still denied
-  where any session's are (a revert, strict mode). A revert of the old
+  where any session's are (a revert, strict mode, checked against the
+  checkouts its tool names, without adopting any). A revert of the old
   thread revokes it, as any of its sessions.
 * **The handover** runs at the pending session's first `prompt`,
   holding the old thread's locks
@@ -1823,7 +1824,8 @@ edits.
   (that head is the boundary), then checks that the old thread isn't
   reverting or being deleted, has no tool window or capture open and no
   live session but this one, and that the worktree isn't reserved and
-  has no live guest window. If a check or the sync fails, the event
+  has no live guest window (abandoned ones are closed first, their
+  changes recorded as no one's). If a check or the sync fails, the event
   isn't recorded anywhere: the hook releases its locks and tries again a
   moment later while its lock wait (a minute) lasts, since what blocks
   is usually another session's tool, whose end needs those locks; then
@@ -1852,9 +1854,13 @@ edits.
   of a session bound to either thread before it records anything (its
   lock set takes both threads), and a sync that holds both threads'
   locks, a message appended to either thread (a hook's, `thread
-  append`, whose lock set takes them too), and a delete of either
-  thread, before it plans anything else (its lock set takes the worktree
-  and both threads). Each step is skipped when done: an event or the
+  append`, whose lock set takes them too), a forced delete of either
+  thread (its lock set takes the worktree and both threads; a preview
+  writes nothing), a guest's sync (its lock set takes them too), and a
+  `SessionStart` in the checkout, or of a session bound in it, before it
+  judges ownership or leases. A sync that doesn't hold both threads'
+  locks refuses while the record is there, rather than record edits for
+  a thread that may not exist yet. Each step is skipped when done: an event or the
   prompt when its batch is in its log, `thread.json` when it exists, the
   session's move when its record no longer names the old thread with
   this `handover`, the turn when one is open. So the old thread's
@@ -1875,9 +1881,13 @@ edits.
   after another conversation took the worktree over, or after it was
   detached, or whose thread was deleted) stays unbound, keeping its
   thread and epoch, with a warning naming the checkout's owner and how
-  to go on recorded: `pair-tree thread fork T` and `pair-tree worktree
-  mount`, then a new session in the mounted folder, which gets T's
-  conversation as context. It is never bound to the checkout's owner,
+  to go on recorded: `pair-tree thread fork T --at E` (E the last event
+  before T's detach of the worktree, where the fork still owns it) and
+  `pair-tree worktree mount`, then a new session in the mounted folder,
+  which gets T's conversation as context; if T is gone, it says to start
+  a new session. A session still pending (it never recorded a prompt)
+  isn't a continuation: it binds afresh, pending, to the checkout's
+  owner. It is never bound to the checkout's owner,
   which would record one conversation in another's thread. Handing the
   worktree back to its thread is left for later: the old thread would
   then own it both at an earlier target and now, and its revert would
@@ -3097,7 +3107,13 @@ nothing references any more (see [Garbage collection](#garbage-collection)).
   removal of the same name finishes a leftover first.
 * Without `--force` it prints what would go and changes nothing.
 * A committed [handover](#new-conversations) naming the thread, as
-  either end, is finished first, so neither thread's events are lost.
+  either end, is finished first (by a forced delete; a preview writes
+  nothing), so neither thread's events are lost.
+* A worktree another thread handed over (a handover's `detach` in a
+  surviving thread's log, or a committed handover from one) holds that
+  thread's history: deleting the thread that owns it now tombstones it
+  instead of deleting it, so the old thread can still be forked from
+  before its handover.
 * The thread's guest edits in other threads' worktrees stay there (see
   [Guest checkouts](#guest-checkouts)). It refuses while a guest window
   of another session is open on a checkout of a worktree it deletes.

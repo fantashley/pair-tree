@@ -395,9 +395,17 @@ func writeTranscriptEvent(b *strings.Builder, ev engine.Event, hidden string) {
 			fmt.Fprintf(b, "    %s\n", line)
 		}
 	case engine.EventAttach:
-		fmt.Fprintf(b, "#%d attached %s%s · %s%s\n", ev.Seq, ev.Worktree, head(), when, hidden)
+		from := ""
+		if ev.From != "" {
+			from = " · handed over from " + ev.From
+		}
+		fmt.Fprintf(b, "#%d attached %s%s%s · %s%s\n", ev.Seq, ev.Worktree, head(), from, when, hidden)
 	case engine.EventDetach:
-		fmt.Fprintf(b, "#%d detached %s%s · %s%s\n", ev.Seq, ev.Worktree, head(), when, hidden)
+		to := ""
+		if ev.To != "" {
+			to = " · handed over to " + ev.To + " (a new conversation)"
+		}
+		fmt.Fprintf(b, "#%d detached %s%s%s · %s%s\n", ev.Seq, ev.Worktree, head(), to, when, hidden)
 	case engine.EventRevert:
 		fmt.Fprintf(b, "#%d reverted to #%d · %s · heads %s%s\n", ev.Seq, ev.Target, when, formatHeads(ev.Heads), hidden)
 		if len(ev.Detached) > 0 {

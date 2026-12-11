@@ -128,6 +128,9 @@ func lookupProcess(pid int) *proc.Process {
 
 // handler runs the core on one event.
 type handler struct {
+	// binds counts bind's attempts: a handover committed meanwhile
+	// makes it bind again, to the new owner.
+	binds  int
 	ctx    context.Context
 	eng    *engine.Engine
 	ad     *Adapter
@@ -196,6 +199,24 @@ func (h *handler) dispatch() error {
 		return h.sessionStart()
 	case EventPrompt, EventNotification:
 		err := h.withSession(h.prompt)
+		// A pending session's handover blocked by another session's tool
+		// (which needs these locks to end): try again a moment later,
+		// while the hook's lock wait lasts.
+		for deadline := time.Now().Add(h.lockWait()); errors.Is(err, engine.ErrHandoverBlocked) && time.Now().Before(deadline); {
+			select {
+			case <-h.ctx.Done():
+				return h.ctx.Err()
+			case <-time.After(handoverRetry):
+			}
+			err = h.withSession(h.prompt)
+		}
+		if errors.Is(err, engine.ErrHandoverBlocked) {
+			msg := fmt.Sprintf("Pairtree: this prompt wasn't recorded: it starts a new conversation, whose thread takes this checkout over, and %v. "+
+				"The next prompt tries again.", err)
+			h.warn("%s", msg)
+			h.res.Warning = msg
+			return nil
+		}
 		if h.revoked != "" {
 			h.res.Warning = h.revokedReason(h.revoked)
 		}
@@ -203,7 +224,7 @@ func (h *handler) dispatch() error {
 	case EventToolStart:
 		return h.toolStart()
 	case EventToolEnd:
-		if s, err := h.session(); err == nil && s != nil && s.Lease != nil {
+		if s, err := h.session(); err == nil && s != nil && s.Lease != nil && s.Handover == "" {
 			if err := h.prepareTargets(s, false, false); err != nil {
 				h.warn("%v", err)
 			}
@@ -299,12 +320,24 @@ func (h *handler) withThreadLocks(thread string, fn func(*store.Locks) error) er
 		if err != nil {
 			return nil, err
 		}
+		// Pending owner events and committed handovers naming the
+		// thread are finished before anything is recorded.
+		more, err := h.eng.OwnerEventLocks(thread)
+		if err != nil {
+			return nil, err
+		}
+		keys = append(keys, more...)
 		s, err := h.session()
 		if err != nil {
 			return nil, err
 		}
 		if s != nil && s.Thread != "" && s.Thread != thread {
 			keys = append(keys, store.ThreadLock(s.Thread))
+		}
+		if s != nil && s.Handover != "" && s.Thread == thread && engine.CheckThreadID(s.Handover) == nil {
+			// A pending session's first prompt hands the checkout's
+			// worktree over to this thread.
+			keys = append(keys, store.ThreadLock(s.Handover))
 		}
 		guests, err := h.guestKeys(thread)
 		if err != nil {
@@ -335,6 +368,28 @@ func (h *handler) session() (*engine.Session, error) {
 // Otherwise it records nothing, setting h.revoked or h.reverting when
 // that is why.
 func (h *handler) withSession(fn func(held *store.Locks, s *engine.Session, t *engine.Thread) error) error {
+	// A committed handover finished under the locks may move the session
+	// to its new thread: then it runs again there.
+	for attempt := 0; ; attempt++ {
+		err := h.withSessionOnce(fn)
+		if !errors.Is(err, errSessionMoved) || attempt == 2 {
+			if errors.Is(err, errSessionMoved) {
+				err = nil
+			}
+			return err
+		}
+	}
+}
+
+// handoverRetry is how long a prompt whose handover is blocked waits
+// before trying again.
+var handoverRetry = 250 * time.Millisecond
+
+// errSessionMoved says a committed handover moved the session to another
+// thread while the hook held its old one's locks.
+var errSessionMoved = errors.New("the session moved to another thread")
+
+func (h *handler) withSessionOnce(fn func(held *store.Locks, s *engine.Session, t *engine.Thread) error) error {
 	s, err := h.session()
 	if err != nil || s == nil || s.Thread == "" {
 		return err
@@ -344,6 +399,15 @@ func (h *handler) withSession(fn func(held *store.Locks, s *engine.Session, t *e
 		s, err := h.session()
 		if err != nil || s == nil || s.Thread != thread {
 			return err
+		}
+		if err := h.eng.FinishOwnerEventsHeld(held, thread); err != nil {
+			return err
+		}
+		if s, err = h.session(); err != nil || s == nil {
+			return err
+		}
+		if s.Thread != thread {
+			return errSessionMoved
 		}
 		t, err := h.eng.Thread(thread)
 		if errors.Is(err, engine.ErrNotFound) {
@@ -369,12 +433,58 @@ func (h *handler) withSession(fn func(held *store.Locks, s *engine.Session, t *e
 		if err != nil || !ok {
 			return err
 		}
+		if s.Handover != "" {
+			// A pending session records nothing but its first prompt,
+			// which starts its conversation's thread.
+			if h.ev.Event != EventPrompt || strings.TrimSpace(h.ev.Text) == "" {
+				return nil
+			}
+			return h.handOver(held, s, t)
+		}
 		h.recording = true
 		if err := h.noteModel(held, s, t.ID); err != nil {
 			return err
 		}
 		return fn(held, s, t)
 	})
+}
+
+// handOver runs a pending session's handover at its first prompt: the
+// checkout's worktree goes to the new conversation's thread, which
+// records the prompt as its first message. See docs/DESIGN.md, "New
+// conversations". A handover that can't happen yet returns an error
+// wrapping engine.ErrHandoverBlocked, having recorded no prompt.
+func (h *handler) handOver(held *store.Locks, s *engine.Session, t *engine.Thread) error {
+	co, err := h.eng.Checkout(s.Checkout)
+	if err != nil {
+		return err
+	}
+	if h.ev.Model != "" {
+		s.Model = h.ev.Model
+		if err := h.eng.SaveSession(s); err != nil {
+			return err
+		}
+	}
+	_, err = h.eng.HandOverHeld(h.ctx, held, engine.HandoverOptions{
+		Worktree: co.Worktree, From: t.ID, To: s.Handover, Agent: s.Agent, Session: s.ID,
+		Prompt: engine.HandoverPrompt{Text: h.ev.Text, Model: h.ev.Model, Time: h.now(), PromptID: h.ev.Turn},
+	})
+	if errors.Is(err, engine.ErrOwned) {
+		// Its thread lost the checkout meanwhile (a revert detached it):
+		// the conversation isn't recorded. Having recorded nothing, the
+		// session is a new conversation still: resumed, it binds afresh.
+		s.Lease, s.Thread, s.Epoch, s.Handover = nil, "", 0, ""
+		s.Unbound = fmt.Sprintf("its checkout %s no longer belongs to thread %s", s.Checkout, t.ID)
+		msg := fmt.Sprintf("Pairtree: this prompt wasn't recorded: %s. Resume this session (or start a new one) to record it again.", s.Unbound)
+		h.warn("%s", msg)
+		h.res.Warning = msg
+		return h.eng.SaveSession(s)
+	}
+	if err != nil {
+		return err
+	}
+	h.recording = true
+	return nil
 }
 
 // noteModel keeps the model the event reports: on the session's record
@@ -671,6 +781,13 @@ func (h *handler) prompt(held *store.Locks, s *engine.Session, t *engine.Thread)
 		if err := h.eng.TitleFromPromptHeld(held, t.ID, h.ev.Text); err != nil {
 			return err
 		}
+		if s.Label == "" {
+			// The session's own conversation, for `session list`.
+			s.Label = engine.TitleFrom(h.ev.Text)
+			if err := h.eng.SaveSession(s); err != nil {
+				return err
+			}
+		}
 	}
 	turn, err := h.eng.Turn(t.ID)
 	if err != nil {
@@ -887,8 +1004,10 @@ func (h *handler) toolStart() error {
 	// to be (before any lock).
 	// A session whose lease was released takes one again below, so its
 	// targets are found too (its joins lapsed with that lease).
+	// A pending session (whose tools aren't recorded) adopts nothing,
+	// but its targets are still checked.
 	if s.Thread != "" && s.Unbound == "" {
-		if err := h.prepareTargets(s, true, true); err != nil {
+		if err := h.prepareTargets(s, s.Handover == "", true); err != nil {
 			h.warn("%v", err)
 		}
 	}
@@ -902,6 +1021,14 @@ func (h *handler) toolStart() error {
 	}
 	if denied, err := h.denyGuestsOpen(s); denied || err != nil {
 		return err
+	}
+	if s.Handover != "" && s.Unbound == "" {
+		// Pending: nothing is recorded, but strict mode still blocks a
+		// tool writing where another session writes.
+		if reason := h.strictOthers(s); reason != "" {
+			h.deny(reason)
+			return nil
+		}
 	}
 	err = h.withSession(func(held *store.Locks, s *engine.Session, t *engine.Thread) error {
 		if err := h.warnUnadopted(s); err != nil {

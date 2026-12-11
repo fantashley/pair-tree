@@ -66,6 +66,13 @@ type Session struct {
 	// GuestWarned are the repositories (top-level folders) the session
 	// wrote in without their being checkouts, already warned about.
 	GuestWarned []string `json:"guest_warned,omitempty"`
+	// Handover, while the session is pending (a new conversation bound
+	// to a thread that holds another), is the thread chosen for it: its
+	// first prompt hands the checkout's worktree over to that thread.
+	// See docs/DESIGN.md, "New conversations".
+	Handover string `json:"handover,omitempty"`
+	// Label is the first line of the session's first recorded prompt.
+	Label string `json:"label,omitempty"`
 }
 
 // GuestJoin is a checkout a session joined, under the lease Lease.
@@ -446,8 +453,12 @@ type SessionStatus struct {
 	Folder string `json:"folder,omitempty"`
 	// Project is the project of the checkout at or above Folder, if any.
 	Project string `json:"project,omitempty"`
-	// Title is its thread's title.
+	// Title is the session's own conversation's: its label (its first
+	// prompt's first line), else NewConversation while it is pending,
+	// else its thread's title.
 	Title string `json:"title,omitempty"`
+	// ThreadTitle is its thread's title.
+	ThreadTitle string `json:"thread_title,omitempty"`
 }
 
 // Ended reports whether the session no longer holds a lease: its state
@@ -455,6 +466,10 @@ type SessionStatus struct {
 func (s *SessionStatus) Ended() bool {
 	return s.State != LeaseLive && s.State != LeaseStale
 }
+
+// NewConversation is a pending session's title in `session list`: its
+// first prompt starts its conversation's thread.
+const NewConversation = "(new conversation)"
 
 // ListSessions returns every session with its lease's state, oldest
 // first.
@@ -483,6 +498,14 @@ func (e *Engine) ListSessions() ([]SessionStatus, error) {
 		}
 		st := SessionStatus{Session: s, State: state}
 		if t != nil {
+			st.ThreadTitle = t.Title
+		}
+		switch {
+		case s.Label != "":
+			st.Title = s.Label
+		case s.Handover != "" && s.Unbound == "":
+			st.Title = NewConversation
+		case t != nil:
 			st.Title = t.Title
 		}
 		pl, bound := places.byID[s.Checkout]

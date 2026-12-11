@@ -424,7 +424,7 @@ func (e *Engine) resumeAdopt(ctx context.Context, repo *gitx.Repo, intent adoptI
 	}
 	kind, ident := ProjectIdentity(root, remotes)
 	switch {
-	case w.Tombstone || w.Owner != owner || len(w.Checkouts) > 0 || w.PendingEvent != nil || w.ReservedBy != "":
+	case w.Tombstone || w.Owner != owner || len(w.Checkouts) > 0 || w.PendingEvent != nil || w.Handover != nil || w.ReservedBy != "":
 		return false, fmt.Sprintf("worktree %s, from an interrupted adopt of %s, is in use elsewhere now; left as it is", w.ID, repo.Dir), nil
 	case w.Project != ProjectID(kind, ident):
 		return false, fmt.Sprintf("worktree %s, from an interrupted adopt of %s, belongs to another project now; left as it is", w.ID, repo.Dir), nil

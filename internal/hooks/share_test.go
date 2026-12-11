@@ -69,12 +69,14 @@ func TestSharedFork(t *testing.T) {
 	}
 	e.mustEvent(map[string]any{"event": EventTurnEnd, "session": "s1", "reply": "fork's reply"})
 
-	// After /clear in the same process, the new session stays the
-	// fork's.
+	// After /clear in the same process, the new session is a new
+	// conversation: it doesn't follow the fork without a new claim, but
+	// binds to the owner, pending a thread of its own.
 	e.mustEvent(map[string]any{"event": EventSessionStart, "session": "s2", "source": "clear"})
-	if s := e.contractSession("s2"); s.Thread != fork || s.Lease == nil {
+	if s := e.contractSession("s2"); s.Thread != owner || s.Lease == nil || s.Handover == "" {
 		t.Fatalf("after /clear: %+v", s)
 	}
+	e.mustEvent(map[string]any{"event": EventSessionEnd, "session": "s2"})
 
 	// Without a claim, a new session in another process binds to the
 	// owner.

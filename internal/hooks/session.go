@@ -14,23 +14,145 @@ import (
 	"github.com/fantashley/pair-tree/internal/store"
 )
 
-// sessionStart binds the session. A session already bound keeps its
-// binding (on resume, /clear or /compact), unless it was revoked, which
-// it never recovers from; otherwise (and for an unbound session in a
-// claimed checkout) the session is bound to the owner thread of the
-// checkout it starts in, or the thread a claim names (see bind).
+// sessionStart binds the session. A session bound before continues its
+// thread (on resume or /compact), unless it was revoked, which it never
+// recovers from, or its thread lost its checkout: then it stays unbound
+// (displaced), since it would record its conversation in another's
+// thread. A new session (and an unbound one in a claimed checkout) is
+// bound to the owner thread of the checkout it starts in, or the thread
+// a claim names (see bind). See docs/DESIGN.md, "New conversations".
 func (h *handler) sessionStart() error {
 	s, err := h.session()
 	if err != nil {
 		return err
 	}
+	// A committed handover (an earlier prompt's, interrupted) is
+	// finished before ownership or leases are judged: it moves its
+	// session to the new thread.
+	if err := h.finishHandovers(s); err != nil {
+		return err
+	}
+	if s, err = h.session(); err != nil {
+		return err
+	}
 	if s != nil && s.Thread != "" && (s.Unbound == "" || !h.claimedHere() || h.revokedQuietly(s)) {
 		done, err := h.resume(s.Thread)
+		for attempt := 0; errors.Is(err, errSessionMoved) && attempt < 2; attempt++ {
+			// Moved by a handover finished under resume's locks.
+			if s, err = h.session(); err != nil || s == nil {
+				return err
+			}
+			done, err = h.resume(s.Thread)
+		}
+		if errors.Is(err, errSessionMoved) {
+			return nil
+		}
 		if err != nil || done {
 			return err
 		}
+		if s, err = h.session(); err != nil {
+			return err
+		}
+		if s != nil && s.Thread != "" && !h.claimedHere() {
+			return h.displaced(s.Thread)
+		}
 	}
 	return h.bind()
+}
+
+// lastOwnedEvent returns the last event of the thread before it lost the
+// session's checkout's worktree (its last detach of it), at which a fork
+// still owns the worktree; 0 if it has none.
+func (h *handler) lastOwnedEvent(thread string) int64 {
+	s, err := h.session()
+	if err != nil || s == nil || s.Checkout == "" {
+		return 0
+	}
+	wt := ""
+	if co, err := h.eng.Checkout(s.Checkout); err == nil {
+		wt = co.Worktree
+	}
+	evs, err := h.eng.Events(thread)
+	if err != nil {
+		return 0
+	}
+	// Without the checkout's record (a delete removed it), the thread's
+	// last handover names the worktree.
+	for i := len(evs) - 1; i >= 0; i-- {
+		ev := evs[i]
+		if ev.Kind != engine.EventDetach || (wt != "" && ev.Worktree != wt) || (wt == "" && ev.To == "") {
+			continue
+		}
+		if _, err := h.eng.Worktree(ev.Worktree); err != nil {
+			return 0 // gone: nothing to fork
+		}
+		return ev.Seq - 1
+	}
+	return 0
+}
+
+// finishHandovers finishes the pending owner events and committed
+// handovers of the worktrees of the session's checkout and of the
+// checkout around the folder it starts in.
+func (h *handler) finishHandovers(s *engine.Session) error {
+	var ids []string
+	if s != nil && s.Checkout != "" {
+		if co, err := h.eng.Checkout(s.Checkout); err == nil {
+			ids = append(ids, co.Worktree)
+		}
+	}
+	if w, _ := h.checkoutAround(); w != nil {
+		ids = append(ids, w.ID)
+	}
+	for _, id := range ids {
+		w, err := h.eng.Worktree(id)
+		if err != nil || w.Handover == nil && w.PendingEvent == nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(h.ctx, h.lockWait())
+		err = h.eng.FinishOwnerEvents(ctx, id)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// displaced leaves a session bound before, whose thread lost the
+// checkout (or is gone), unbound, and says how to go on recorded.
+func (h *handler) displaced(thread string) error {
+	where, advice := "is gone", "Start a new session to record a new conversation."
+	if _, err := h.eng.Thread(thread); err == nil {
+		where = "no longer owns this checkout"
+		if w, _ := h.checkoutAround(); w != nil && w.Owner != "" {
+			where += fmt.Sprintf(" (thread %s, another conversation, does)", w.Owner)
+		}
+		if n := h.lastOwnedEvent(thread); n > 0 {
+			advice = fmt.Sprintf("To go on recorded, run `pair-tree thread fork %s --at %d` and `pair-tree worktree mount` with the fork's worktree, "+
+				"then start a new session in that folder: it gets the conversation as context.", thread, n)
+		} else {
+			advice = "Start a new session to record a new conversation."
+		}
+	}
+	err := h.withThreadLocks(thread, func(*store.Locks) error {
+		s, err := h.session()
+		if err != nil || s == nil || s.Thread != thread {
+			return err
+		}
+		if s.Unbound == "" || s.Lease != nil {
+			s.Lease, s.Unbound = nil, "its thread "+where
+		}
+		s.Handover = ""
+		return h.eng.SaveSession(s)
+	})
+	if err != nil {
+		return err
+	}
+	msg := fmt.Sprintf("Pairtree: this session isn't recorded: its thread %s %s. %s", thread, where, advice)
+	h.warn("%s", msg)
+	h.res.Warning = msg
+	return nil
 }
 
 // resume handles SessionStart for a session bound to thread. done is
@@ -43,8 +165,26 @@ func (h *handler) resume(thread string) (done bool, err error) {
 	p := h.findAgent()
 	err = h.withThreadLocks(thread, func(held *store.Locks) error {
 		s, err := h.session()
-		if err != nil || s == nil || s.Thread != thread {
+		if err != nil || s == nil {
 			return err
+		}
+		if s.Thread != thread {
+			if s.Thread != "" {
+				return errSessionMoved // by a handover meanwhile
+			}
+			return nil
+		}
+		// A handover committed since SessionStart began is finished
+		// under these locks before ownership is judged: it may move
+		// this session to its new thread.
+		if err := h.eng.FinishOwnerEventsHeld(held, thread); err != nil {
+			return err
+		}
+		if s, err = h.session(); err != nil || s == nil {
+			return err
+		}
+		if s.Thread != thread {
+			return errSessionMoved
 		}
 		t, err := h.eng.Thread(thread)
 		if errors.Is(err, engine.ErrNotFound) {
@@ -69,10 +209,15 @@ func (h *handler) resume(thread string) (done bool, err error) {
 			return err
 		}
 		if !owned {
-			// The worktree was detached or moved while the session was
-			// away: bind it afresh where it starts now.
+			// The worktree was detached or handed over while the
+			// session was away: it stays unbound (displaced), unless it
+			// never recorded a prompt (pending): then it is a new
+			// conversation still, bound afresh where it starts now.
 			done = false
 			s.Lease, s.Unbound = nil, fmt.Sprintf("its checkout %s no longer belongs to thread %s", s.Checkout, thread)
+			if s.Handover != "" {
+				s.Thread, s.Epoch, s.Handover = "", 0, ""
+			}
 			return h.eng.SaveSession(s)
 		}
 		if h.ev.Model != "" {
@@ -404,6 +549,13 @@ func (h *handler) bind() error {
 	if done, err := h.bindShared(w, ref, cwd); err != nil || done {
 		return err
 	}
+	if s, err := h.session(); err != nil {
+		return err
+	} else if s != nil && s.Thread != "" {
+		// Bound before (here only for a claim that couldn't be used):
+		// it never binds to another thread.
+		return h.displaced(s.Thread)
+	}
 	thread := w.Owner
 	for attempt := 0; thread == "" && attempt < 3; attempt++ {
 		res, err := h.eng.CreateThread(h.ctx, engine.ThreadOptions{Worktree: w.ID})
@@ -428,14 +580,27 @@ func (h *handler) bind() error {
 		return fmt.Errorf("worktree %s kept changing owner; not bound", w.ID)
 	}
 	p := h.findAgent()
-	return h.withThreadLocks(thread, func(held *store.Locks) error {
+	moved := false
+	err = h.withThreadLocks(thread, func(held *store.Locks) error {
 		cur, err := h.eng.Worktree(w.ID)
 		if err != nil {
 			return err
 		}
 		if cur.Owner != thread {
+			if h.binds < 2 {
+				// A handover committed since: bind to the new owner.
+				moved = true
+				return nil
+			}
 			h.warn("worktree %s changed owner while this session started; it isn't recorded", w.ID)
 			return nil
+		}
+		// A committed handover is finished first: its session holds
+		// the new owner's lease.
+		if cur.Handover != nil || cur.PendingEvent != nil {
+			if err := h.eng.FinishOwnerEventsHeld(held, thread); err != nil {
+				return err
+			}
 		}
 		t, err := h.eng.Thread(thread)
 		if err != nil {
@@ -471,6 +636,19 @@ func (h *handler) bind() error {
 		if other != nil {
 			return h.refuse(s, t, other, ref.ID)
 		}
+		// A new conversation: unless the owner is waiting for one, its
+		// first prompt starts a thread of its own (docs/DESIGN.md, "New
+		// conversations"). A session bound before never gets here.
+		s.Handover = ""
+		if s.Thread == "" {
+			waiting, err := h.eng.WaitingForConversation(thread)
+			if err != nil {
+				return err
+			}
+			if !waiting {
+				s.Handover = store.NewID(store.PrefixThread)
+			}
+		}
 		// The first session bound to a fork gets its conversation: no
 		// session record names the thread yet (they are never deleted).
 		firstOfFork := false
@@ -487,6 +665,8 @@ func (h *handler) bind() error {
 			return err
 		}
 		switch {
+		case s.Handover != "":
+			// Pending: the old conversation isn't its.
 		case t.Epoch > 0:
 			ctxText, err := h.transcriptContext(t)
 			if err != nil {
@@ -502,6 +682,11 @@ func (h *handler) bind() error {
 		}
 		return nil
 	})
+	if err == nil && moved {
+		h.binds++
+		return h.bind()
+	}
+	return err
 }
 
 // waitForForkAdd waits for an unfinished `workspace add --fork` of the

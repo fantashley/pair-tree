@@ -449,7 +449,10 @@ func TestEventDeny(t *testing.T) {
 	e := newEnv(t)
 	thread := e.bindContract("s1")
 	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s1", "text": "hello"})
-	e.setEpoch(thread, 1)
+	to := promptEvent(e, thread, "hello")
+	if _, err := e.eng.Revert(context.Background(), thread, engine.RevertOptions{To: &to}); err != nil {
+		t.Fatal(err)
+	}
 	res, _ := e.event(map[string]any{"event": EventToolStart, "session": "s1", "call": "c1", "tool": "edit"})
 	if !strings.Contains(res.Deny, "was revoked") || res.Warning != res.Deny || res.Context != "" || !strings.Contains(res.Deny, "new pi session") {
 		t.Fatalf("revoked: %+v", res)

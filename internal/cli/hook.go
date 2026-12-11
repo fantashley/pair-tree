@@ -154,7 +154,10 @@ every session Pairtree knows. --here lists only the sessions in the
 project of the checkout around the current folder.
 
 FOLDER is the checkout the session is bound in, or the folder it started
-in if it isn't bound; TITLE is its thread's title. SESSION is the shortest
+in if it isn't bound; TITLE is the session's own conversation: its first
+prompt's first line, "(new conversation)" while it waits for its first
+prompt (which starts a thread of its own), else its thread's title.
+SESSION is the shortest
 prefix (8 characters at least) no other session's ID starts with:
 session release takes it. STATE is its lease's:
 
@@ -396,6 +399,9 @@ func writeThreadStatus(b *strings.Builder, st *engine.CheckoutStatus) {
 		fmt.Fprintf(b, "session %s (%s): lease %s", s.ID, s.Agent, s.State)
 		if p := leaseProcess(s.Lease); p != "" && s.State == engine.LeaseLive {
 			fmt.Fprintf(b, ", %s", p)
+		}
+		if s.Handover != "" && s.Unbound == "" && s.State == engine.LeaseLive {
+			b.WriteString("; a new conversation: its first prompt starts a thread of its own, which takes this checkout over")
 		}
 		b.WriteString("\n")
 	}

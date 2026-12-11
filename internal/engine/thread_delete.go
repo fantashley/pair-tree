@@ -90,6 +90,18 @@ func (e *Engine) planDelete(thread string) (*DeletePlan, []store.LockKey, error)
 			queue = append(queue, w.ID)
 		}
 	}
+	// A worktree a surviving thread handed over (to a new conversation)
+	// holds that thread's history: it is kept while the thread is.
+	handed, err := e.handedOverBy(thread, all)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, id := range handed {
+		if !reached[id] {
+			reached[id] = true
+			queue = append(queue, id)
+		}
+	}
 	for len(queue) > 0 {
 		id := queue[0]
 		queue = queue[1:]
@@ -131,6 +143,42 @@ func (e *Engine) planDelete(thread string) (*DeletePlan, []store.LockKey, error)
 		return nil, nil, err
 	}
 	return p, store.SortLockKeys(append(keys, store.ThreadLock(thread))), nil
+}
+
+// handedOverBy returns the worktrees that threads other than the one
+// being deleted handed over: named by a handover's detach event in their
+// logs, or by a committed handover not yet finished.
+func (e *Engine) handedOverBy(deleting string, all []Worktree) ([]string, error) {
+	var out []string
+	for _, w := range all {
+		if h := w.Handover; h != nil && h.From != deleting {
+			if _, err := e.Thread(h.From); err == nil {
+				out = append(out, w.ID)
+			} else if !errors.Is(err, ErrNotFound) {
+				return nil, err
+			}
+		}
+	}
+	threads, err := e.readThreads()
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range threads {
+		if t.ID == deleting {
+			continue
+		}
+		evs, err := e.Events(t.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, ev := range evs {
+			if ev.Kind == EventDetach && ev.To != "" && ev.Worktree != "" {
+				out = append(out, ev.Worktree)
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out), nil
 }
 
 // DeleteFile, in a thread's folder, lists the worktrees a forced delete
@@ -248,7 +296,12 @@ func (e *Engine) DeleteThread(ctx context.Context, thread string, force bool) (*
 		for _, id := range rec.Worktrees {
 			keys = append(keys, store.WorktreeLock(id))
 		}
-		return p, store.SortLockKeys(keys), nil
+		// A committed handover naming the thread is finished first.
+		more, err := e.OwnerEventLocks(thread)
+		if err != nil {
+			return nil, nil, err
+		}
+		return p, store.SortLockKeys(append(keys, more...)), nil
 	}
 	// WithLocks calls the plan a last time holding the locks it names,
 	// and runs fn only if they cover it: fn uses that plan. Planning again
@@ -286,7 +339,12 @@ func (e *Engine) DeleteThread(ctx context.Context, thread string, force bool) (*
 		}
 		plan = p
 		if !force {
-			return nil
+			return nil // a preview writes nothing
+		}
+		// A committed handover naming the thread is finished first (it
+		// changes no owner: the plan stands).
+		if err := e.FinishOwnerEventsHeld(held, thread); err != nil {
+			return err
 		}
 		return e.deleteHeld(p)
 	})

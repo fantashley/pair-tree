@@ -179,14 +179,8 @@ func (h *handler) warnUnadopted(s *engine.Session) error {
 func (h *handler) openGuests(held *store.Locks, s *engine.Session, thread string, key string, w engine.Window) string {
 	self := s.Agent + "/" + s.ID
 	for _, t := range h.targets {
-		if !h.ev.human() && h.strictIn(t.Checkout) {
-			other, err := h.eng.OtherWriters(t.Worktree, t.Checkout, self)
-			if err != nil {
-				h.warn("%v", err)
-			}
-			if other || err != nil {
-				return fmt.Sprintf("Pairtree: another agent session is writing in checkout %s, so this tool is blocked (\"shared_checkout\": \"deny\" there). Wait for it to finish, or work in a folder of your own (`pair-tree workspace add`).", t.Checkout)
-			}
+		if reason := h.strictOther(self, t); reason != "" {
+			return reason
 		}
 		// Credited as the windows already open there say: the
 		// incoming call hasn't run yet.
@@ -194,6 +188,34 @@ func (h *handler) openGuests(held *store.Locks, s *engine.Session, thread string
 			Hook: true, IfChanged: true, GuestThread: thread, Session: self,
 		}); err != nil {
 			h.warn("syncing checkout %s before the tool: %v", t.Checkout, err)
+		}
+	}
+	return ""
+}
+
+// strictOther returns why the tool is blocked in target t's checkout: in
+// strict mode there, another agent session writes in it. self is the
+// session's agent/ID.
+func (h *handler) strictOther(self string, t engine.Target) string {
+	if h.ev.human() || !h.strictIn(t.Checkout) {
+		return ""
+	}
+	other, err := h.eng.OtherWriters(t.Worktree, t.Checkout, self)
+	if err != nil {
+		h.warn("%v", err)
+	}
+	if other || err != nil {
+		return fmt.Sprintf("Pairtree: another agent session is writing in checkout %s, so this tool is blocked (\"shared_checkout\": \"deny\" there). Wait for it to finish, or work in a folder of your own (`pair-tree workspace add`).", t.Checkout)
+	}
+	return ""
+}
+
+// strictOthers checks every target of the tool as strictOther does,
+// without locks: for a pending session, which records no window.
+func (h *handler) strictOthers(s *engine.Session) string {
+	for _, t := range h.targets {
+		if reason := h.strictOther(s.Agent+"/"+s.ID, t); reason != "" {
+			return reason
 		}
 	}
 	return ""

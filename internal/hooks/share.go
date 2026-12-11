@@ -12,10 +12,10 @@ import (
 
 // sharedThread returns the shared fork a session binding in the checkout
 // binds to instead of the worktree's owner, or "": the thread of an
-// unexpired claim on the checkout (claim is true), else, for a session
-// that continues another in the same agent process (after /clear or
-// /compact), the shared fork that session was bound to there. An expired claim is
-// removed.
+// unexpired claim on the checkout (claim is true). A new session ID never
+// follows another session's binding (docs/DESIGN.md, "New
+// conversations"): a session continues a shared fork only under its own
+// ID. An expired claim is removed.
 func (h *handler) sharedThread(w *engine.Worktree, ref *engine.CheckoutRef, p *proc.Process) (thread string, claim bool, err error) {
 	c, err := h.eng.ClaimAt(ref.ID)
 	if err != nil {
@@ -27,33 +27,6 @@ func (h *handler) sharedThread(w *engine.Worktree, ref *engine.CheckoutRef, p *p
 		}
 		if err := h.dropClaim(ref.ID, c); err != nil {
 			h.warn("removing the expired claim on checkout %s: %v", ref.ID, err)
-		}
-	}
-	// Only a session that continues another (after /clear or /compact)
-	// follows it: an agent process may run unrelated sessions too.
-	if p == nil || h.ev.Source != "clear" && h.ev.Source != "compact" || !h.replaces(true) {
-		return "", false, nil
-	}
-	all, err := h.eng.Sessions()
-	if err != nil {
-		return "", false, err
-	}
-	for _, o := range all {
-		if o.Agent != h.agentName() || o.ID == h.ev.Session || o.Lease == nil || o.Lease.PID != p.PID || o.Lease.Start != p.Start ||
-			o.Checkout != ref.ID || o.Thread == "" || o.Thread == w.Owner || o.Unbound != "" {
-			continue
-		}
-		t, err := h.eng.Thread(o.Thread)
-		if errors.Is(err, engine.ErrNotFound) {
-			continue
-		}
-		if err != nil {
-			return "", false, err
-		}
-		if ok, err := h.eng.Shares(t, w.ID); err != nil {
-			return "", false, err
-		} else if ok {
-			return o.Thread, false, nil
 		}
 	}
 	return "", false, nil

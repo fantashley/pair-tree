@@ -476,7 +476,7 @@ func (e *Engine) adopt(ctx context.Context, w *Worktree, dir string, fresh bool,
 			return nil, err
 		}
 	}
-	if fresh && (w.Owner != owner || len(w.Checkouts) > 0 || w.PendingEvent != nil || w.ReservedBy != "" || st.Seq != 0) {
+	if fresh && (w.Owner != owner || len(w.Checkouts) > 0 || w.PendingEvent != nil || w.Handover != nil || w.ReservedBy != "" || st.Seq != 0) {
 		return nil, fmt.Errorf("worktree %s %w", w.ID, errAdoptTaken)
 	}
 	// Nothing is written, so no conflict's disk form is on disk yet: the

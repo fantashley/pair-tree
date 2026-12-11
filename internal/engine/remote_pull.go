@@ -1145,7 +1145,7 @@ func (e *Engine) checkPullBusy(db *localDB, nv *remoteView, j *pullJournal, ref 
 			if w.Owner != "" {
 				threads[w.Owner] = true
 			}
-			if w.PendingEvent != nil {
+			if w.PendingEvent != nil || w.Handover != nil {
 				ref.Busy = append(ref.Busy, id+" (a pending owner event)")
 			}
 			if w.ReservedBy != "" {

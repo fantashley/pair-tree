@@ -265,7 +265,9 @@ func TestCodexInterrupt(t *testing.T) {
 // TestCodexNewSession replays a TUI's /new through its app-server: the
 // new session starts before the old one ends, from the same process, and
 // takes the lease over; the old one's late SessionEnd changes nothing;
-// after the server restarts, the session resumes and binds again.
+// after the server restarts, the session resumes and binds again. Each
+// /new is a new conversation, a thread of its own from its first
+// prompt; the resumed session continues its own.
 func TestCodexNewSession(t *testing.T) {
 	e := newEnv(t)
 	const (
@@ -291,14 +293,21 @@ func TestCodexNewSession(t *testing.T) {
 			}
 		}
 	})
-	thread := e.owner()
 	for _, p := range []string{"fourth.txt", "fifth.txt", "sixth.txt"} {
 		if a := e.author(p); a != codexAuthor(codexModel) {
 			t.Fatalf("%s by %+v", p, a)
 		}
 	}
-	if msgs := agentMessages(e, thread); strings.Join(msgs, ",") != "four done,first,five done,six done" {
-		t.Fatalf("replies %q", msgs)
+	threads := map[string]bool{}
+	for id, want := range map[string]string{s1: "four done", s2: "first", s3: "five done,six done"} {
+		s := e.codexSession(id)
+		threads[s.Thread] = true
+		if msgs := agentMessages(e, s.Thread); strings.Join(msgs, ",") != want {
+			t.Fatalf("session %s's thread %s: replies %q", id, s.Thread, msgs)
+		}
+	}
+	if len(threads) != 3 || e.owner() != e.codexSession(s3).Thread {
+		t.Fatalf("threads %v, owner %s", threads, e.owner())
 	}
 }
 

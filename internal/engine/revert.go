@@ -166,6 +166,21 @@ func OwnedAt(events []Event, target int64) Heads {
 	return owned
 }
 
+// detachedSince reports whether the worktree was detached from the
+// thread after event target: by a detach event, or by a revert that
+// detached it.
+func detachedSince(events []Event, target int64, wt string) bool {
+	for _, ev := range events {
+		if ev.Seq <= target {
+			continue
+		}
+		if ev.Kind == EventDetach && ev.Worktree == wt || ev.Kind == EventRevert && slices.Contains(ev.Detached, wt) {
+			return true
+		}
+	}
+	return false
+}
+
 // revertLocks returns the locks a revert of the thread needs:
 // ThreadLocks, the locks of every worktree an unfinished plan names (and
 // their checkouts), whether the thread still owns them or not, and the
@@ -198,7 +213,7 @@ func (e *Engine) revertLocks(thread string) ([]store.LockKey, error) {
 		return nil, err
 	}
 	for _, w := range others {
-		keys = append(keys, store.WorktreeLock(w.ID))
+		keys = append(keys, w.ownerEventLocks()...)
 	}
 	for _, id := range slices.Compact(ids) {
 		w, err := e.Worktree(id)
@@ -208,12 +223,9 @@ func (e *Engine) revertLocks(thread string) ([]store.LockKey, error) {
 		if err != nil {
 			return nil, err
 		}
-		keys = append(keys, store.WorktreeLock(id))
+		keys = append(keys, w.ownerEventLocks()...)
 		for _, ref := range w.Checkouts {
 			keys = append(keys, store.CheckoutLock(ref.ID))
-		}
-		if pe := w.PendingEvent; pe != nil && CheckThreadID(pe.Thread) == nil {
-			keys = append(keys, store.ThreadLock(pe.Thread))
 		}
 	}
 	return store.SortLockKeys(keys), nil
@@ -228,7 +240,7 @@ func (e *Engine) pendingElsewhere(thread string) ([]Worktree, error) {
 	}
 	var out []Worktree
 	for _, w := range all {
-		if w.Owner != thread && w.PendingEvent != nil && w.PendingEvent.Thread == thread {
+		if w.Owner != thread && (w.PendingEvent != nil && w.PendingEvent.Thread == thread || w.Handover != nil && w.Handover.From == thread) {
 			out = append(out, w)
 		}
 	}
@@ -545,11 +557,17 @@ func (e *Engine) planRevert(ctx context.Context, t *Thread, target int64, author
 	}
 	now := map[string]bool{}
 	for _, w := range owned {
-		now[w.ID] = true
-		if h, ok := at[w.ID]; ok {
-			p.Heads[w.ID] = h
-		} else {
+		h, ok := at[w.ID]
+		switch {
+		case !ok:
 			p.Detach = append(p.Detach, w.ID)
+		case detachedSince(events, target, w.ID):
+			// Owned at the target and now, but not throughout: another
+			// thread (another conversation, after a handover) may have
+			// written it in between, so it is left as it is.
+		default:
+			now[w.ID] = true
+			p.Heads[w.ID] = h
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(at)) {
@@ -792,6 +810,29 @@ func (e *Engine) runRevert(ctx context.Context, held *store.Locks, p *RevertPlan
 		}
 		res.Heads[id] = head.Seq
 	}
+	// A worktree left alone that the thread still owns (detached since
+	// the target, and attached again) keeps its head in the event, so
+	// the events still say the thread owns it.
+	for _, id := range p.Left {
+		w, err := e.Worktree(id)
+		if errors.Is(err, ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if w.Owner != p.Thread || w.Tombstone {
+			continue
+		}
+		if err := e.checkHeld(held, "reading the head of "+id, []store.LockKey{store.WorktreeLock(id)}); err != nil {
+			return err
+		}
+		head, err := e.Head(id)
+		if err != nil {
+			return err
+		}
+		res.Heads[id] = head.Seq
+	}
 	res.Event = &Event{Kind: EventRevert, Op: p.Op, Target: p.Target, Heads: res.Heads,
 		Detached: p.Detach, Left: p.Left, Guests: p.Guests, Batch: p.Batch}
 	evs := []*Event{res.Event}
@@ -903,7 +944,7 @@ func (e *Engine) revertDetach(held *store.Locks, p *RevertPlan, id string) error
 	if err != nil {
 		return err
 	}
-	if w.PendingEvent != nil {
+	if w.PendingEvent != nil || w.Handover != nil {
 		if err := e.finishOwnerEvent(held, w); err != nil {
 			return err
 		}

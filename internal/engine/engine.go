@@ -31,7 +31,9 @@ type Engine struct {
 	// without stopping, by name; an error it returns is that failure,
 	// handled as the operation handles a real one (unlike step's, which
 	// stop it as a crash would). Tests set it. Names: "commits" (recording
-	// the commits made in a checkout, once HEAD has moved).
+	// the commits made in a checkout, once HEAD has moved), and a
+	// handover's steps ("handover-commit" … "handover-clear"), which
+	// leave it interrupted.
 	Fail func(name string) error
 	// clone, if set, replaces the system's file cloning in mounts (see
 	// cloneFunc). Tests set it.

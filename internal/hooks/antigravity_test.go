@@ -359,22 +359,35 @@ func TestAntigravitySession(t *testing.T) {
 }
 
 // TestAntigravityClearRevertResume: after /clear, the process's new
-// conversation takes the lease over from the idle one before. A revert
-// then revokes it: its next prompt is told so (a message shown to the
-// person only), and its tool is denied. A new process's session after
-// the revert gets the thread's conversation as context, and the
-// person's input stays its prompt even with that context injected.
+// conversation takes the lease over from the idle one before, and its
+// first prompt hands the checkout over to a thread of its own (its
+// SessionStart names no source: an unseen conversation is a new one).
+// A revert of that thread then revokes it: its next prompt is told so
+// (a message shown to the person only), and its tool is denied. A new
+// process's session after the revert continues the reverted thread
+// with its conversation as context, and the person's input stays its
+// prompt even with that context injected.
 func TestAntigravityClearRevertResume(t *testing.T) {
 	e := newEnv(t)
 	const parent, cleared = "866bb5c1-6775-48a1-9544-056186324964", "0168eded-1391-49b4-8ad6-3713a2dee51c"
 	e.replayAntigravity("session", func(r agReplay) bool { return r.line["hookEventName"] == SessionStart }, nil)
-	thread := e.owner()
+	first := e.owner()
 	e.replayAntigravity("clear", nil, nil)
 	if a := e.author("c.txt"); a != antigravityAuthor() {
 		t.Fatalf("c.txt by %+v", a)
 	}
-	if s := e.agSession(cleared); s.Lease == nil || s.Thread != thread {
+	thread := e.owner()
+	if thread == first {
+		t.Fatalf("/clear's conversation stayed in thread %s", first)
+	}
+	if s := e.agSession(cleared); s.Lease == nil || s.Thread != thread || s.Handover != "" || !strings.HasPrefix(s.Label, "Create c.txt") {
 		t.Fatalf("cleared session %+v", s)
+	}
+	if got := userMessages(e, thread); len(got) == 0 || !strings.HasPrefix(got[0], "Create c.txt") {
+		t.Fatalf("the new thread's prompts %q", got)
+	}
+	if evs := e.events(first); evs[len(evs)-1].Kind != engine.EventDetach || evs[len(evs)-1].To != thread {
+		t.Fatalf("the first thread ends with %+v", evs[len(evs)-1])
 	}
 	if s := e.agSession(parent); s.Lease != nil {
 		t.Fatalf("the session before kept its lease %+v", s.Lease)
@@ -401,7 +414,7 @@ func TestAntigravityClearRevertResume(t *testing.T) {
 			}
 		}
 	}
-	if got := userMessages(e, thread); strings.HasPrefix(got[len(got)-1], "Create d.txt") {
+	if got := userMessages(e, thread); len(got) > 0 && strings.HasPrefix(got[len(got)-1], "Create d.txt") {
 		t.Fatalf("the revoked session's prompt was recorded: %q", got)
 	}
 	e.agent = &proc2
@@ -410,8 +423,9 @@ func TestAntigravityClearRevertResume(t *testing.T) {
 	if err := json.Unmarshal([]byte(res[0].out), &out); err != nil {
 		t.Fatal(err)
 	}
+	// The reverted thread's conversation, not the first one's.
 	if len(out.InjectSteps) != 1 || !strings.Contains(out.InjectSteps[0].SystemMessage.Text, "was reverted") ||
-		!strings.Contains(out.InjectSteps[0].SystemMessage.Text, "Use the invoke_subagent tool") || res[0].errs != "" {
+		strings.Contains(out.InjectSteps[0].SystemMessage.Text, "Use the invoke_subagent tool") || res[0].errs != "" {
 		t.Fatalf("SessionStart after the revert: %s %q", res[0].out, res[0].errs)
 	}
 	got := userMessages(e, thread)

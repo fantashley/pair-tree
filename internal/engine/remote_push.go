@@ -442,7 +442,7 @@ func (e *Engine) checkPushable(db *localDB) error {
 	}
 	for _, id := range slices.Sorted(mapsKeys(db.worktrees)) {
 		w := db.worktrees[id]
-		if w.PendingEvent != nil {
+		if w.PendingEvent != nil || w.Handover != nil {
 			ref.Busy = append(ref.Busy, id+" (a pending owner event)")
 		}
 		if w.ReservedBy != "" {

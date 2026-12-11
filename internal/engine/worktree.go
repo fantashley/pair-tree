@@ -63,6 +63,9 @@ type Worktree struct {
 	// PendingEvent is an attach or detach event that may not be in its
 	// thread's log yet: see OwnerEvent.
 	PendingEvent *OwnerEvent `json:"pending_event,omitempty"`
+	// Handover is a committed handover to Owner not yet finished: see
+	// Handover.
+	Handover *Handover `json:"handover,omitempty"`
 	// ReservedBy is the ID of the unfinished revert (its op) that holds
 	// the worktree: until it finishes, no one else can attach it, bind
 	// a session to it or merge into it. See CheckNotReserved.
@@ -233,10 +236,7 @@ func (e *Engine) ownerLocks(ref, thread string) ([]store.LockKey, error) {
 	if err != nil {
 		return nil, err
 	}
-	keys := []store.LockKey{store.WorktreeLock(ref), store.ThreadLock(thread)}
-	if pe := w.PendingEvent; pe != nil && CheckThreadID(pe.Thread) == nil {
-		keys = append(keys, store.ThreadLock(pe.Thread))
-	}
+	keys := append(w.ownerEventLocks(), store.ThreadLock(thread))
 	return store.SortLockKeys(keys), nil
 }
 
@@ -269,8 +269,17 @@ type OwnerEvent struct {
 
 // finishOwnerEvent appends w's pending owner event, if any, to its
 // thread's log, unless the log has its batch or the thread is gone, and
-// clears it. The caller holds the locks of w and the event's thread.
+// clears it; then it finishes w's committed handover, if any
+// (finishHandover). The caller holds the locks of w and the event's
+// thread (and the handover's two threads).
 func (e *Engine) finishOwnerEvent(held *store.Locks, w *Worktree) error {
+	if err := e.finishPendingEvent(held, w); err != nil {
+		return err
+	}
+	return e.finishHandover(held, w)
+}
+
+func (e *Engine) finishPendingEvent(held *store.Locks, w *Worktree) error {
 	pe := w.PendingEvent
 	if pe == nil {
 		return nil
@@ -326,10 +335,7 @@ func (e *Engine) finishOwnerEvent(held *store.Locks, w *Worktree) error {
 // with no thread.json. Detaching it with that ID clears the owner,
 // without an event, so it can be attached to a real thread.
 func (e *Engine) setOwnerHeld(held *store.Locks, w *Worktree, thread string, attach bool) (*Worktree, bool, error) {
-	want := []store.LockKey{store.WorktreeLock(w.ID), store.ThreadLock(thread)}
-	if w.PendingEvent != nil {
-		want = append(want, store.ThreadLock(w.PendingEvent.Thread))
-	}
+	want := append(w.ownerEventLocks(), store.ThreadLock(thread))
 	if err := e.checkHeld(held, "changing the owner of "+w.ID, want); err != nil {
 		return nil, false, err
 	}

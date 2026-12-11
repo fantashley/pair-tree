@@ -11,7 +11,8 @@ import (
 // (integrations/pi) sent from pi 1.8.0 in RPC mode (test/live-rpc.ts),
 // with the files its tools wrote: a write, the person's `!` command, two
 // parallel writes, a follow-up queued during a reply, a steering message,
-// an aborted bash tool, and /new.
+// an aborted bash tool, and /new, a new conversation in a thread of its
+// own.
 func TestEventPiRecorded(t *testing.T) {
 	e := newEnv(t)
 	e.repo.Git("config", "user.name", "Test Author")
@@ -28,7 +29,11 @@ func TestEventPiRecorded(t *testing.T) {
 		t.Fatal("no pi session")
 	}
 	e.checkSessionDirs("pi", pis)
-	thread := e.owner()
+	thread := e.contractSession("pi-session-1").Thread
+	second := e.contractSession("pi-session-2").Thread
+	if second == thread || e.owner() != second {
+		t.Fatalf("/new's session is in thread %s, the first in %s, the owner is %s", second, thread, e.owner())
+	}
 	faux := piAuthor("faux/faux-1")
 	for path, want := range map[string]engine.Author{
 		"notes.txt": faux,
@@ -47,15 +52,17 @@ func TestEventPiRecorded(t *testing.T) {
 		t.Errorf("b.txt credited to event %d", ev)
 	}
 	var got []string
-	for _, ev := range e.events(thread) {
-		if ev.Kind != engine.EventMessage {
-			continue
+	for _, th := range []string{thread, second} {
+		for _, ev := range e.events(th) {
+			if ev.Kind != engine.EventMessage {
+				continue
+			}
+			who := ev.Role
+			if ev.Role == engine.RoleAgent {
+				who += "(" + ev.Model + ")"
+			}
+			got = append(got, who+": "+ev.Text)
 		}
-		who := ev.Role
-		if ev.Role == engine.RoleAgent {
-			who += "(" + ev.Model + ")"
-		}
-		got = append(got, who+": "+ev.Text)
 	}
 	want := []string{
 		"user: Please write notes",
@@ -76,12 +83,17 @@ func TestEventPiRecorded(t *testing.T) {
 	if strings.Join(got, "\n") != strings.Join(want, "\n") {
 		t.Errorf("messages:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
-	if turn := e.turn(thread); turn.Open != nil || len(turn.Windows) != 0 {
-		t.Errorf("turn %+v", turn)
+	for _, th := range []string{thread, second} {
+		if turn := e.turn(th); turn.Open != nil || len(turn.Windows) != 0 {
+			t.Errorf("turn %+v", turn)
+		}
 	}
 	for _, id := range []string{"pi-session-1", "pi-session-2"} {
-		if s := e.contractSession(id); s.Thread != thread || s.Lease != nil {
+		if s := e.contractSession(id); s.Lease != nil {
 			t.Errorf("session %s: %+v", id, s)
 		}
+	}
+	if s := e.contractSession("pi-session-2"); s.Label != "Hello in the new session" {
+		t.Errorf("label %q", s.Label)
 	}
 }

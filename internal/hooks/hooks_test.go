@@ -33,6 +33,8 @@ type env struct {
 	skew  time.Duration
 	alive map[proc.Process]bool
 	agent *proc.Process // what FindAgent returns
+	// lockWait, if set, is the hooks' lock wait.
+	lockWait time.Duration
 }
 
 var (
@@ -102,7 +104,7 @@ func (e *env) hook(fields map[string]any) (*Output, string) {
 	var out, errb bytes.Buffer
 	agent := e.agent
 	code := Run(context.Background(), e.eng, bytes.NewReader(data), &out, &errb, Options{
-		FindAgent: func() *proc.Process { return agent },
+		FindAgent: func() *proc.Process { return agent }, LockWait: e.lockWait,
 	})
 	if code != 0 {
 		e.t.Fatalf("hook %v exited %d", fields, code)
@@ -585,8 +587,12 @@ func TestResumeAfterRevert(t *testing.T) {
 	thread := e.owner()
 	e.prompt("s1", "Write the parser")
 	e.stop("s1", "Parser written.")
+	evs := e.events(thread)
+	to := evs[len(evs)-1].Seq
+	if _, err := e.eng.Revert(context.Background(), thread, engine.RevertOptions{To: &to}); err != nil {
+		t.Fatal(err)
+	}
 	n := len(e.events(thread))
-	e.setEpoch(thread, 1)
 
 	// The old session is revoked: tools denied, nothing recorded.
 	out, _ := e.pre("s1", "toolu_a", "Edit")
@@ -919,8 +925,9 @@ func TestUnboundSessionDeniedDuringRevert(t *testing.T) {
 	}
 }
 
-// A session whose worktree was detached while it was away is bound
-// afresh when it resumes, and records nothing for the old thread before.
+// A session whose worktree was detached while it was away records
+// nothing for its thread, and stays unbound when it resumes: it never
+// binds to another thread (docs/DESIGN.md, "New conversations").
 func TestResumeAfterDetach(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
@@ -945,9 +952,12 @@ func TestResumeAfterDetach(t *testing.T) {
 	if st, _ := e.eng.ListSessions(); len(st) != 1 || st[0].State != engine.LeaseUnbound {
 		t.Fatalf("sessions %+v", st)
 	}
-	e.hook(map[string]any{"hook_event_name": SessionStart, "session_id": "s1", "source": "resume"})
-	if s, owner := e.session("s1"), e.owner(); owner == "" || owner == old || s.Thread != owner || s.Lease == nil {
+	out, _ := e.hook(map[string]any{"hook_event_name": SessionStart, "session_id": "s1", "source": "resume"})
+	if s, owner := e.session("s1"), e.owner(); owner != "" || s.Thread != old || s.Lease != nil || s.Unbound == "" {
 		t.Fatalf("s1 %+v, owner %s", s, owner)
+	}
+	if out == nil || !strings.Contains(out.SystemMessage, "pair-tree thread fork "+old) {
+		t.Fatalf("resume: %+v", out)
 	}
 }
 

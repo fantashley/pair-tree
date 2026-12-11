@@ -148,8 +148,13 @@ to set it up.
    In the lead's clone `.pairtree/settings.json` changes nothing: the folder is already checkout
    `co_43ly8881ue5m` of `wt_ddu26z81abp8`, so the first session binds to
    that worktree's owner thread, making one (and attaching the worktree)
-   since `wt_ddu26z81abp8` is detached; later sessions bind to the same
-   thread, one live session at a time. In a fresh clone, or a Git or jj
+   since `wt_ddu26z81abp8` is detached. Since #89 each conversation is
+   a thread of its own: a new session (a fresh start, `/clear`, `/new`)
+   binds to the owner thread pending, and its first prompt hands the
+   checkout's worktree over to a new thread titled by that prompt; a
+   resumed or compacted session continues its own thread, and one whose
+   thread lost the checkout meanwhile isn't recorded (it says how to
+   fork). One live session at a time. In a fresh clone, or a Git or jj
    worktree of this repository, the first session adopts the folder
    (recording a new worktree from its working copy), replacing stage 1's
    setup steps there. `pair-tree status` shows the bound session and its
@@ -1345,6 +1350,62 @@ Shared worktrees (#12), `internal/engine/share.go`, `undo.go`;
   compensated) and `src` = before the earliest; no intent file (a rerun
   finds the pairs). Steps `undo-sync`, `undo-append`, `undo-writeback`.
   Blame needs nothing new: an undo edit restores its `src` exactly.
+
+New conversations (#89), `internal/engine/handover.go`; hooks'
+`bind`, `displaced`, `handOver`, `withSession` (`internal/hooks/`);
+DESIGN.md, "New conversations":
+
+* A session never bound before is a new conversation, whatever its
+  `source`; one bound before continues its own thread (or stays unbound,
+  `displaced`, if its thread lost the checkout or is gone: no
+  process-based following, shared forks included: a new ID needs a new
+  claim). `bind` marks a new session pending (`Session.Handover`, a
+  pre-generated thread ID) unless the owner `WaitingForConversation`
+  (no user message since its creation, fork point or last revert). A
+  pending session gets no context and records nothing (`withSessionOnce`
+  returns early; guest targets skipped) until its first user `prompt`
+  (not a notification), which runs `handOver` → `e.HandOverHeld(ctx,
+  held, HandoverOptions{Worktree, From, To, Agent, Session, Prompt
+  HandoverPrompt})`: closes abandoned windows, refuses with
+  `ErrHandoverBlocked` (a window or capture, another live session, a
+  guest window, a failed boundary sync; the hook retries every
+  `handoverRetry` for its lock wait, then warns the prompt wasn't
+  recorded), syncs as the person, then commits `Worktree.Handover`
+  (`Handover{From, To, Head, Time, Detach, Attach, Agent, Session,
+  Prompt}`) with the new owner in one write. `finishHandover`: From's
+  detach (`Event.To`), To's attach (`Event.From`) and first message
+  (`appendOnce`; `appendEvents(…, mustExist=false)` before thread.json
+  exists), thread.json titled by the prompt, the session moved (thread,
+  epoch, lease kept, `Session.Label`), its turn opened, the record
+  cleared. Steps `handover-commit`, `-detach`, `-attach`, `-prompt`,
+  `-thread`, `-session`, `-turn`, `-clear` (`handoverStep`: also
+  `Engine.Fail` points of the same names, for hook tests). Abandoned
+  guest windows are closed (`checkNoGuestsHeld`); live ones block.
+* Whoever finds a committed handover (or pending owner event) finishes
+  it: owner changes (`ownerLocks`), sync (`syncPlan` adds
+  `ownerEventLocks`), `AppendMessage`, delete and revert
+  (`OwnerEventLocks(thread)`, `FinishOwnerEventsHeld(held, thread)`,
+  `pendingElsewhere` matches `Handover.From`), the hooks (then
+  `errSessionMoved` reruns on the new thread; SessionStart first, through
+  `finishHandovers` → `e.FinishOwnerEvents(ctx, wt)`, and again under
+  `resume`'s and `bind`'s locks: `resume` returns `errSessionMoved`,
+  `bind` binds again (`handler.binds`) if the owner changed), `GuestLocks`
+  (adds `ownerEventLocks`). A `SyncHeld` without both threads' locks
+  refuses (`ErrHandoverPending`). A forced delete finishes it (a preview
+  writes nothing), and `planDelete` keeps (tombstones) worktrees a
+  surviving thread handed over (`handedOverBy`). Adopt, mount and remote
+  push/pull treat it as a pending owner event.
+* Pending sessions resolve their tools' targets without adopting and
+  are denied in strict mode (`strictOthers`, `strictOther`); a pending
+  session resumed after its thread lost the checkout binds afresh.
+  `displaced`'s advice is `thread fork T --at E` (`lastOwnedEvent`).
+  `SessionStatus.ThreadTitle` keeps the thread's title.
+* Revert: a worktree detached after the target (`detachedSince`) is
+  left alone even if the thread owns it again, its current head kept in
+  the event's heads. `session list`'s TITLE is `Session.Label`, else
+  `engine.NewConversation` while pending, else the thread's title;
+  `thread show` says "handed over to/from"; `status` marks a pending
+  session.
 
 PairDB remotes, first slice of #11 (a folder backend only),
 `internal/remote` (+ `remotetest`), `internal/engine/remote.go`,

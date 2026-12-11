@@ -302,6 +302,17 @@ workspace add` for a folder of its own (see
 nothing and `watch` waits; the hooks record the tool's changes when it
 finishes.
 
+Each conversation is a thread of its own. A session Pairtree hasn't seen
+before (a fresh start, `/clear`, Codex's `/new`, pi's `/new`) is a new
+conversation: unless the checkout's thread is still waiting for its first
+prompt, the session's first prompt starts a new thread, titled by that
+prompt, which takes the checkout over from the old one (`thread show`
+says "handed over to" and "handed over from"). The old thread keeps its
+conversation and edits, and reverting it leaves the checkout alone. A
+resumed or compacted session continues its own thread; one whose thread
+has since lost the checkout to another conversation isn't recorded, and
+says how to fork its thread into a folder of its own.
+
 ```console
 $ pair-tree session list
 SESSION   AGENT        THREAD               STATE     PROCESS     STARTED           FOLDER          TITLE
@@ -312,8 +323,10 @@ e57a0d44  claude-code  thread_8wd2k4ms0x1n  released  -           2026-12-09 08:
 
 FOLDER is the checkout the session is bound in, or for one that isn't
 bound (here a second session in a checkout another live session
-records), the folder it started in; TITLE is its thread's, or the
-folder's name in parentheses until a prompt titles it. Session IDs are
+records), the folder it started in; TITLE is the session's own
+conversation's (its first prompt's first line), `(new conversation)`
+while a new session waits for its first prompt, else its thread's title,
+or the folder's name in parentheses until a prompt titles it. Session IDs are
 shortened to the shortest prefix of 8 characters or more no other ID
 shares (`--json` has them whole). By default the list shows sessions
 holding a lease and those that ended in the last day; `--all` shows

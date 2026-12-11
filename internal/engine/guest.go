@@ -151,7 +151,11 @@ func (e *Engine) GuestLocks(thread string, ref GuestRef) ([]store.LockKey, error
 	if w.Owner != "" && w.Owner != thread {
 		keys = append(keys, store.ThreadLock(w.Owner))
 	}
-	return keys, nil
+	if w.PendingEvent != nil || w.Handover != nil {
+		// A guest's sync finishes them first.
+		keys = append(keys, w.ownerEventLocks()...)
+	}
+	return store.SortLockKeys(keys), nil
 }
 
 // GuestStatus is a guest window with why it is abandoned, if it is, and

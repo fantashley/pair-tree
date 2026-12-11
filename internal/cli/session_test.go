@@ -97,9 +97,10 @@ func TestSessionList(t *testing.T) {
 	if r := rows()[0]; strings.Join(r[9:], " ") != "Fix the parser" {
 		t.Fatalf("titled: %q", r)
 	}
-	// A long title is cut.
+	// The title is the session's own conversation's, its first prompt:
+	// renaming its thread doesn't change it.
 	mustRun(t, "thread", "rename", rs[0][2], "Fix   the parser's handling of empty files, which crashes on every platform we support")
-	if r := rows()[0]; strings.Join(r[9:], " ") != "Fix the parser's handling of empty files, which crashes on…" {
+	if r := rows()[0]; strings.Join(r[9:], " ") != "Fix the parser" {
 		t.Fatalf("titled: %q", r)
 	}
 

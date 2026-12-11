@@ -290,12 +290,19 @@ func (e *Engine) SyncLocks(worktree, checkout string) ([]store.LockKey, error) {
 // ThreadLocks(owner), so the sync can close the abandoned ones.
 func (e *Engine) syncPlan(worktree, checkout string, opts SyncOptions) ([]store.LockKey, error) {
 	keys, err := e.SyncLocks(worktree, checkout)
-	if err != nil || opts.Hook {
+	if err != nil {
 		return keys, err
 	}
 	w, err := e.Worktree(worktree)
 	if err != nil {
 		return nil, err
+	}
+	if w.PendingEvent != nil || w.Handover != nil {
+		// The sync finishes them first.
+		keys = store.SortLockKeys(append(keys, w.ownerEventLocks()...))
+	}
+	if opts.Hook {
+		return keys, nil
 	}
 	windows, err := e.hasWindows(w.Owner)
 	if err != nil || !windows {
@@ -388,6 +395,20 @@ func (e *Engine) syncHeldGuests(ctx context.Context, held *store.Locks, checkout
 	for _, k := range want {
 		if !held.HoldsIn(e.s, k) {
 			return nil, fmt.Errorf("syncing checkout %s: %w: %s", co.ID, store.ErrLockNotHeld, k)
+		}
+	}
+	if w.PendingEvent != nil || w.Handover != nil {
+		if e.checkHeld(held, "", w.ownerEventLocks()) == nil {
+			// A committed handover's events (and an owner event)
+			// precede any edit the sync records.
+			if err := e.finishOwnerEvent(held, w); err != nil {
+				return nil, err
+			}
+		} else if w.Handover != nil {
+			// Its new owner's thread may not exist yet: nothing is
+			// recorded for it before its first prompt.
+			return nil, fmt.Errorf("checkout %s: %w: worktree %s's handover to thread %s isn't finished yet; `pair-tree sync %s` finishes it",
+				co.ID, ErrHandoverPending, w.ID, w.Handover.To, co.Path)
 		}
 	}
 	if err := e.checkSyncAllowed(w, opts); err != nil {

@@ -109,6 +109,10 @@ type Event struct {
 	// Model is the model behind an agent's message, when its
 	// integration reported it.
 	Model string `json:"model,omitempty"`
+	// From, for an attach, and To, for a detach, name the other thread
+	// of a handover (docs/DESIGN.md, "New conversations").
+	From string `json:"from,omitempty"`
+	To   string `json:"to,omitempty"`
 }
 
 func (e *Engine) threadPath(id, name string) (string, error) {
@@ -324,10 +328,21 @@ func (e *Engine) AppendEventHeld(held *store.Locks, thread string, ev *Event) er
 // they are recorded together or not at all, numbered in order. See
 // AppendEventHeld.
 func (e *Engine) AppendEventsHeld(held *store.Locks, thread string, evs ...*Event) error {
+	return e.appendEvents(held, thread, true, evs...)
+}
+
+// appendEvents is AppendEventsHeld; without mustExist, the thread may
+// have no thread.json yet (a handover appends a new thread's first
+// events before publishing it).
+func (e *Engine) appendEvents(held *store.Locks, thread string, mustExist bool, evs ...*Event) error {
 	if err := e.checkHeld(held, "appending to thread "+thread, []store.LockKey{store.ThreadLock(thread)}); err != nil {
 		return err
 	}
-	if _, err := e.Thread(thread); err != nil {
+	if !mustExist {
+		if err := CheckThreadID(thread); err != nil {
+			return err
+		}
+	} else if _, err := e.Thread(thread); err != nil {
 		return err
 	}
 	if len(evs) == 0 {
@@ -444,6 +459,10 @@ type ThreadCreated struct {
 
 // maxTitle is the longest title taken from a prompt, in runes.
 const maxTitle = 72
+
+// TitleFrom returns a title for a thread from its prompt: the first
+// non-empty line, shortened. A session's label is taken the same way.
+func TitleFrom(prompt string) string { return titleFrom(prompt) }
 
 // titleFrom returns a title for a thread from its prompt: the first
 // non-empty line, shortened.
@@ -871,7 +890,14 @@ func (e *Engine) AppendMessage(ctx context.Context, thread string, opts MessageO
 	}
 	var res *Appended
 	err := e.s.WithLocks(ctx, func() ([]store.LockKey, error) {
-		return e.ThreadLocks(thread)
+		keys, err := e.ThreadLocks(thread)
+		if err != nil {
+			return nil, err
+		}
+		// Pending owner events and handovers naming the thread are
+		// finished first.
+		more, err := e.OwnerEventLocks(thread)
+		return store.SortLockKeys(append(keys, more...)), err
 	}, func(held *store.Locks) error {
 		var err error
 		res, err = e.AppendMessageHeld(ctx, held, thread, opts)
@@ -901,6 +927,11 @@ func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, threa
 		return nil, err
 	}
 	if err := e.CheckThreadSettled(thread); err != nil {
+		return nil, err
+	}
+	// A committed handover's events come before the message (those whose
+	// locks the caller holds: hooks and AppendMessage take them).
+	if err := e.FinishOwnerEventsHeld(held, thread); err != nil {
 		return nil, err
 	}
 	switch opts.Role {
