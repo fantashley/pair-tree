@@ -5302,10 +5302,11 @@ library would bring in about a hundred.
     carries it. A transport error's URL is dropped, and the text of any
     error from a session request (a cause's, or the server's message)
     has the session URI and its `upload_id` replaced with `<session>`.
-    The start's answers are a multipart upload's (`412`, `403`,
-    retries); a start
-    whose answer was lost is simply made again (no bytes were sent, and
-    an abandoned session expires on its own).
+    The start's answers are a multipart upload's (`403`, retries), but
+    its `412` is always created false: starting a session creates
+    nothing, so no attempt of the call can have made the object there. A
+    start whose answer was lost is simply made again (no bytes were
+    sent, and an abandoned session expires on its own).
   * **Chunks**: `PUT` to the session with `Content-Range: bytes
     X-Y/SIZE`, from the offset GCS last confirmed; the last chunk also
     carries `X-Goog-Hash: crc32c=…,md5=…` of the whole object, which GCS

@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,19 +32,23 @@ import (
 //
 // Key K is object PREFIX/K. Uploads carry ifGenerationMatch=0, so GCS
 // creates an object only if its name is free; they are spooled to a
-// private temporary file first and sent as one multipart request with
-// the bytes' CRC32C and MD5 and a random per-call ID in custom metadata,
-// which tells a lost answer's own object from another writer's.
+// private temporary file first and sent with the bytes' CRC32C and MD5
+// and a random per-call ID in custom metadata, which tells a lost
+// answer's own object from another writer's: as one multipart request,
+// or, over the resumable threshold, through a resumable session in
+// chunks (gcs_resumable.go). A download that fails part way is resumed
+// from where it stopped, pinned to the object's generation.
 // Transient failures are retried with backoff. GCS acknowledges a write
 // only once it is stored redundantly, and reads and lists are strongly
 // consistent, so whatever a call reports is durable. A GCS is safe for
 // concurrent use: each call keeps its own put ID and retry state.
 type GCS struct {
-	bucket   string
-	prefix   string
-	endpoint string
-	client   *http.Client
-	retry    GCSRetry
+	bucket    string
+	prefix    string
+	endpoint  string
+	client    *http.Client
+	retry     GCSRetry
+	resumable GCSResumable
 }
 
 // GCSEndpoint is the JSON API's endpoint.
@@ -130,6 +135,41 @@ func (r GCSRetry) withDefaults() GCSRetry {
 	return d
 }
 
+// GCSChunkUnit is the unit every chunk of a resumable upload but the last
+// must be a multiple of.
+const GCSChunkUnit = 256 << 10
+
+// GCSResumable says which uploads go through a resumable session and in
+// what chunks. Zero fields take the defaults.
+type GCSResumable struct {
+	// Threshold: objects of more than this many bytes use a session;
+	// others are one multipart request.
+	Threshold int64
+	// Chunk is the size of each chunk but the last: a positive multiple
+	// of GCSChunkUnit.
+	Chunk int64
+}
+
+// DefaultGCSResumable is the policy used for zero fields.
+var DefaultGCSResumable = GCSResumable{Threshold: 8 << 20, Chunk: 8 << 20}
+
+func (r GCSResumable) withDefaults() (GCSResumable, error) {
+	d := DefaultGCSResumable
+	if r.Threshold < 0 || r.Chunk < 0 {
+		return d, fmt.Errorf("gcs: negative resumable upload setting %+v", r)
+	}
+	if r.Threshold > 0 {
+		d.Threshold = r.Threshold
+	}
+	if r.Chunk > 0 {
+		d.Chunk = r.Chunk
+	}
+	if d.Chunk%GCSChunkUnit != 0 {
+		return d, fmt.Errorf("gcs: a resumable upload's chunk size (%d bytes) must be a multiple of %d", d.Chunk, GCSChunkUnit)
+	}
+	return d, nil
+}
+
 // GCSOptions configures OpenGCS.
 type GCSOptions struct {
 	Bucket string
@@ -143,8 +183,12 @@ type GCSOptions struct {
 	// Credentials.
 	CredentialsFile string
 	// Endpoint replaces GCSEndpoint (tests).
-	Endpoint string
-	Retry    GCSRetry
+	Endpoint  string
+	Retry     GCSRetry
+	Resumable GCSResumable
+	// wrap, if set, wraps the client's transport (tests: faults against a
+	// real bucket).
+	wrap func(http.RoundTripper) http.RoundTripper
 }
 
 // ErrNoCredentials wraps the error OpenGCS returns when no Application
@@ -160,12 +204,17 @@ func OpenGCS(ctx context.Context, opts GCSOptions) (*GCS, error) {
 	if err := checkGCSPrefix(opts.Prefix); err != nil {
 		return nil, err
 	}
+	res, err := opts.Resumable.withDefaults()
+	if err != nil {
+		return nil, err
+	}
 	g := &GCS{
-		bucket:   opts.Bucket,
-		prefix:   opts.Prefix,
-		endpoint: strings.TrimSuffix(opts.Endpoint, "/"),
-		client:   opts.Client,
-		retry:    opts.Retry.withDefaults(),
+		bucket:    opts.Bucket,
+		prefix:    opts.Prefix,
+		endpoint:  strings.TrimSuffix(opts.Endpoint, "/"),
+		client:    opts.Client,
+		retry:     opts.Retry.withDefaults(),
+		resumable: res,
 	}
 	if g.endpoint == "" {
 		g.endpoint = GCSEndpoint
@@ -203,6 +252,19 @@ func OpenGCS(ctx context.Context, opts GCSOptions) (*GCS, error) {
 			base: base,
 		}}
 	}
+	// No request follows a redirect: the token is added to every request
+	// the transport sends, so a redirect could carry it elsewhere. A 3xx
+	// is returned as the answer (a session's 308 is one).
+	c := *g.client
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if opts.wrap != nil {
+		t := c.Transport
+		if t == nil {
+			t = http.DefaultTransport
+		}
+		c.Transport = opts.wrap(t)
+	}
+	g.client = &c
 	return g, nil
 }
 
@@ -358,6 +420,12 @@ func (e *GCSError) Error() string {
 
 // answerError reads an error answer's message and closes its body.
 func answerError(op, object string, resp *http.Response) *GCSError {
+	return answerErrorScrubbed(op, object, resp, nil)
+}
+
+// answerErrorScrubbed is answerError with scrub, if set, applied to the
+// whole message before it is shortened.
+func answerErrorScrubbed(op, object string, resp *http.Response, scrub func(string) string) *GCSError {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	var e struct {
@@ -368,6 +436,9 @@ func answerError(op, object string, resp *http.Response) *GCSError {
 	msg := strings.TrimSpace(string(body))
 	if json.Unmarshal(body, &e) == nil && e.Error.Message != "" {
 		msg = e.Error.Message
+	}
+	if scrub != nil {
+		msg = scrub(msg)
 	}
 	if len(msg) > 300 {
 		msg = msg[:300] + "…"
@@ -407,6 +478,10 @@ type retrier struct {
 	n      int
 	waited time.Duration
 }
+
+// reset starts the attempt count and the backoff over, after progress;
+// the time already waited still counts against the budget.
+func (r *retrier) reset() { r.n = 0 }
 
 // next waits before another attempt, or returns false when the policy
 // allows none. It returns ctx's error if ctx ends while it waits.
@@ -531,6 +606,9 @@ func (g *GCS) PutIfAbsent(ctx context.Context, key string, r io.Reader) (bool, e
 	if err != nil {
 		return false, err
 	}
+	if sp.size > g.resumable.Threshold {
+		return g.putResumable(ctx, name, sp, id, meta)
+	}
 	boundary, err := newPutID()
 	if err != nil {
 		return false, err
@@ -589,17 +667,7 @@ func (g *GCS) PutIfAbsent(ctx context.Context, key string, r io.Reader) (bool, e
 			case status == http.StatusForbidden:
 				gerr := answerError("put", name, resp)
 				cancel()
-				// A principal that may create but not delete can be told
-				// 403 for a name that exists: only an object there makes
-				// it an answer.
-				got, ok, err := g.putID(ctx, name)
-				if err != nil {
-					return false, fmt.Errorf("%w (and reading the object: %v)", gerr, err)
-				}
-				if !ok {
-					return false, gerr
-				}
-				return got == id, nil
+				return g.forbidden(ctx, name, id, gerr)
 			case retryableStatus(status):
 				gerr := answerError("put", name, resp)
 				cancel()
@@ -621,6 +689,20 @@ func (g *GCS) PutIfAbsent(ctx context.Context, key string, r io.Reader) (bool, e
 			return false, fmt.Errorf("gcs put %s: giving up after %d attempts: %w", name, rt.n, last)
 		}
 	}
+}
+
+// forbidden settles a 403 (gerr) on an upload. A principal that may
+// create but not delete can be told 403 for a name that exists: only an
+// object there makes it an answer, created true if it is this call's.
+func (g *GCS) forbidden(ctx context.Context, name, id string, gerr error) (bool, error) {
+	got, ok, err := g.putID(ctx, name)
+	if err != nil {
+		return false, fmt.Errorf("%w (and reading the object: %v)", gerr, err)
+	}
+	if !ok {
+		return false, gerr
+	}
+	return got == id, nil
 }
 
 // ownObject decides, after an attempt whose answer was lost, whether the
@@ -718,7 +800,7 @@ func (g *GCS) Exists(ctx context.Context, key string) (bool, error) {
 	return ok, err
 }
 
-// Get implements Remote.
+// Get implements Remote. A body that fails part way is resumed (getBody).
 func (g *GCS) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	name, err := g.name(key)
 	if err != nil {
@@ -731,7 +813,7 @@ func (g *GCS) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	rt := retrier{p: g.retry}
 	var last error
 	for {
-		resp, w, err := g.getAttempt(ctx, u)
+		resp, w, err := g.getAttempt(ctx, u, -1)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
@@ -743,7 +825,7 @@ func (g *GCS) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 		} else {
 			switch {
 			case resp.StatusCode == http.StatusOK:
-				return newGetBody(resp, w, name), nil
+				return g.newGetBody(ctx, key, name, resp, w, rt), nil
 			}
 			// An error answer's body is read under the watchdog too.
 			w.arm()
@@ -815,7 +897,9 @@ func (w *watchdog) stop() {
 	w.cancel()
 }
 
-func (g *GCS) getAttempt(ctx context.Context, u string) (*http.Response, *watchdog, error) {
+// getAttempt sends one media request to u, asking for the bytes from
+// offset from on (none if from < 0: the whole object).
+func (g *GCS) getAttempt(ctx context.Context, u string, from int64) (*http.Response, *watchdog, error) {
 	actx, cancel := context.WithCancel(ctx)
 	w := &watchdog{timeout: g.retry.Attempt, cancel: cancel}
 	req, err := http.NewRequestWithContext(actx, http.MethodGet, u, nil)
@@ -825,6 +909,9 @@ func (g *GCS) getAttempt(ctx context.Context, u string) (*http.Response, *watchd
 	}
 	// The stored bytes, never a transcoded form.
 	req.Header.Set("Accept-Encoding", "identity")
+	if from >= 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", from))
+	}
 	w.arm()
 	resp, err := g.client.Do(req)
 	w.disarm()
@@ -835,19 +922,36 @@ func (g *GCS) getAttempt(ctx context.Context, u string) (*http.Response, *watchd
 	return resp, w, nil
 }
 
+// resumeProgress is how many more bytes a download must deliver after a
+// failure for its retries to start over at the next one.
+const resumeProgress = 256 << 10
+
 // getBody streams an object, checking its CRC32C at the end: an answer
-// without one is an error, since nothing else checks a body.
+// without one is an error, since nothing else checks a body. A body that
+// fails part way is resumed with a ranged request pinned to the first
+// answer's generation, and the one CRC32C covers every byte the caller
+// gets. See docs/DESIGN.md, "GCS backend", Get.
 type getBody struct {
-	resp *http.Response
-	w    *watchdog
-	name string
-	crc  hash.Hash32
-	want string // base64, "" if the answer gave none
-	done bool
+	g     *GCS
+	ctx   context.Context
+	key   string
+	name  string
+	resp  *http.Response // nil between a failure and its resume
+	w     *watchdog
+	crc   hash.Hash32
+	want  string // base64, "" if the answer gave none
+	gen   string // the first answer's generation, "" if none
+	total int64  // the object's length, -1 if unknown
+	n     int64  // bytes handed to the caller
+	rt    retrier
+	mark  int64 // n at the previous failure
+	cause error // the last failure, for giving up
+	done  bool
+	err   error // a final error, returned again
 }
 
-func newGetBody(resp *http.Response, w *watchdog, name string) *getBody {
-	b := &getBody{resp: resp, w: w, name: name, crc: crc32.New(castagnoli)}
+func (g *GCS) newGetBody(ctx context.Context, key, name string, resp *http.Response, w *watchdog, rt retrier) *getBody {
+	b := &getBody{g: g, ctx: ctx, key: key, name: name, resp: resp, w: w, crc: crc32.New(castagnoli), rt: rt, total: -1}
 	for _, h := range resp.Header.Values("X-Goog-Hash") {
 		for _, part := range strings.Split(h, ",") {
 			if v, ok := strings.CutPrefix(strings.TrimSpace(part), "crc32c="); ok {
@@ -855,35 +959,187 @@ func newGetBody(resp *http.Response, w *watchdog, name string) *getBody {
 			}
 		}
 	}
+	b.gen = resp.Header.Get("X-Goog-Generation")
+	if _, err := strconv.ParseInt(b.gen, 10, 64); err != nil {
+		b.gen = ""
+	}
+	b.total = resp.ContentLength
+	if b.total < 0 {
+		if v, err := strconv.ParseInt(resp.Header.Get("X-Goog-Stored-Content-Length"), 10, 64); err == nil && v >= 0 {
+			b.total = v
+		}
+	}
 	return b
 }
 
 func (b *getBody) Read(p []byte) (int, error) {
+	if b.err != nil {
+		return 0, b.err
+	}
 	if b.done {
 		return 0, io.EOF
 	}
-	b.w.arm()
-	n, err := b.resp.Body.Read(p)
-	b.w.disarm()
-	b.crc.Write(p[:n])
-	if err == io.EOF {
-		switch {
-		case b.want == "":
-			return n, fmt.Errorf("gcs get %s: the answer has no CRC32C to check the bytes against", b.name)
-		case crcString(b.crc.Sum32()) != b.want:
-			return n, fmt.Errorf("gcs get %s: the bytes don't match their CRC32C", b.name)
+	for {
+		if b.resp == nil {
+			if err := b.reopen(); err != nil {
+				b.err = err
+				return 0, err
+			}
 		}
-		b.done = true
-	} else if err != nil {
-		err = fmt.Errorf("gcs get %s: %w", b.name, err)
+		b.w.arm()
+		n, err := b.resp.Body.Read(p)
+		b.w.disarm()
+		if b.total >= 0 && b.n+int64(n) > b.total {
+			b.close()
+			b.err = fmt.Errorf("gcs get %s: the body is longer than the object's %d bytes", b.name, b.total)
+			return 0, b.err
+		}
+		b.crc.Write(p[:n])
+		b.n += int64(n)
+		if err == nil {
+			return n, nil
+		}
+		if err == io.EOF && (b.total < 0 || b.n == b.total) {
+			return n, b.finish()
+		}
+		// The body failed, or ended short of its length.
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		if b.ctx.Err() != nil || b.gen == "" || b.total < 0 {
+			b.close()
+			b.err = fmt.Errorf("gcs get %s: %w", b.name, err)
+			return n, b.err
+		}
+		b.close()
+		if b.n == b.total {
+			// The last bytes came with the error: nothing is left to ask for.
+			return n, b.finish()
+		}
+		b.cause = err
+		if n > 0 {
+			return n, nil
+		}
 	}
-	return n, err
+}
+
+// finish checks the CRC32C once every byte has arrived.
+func (b *getBody) finish() error {
+	switch {
+	case b.want == "":
+		b.err = fmt.Errorf("gcs get %s: the answer has no CRC32C to check the bytes against", b.name)
+	case crcString(b.crc.Sum32()) != b.want:
+		b.err = fmt.Errorf("gcs get %s: the bytes don't match their CRC32C", b.name)
+	default:
+		b.done = true
+		return io.EOF
+	}
+	return b.err
+}
+
+// close ends the current answer, if any.
+func (b *getBody) close() error {
+	if b.resp == nil {
+		return nil
+	}
+	err := b.resp.Body.Close()
+	b.w.stop()
+	b.resp, b.w = nil, nil
+	return err
+}
+
+// reopen asks for the rest of the object, from byte b.n, pinned to its
+// generation, after the retrier's wait.
+func (b *getBody) reopen() error {
+	if b.n-b.mark >= resumeProgress {
+		b.rt.reset()
+	}
+	b.mark = b.n
+	u := b.g.objectURL(b.name, url.Values{"alt": {"media"}, "ifGenerationMatch": {b.gen}})
+	for {
+		more, err := b.rt.next(b.ctx)
+		if err != nil {
+			return err
+		}
+		if !more {
+			return fmt.Errorf("gcs get %s: giving up after %d attempts: %w", b.name, b.rt.n, b.cause)
+		}
+		from := b.n
+		if from == 0 {
+			from = -1
+		}
+		resp, w, err := b.g.getAttempt(b.ctx, u, from)
+		if err != nil {
+			if b.ctx.Err() != nil {
+				return b.ctx.Err()
+			}
+			if !transientErr(err) {
+				return fmt.Errorf("gcs get %s: %w", b.name, err)
+			}
+			b.cause = err
+			continue
+		}
+		if resp.StatusCode/100 == 2 {
+			if err := b.check(resp); err != nil {
+				// Not read: its body could stall with no watchdog armed.
+				w.stop()
+				resp.Body.Close()
+				return err
+			}
+			b.resp, b.w = resp, w
+			return nil
+		}
+		w.arm()
+		switch {
+		case resp.StatusCode == http.StatusNotFound:
+			drain(resp)
+			w.stop()
+			return fmt.Errorf("%s: %w", b.key, ErrNotFound)
+		case resp.StatusCode == http.StatusPreconditionFailed:
+			drain(resp)
+			w.stop()
+			return fmt.Errorf("gcs get %s: the object was replaced while it was read", b.name)
+		case retryableStatus(resp.StatusCode):
+			b.cause = answerError("get", b.name, resp)
+			w.stop()
+		default:
+			gerr := answerError("get", b.name, resp)
+			w.stop()
+			return gerr
+		}
+	}
+}
+
+// check accepts a resumed answer only if it continues the object at b.n:
+// the same generation, and exactly the bytes from b.n to its end.
+func (b *getBody) check(resp *http.Response) error {
+	bad := func(why string) error {
+		return fmt.Errorf("gcs get %s: the resumed read's answer %s", b.name, why)
+	}
+	if resp.Header.Get("X-Goog-Generation") != b.gen {
+		return bad("is for another generation")
+	}
+	rest := b.total - b.n
+	if b.n == 0 {
+		if resp.StatusCode != http.StatusOK {
+			return bad(fmt.Sprintf("has status %d, not 200", resp.StatusCode))
+		}
+	} else {
+		if resp.StatusCode != http.StatusPartialContent {
+			return bad(fmt.Sprintf("has status %d, not 206", resp.StatusCode))
+		}
+		if got, want := resp.Header.Get("Content-Range"), fmt.Sprintf("bytes %d-%d/%d", b.n, b.total-1, b.total); got != want {
+			return bad(fmt.Sprintf("covers %q, not %q", got, want))
+		}
+	}
+	if resp.ContentLength >= 0 && resp.ContentLength != rest {
+		return bad(fmt.Sprintf("has %d bytes, not %d", resp.ContentLength, rest))
+	}
+	return nil
 }
 
 func (b *getBody) Close() error {
-	err := b.resp.Body.Close()
-	b.w.stop()
-	return err
+	return b.close()
 }
 
 // list returns the object names starting with p, following every page.

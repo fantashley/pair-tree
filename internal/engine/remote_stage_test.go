@@ -92,8 +92,10 @@ func TestRemotePullStagesAndResumes(t *testing.T) {
 	a.push(t)
 
 	// One object at a time: the batches and starts come first, then the
-	// blobs, the first of which arrives cut short.
+	// blobs, the first of which arrives cut short, and its resumed read
+	// is refused.
 	s.Inject(gcsfake.Fault{Op: gcsfake.OpMedia, Object: "team/pairdb/blobs/", Truncate: true})
+	s.Inject(gcsfake.Fault{Op: gcsfake.OpMedia, Object: "team/pairdb/blobs/", Status: 403})
 	if _, err := b.e.RemotePull(ctx, "shared", PullOptions{Jobs: 1}); err == nil {
 		t.Fatal("pull with a cut blob succeeded")
 	}

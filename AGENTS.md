@@ -1720,7 +1720,29 @@ DESIGN.md, "GCS backend":
   call's (`ownObject`); a 403 counts as a 412 only if the object exists.
   Downloads: a watchdog (start, then idle per read) and CRC32C checked
   against `x-goog-hash`. `export_test.go`'s `DeleteGCSObject` cleans up
-  live tests.
+  live tests. No request follows a redirect (`CheckRedirect` returns
+  the 3xx).
+* Resumable transfers (#87), `internal/remote/gcs_resumable.go`:
+  `GCSOptions.Resumable` (`GCSResumable{Threshold, Chunk}`,
+  `DefaultGCSResumable` 8 MiB / 8 MiB, `GCSChunkUnit` 256 KiB): over the
+  threshold `putResumable` → `startSession` (`checkSession`: the
+  `Location` must be on the endpoint) and an `upload` (`run`, `send`,
+  `ask` = the status query, `answer`, `done`, `confirmed` (308 ranges;
+  no progress or every byte confirmed is a failure), `gone` (404/410:
+  true only for this call's put ID), `scrub`/`scrubText` (session URI
+  and `upload_id` out of errors)); chunks are `io.SectionReader`s of the
+  spool file. `retrier.reset` on progress (the wait budget is kept).
+  `getBody` resumes a failed body (`reopen`, `check`: `Range: bytes=N-`
+  + `ifGenerationMatch`, exactly `206 bytes N-(T-1)/T`; N=0 a pinned
+  full 200; `finish` settles by CRC32C), resetting after
+  `resumeProgress` (256 KiB). gcsfake: `OpResumable`, `OpChunk`,
+  `OpQuery`, sessions (`ExpireSessions`, `SessionURL`, `MaxChunk`),
+  ranged media (`Ranged`, `Delete`), `Fault.Skip`, `Short`,
+  `CutAnswer`, `Range`, `NoGeneration` (`Truncate` on a chunk persists
+  part). `export_test.go`'s `WrapGCSTransport` lets `TestGCSLive`'s
+  "Resumable" (`resumableScenario`, `liveFaults`; also run on the fake
+  by `TestGCSLiveScenario`) lose chunk answers and cut a download on a
+  real bucket.
 * Credentials files (#102), `internal/remote/gcscreds.go`:
   `GCSOptions.CredentialsFile` (absolute) replaces ADC, with no
   fallback; `ReadCredentialsFile(path)` → bytes, type (local checks

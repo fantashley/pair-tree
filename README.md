@@ -968,10 +968,16 @@ credentials each GCS remote uses.
 Transient failures (rate limits, server errors,
 dropped connections, timeouts) are retried with backoff, and a create
 whose answer was lost is recognized as this machine's on the retry.
+Objects over 8 MiB are uploaded in 8 MiB chunks that pick up where the
+bucket says the upload stopped, and a download cut part way continues
+from the byte it reached, so a large blob on a flaky link isn't sent or
+fetched again from the start.
 
 **Trying it against your bucket.** The backend's tests run against an
 in-process fake; one more runs the conformance suite against a real
-bucket when you name one. It works under a fresh random prefix
+bucket when you name one, along with a chunked upload whose answers it
+loses on purpose and a download it cuts part way, so the bucket itself
+settles both. It works under a fresh random prefix
 (`pairtree-test-…`) and deletes what it wrote afterwards, which needs
 delete permission (`roles/storage.objectUser`, or remove the objects
 yourself):

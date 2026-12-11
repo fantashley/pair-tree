@@ -1,14 +1,17 @@
 // Package gcsfake is an in-process fake of the part of the Google Cloud
 // Storage JSON API that remote.GCS uses, with injected faults, for
-// tests: multipart uploads with ifGenerationMatch, checksums and custom
-// metadata; object metadata, media and deletes; and paginated listing.
+// tests: multipart uploads and resumable upload sessions with
+// ifGenerationMatch, checksums and custom metadata; object metadata,
+// media (whole or ranged) and deletes; and paginated listing.
 package gcsfake
 
 import (
 	"bytes"
 	"crypto/md5"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"hash/crc32"
@@ -30,12 +33,21 @@ import (
 type Op string
 
 const (
-	OpUpload Op = "upload"
+	OpUpload Op = "upload" // a multipart upload
 	OpStat   Op = "stat"
-	OpMedia  Op = "media"
+	OpMedia  Op = "media" // whole or ranged
 	OpList   Op = "list"
 	OpDelete Op = "delete"
+	// A resumable upload session's start, a chunk sent to it, and its
+	// status query (a PUT with Content-Range bytes */SIZE).
+	OpResumable Op = "resumable"
+	OpChunk     Op = "chunk"
+	OpQuery     Op = "query"
 )
+
+// ChunkUnit is what every chunk of a session but the last must be a
+// multiple of.
+const ChunkUnit = 256 << 10
 
 // Fault changes how the next matching requests are answered.
 type Fault struct {
@@ -45,16 +57,33 @@ type Fault struct {
 	Object string
 	// Times is how many matching requests it applies to (0 means 1).
 	Times int
-	// Status answers with this status (and doesn't apply an upload).
+	// Skip lets this many matching requests through before it applies.
+	Skip int
+	// Status answers with this status (and doesn't apply an upload or a
+	// chunk).
 	Status int
-	// Drop applies the request, then closes the connection unanswered.
+	// Drop applies the request, then closes the connection unanswered
+	// (for a session's last chunk: a lost final answer).
 	Drop bool
 	// Hang waits this long (or until the client gives up) before
 	// answering normally.
 	Hang time.Duration
 	// Truncate sends a media answer's headers and half its body, then
-	// closes the connection.
+	// closes the connection. On a chunk, it persists only part of it
+	// (the largest multiple of ChunkUnit in half of it), then closes the
+	// connection unanswered.
 	Truncate bool
+	// Short persists only part of a chunk, as Truncate does, and answers
+	// 308 for what it kept.
+	Short bool
+	// CutAnswer sends a finished session's success answer (to a chunk or
+	// a status query) with its headers and half its body, then closes the
+	// connection.
+	CutAnswer bool
+	// Range replaces a 308 answer's Range header ("-" leaves it out).
+	Range string
+	// NoGeneration leaves out a media answer's X-Goog-Generation.
+	NoGeneration bool
 	// Corrupt flips a byte of a media answer's body.
 	Corrupt bool
 	// StallError answers with this status, sends part of an error body
@@ -90,6 +119,9 @@ type Server struct {
 	// Token, if set, is the only bearer token accepted: any other
 	// request is answered 401.
 	Token string
+	// SessionURL, if set, replaces the server's URL in a session's
+	// Location.
+	SessionURL string
 
 	latency  atomic.Int64 // SetLatency
 	mu       sync.Mutex
@@ -99,11 +131,26 @@ type Server struct {
 	gen      int64
 	faults   []*Fault
 	counts   map[Op]int
+	sessions map[string]*session
+	maxChunk int64
+	ranged   int
+}
+
+// session is a resumable upload in progress, or finished.
+type session struct {
+	bucket, name string
+	meta         map[string]string
+	crc, md5     string
+	match        string // ifGenerationMatch, "" for none
+	total        int64
+	data         []byte
+	status       int // 0 while open; else the finished answer's status
+	msg          string
 }
 
 // New starts a fake. It is closed when the test ends if t is given.
 func New(t interface{ Cleanup(func()) }) *Server {
-	s := &Server{buckets: map[string]map[string]*object{}, counts: map[Op]int{}}
+	s := &Server{buckets: map[string]map[string]*object{}, counts: map[Op]int{}, sessions: map[string]*session{}}
 	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
 	if t != nil {
 		t.Cleanup(s.Close)
@@ -140,6 +187,35 @@ func (s *Server) Count(op Op) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.counts[op]
+}
+
+// ExpireSessions forgets every upload session: requests to one are
+// answered 404 from then on.
+func (s *Server) ExpireSessions() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.sessions = map[string]*session{}
+}
+
+// MaxChunk returns the largest chunk a session received, in bytes.
+func (s *Server) MaxChunk() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxChunk
+}
+
+// Ranged returns how many media requests asked for a range.
+func (s *Server) Ranged() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ranged
+}
+
+// Delete removes an object directly.
+func (s *Server) Delete(bucket, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.buckets[bucket], name)
 }
 
 // Put stores an object directly, replacing any.
@@ -188,6 +264,10 @@ func (s *Server) takeFault(op Op, name string) *Fault {
 	s.counts[op]++
 	for i, f := range s.faults {
 		if f.Op != op || !strings.HasPrefix(name, f.Object) {
+			continue
+		}
+		if f.Skip > 0 {
+			f.Skip--
 			continue
 		}
 		f.Times--
@@ -254,9 +334,21 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	var op Op
 	var bucket, name string
 	switch {
-	case r.Method == http.MethodPost && strings.HasPrefix(path, "/upload/storage/v1/b/") && strings.HasSuffix(path, "/o"):
-		op = OpUpload
+	case strings.HasPrefix(path, "/upload/storage/v1/b/") && strings.HasSuffix(path, "/o"):
 		bucket = strings.TrimSuffix(strings.TrimPrefix(path, "/upload/storage/v1/b/"), "/o")
+		if b, err := url.PathUnescape(bucket); err == nil {
+			bucket = b
+		}
+		switch {
+		case r.Method == http.MethodPost && r.URL.Query().Get("uploadType") == "resumable":
+			s.startSession(w, r, bucket)
+			return
+		case r.Method == http.MethodPut && r.URL.Query().Get("upload_id") != "":
+			s.sessionPut(w, r)
+			return
+		case r.Method == http.MethodPost:
+			op = OpUpload
+		}
 	case strings.HasPrefix(path, "/storage/v1/b/"):
 		rest := strings.TrimPrefix(path, "/storage/v1/b/")
 		b, o, _ := strings.Cut(rest, "/")
@@ -295,6 +387,11 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	if op == OpList {
 		name = r.URL.Query().Get("prefix")
 	}
+	if op == OpMedia && r.Header.Get("Range") != "" {
+		s.mu.Lock()
+		s.ranged++
+		s.mu.Unlock()
+	}
 	f := s.takeFault(op, name)
 	if s.applyFault(w, r, f) {
 		return
@@ -303,7 +400,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	case OpStat:
 		s.stat(w, bucket, name, f)
 	case OpMedia:
-		s.media(w, bucket, name, f)
+		s.media(w, r, bucket, name, f)
 	case OpList:
 		s.list(w, r, bucket, f)
 	case OpDelete:
@@ -474,25 +571,50 @@ func (s *Server) stat(w http.ResponseWriter, bucket, name string, f *Fault) {
 	json.NewEncoder(w).Encode(map[string]any{"name": name, "metadata": o.meta})
 }
 
-func (s *Server) media(w http.ResponseWriter, bucket, name string, f *Fault) {
+func (s *Server) media(w http.ResponseWriter, r *http.Request, bucket, name string, f *Fault) {
 	o, ok := s.lookup(bucket, name)
 	if !ok {
 		writeError(w, http.StatusNotFound, "no such object")
 		return
 	}
+	if m := r.URL.Query().Get("ifGenerationMatch"); m != "" && m != strconv.FormatInt(o.gen, 10) {
+		writeError(w, http.StatusPreconditionFailed, "conditionNotMet")
+		return
+	}
+	data := o.data
+	status := http.StatusOK
+	if rh := r.Header.Get("Range"); rh != "" {
+		from, ok := strings.CutPrefix(rh, "bytes=")
+		from, ok2 := strings.CutSuffix(from, "-")
+		n, err := strconv.Atoi(from)
+		if !ok || !ok2 || err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "only bytes=N- ranges")
+			return
+		}
+		if n >= len(data) {
+			writeError(w, http.StatusRequestedRangeNotSatisfiable, "range not satisfiable")
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", n, len(data)-1, len(data)))
+		status = http.StatusPartialContent
+		data = data[n:]
+	}
 	if f != nil && f.Drop {
 		drop(w)
 		return
 	}
-	data := o.data
 	w.Header().Set("Content-Type", "application/octet-stream")
+	if f == nil || !f.NoGeneration {
+		w.Header().Set("X-Goog-Generation", strconv.FormatInt(o.gen, 10))
+	}
 	switch {
 	case f != nil && f.NoHash:
 	case f != nil && f.EmptyHash:
 		w.Header().Add("X-Goog-Hash", "crc32c=")
 	default:
-		w.Header().Add("X-Goog-Hash", "crc32c="+crcOf(data))
-		w.Header().Add("X-Goog-Hash", "md5="+md5Of(data))
+		// The whole object's, also for a range.
+		w.Header().Add("X-Goog-Hash", "crc32c="+crcOf(o.data))
+		w.Header().Add("X-Goog-Hash", "md5="+md5Of(o.data))
 	}
 	w.Header().Set("Content-Length", fmt.Sprint(len(data)))
 	if f != nil && f.Corrupt && len(data) > 0 {
@@ -500,7 +622,7 @@ func (s *Server) media(w http.ResponseWriter, bucket, name string, f *Fault) {
 		data[len(data)/2] ^= 0xff
 	}
 	if f != nil && f.Truncate {
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(status)
 		w.Write(data[:len(data)/2])
 		if fl, ok := w.(http.Flusher); ok {
 			fl.Flush()
@@ -509,10 +631,14 @@ func (s *Server) media(w http.ResponseWriter, bucket, name string, f *Fault) {
 		return
 	}
 	if f != nil && f.Slow > 0 {
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(status)
 		step := (len(data) + 7) / 8
 		for off := 0; off < len(data); off += step {
-			time.Sleep(f.Slow)
+			select {
+			case <-r.Context().Done():
+				return
+			case <-time.After(f.Slow):
+			}
 			w.Write(data[off:min(off+step, len(data))])
 			if fl, ok := w.(http.Flusher); ok {
 				fl.Flush()
@@ -520,6 +646,7 @@ func (s *Server) media(w http.ResponseWriter, bucket, name string, f *Fault) {
 		}
 		return
 	}
+	w.WriteHeader(status)
 	w.Write(data)
 }
 
@@ -582,4 +709,232 @@ func (s *Server) list(w http.ResponseWriter, r *http.Request, bucket string, f *
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(page)
+}
+
+// startSession starts a resumable upload: the precondition is checked
+// now and again when the session finishes.
+func (s *Server) startSession(w http.ResponseWriter, r *http.Request, bucket string) {
+	q := r.URL.Query()
+	var meta struct {
+		Name     string            `json:"name"`
+		CRC32C   string            `json:"crc32c"`
+		MD5Hash  string            `json:"md5Hash"`
+		Metadata map[string]string `json:"metadata"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&meta); err != nil || meta.Name == "" {
+		writeError(w, http.StatusBadRequest, "bad metadata")
+		return
+	}
+	total, err := strconv.ParseInt(r.Header.Get("X-Upload-Content-Length"), 10, 64)
+	if err != nil || total < 0 {
+		writeError(w, http.StatusBadRequest, "no X-Upload-Content-Length")
+		return
+	}
+	f := s.takeFault(OpResumable, meta.Name)
+	if s.applyFault(w, r, f) {
+		return
+	}
+	var b [16]byte
+	rand.Read(b[:])
+	id := hex.EncodeToString(b[:])
+	s.mu.Lock()
+	if status, msg := s.preconditionLocked(bucket, meta.Name, q.Get("ifGenerationMatch")); status != 0 {
+		s.mu.Unlock()
+		writeError(w, status, msg)
+		return
+	}
+	s.sessions[id] = &session{
+		bucket: bucket, name: meta.Name, meta: meta.Metadata, crc: meta.CRC32C, md5: meta.MD5Hash,
+		match: q.Get("ifGenerationMatch"), total: total,
+	}
+	s.mu.Unlock()
+	if f != nil && f.Drop {
+		drop(w)
+		return
+	}
+	base := s.SessionURL
+	if base == "" {
+		base = s.URL
+	}
+	w.Header().Set("Location", base+"/upload/storage/v1/b/"+url.PathEscape(bucket)+"/o?uploadType=resumable&name="+url.QueryEscape(meta.Name)+"&upload_id="+id)
+	w.WriteHeader(http.StatusOK)
+}
+
+// preconditionLocked checks ifGenerationMatch m against the object at
+// name: 0 if it holds, else the status and message to answer.
+func (s *Server) preconditionLocked(bucket, name, m string) (int, string) {
+	if m == "" {
+		return 0, ""
+	}
+	want, _ := strconv.ParseInt(m, 10, 64)
+	cur, exists := s.buckets[bucket][name]
+	var have int64
+	if exists {
+		have = cur.gen
+	}
+	if have == want {
+		return 0, ""
+	}
+	if exists && s.ForbidOverwrite {
+		return http.StatusForbidden, "does not have storage.objects.delete access"
+	}
+	return http.StatusPreconditionFailed, "conditionNotMet"
+}
+
+// sessionPut handles a chunk sent to a session, or its status query.
+func (s *Server) sessionPut(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("upload_id")
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return
+	}
+	r.Body = io.NopCloser(bytes.NewReader(nil))
+	s.mu.Lock()
+	ss := s.sessions[id]
+	s.mu.Unlock()
+	if ss == nil {
+		writeError(w, http.StatusNotFound, "no such upload session")
+		return
+	}
+	cr := r.Header.Get("Content-Range")
+	if total, ok := strings.CutPrefix(cr, "bytes */"); ok {
+		if total != strconv.FormatInt(ss.total, 10) || len(body) != 0 {
+			writeError(w, http.StatusBadRequest, "bad status query")
+			return
+		}
+		f := s.takeFault(OpQuery, ss.name)
+		if s.applyFault(w, r, f) || s.expired(w, id) {
+			return
+		}
+		if f != nil && f.Drop {
+			drop(w)
+			return
+		}
+		s.answerSession(w, ss, f)
+		return
+	}
+	var a, b, t int64
+	if n, err := fmt.Sscanf(cr, "bytes %d-%d/%d", &a, &b, &t); n != 3 || err != nil || cr != fmt.Sprintf("bytes %d-%d/%d", a, b, t) {
+		writeError(w, http.StatusBadRequest, "bad Content-Range")
+		return
+	}
+	if t != ss.total || b < a || int64(len(body)) != b-a+1 {
+		writeError(w, http.StatusBadRequest, "the chunk doesn't match its Content-Range")
+		return
+	}
+	f := s.takeFault(OpChunk, ss.name)
+	if s.applyFault(w, r, f) || s.expired(w, id) {
+		return
+	}
+	s.mu.Lock()
+	s.maxChunk = max(s.maxChunk, int64(len(body)))
+	switch {
+	case ss.status != 0:
+		// A finished session answers with its outcome.
+	case a != int64(len(ss.data)):
+		s.mu.Unlock()
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("the chunk starts at %d, not at the %d bytes persisted", a, len(ss.data)))
+		return
+	case len(body)%ChunkUnit != 0 && b+1 != t:
+		s.mu.Unlock()
+		writeError(w, http.StatusBadRequest, "a chunk but the last must be a multiple of 256 KiB")
+		return
+	default:
+		keep := len(body)
+		if f != nil && (f.Truncate || f.Short) {
+			keep = len(body) / 2 / ChunkUnit * ChunkUnit
+		}
+		ss.data = append(ss.data, body[:keep]...)
+		if int64(len(ss.data)) == ss.total {
+			s.finishLocked(ss, r.Header.Get("X-Goog-Hash"))
+		}
+	}
+	s.mu.Unlock()
+	if f != nil && (f.Drop || f.Truncate) {
+		drop(w)
+		return
+	}
+	s.answerSession(w, ss, f)
+}
+
+// expired answers 404 if the session is gone (a fault's Before may have
+// expired it): true if it answered.
+func (s *Server) expired(w http.ResponseWriter, id string) bool {
+	s.mu.Lock()
+	_, ok := s.sessions[id]
+	s.mu.Unlock()
+	if !ok {
+		writeError(w, http.StatusNotFound, "no such upload session")
+	}
+	return !ok
+}
+
+// finishLocked finishes a session that holds every byte: its checksums
+// and precondition are checked, and the object stored, at once.
+func (s *Server) finishLocked(ss *session, hashes string) {
+	for _, part := range strings.Split(hashes, ",") {
+		k, v, _ := strings.Cut(strings.TrimSpace(part), "=")
+		switch {
+		case k == "crc32c" && v != crcOf(ss.data), k == "md5" && v != md5Of(ss.data):
+			ss.status, ss.msg = http.StatusBadRequest, k+" mismatch (X-Goog-Hash)"
+			return
+		}
+	}
+	switch {
+	case ss.crc != "" && ss.crc != crcOf(ss.data):
+		ss.status, ss.msg = http.StatusBadRequest, "crc32c mismatch"
+		return
+	case ss.md5 != "" && ss.md5 != md5Of(ss.data):
+		ss.status, ss.msg = http.StatusBadRequest, "md5 mismatch"
+		return
+	}
+	if status, msg := s.preconditionLocked(ss.bucket, ss.name, ss.match); status != 0 {
+		ss.status, ss.msg = status, msg
+		return
+	}
+	s.putLocked(ss.bucket, ss.name, ss.data, ss.meta)
+	ss.status = http.StatusOK
+	ss.data = nil
+}
+
+// answerSession answers with a session's state: 308 and the persisted
+// range while open, else its outcome.
+func (s *Server) answerSession(w http.ResponseWriter, ss *session, f *Fault) {
+	s.mu.Lock()
+	status, msg, n, name, meta := ss.status, ss.msg, len(ss.data), ss.name, ss.meta
+	s.mu.Unlock()
+	switch status {
+	case 0:
+		rng := ""
+		if n > 0 {
+			rng = fmt.Sprintf("bytes=0-%d", n-1)
+		}
+		if f != nil && f.Range != "" {
+			rng = f.Range
+			if rng == "-" {
+				rng = ""
+			}
+		}
+		if rng != "" {
+			w.Header().Set("Range", rng)
+		}
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(308)
+	case http.StatusOK:
+		body, _ := json.Marshal(map[string]any{"name": name, "metadata": meta})
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
+		if f != nil && f.CutAnswer {
+			w.WriteHeader(http.StatusOK)
+			w.Write(body[:len(body)/2])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			drop(w)
+			return
+		}
+		w.Write(body)
+	default:
+		writeError(w, status, msg)
+	}
 }

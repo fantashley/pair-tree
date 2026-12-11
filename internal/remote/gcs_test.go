@@ -6,12 +6,15 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -26,8 +29,13 @@ var fastRetry = remote.GCSRetry{Initial: time.Millisecond, Max: 4 * time.Millise
 
 func openFake(t *testing.T, s *gcsfake.Server, prefix string, retry remote.GCSRetry) *remote.GCS {
 	t.Helper()
+	return openFakeWith(t, s, prefix, retry, remote.GCSResumable{})
+}
+
+func openFakeWith(t *testing.T, s *gcsfake.Server, prefix string, retry remote.GCSRetry, res remote.GCSResumable) *remote.GCS {
+	t.Helper()
 	g, err := remote.OpenGCS(context.Background(), remote.GCSOptions{
-		Bucket: testBucket, Prefix: prefix, Client: s.Client(), Endpoint: s.URL, Retry: retry,
+		Bucket: testBucket, Prefix: prefix, Client: s.Client(), Endpoint: s.URL, Retry: retry, Resumable: res,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -37,19 +45,31 @@ func openFake(t *testing.T, s *gcsfake.Server, prefix string, retry remote.GCSRe
 
 func TestGCS(t *testing.T) {
 	for _, prefix := range []string{"", "team/pairdb"} {
-		t.Run("prefix="+prefix, func(t *testing.T) {
-			remotetest.Run(t, func(t *testing.T) remote.Remote {
-				s := gcsfake.New(t)
-				s.PageSize = 2
-				s.EmptyPages = true
-				if prefix != "" {
-					// A sibling prefix's objects are never listed.
-					s.Put(testBucket, "team/pairdbx/w/a/start", []byte("other"), nil)
-					s.Put(testBucket, "team/other", []byte("other"), nil)
-				}
-				return openFake(t, s, prefix, fastRetry)
+		// The defaults (the suite's large object is two chunks), and
+		// small chunks, so most objects go through a session.
+		for _, res := range []remote.GCSResumable{{}, {Threshold: remote.GCSChunkUnit, Chunk: remote.GCSChunkUnit}} {
+			t.Run(fmt.Sprintf("prefix=%s/chunk=%d", prefix, res.Chunk), func(t *testing.T) {
+				remotetest.Run(t, func(t *testing.T) remote.Remote {
+					s := gcsfake.New(t)
+					s.PageSize = 2
+					s.EmptyPages = true
+					if prefix != "" {
+						// A sibling prefix's objects are never listed.
+						s.Put(testBucket, "team/pairdbx/w/a/start", []byte("other"), nil)
+						s.Put(testBucket, "team/other", []byte("other"), nil)
+					}
+					t.Cleanup(func() {
+						if t.Failed() {
+							return
+						}
+						if c := s.MaxChunk(); res.Chunk > 0 && c > res.Chunk {
+							t.Errorf("a chunk of %d bytes, over %d", c, res.Chunk)
+						}
+					})
+					return openFakeWith(t, s, prefix, fastRetry, res)
+				})
 			})
-		})
+		}
 	}
 }
 
@@ -233,10 +253,13 @@ func TestGCSGetDamage(t *testing.T) {
 	if _, err := remote.ReadAll(ctx, g, "k"); err == nil || !strings.Contains(err.Error(), "CRC32C") {
 		t.Fatalf("corrupt body: %v", err)
 	}
-	s.Inject(gcsfake.Fault{Op: gcsfake.OpMedia, Truncate: true})
-	if _, err := remote.ReadAll(ctx, g, "k"); err == nil {
-		t.Fatal("truncated body read without an error")
+	// A body cut again and again, a few bytes further each time, gives up
+	// (one cut is resumed: TestGCSResumedRead).
+	s.Inject(gcsfake.Fault{Op: gcsfake.OpMedia, Truncate: true, Times: 100})
+	if _, err := remote.ReadAll(ctx, g, "k"); err == nil || !strings.Contains(err.Error(), "giving up") {
+		t.Fatalf("truncated body: %v", err)
 	}
+	s.ClearFaults()
 	// A body nothing can check isn't accepted.
 	s.Inject(gcsfake.Fault{Op: gcsfake.OpMedia, NoHash: true})
 	if _, err := remote.ReadAll(ctx, g, "k"); err == nil || !strings.Contains(err.Error(), "no CRC32C") {
@@ -405,6 +428,10 @@ func TestGCSNoCredentials(t *testing.T) {
 // Application Default Credentials, when PAIRTREE_TEST_GCS_BUCKET is
 // BUCKET[/PREFIX]. Each subtest works under a fresh random prefix below
 // it and deletes its objects afterwards (if the principal may delete).
+// The suite's 8 MiB + 13 byte object goes through a resumable session
+// with the default threshold; "Resumable" also loses answers to chunks
+// and cuts a download, so GCS itself answers the status queries, the
+// ranged read and a race with another writer.
 func TestGCSLive(t *testing.T) {
 	target := os.Getenv("PAIRTREE_TEST_GCS_BUCKET")
 	if target == "" {
@@ -415,17 +442,28 @@ func TestGCSLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	open := func(t *testing.T) *remote.GCS {
+	openAt := func(t *testing.T, prefix string, res remote.GCSResumable, lf *liveFaults) *remote.GCS {
+		opts := remote.GCSOptions{Bucket: bucket, Prefix: prefix, Resumable: res}
+		if lf != nil {
+			remote.WrapGCSTransport(&opts, func(rt http.RoundTripper) http.RoundTripper {
+				lf.base = rt
+				return lf
+			})
+		}
+		g, err := remote.OpenGCS(ctx, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	open := func(t *testing.T, res remote.GCSResumable, lf *liveFaults) *remote.GCS {
 		var b [6]byte
 		rand.Read(b[:])
 		prefix := "pairtree-test-" + hex.EncodeToString(b[:])
 		if base != "" {
 			prefix = base + "/" + prefix
 		}
-		g, err := remote.OpenGCS(ctx, remote.GCSOptions{Bucket: bucket, Prefix: prefix})
-		if err != nil {
-			t.Fatal(err)
-		}
+		g := openAt(t, prefix, res, lf)
 		t.Logf("using %s", g.URL())
 		t.Cleanup(func() {
 			keys, err := g.List(ctx, "")
@@ -442,9 +480,9 @@ func TestGCSLive(t *testing.T) {
 		})
 		return g
 	}
-	remotetest.Run(t, func(t *testing.T) remote.Remote { return open(t) })
+	remotetest.Run(t, func(t *testing.T) remote.Remote { return open(t, remote.GCSResumable{}, nil) })
 	t.Run("Occupied", func(t *testing.T) {
-		g := open(t)
+		g := open(t, remote.GCSResumable{}, nil)
 		if ok, err := g.Occupied(ctx); err != nil || ok {
 			t.Fatalf("fresh prefix occupied: %v %v", ok, err)
 		}
@@ -461,4 +499,172 @@ func TestGCSLive(t *testing.T) {
 		io.Copy(io.Discard, rc)
 		rc.Close()
 	})
+	t.Run("Resumable", func(t *testing.T) {
+		resumableScenario(t, func(lf *liveFaults) (*remote.GCS, *remote.GCS) {
+			g := open(t, smallChunks, lf)
+			prefix := strings.TrimPrefix(strings.TrimPrefix(g.URL(), "gs://"+bucket), "/")
+			return g, openAt(t, prefix, remote.GCSResumable{}, nil)
+		})
+	})
+}
+
+// TestGCSLiveScenario runs TestGCSLive's "Resumable" against the fake.
+func TestGCSLiveScenario(t *testing.T) {
+	resumableScenario(t, func(lf *liveFaults) (*remote.GCS, *remote.GCS) {
+		s := gcsfake.New(t)
+		opts := remote.GCSOptions{Bucket: testBucket, Client: s.Client(), Endpoint: s.URL, Retry: fastRetry, Resumable: smallChunks}
+		remote.WrapGCSTransport(&opts, func(rt http.RoundTripper) http.RoundTripper {
+			lf.base = rt
+			return lf
+		})
+		g, err := remote.OpenGCS(context.Background(), opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return g, openFake(t, s, "", fastRetry)
+	})
+}
+
+// resumableScenario uploads through a session in 256 KiB chunks whose
+// answers are lost, cuts a download, and races another writer. open
+// returns the remote to test, wrapped with lf, and another for the same
+// prefix.
+func resumableScenario(t *testing.T, open func(lf *liveFaults) (g, competitor *remote.GCS)) {
+	ctx := context.Background()
+	data := randomBytes(t, 4*unit+13) // four 256 KiB chunks and 13 bytes
+	lf := &liveFaults{swallow: map[int]bool{2: true, 5: true}}
+	g, competitor := open(lf)
+
+	// The answers to the second chunk and to the last are lost after
+	// GCS got them: its status queries confirm the offset, then the
+	// finished upload.
+	if created, err := g.PutIfAbsent(ctx, "big", bytes.NewReader(data)); err != nil || !created {
+		t.Fatalf("put = %v, %v", created, err)
+	}
+	lf.mu.Lock()
+	queries := slices.Clone(lf.queries)
+	lf.mu.Unlock()
+	t.Logf("status queries answered %v", queries)
+	if !slices.Contains(queries, 308) || !(slices.Contains(queries, 200) || slices.Contains(queries, 201)) {
+		t.Fatalf("status queries answered %v, want a 308 and a 200 or 201", queries)
+	}
+	if created, err := g.PutIfAbsent(ctx, "big", bytes.NewReader(data)); err != nil || created {
+		t.Fatalf("second put = %v, %v", created, err)
+	}
+
+	// The download is cut at 300 KiB: GCS serves the rest of the same
+	// generation as a 206.
+	lf.mu.Lock()
+	lf.cut = 300 << 10
+	lf.mu.Unlock()
+	got, err := remote.ReadAll(ctx, g, "big")
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("read: %d bytes, %v", len(got), err)
+	}
+	lf.mu.Lock()
+	ranges := slices.Clone(lf.ranges)
+	lf.mu.Unlock()
+	t.Logf("ranged reads %q", ranges)
+	prefix := fmt.Sprintf("bytes=%d- generation=", 300<<10)
+	suffix := fmt.Sprintf("; 206 bytes %d-%d/%d", 300<<10, len(data)-1, len(data))
+	if len(ranges) != 1 || !strings.HasPrefix(ranges[0], prefix) || !strings.HasSuffix(ranges[0], suffix) || strings.Contains(ranges[0], "generation=;") {
+		t.Fatalf("ranged reads %q, want one pinned %q…%q", ranges, prefix, suffix)
+	}
+
+	// Another writer takes the name while the upload is under way:
+	// GCS checks the precondition again when the session finishes.
+	other := []byte("another machine's bytes")
+	lf.mu.Lock()
+	lf.before = func(n int) {
+		if n == 3 {
+			if created, err := competitor.PutIfAbsent(ctx, "raced", bytes.NewReader(other)); err != nil || !created {
+				t.Errorf("competing put = %v, %v", created, err)
+			}
+		}
+	}
+	lf.chunks = 0
+	lf.swallow = nil
+	lf.mu.Unlock()
+	if created, err := g.PutIfAbsent(ctx, "raced", bytes.NewReader(data)); err != nil || created {
+		t.Fatalf("put racing another writer = %v, %v (created true: GCS replaced the other object)", created, err)
+	}
+	if got, err := remote.ReadAll(ctx, g, "raced"); err != nil || !bytes.Equal(got, other) {
+		t.Fatalf("the other writer's object: %q, %v", got, err)
+	}
+}
+
+// liveFaults wraps a real bucket's transport: it swallows the answers to
+// chosen chunks after GCS got them, cuts a download's body, runs a hook
+// before a chunk is sent, and records status queries and ranged reads.
+type liveFaults struct {
+	base    http.RoundTripper
+	mu      sync.Mutex
+	chunks  int          // chunks sent so far
+	swallow map[int]bool // chunk numbers (from 1) whose answers are lost
+	before  func(n int)  // runs before chunk n is sent
+	cut     int64        // cuts the next whole download after this many bytes
+	queries []int        // the status queries' answers
+	ranges  []string     // the ranged reads: "Range generation=G; status Content-Range"
+}
+
+func (l *liveFaults) RoundTrip(req *http.Request) (*http.Response, error) {
+	q := req.URL.Query()
+	switch {
+	case req.Method == http.MethodPut && q.Get("upload_id") != "" && strings.HasPrefix(req.Header.Get("Content-Range"), "bytes */"):
+		resp, err := l.base.RoundTrip(req)
+		if err == nil {
+			l.mu.Lock()
+			l.queries = append(l.queries, resp.StatusCode)
+			l.mu.Unlock()
+		}
+		return resp, err
+	case req.Method == http.MethodPut && q.Get("upload_id") != "":
+		l.mu.Lock()
+		l.chunks++
+		n, swallow, before := l.chunks, l.swallow[l.chunks], l.before
+		l.mu.Unlock()
+		if before != nil {
+			before(n)
+		}
+		resp, err := l.base.RoundTrip(req)
+		if err == nil && swallow {
+			io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			return nil, fmt.Errorf("live test: the answer to chunk %d (%d) was swallowed", n, resp.StatusCode)
+		}
+		return resp, err
+	case req.Method == http.MethodGet && q.Get("alt") == "media":
+		resp, err := l.base.RoundTrip(req)
+		if err != nil {
+			return nil, err
+		}
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if rh := req.Header.Get("Range"); rh != "" {
+			l.ranges = append(l.ranges, fmt.Sprintf("%s generation=%s; %d %s", rh, q.Get("ifGenerationMatch"), resp.StatusCode, resp.Header.Get("Content-Range")))
+		} else if l.cut > 0 && resp.StatusCode == http.StatusOK {
+			resp.Body = &cutBody{ReadCloser: resp.Body, left: l.cut}
+			l.cut = 0
+		}
+		return resp, nil
+	}
+	return l.base.RoundTrip(req)
+}
+
+// cutBody fails after left bytes.
+type cutBody struct {
+	io.ReadCloser
+	left int64
+}
+
+func (c *cutBody) Read(p []byte) (int, error) {
+	if c.left <= 0 {
+		return 0, errors.New("live test: the body was cut")
+	}
+	if int64(len(p)) > c.left {
+		p = p[:c.left]
+	}
+	n, err := c.ReadCloser.Read(p)
+	c.left -= int64(n)
+	return n, err
 }
