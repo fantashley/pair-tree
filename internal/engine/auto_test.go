@@ -368,6 +368,9 @@ func TestAutoJJ(t *testing.T) {
 	}
 	jjPush := func(m *autoMachine, p string) {
 		t.Helper()
+		// On top of main as last fetched, so the bookmark moves forward
+		// (jj leaves the working copy where it was on a fetch).
+		gittest.JJ(t, m.dir, "new", "main")
 		if err := os.WriteFile(filepath.Join(m.dir, p), []byte(p+"\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
