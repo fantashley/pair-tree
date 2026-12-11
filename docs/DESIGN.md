@@ -3193,7 +3193,8 @@ pull, last. Portable fields merge three ways against it: a field changed on
 one side only takes that side's value; changed on both to different values,
 it is a conflict. Losing the receipt costs no history: pull then starts
 from generation 1, logs compare as usual, and a field that differs is a
-conflict until one side is changed to match.
+conflict until one side is changed to match. The receipt also records the
+`op` of the pull that saved it (see Divergence).
 
 ### Push
 
@@ -3293,8 +3294,10 @@ receipt's, as one transaction:
      merge base it holds names a thread or worktree PairDB will have, at a
      sequence it has.
 
-   Any divergence, conflict, busy object or failed check refuses the whole
-   pull, writing nothing, and names the IDs (and fields).
+   Any divergence (without `--fork`), conflict (without `--ours` or
+   `--theirs`), busy object or failed check refuses the whole pull,
+   writing nothing, and names the IDs (and fields); see
+   [Divergence](#divergence) and [Conflicting fields](#conflicting-fields).
 3. **Store the blobs** downloaded (durable before the journal names
    records that need them).
 4. **Write the journal**, `remotes/pull-pending.json`: the remote, the
@@ -3350,16 +3353,229 @@ What else pull leaves alone:
 ### Divergence
 
 Two machines that both record in the same thread or worktree between a push
-and a pull **diverge**: both logs extend a common prefix differently. In
-this first slice pull refuses, naming the logs, and both histories stay
-intact: the local one in PairDB, the remote one in its generations; until
-it is resolved, push refuses too (the remote has generations this machine
-hasn't pulled). Local work goes on as usual. Taking the remote's side as a
-fork (its batches under new IDs, forked from the common prefix) is a
-follow-up. Single ownership keeps divergence rare: a worktree has one
-owning thread, and a thread one live session at a time, so one person
-working on one machine at a time, pulling before and pushing after, never
-diverges.
+and a pull **diverge**: both logs extend a common prefix differently.
+Single ownership keeps this rare: a worktree has one owning thread, and a
+thread one live session at a time, so one person working on one machine at
+a time, pulling before and pushing after, never diverges. When it happens,
+pull refuses, naming the logs, and both histories stay intact: the local one
+in PairDB, the remote one in its generations; until it is resolved, push
+refuses too. Local work goes on as usual.
+
+`pair-tree remote pull --fork` resolves it by **splitting**: both lines
+survive, and can be brought together with `worktree merge`.
+
+* **The remote's line keeps the IDs.** The remote is append-only: its log
+  of a worktree `W` is the common prefix and the remote's batches, for
+  good. So this machine's log of `W` is cut back to the common prefix and
+  takes the remote's batches, as a pull without divergence would, and `W`
+  takes the remote's portable fields whole.
+* **This machine's line becomes a fork**, with a new ID: `W'`, forked from
+  `W` at the end of the common prefix, holding this machine's batches that
+  weren't on the remote. Everything local that worked on that line follows
+  it (checkouts, sessions; below), so work here goes on in the same
+  folders, now recorded in the fork.
+* The next `push --all` publishes the forks as new objects; the originals
+  now match the remote, so nothing diverges. Another machine pulling gets
+  them as forks too. To bring the lines together:
+  `pair-tree worktree merge W --into W'` (the remote's work into this
+  machine's line), and the other way round on any machine.
+
+Giving the remote's line the new IDs instead would leave this machine's
+`W` unpublishable for good, or need a per-remote map of IDs that every
+push and pull applies to every record, both ways, with a different digest
+for each batch on each side; every machine would then name the same history
+differently. Splitting rewrites this machine once, and every machine names
+everything the same way afterwards.
+
+**The split set.** A pull with `--fork` plans one split for everything it
+brings in. Its **members** are the threads and worktrees that fork. They
+start as every thread and worktree whose log diverged, and every worktree
+whose `owner` (or thread whose `epoch`) changed differently on both sides
+(see [Conflicting fields](#conflicting-fields)). Then, until nothing more
+joins:
+
+1. the local owner of a member worktree joins;
+2. every worktree a member thread owns locally joins;
+3. ownership changes tie a thread and a worktree together, both ways: when
+   a thread's local-only events attach or detach a worktree, or name it in
+   a revert's lists, and either of the two is a member, the other joins.
+   Ownership history must stay with the line it happened on: a thread that
+   detached `W` here keeps that detach in its fork, and `W`'s local
+   (detached) owner goes with it to `W'`, while `W` takes the remote's
+   owner with the remote's events;
+4. a thread whose `shares` name a member worktree joins.
+
+An object's **local-only part** is its batches past the common prefix (or
+past the remote's end, for a log that is ahead), and, for an object the
+remote doesn't have, all of it and its document. A member's local-only
+part is its states past its prefix (a worktree) or its events past its
+prefix (a thread). Published records can't refer to a local-only part (a
+push publishes every log at once), so only local-only parts are read.
+
+A member the remote has splits as above. One whose log doesn't diverge
+(it joined by a rule) splits at its local end, or at the remote's end if
+it is ahead: its fork then holds what it had to push. A member the remote
+doesn't have (a worktree created here, owned by a member thread) isn't
+forked, since nothing anywhere names it: it is **rewritten** in place.
+
+Objects that aren't members but whose local-only part refers to a
+member's local-only part are **rewritten** too: their local-only part is
+translated with the map below, and nothing else about them changes (same
+ID, same sequences, same checkouts and sessions). That covers a local merge
+from `W` into another worktree, an edit crediting a member thread at an
+event past its prefix (or at none, from before edits named their event), a
+local `thread fork` taken after the split (its `fork_origin` or `parent`
+points past the prefix), and a project's commit-alias batches that aren't
+on the remote, with spans naming a member. A rewritten log keeps its
+batches up to the remote's end (all of them are local-only for an object
+the remote doesn't have) and replaces the rest with translated batches
+under **new batch IDs**: an interrupted push may already have uploaded the
+old bytes under the old IDs, and remote objects never change.
+
+A project alias log that diverged still refuses the pull, `--fork` or not
+(alias and unalias records for one commit on both sides need a rule this
+slice doesn't have). So does a split that would include a tombstoned
+worktree (its thread was deleted here).
+
+**The forks.** A worktree's fork `W'` has `start.json` = `W`'s state at the
+end of the common prefix (sequence `P`) in full, `fork_origin` = `W` at
+`P`, `W`'s local portable fields (project, source, rev, base commit,
+gitlinks, included), the owner's fork as owner (none if it had none), and
+a creation time of now. Its log is `W`'s local batches past `P`, each under
+a new batch ID, with every record renumbered (`seq − P`). A thread's fork
+`T'` has `parent` = `T` at its last common event, the local title marked
+` (diverged)`, the local `archived`, `epoch` and `shares` (members mapped
+to their forks), and a log that copies every local event of `T`, numbered
+as they were, in one batch, as `thread fork` copies them: so event numbers
+mean the same in both lines, and edits keep crediting the same event
+numbers.
+
+**One map of references** is applied to everything that moves into a fork
+or is rewritten:
+
+* a member thread `T` becomes `T'` (an edit's or merge record's `thread`,
+  a `parent`, an `owner`);
+* a state of a member worktree, `W` at `s` (an edit's `src`, a merge
+  record's `src` and `base`, a `fork_origin`), becomes `W'` at `s − P` when
+  `s > P`, and stays `W` at `s` otherwise: the prefix is the same history
+  in both lines, so the reference stays exact;
+* in thread events (heads, attach and detach, a revert's lists), a member
+  worktree `W` at `s` becomes `W'` at `s − P`, or at 0 when `s ≤ P`, as
+  `thread fork` treats events before its fork point; in a fork's copies, a
+  worktree that isn't a member leaves the heads and the revert lists, as
+  there, and a forked worktree the copies don't show as owned gets an
+  `attach` at 0;
+* a record's references to its own worktree's earlier records, when it
+  moves into a fork: an undo edit's `undo` entry at or before `P` becomes
+  0, which names no record but keeps the edit a compensation (an undo
+  tells compensations from guest edits by a non-empty `undo`); a commit
+  record's `paths` entry naming an edit at or before `P` becomes 0 when
+  `W` at `P` holds the same entry for that path as that edit wrote (the
+  fork's start shows the same file, and blame follows `fork_origin` to
+  it), and is dropped otherwise (blame then uses the record's own
+  sequence);
+* a commit-alias span naming `W` at `s`: past `P`, it becomes `W'` at
+  `s − P`. At or before `P`, it stays when a commit record in `W`'s prefix
+  still binds it (same commit, path and sequence); else, if the commit
+  record that bound it moved into the fork with that path's entry mapped
+  to 0, the span becomes `W'` at 0; else it is dropped, and those lines
+  are unresolved, as for any alias whose record is gone. A span is still
+  checked against its hash when blame resolves it.
+
+**What follows the fork here.**
+
+* **Checkouts.** A checkout of a member worktree whose last sync is at or
+  past `P` moves to the fork (its record's `worktree`, and `synced.seq −
+  P`, with its synced manifest and disk view as they were; sequence 0 is
+  exactly `W` at `P`). One whose last sync is before `P` has seen none of
+  this machine's line: it stays with `W`, its synced state unchanged (still
+  exact, in the prefix), and its next sync brings in the remote's line,
+  merging with what is on disk as any sync does.
+* **Sessions** of a member thread follow their checkout: a session bound
+  to a checkout that moved, to a checkout of a worktree that isn't a
+  member (a shared fork's), or to none, is rebound to the thread's fork
+  (same epoch, which the fork keeps, so it isn't revoked; a revert the
+  remote's line made raises only `T`'s epoch). A session bound to a
+  checkout that stayed is unbound (`unbound` says the remote split it), so
+  its next SessionStart binds afresh to `W`'s owner. Joined guest
+  checkouts follow their checkout's worktree.
+* **Claims** naming a member thread, or a moved checkout, are removed:
+  they last minutes; claim again.
+* **Guest marks**: the `dirty` checkouts in a member's `guests.json` follow
+  their checkout. A guest window or suspect in a member worktree refuses
+  the split (busy).
+* `head.json` of every worktree whose log is cut or rewritten, and its
+  project's `commits.jsonl` and `commits-index.json`, are removed: the
+  logs' offsets change, so they are rebuilt.
+
+**Checks before writing.** Besides pull's own (busy, blobs, references,
+replay): each member worktree's `start.json` has the remote's start digest
+(else the logs aren't of one history: damaged); every fork's and rewritten
+log replays on its start, every member's remote batches replay on its
+prefix, and every reference in the result resolves; no workspace or adopt
+intent names a member, a rewritten object or a moved checkout.
+
+**The journal** holds the split too, so finishing it needs neither the
+remote nor anything but PairDB. Each planned log names the batches it
+keeps (`from`), the batches after them it **cuts** (`cut`: their IDs and
+digests, this machine's line, for a member or a rewritten log), and the
+batches it then appends (the remote's, for a member; the translated ones,
+for a rewritten log). The journal also has `forks` (each fork's
+`start.json`, batches and document), the documents of rewritten objects
+and members, and `moves` (checkouts, sessions, claims and guest marks, old
+and new values). Applying it, before the pull's own steps 5 and 6:
+
+1. **Forks**: their `start.json`, their logs, then each fork thread's
+   `thread.json`, then each fork worktree's `worktree.json`, which
+   publishes it, with the checkouts that move to it.
+2. **Moves**: checkout records, sessions, guest marks; claims removed.
+   Each is written only if it isn't already what the journal says.
+3. **Cuts**: `head.json` and the commit index removed, then each log with a
+   `cut` truncated after its `from` batches (`Log.Truncate`, at a batch
+   boundary, fsynced).
+4. The appends, documents (members take the remote's fields; a member
+   worktree keeps the checkouts that stayed), log fsyncs, receipt, journal
+   removed.
+
+Every step can run again. For each planned log, the complete batches past
+`from` must be exactly the `cut` ones (truncate them), or a prefix of the
+batches it appends, possibly none (the cut is done; append the rest; an
+incomplete last frame is a torn append, which the next append truncates as
+always); anything else is damage, and it stops. A fork's log is checked
+the same way, with nothing to cut. Steps for tests: `remote-split-forks`,
+`remote-split-moves`, `remote-split-cut`.
+
+**Splitting without a new generation.** Pull plans whenever a local log
+doesn't extend the remote's, not only when the remote has new generations:
+after a split against one remote, another remote holding this machine's
+old line no longer matches it, and `pull --fork` there splits again (plain
+pull says it diverged, not "up to date"). Such a pull doesn't move the
+generation, so each journal carries a random `op`, and the receipt records
+the `op` of the pull that saved it: recovery takes a journal as applied
+when the receipt's generation is later, or the same with the same digest
+and the same `op` (a journal without `op`, from an older version, compares
+as before). With several remotes, the same local line may so end up both
+in a fork from one and in the other's original: merge them, and keep
+pushing to one remote.
+
+### Conflicting fields
+
+A field both sides changed differently refuses the pull, naming it
+(`t/thread_….title`). `pull --ours SPEC` keeps this machine's value and
+`--theirs SPEC` takes the remote's, where `SPEC` is `ID.FIELD`, `ID` (all
+its conflicting fields) or `all`; a spec that names no conflict is an
+error. Either way the receipt's agreed value becomes the remote's: with
+`--theirs` both sides then agree; with `--ours` the local value is a change
+this machine made since, which the next push publishes. A remote change to
+that field before then conflicts again. Nothing else is stored.
+
+A worktree's `owner` and a thread's `epoch` can't be settled this way:
+each goes with events in the threads' logs (attach and detach, reverts),
+and taking one side's value would leave the other side's events saying
+otherwise. A conflict in either is resolved with `--fork`, which makes
+the object a member of the split, so each line keeps its value with its
+events. Members of a split have no conflicts: they take the remote's
+fields, and their forks this machine's.
 
 ### Configuration and locks
 
@@ -3444,7 +3660,10 @@ pair-tree remote list
 pair-tree remote remove NAME       forgets the remote here; the remote keeps
                                    everything
 pair-tree remote push [NAME] --all [--dry-run]
-pair-tree remote pull [NAME] [--dry-run]
+pair-tree remote pull [NAME] [--fork] [--ours SPEC]... [--theirs SPEC]...
+                       [--dry-run]       --fork splits diverged logs
+                                         (Divergence); --ours/--theirs settle
+                                         conflicting fields
 pair-tree remote status [NAME]     per thread, worktree and project: in sync,
                                    ahead (to push), behind (to pull) or
                                    diverged; reads the remote, writes nothing
@@ -3460,8 +3679,8 @@ pushing a selection (a thread, a worktree, a project) closed over the
 operations that changed it; sharing threads with other people (a remote per
 audience, so a generation chain never names what its readers can't read,
 with the backend's own access control); claims that stop two people writing
-one worktree before they diverge; resolving a divergence as a fork; streaming
-large pulls through a staging folder; remote garbage collection; and live
+one worktree before they diverge; settling diverged project alias logs;
+streaming large pulls through a staging folder; remote garbage collection; and live
 collaboration, which needs notifications that a generation chain alone
 doesn't give.
 
@@ -3840,7 +4059,10 @@ pair-tree remote add NAME DIR           a folder remote (see Remotes)
 pair-tree remote list
 pair-tree remote remove NAME
 pair-tree remote push [NAME] --all [--dry-run]
-pair-tree remote pull [NAME] [--dry-run]
+pair-tree remote pull [NAME] [--fork] [--ours SPEC]... [--theirs SPEC]...
+                       [--dry-run]       --fork splits diverged logs
+                                         (Divergence); --ours/--theirs settle
+                                         conflicting fields
 pair-tree remote status [NAME]
 
 pair-tree hook claude-code|codex|antigravity   an agent's native hook entry point (stdin JSON)
