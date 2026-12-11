@@ -6362,7 +6362,9 @@ neither can be read without risk: a shallow one, whose cut history can
 make a merge look like a rewrite or give a wrong merge base (`git fetch
 --unshallow -- REMOTE`), and a partial clone (`extensions.partialClone`
 set, or a remote with `promisor` true), where Git may fetch a missing
-object by itself while it reads, which this command must not do.
+object by itself while it reads, which this command must not do. Git
+reads objects as stored here (`GIT_NO_REPLACE_OBJECTS`), so a
+replacement ref can't stand in for a commit GitHub named.
 
 How it was merged is decided from the local commits, and each method
 needs positive evidence, since an alias takes precedence over the
@@ -6380,8 +6382,10 @@ commit's own attribution:
      n commits R1..Rn = M, each with one parent, and every Ri equals Pi in
      author name, email, raw author date (with its zone) and message, byte
      for byte (a rebase on GitHub keeps them; it changes the committer).
-     Some but not all equal: refuse as ambiguous (a commit already
-     upstream that the rebase dropped, say). When all equal, the window
+     M not equal to Pn: no rebase (an earlier match alone doesn't veto a
+     squash). M equal to Pn but some earlier Ri not equal to Pi: refuse
+     as ambiguous (a commit already upstream that the rebase dropped,
+     say). When all equal, the window
      must also be shown to be this merge's, not commits the base branch
      already had (an earlier cherry-pick of P1 at the base's tip, with
      P1 dropped from the rebase, would match too): no Ri is one of the

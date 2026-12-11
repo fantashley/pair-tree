@@ -75,7 +75,19 @@ var repoEnv = []string{
 func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = Env()
+	if noReplace, _ := ctx.Value(noReplaceKey{}).(bool); noReplace {
+		cmd.Env = append(cmd.Env, "GIT_NO_REPLACE_OBJECTS=1")
+	}
 	return cmd
+}
+
+type noReplaceKey struct{}
+
+// WithoutReplacements returns a context under which every git command
+// this package runs reads objects as stored, ignoring replacement refs
+// (git replace), so a commit is the one its id names.
+func WithoutReplacements(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noReplaceKey{}, true)
 }
 
 // Env returns the process's environment without the variables that would

@@ -567,6 +567,22 @@ The lines the cherry-pick changed itself stay `git-only`, and the alias
 keeps working once the original commits are gone from the repository.
 `commit alias remove --to REV` drops one.
 
+For a pull request merged on GitHub, `commit alias --github PR` asks the
+GitHub CLI (`gh`, with your login; only the repository and the number
+are sent) how it was merged and records the aliases it needs: a squash
+merge's commit rewrites the pull request's commits, and a rebase
+merge's last commit rewrites the last of them (`--all-rebased` records
+the earlier pairs too; without it they are listed with the commands
+that record them). A merge commit needs none. The pull request's
+commits must be in your repository; it never fetches them and says
+what to fetch:
+
+```console
+$ git fetch -- origin refs/pull/12/head main
+$ pair-tree commit alias --github 12
+aliased 5d0c2e7f9a11 to 1b7e0c33a9d4..3f2a91c5e8b0 (squash of acme/greeter#12): 7 of 7 matched lines lead to recorded edits
+```
+
 ### Revert a thread
 
 `pair-tree thread revert [T] --to EVENT` rewinds a thread and its

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/fantashley/pair-tree/internal/ghx"
 	"github.com/fantashley/pair-tree/internal/proc"
 	"github.com/fantashley/pair-tree/internal/remote"
 	"github.com/fantashley/pair-tree/internal/store"
@@ -50,6 +51,9 @@ type Engine struct {
 	// background (the CLI starts a detached pair-tree remote auto-run;
 	// tests run it in process). Nil starts nothing.
 	StartAuto func() error
+	// gh, if set, runs the GitHub CLI instead of ghx.Exec (tests answer
+	// for GitHub).
+	gh ghx.Runner
 }
 
 // failAt returns the failure Fail injects at name, if any.

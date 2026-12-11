@@ -1128,6 +1128,26 @@ commits":
 * gitx: `CommitInfo(oids)` → `CommitMeta{Parents, CommitTime}`,
   `RevListAll(tips, exclude, max)`, `MergeBases`, `TreeDiff(from, to)`;
   `BlameLine.CommitTime`.
+* Pull requests (#77), `internal/ghx` (`Exec`, the `Runner` that runs
+  `gh` with prompts and colour off and `GH_REPO`/`GH_HOST` dropped;
+  `GetPullRequest`, `PullRequestCommits` (`gh api --paginate`, read as a
+  stream of arrays), `ParseRef`, `ParseRepository`, `RepositoryOfURL`;
+  `ErrNoGH`, `ErrNotLoggedIn` (exit 4 or HTTP 401), `ErrNotFound`),
+  `internal/engine/pull_request.go`: `e.AliasPullRequest(ctx, dir,
+  PullRequestAliasOptions{PR, Author, AllRebased})` →
+  `PullRequestAlias{…, Method (PRSquash|PRRebase|PRMerge|PRNone),
+  Aliases, Skipped, Suggested}`; `githubRepos` (remotes by canonical
+  URL), `rebasePairs` (metadata, committer and `rebaseWindow` checks),
+  `squashSource` (strict `correspond`), `PRCommitsMissingError` (the
+  `git fetch` commands), `ErrUnsafeHistory` (shallow, partial clone).
+  `AddCommitAlias` is now `planAlias(ctx, b, aliasSource, author)` plus
+  `appendAliases(ctx, project, planned, check)` (one batch; several
+  records per batch for `--all-rebased`); `aliasBlamer`. `Engine.gh`
+  (unexported) answers for GitHub in tests (`fakeGH`); ghx and CLI tests
+  put a shell-script `gh` first on `PATH`. gitx: `RawCommits`
+  (`RawCommit{Parents, Author, Committer, Message}`, `Ident`),
+  `IsPartialClone`, `IsAncestor`. CLI `commit alias --github PR
+  [--all-rebased]`.
 
 jj checkouts (#18), `internal/engine/jj.go`; `internal/jjx`:
 

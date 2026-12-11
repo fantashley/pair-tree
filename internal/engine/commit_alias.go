@@ -325,8 +325,65 @@ func (e *Engine) AddCommitAlias(ctx context.Context, dir string, opts CommitAlia
 	if err != nil {
 		return nil, err
 	}
-	tip := commits[len(commits)-1].ID
-	if slices.ContainsFunc(commits, func(c gitx.Commit) bool { return c.ID == to }) {
+	author := opts.Author
+	if author == "" {
+		author, _, _ = repo.Config(ctx, "user.name")
+	}
+	var from []string
+	for _, c := range commits {
+		from = append(from, c.ID)
+	}
+	// Blame reads blobs: the guard keeps gc from deleting one meanwhile.
+	guard, err := e.s.Lock(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer guard.Release()
+	b, err := e.aliasBlamer(ctx, repo, project)
+	if err != nil {
+		return nil, err
+	}
+	planned, err := e.planAlias(ctx, b, aliasSource{base: base, from: from, to: to}, author)
+	if err != nil {
+		return nil, fmt.Errorf("aliasing %s to %s: %w", shortCommit(to), opts.From, err)
+	}
+	if err := e.appendAliases(ctx, project, []*CommitAliasAdded{planned}, nil); err != nil {
+		return nil, err
+	}
+	return planned, nil
+}
+
+// aliasBlamer makes the blamer that plans aliases of the project's
+// commits in repo. The caller holds the blob guard.
+func (e *Engine) aliasBlamer(ctx context.Context, repo *gitx.Repo, project string) (*blamer, error) {
+	b := e.newBlamer(ctx)
+	b.repo = repo
+	var err error
+	if b.idx, err = e.CommitIndex(ctx, project); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+// aliasSource is what an alias pairs: commit to's change (from its first
+// parent) against the change from base to the last of from (the
+// commits rewritten, oldest first).
+type aliasSource struct {
+	base string
+	from []string
+	to   string
+	// src is the change from base to the tip, when the caller has it.
+	src []gitx.TreeChange
+}
+
+// planAlias pairs an alias's changes and resolves the lines it maps:
+// the record to append (its batch not set yet) and its counts, or
+// ErrAliasNoMatch or ErrAliasUnrecorded. It writes nothing.
+func (e *Engine) planAlias(ctx context.Context, b *blamer, as aliasSource, author string) (*CommitAliasAdded, error) {
+	repo := b.repo
+	to, base := as.to, as.base
+	tip := as.from[len(as.from)-1]
+	if slices.Contains(as.from, to) {
 		return nil, fmt.Errorf("%s is in the range it would rewrite", shortCommit(to))
 	}
 	info, err := repo.CommitInfo(ctx, []string{to})
@@ -336,27 +393,14 @@ func (e *Engine) AddCommitAlias(ctx context.Context, dir string, opts CommitAlia
 	if len(info[to].Parents) == 0 {
 		return nil, fmt.Errorf("%s has no parent to compare it with", shortCommit(to))
 	}
-	src, err := repo.TreeDiff(ctx, base, tip)
-	if err != nil {
-		return nil, err
+	src := as.src
+	if src == nil {
+		if src, err = repo.TreeDiff(ctx, base, tip); err != nil {
+			return nil, err
+		}
 	}
 	chs, err := repo.CommitChanges(ctx, []gitx.Commit{{ID: to, Parents: info[to].Parents}})
 	if err != nil {
-		return nil, err
-	}
-	author := opts.Author
-	if author == "" {
-		author, _, _ = repo.Config(ctx, "user.name")
-	}
-	// Blame reads blobs: the guard keeps gc from deleting one meanwhile.
-	guard, err := e.s.Lock(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer guard.Release()
-	b := e.newBlamer(ctx)
-	b.repo = repo
-	if b.idx, err = e.CommitIndex(ctx, project); err != nil {
 		return nil, err
 	}
 	m, ok, err := b.correspond(repo, src, chs[to], false)
@@ -364,13 +408,10 @@ func (e *Engine) AddCommitAlias(ctx context.Context, dir string, opts CommitAlia
 		return nil, err
 	}
 	if !ok {
-		return nil, fmt.Errorf("aliasing %s to %s: %w", shortCommit(to), opts.From, ErrAliasNoMatch)
+		return nil, ErrAliasNoMatch
 	}
-	rec := CommitAlias{Kind: KindAlias, To: to, Base: base, Time: e.now(), Author: author, Paths: map[string][]AliasSpan{}}
-	for _, c := range commits {
-		rec.From = append(rec.From, c.ID)
-	}
-	res := &CommitAliasAdded{Project: project}
+	rec := CommitAlias{Kind: KindAlias, To: to, From: slices.Clone(as.from), Base: base, Time: e.now(), Author: author, Paths: map[string][]AliasSpan{}}
+	res := &CommitAliasAdded{}
 	hashes := map[[2]string]string{}
 	for _, path := range slices.Sorted(maps.Keys(m)) {
 		gb, err := repo.Blame(ctx, tip, path, nil)
@@ -429,16 +470,29 @@ func (e *Engine) AddCommitAlias(ctx context.Context, dir string, opts CommitAlia
 	}
 	res.Resolved = rec.Lines()
 	if res.Resolved == 0 {
-		return nil, fmt.Errorf("aliasing %s to %s: %w", shortCommit(to), opts.From, ErrAliasUnrecorded)
+		return nil, ErrAliasUnrecorded
 	}
-	err = e.s.WithLocks(ctx, func() ([]store.LockKey, error) {
+	res.Alias = rec
+	return res, nil
+}
+
+// appendAliases appends planned aliases to the project's alias log as
+// one batch, under the project lock, setting each one's Project,
+// Replaced and batch. check, if set, sees the live aliases under the
+// lock first; an error it returns writes nothing.
+func (e *Engine) appendAliases(ctx context.Context, project string, planned []*CommitAliasAdded, check func(live map[string]*CommitAlias) error) error {
+	return e.s.WithLocks(ctx, func() ([]store.LockKey, error) {
 		return []store.LockKey{store.ProjectLock(project)}, nil
 	}, func(held *store.Locks) error {
 		live, err := e.liveAliases(project)
 		if err != nil {
 			return err
 		}
-		res.Replaced = live[to] != nil
+		if check != nil {
+			if err := check(live); err != nil {
+				return err
+			}
+		}
 		if err := e.atStep("commit-alias-append"); err != nil {
 			return err
 		}
@@ -446,15 +500,17 @@ func (e *Engine) AddCommitAlias(ctx context.Context, dir string, opts CommitAlia
 		if err != nil {
 			return err
 		}
-		rec.Batch = store.NewID(store.PrefixBatch)
-		_, err = log.Append(held, rec.Batch, []any{&rec})
+		batch := store.NewID(store.PrefixBatch)
+		recs := make([]any, len(planned))
+		for i, p := range planned {
+			p.Project = project
+			p.Replaced = live[p.Alias.To] != nil
+			p.Alias.Batch = batch
+			recs[i] = &p.Alias
+		}
+		_, err = log.Append(held, batch, recs)
 		return err
 	})
-	if err != nil {
-		return nil, err
-	}
-	res.Alias = rec
-	return res, nil
 }
 
 // resolvedLines counts an alias's lines that resolve to recorded edits.
