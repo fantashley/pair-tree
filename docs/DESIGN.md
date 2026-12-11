@@ -5512,9 +5512,10 @@ version's, or damaged) changes nothing for that object.
   project's roots leave it out (listed in the result as deleted on the
   remote); `--thread` or `--worktree` naming it refuses. A reference to
   it from what a push publishes stays an ID when it would for a deleted
-  local object (a credit, a handover's other thread); any other
-  reference refuses, naming it. Work recorded since in a deleted thread
-  or worktree stays on the machines that hold it: a fork names its
+  local object (a credit, a handover's other thread, a commit-alias
+  span). Work recorded since in a deleted thread or worktree stays on
+  the machines that hold it, and so does local history that needs it
+  ([Left out of a push](#left-out-of-a-push), below): a fork names its
   origin (`parent`, `fork_origin`), so it can't be published there
   either.
 * **Pull** ignores it: it isn't in the remote's state, so it is never
@@ -5524,6 +5525,94 @@ version's, or damaged) changes nothing for that object.
   `thread delete`. Applying a remote delete here automatically (only
   where the copy matches the deleted positions exactly, with `thread
   delete`'s checks) is left to later work.
+
+#### Left out of a push
+
+Local history recorded after a delete can need what it deleted: a fork of
+a deleted thread (its `parent`, its worktrees' `fork_origin`), a merge
+from a deleted worktree, an event naming one. Such history can never be
+published to that remote, since a delete is for good. Rather than refuse
+everything else, a push that didn't name it leaves it out:
+
+* **The left-out set** of a push to a remote is the local threads and
+  worktrees whose new parts refer, directly or through other left-out
+  objects, to an object the remote deleted, by a reference that doesn't
+  stay an ID. Their new parts here are what this machine holds that the
+  remote doesn't: the documents whose portable fields differ, a start
+  object the remote lacks, and every local batch past the log's common
+  prefix with the remote's (past the remote's end when the local log
+  extends it; the local suffix when the two diverged). So a diverged
+  object whose local suffix needs deleted history is left out (no `pull
+  --fork` could make it publishable: the fork would need the same
+  history); one that survives discovery keeps push's refusal as
+  diverged. It is the fixed point
+  of [Push selections](#push-selections)' references, starting from the
+  remote's deleted objects: an object joins when one of its uncovered
+  references names a deleted or left-out object. Coverage comes first:
+  a reference to a position the remote already holds with the same
+  history (a merge source at sequence 12, the remote holding that
+  worktree's matching history through 12) is satisfied, even when the
+  target's local suffix is left out. Ownership ties both ways, as
+  always: a worktree whose unpublished ownership change a left-out
+  thread made is left out, and a thread whose own such change names a
+  left-out worktree. The ties [Deleting on a remote](#deleting-on-a-remote)
+  adds (a thread's `shares` and the worktrees its new events name,
+  naming a deleted worktree) and a [restricted
+  remote](#restricted-remotes)'s (every worktree a published thread's
+  log names) join it the same way. The set is computed only when the
+  remote has deleted something, and each member is listed with the chain
+  of references that reached a deleted object (`t/thread_f ← the parent
+  of t/thread_f ← t/thread_d (deleted)`). Membership doesn't lapse by
+  itself: deletions are for good and a log's new parts only grow.
+* **What stays an ID.** A credit (an edit's or merge record's `thread`
+  at its event) and a commit-alias span naming a left-out object stay
+  IDs, as they do for a deleted one, and are listed as withheld (with
+  the reference), as a [restricted remote](#restricted-remotes)
+  withholds an out-of-scope thread: a guest edit of a left-out thread
+  in another worktree doesn't hold that worktree back, nor its owner.
+  Only when the remote holds the left-out object with *another* history
+  (its log there diverged from this one, so the ID and position would
+  name another conversation's turn) does the credit's object join the
+  set. Such a span leaves out the project's whole alias-log append:
+  every batch past the common prefix, never a part (an object is
+  published whole, [Push selections](#push-selections)), so that
+  project's later aliases stay here too, for good, since the batch
+  holding the span stays in the log; it is listed, and the project's
+  document and everything else still go. A handover's other
+  thread stays an ID too (its ownership change already travels through
+  the worktree).
+* **Whole and project pushes leave it out.** `--all` publishes
+  everything but the deleted and left-out objects (and a left-out alias
+  log); a `--project` selection (and so every automatic push, and a
+  restricted remote's `--all`, whose generated thread roots are
+  implicit too) drops its roots in the set and closes over what remains,
+  so what only a left-out root reached stays here. Push's step 2
+  (busy) and step 3's divergence check see only what is published. Step
+  3's behind check skips exactly the left-out objects (and a left-out
+  alias log), nothing else: for `--all`, every other object of the
+  remote that is behind still refuses (a published worktree whose
+  owner changed on the remote is behind by its `owner` field, so an
+  unpulled ownership change of it refuses as before); for a selection,
+  the publication and the roots the same selection has in a pull,
+  remote-only roots included (a worktree of the project another machine
+  created can't be left out here), with their unpulled ownership
+  changes, minus the left-out roots. Scope and crossing checks are
+  unchanged. The
+  result lists the left-out objects with their chains (`left_out`;
+  `deleted_remote` stays the list of objects actually deleted), in a
+  dry run too, and when nothing else is published.
+* **Naming one refuses.** A `--thread` or `--worktree` naming a left-out
+  object refuses the whole push (a mixed selection too), naming the
+  chain to the deleted object; so does any reference to one that
+  doesn't stay an ID from what the selection publishes. Deleting it
+  here (`thread delete`) or leaving it out of the selection is the
+  remedy.
+* **Reporting.** `remote status` keeps each object's state (local only,
+  ahead) and adds the reason it is left out of pushes to that remote. An
+  automatic push that left something out is `ok` (it published what it
+  could, and retrying changes nothing), and its outcome records the
+  left-out objects, so `status` and `remote auto` show them; it neither
+  backs off nor pulls for them.
 
 ### Remote garbage collection
 
@@ -5631,7 +5720,7 @@ goes is what nothing can name. Compacting the generations themselves (a
 checkpoint from which old ones could go, and the per-key retirements
 with them) needs a new way for a receipt to recognize its remote, and
 is left to later work, as are deleting history kept objects still
-refer to and running gc automatically.
+refer to (remote tombstones, issue #110) and running gc automatically.
 
 **Backends.** Deleting needs the storage interface's `Delete`; on GCS
 the principal needs `storage.objects.delete` (`roles/storage.objectAdmin`
