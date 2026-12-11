@@ -3694,7 +3694,10 @@ receipt's, as one transaction:
 **An interrupted pull** leaves the journal. While it exists, every command
 that takes PairDB's locks or the blob guard (every lock set, hook, sync,
 watch, gc, blame, diff, push) refuses with "an interrupted remote pull: run
-`pair-tree remote pull`" (hooks deny the tool and say so). The next `remote
+`pair-tree remote pull`" (hooks deny the tool and say so); an automatic
+pull's journal is finished instead by whatever meets it while taking
+its locks holding no other ([Automatic push and
+pull](#automatic-push-and-pull)). The next `remote
 pull`, whichever remote it names, finishes it first, holding the guard
 exclusive, and holding the lock of the remote the journal names (if the
 journal names another remote once the locks are held, it lets them go and
@@ -4002,6 +4005,283 @@ the object a member of the split, so each line keeps its value with its
 events. Members of a split have no conflicts: they take the remote's
 fields, and their forks this machine's.
 
+### Automatic push and pull
+
+A project can have its history pushed when its code is pushed, and pulled
+when its code is fetched, so another machine that fetches the code gets
+the conversations behind it. It is **off by default** and configured per
+project on each machine; nothing runs for a project without it, and the
+manual `remote push` and `remote pull` are unchanged.
+
+No Git hook or wrapper command is involved (jj runs no Git hooks, and a
+code push must never wait for or fail on PairDB). Pairtree notices
+instead, when it syncs, that the repository's **remote-tracking refs**
+(`refs/remotes/<git-remote>/*`) moved, works out from the repository's
+own records whether a push or a fetch moved them, and leaves the transfer
+to a background worker.
+
+**Configuration** is local: `projects/<id>/auto.json`, never published
+(no remote's generations name it), written by
+
+```
+pair-tree remote auto [NAME] [--project[=REF]] [--git-remote R]... [--push] [--pull] [--pull-all]
+pair-tree remote auto [--project[=REF]] --off
+pair-tree remote auto [--project[=REF]]          prints the project's mapping
+```
+
+`--project` defaults to the project of the folder the command runs in (a
+REF is a project ID or a folder, as for push). The mapping names one
+PairDB remote, the Git remotes whose refs it watches (every Git remote
+when none is given), and two independent switches: `--push` and `--pull`,
+each off unless given; setting a mapping replaces the project's previous
+one whole, and `--off` removes it. Each mapping written gets a new random **mapping
+ID**, and records the PairDB remote's kind and location as they were
+then; `remote auto` takes that remote's lock (and the previous mapping's
+remote's), so it waits for a transfer in flight there. `--pull-all` allows an automatic pull
+to bring in other projects' history (below). The command says what the
+push switch publishes: the project's whole recorded history,
+conversations and uncommitted edits included. A mapping whose PairDB
+remote is missing (removed, or never added on this machine), or whose
+remote now has another kind or location (removed and added again
+elsewhere under the same name), does nothing, and `status` says why
+(`remote auto` again sets it up for the remote as it is). The committed `.pairtree/settings.json` has no
+such setting: publishing a person's conversations is a choice each person
+makes on each machine, and a PairDB remote's name means something only
+in the PairDB that has it.
+
+**What sends it.** An automatic push publishes the project as `remote
+push --project=ID` would: everything recorded for it when the push takes
+its snapshot (whole objects, as every push does), not only the history
+up to the pushed commit. A cut at a commit would need a position in every
+log and part of each thread's events, which the publication model
+doesn't have; what comes after goes with the next push.
+
+#### Noticing
+
+Each of these **dispatches**, after it has released its locks, for the
+project of each checkout it synced: a `sync` that succeeded; a hook call
+whose handler synced (each checkout its syncs named); and every `watch`
+tick, a clean one too, since a push or fetch changes no file and may not
+move `HEAD`. Dispatching is cheap and does no inspection:
+
+1. No `projects/<id>/auto.json`: stop. That one missing-file stat is all a
+   project without a mapping costs: no Git call, no state read.
+2. Read the mapping and `projects/<id>/auto-state.json`. Report a failure
+   not reported yet (below).
+3. Find the repository's Git common folder from its `.git` (linked
+   worktrees and jj workspaces share their main repository's refs), and
+   take its **signature**: `git for-each-ref` over the mapping's Git
+   remotes' refs in the checkout (one process), plus the size and
+   modification time of each of those refs' reflog files
+   (`logs/refs/remotes/<R>/…` in the common folder), or, for a
+   repository whose refs are stored as reftables, the contents of
+   `reftable/tables.list`. A ref that moved away and back between two
+   looks leaves its tip as it was but its reflog longer, so the signature
+   still changes. If it differs from the one saved with that repository's
+   **cursor**, add an inspection request for it (the folder to inspect
+   from, the signature seen and the mapping ID it was seen under), unless
+   an identical one is pending.
+4. If an inspection request is pending, or a transfer request is due
+   (below), and the worker's lock is free, start the worker.
+
+#### The worker
+
+`pair-tree remote auto-run`, a hidden command, started detached: its own
+session and process group, its standard input, output and error closed,
+the parent not waiting for it. One runs per PairDB at a time: it takes
+`locks/auto.lock` without waiting and exits if another holds it. Before
+it releases that lock it reads every project's state again and goes on
+if work arrived; after releasing it, it looks once more and takes the
+lock again if there is work and the lock is free, so no request is lost
+between a dispatch that saw the lock held and a worker on its way out.
+It holds no other lock when it takes a remote's lock, as push and pull
+require, so it serializes with manual pushes and pulls of that remote.
+
+`auto-state.json` holds, per project: a **cursor** per repository (keyed
+by its Git common folder, and taken under one mapping ID: for each ref
+its tip and its reflog **anchor** (the number of entries its reflog had
+and the newest one's old and new oid, time and message), the jj
+operation then current, the signature, the time), pending inspection
+requests, the
+**transfer requests** (push and pull, each with the mapping ID that
+authorized it, the refs that asked for it (for a pull, the new commits),
+when it was asked, and `claimed` while a worker runs it), `retry_after` and the
+attempt count, the last outcome of each direction (time, `ok`,
+`skipped` or `failed`, the generation or the reason with its remedy,
+whether it was reported), and the last few **gaps** (refs whose move
+couldn't be explained). It is replaced whole under a short lock
+(`locks/auto-state.lock`) around each read-modify-write; cursor advances
+and the requests they make are saved in one write.
+
+A worker first finishes an interrupted automatic pull (its journal,
+below), then repeats until there is nothing to do:
+
+1. **Inspect** each repository with an inspection request: take its
+   signature and jj's current operation (in a jj-colocated repository),
+   then read the refs and their whole reflogs, then take the signature
+   and jj's operation again; if either changed, leave the request for a
+   moment later. One observation must describe one interval, and the
+   signature saved is the one both ends agree on, so nothing that
+   happened during the read is taken as seen. Explain each move since the cursor (Classifying moves).
+   A move explained neither way whose newest entry is less than a minute
+   old leaves the whole repository's cursor where it was, and the
+   request pending a few seconds: jj may write a ref before it publishes
+   the operation that explains it. Otherwise save the new cursor with the
+   push and pull requests it makes in one write, each tagged with the
+   mapping ID. **Consent binds observations too**: the inspection
+   request's mapping ID, the cursor's and the current mapping's must be
+   the same one, checked again under the state lock when the results are
+   saved (`remote auto` writes the mapping under that lock too);
+   otherwise nothing is requested and the observation only becomes the
+   repository's new cursor, a **baseline** under the current mapping.
+   So a repository seen for the first time, or first seen since the
+   mapping was replaced, has its moves before that never acted on, and a
+   move noticed under an old mapping never publishes under a new one.
+   `remote auto` records the baseline of the folder it runs in; other
+   clones get theirs at their first inspection.
+2. **Transfer**, per project with a request that is due: mark the
+   requests `claimed` (saved), pull first if a pull is requested, then
+   push if a push is. A claimed request stays in the state until its
+   outcome is saved, so a worker that dies mid-transfer leaves it for the
+   next one.
+   * **Consent is checked in flight.** Once a push or pull holds the
+     remote's lock, before it reads or writes anything there, it reads
+     the project's mapping again: the request's mapping ID must still be
+     the mapping's, its direction still on, and the remote's kind and
+     location the ones the mapping recorded. Otherwise the request is
+     stale and dropped, nothing transferred. Since `remote auto` takes
+     the same lock, a transfer that passed the check finishes under the
+     consent it checked, and a change to the mapping applies to every
+     transfer that starts after it.
+   * **Interrupted pushes.** A push or pull first settles an interrupted
+     push's intent on that remote (Push), which may create a generation.
+     An automatic pull never does: while the remote has an intent, it is
+     `skipped` and retried later, publishing nothing (a fetch never
+     publishes). An automatic push settles only an intent an automatic
+     push wrote (the intent records the project and the mapping ID) for
+     its own project under its current mapping, with push on: a push
+     request that died mid-transfer is resumed by the same request. Any
+     other intent, a manual push's, another project's or one whose
+     consent was withdrawn, stops it with `failed` and the remedy
+     (`pair-tree remote push` or `remote pull`, which settle it), and it
+     publishes nothing.
+   * Pull: `remote pull NAME` with the project as its **scope**: a pull
+     whose plan would write anything of another project (a log it
+     appends to, cuts or imports, a start object, a document, an alias
+     log; whether from new generations, a repair of a log that is a
+     prefix of the remote's with no new generation, or an import of
+     something a pulled record needs) is skipped, naming them (threads
+     belong to no project and come freely, as in push selections). The
+     scope is checked on the whole journal of the plan made before the
+     exclusive hold and again on the one made under it.
+     `--pull-all` lifts it, for a remote that holds everything. Pulling
+     a selection of the remote is a later slice.
+   * Push: `remote push NAME --project=ID`. A refusal because the remote
+     has generations this machine hasn't pulled is followed, when the pull
+     switch is on, by one pull (same scope and checks) and one more push.
+   * Both take the blob guard exclusive with a bound of a second: if they
+     can't, they are skipped as busy rather than queue behind hooks and
+     syncs. Pull's own checks stay: it refuses an affected thread with an
+     open turn, tool windows, running subagents, a live lease (an idle
+     live session counts: a pull that would change the thread of a live
+     session waits until its lease ends), an unfinished operation, or
+     guest activity. Downloads and uploads happen outside the exclusive
+     hold, as in every push and pull; the outcome records how long the
+     guard was held.
+3. **Record** each outcome and clear what it settled.
+
+**Outcomes and retry.**
+
+* `ok`: a push request is cleared. A pull request stays pending for 15
+  minutes after it was asked, pulled again after 1, 2, 4 and 8 minutes,
+  whether a pull brought something or nothing: the code fetch may arrive
+  before the other machine's background push has created the generation
+  that goes with it, an older generation pulled meanwhile isn't it, and
+  nothing on this machine (its own commit records of the fetched commits
+  included) proves the other machine's history has come. Then it is
+  cleared.
+* `skipped` (busy: a refusal for busy objects, the guard not taken in
+  time, gc running) and transient failures (the remote unreachable,
+  credentials, an I/O error): the request stays, and `retry_after` backs
+  off from 1 minute, doubling to 1 hour. The next dispatch after
+  `retry_after` starts the worker, so a hook at the end of a tool or turn
+  retries it.
+* `failed` needing a person (diverged logs, conflicting fields, a
+  reference crossing into another project, out of scope, damage, a
+  remote whose history changed, the remote ahead with the pull switch
+  off, the remote gone): the request is dropped with the remedy (`remote
+  pull --fork`, `--ours`/`--theirs`, `remote push --project=ID` for the
+  crossing project, `remote pull`). The next push or fetch asks again.
+
+A failure is never an exit code. Each new `failed` (or a `skipped` still
+pending after an hour) is reported once as a warning by the next
+dispatching `sync`, `watch` or hook (a hook gives it as its warning to
+the person), and `status` shows the latest until a later outcome
+replaces it.
+
+**An interrupted automatic pull.** Its journal carries `auto: true`.
+Every command that takes PairDB's locks refuses while a journal exists;
+for an automatic one, the lock-taking itself finishes it instead,
+whenever the process holds no other lock (a lock set or guard taken
+alone, at the boundary every caller already is at): it lets go of what
+it took, takes the journal's remote's lock and the guard exclusive,
+reads the journal again (it must still be an automatic one: a manual
+pull may have replaced it meanwhile, which keeps today's refusal),
+finishes it exactly as `remote pull` would (it needs only PairDB), and
+takes its locks again. So `sync`, `watch`, hooks and every other command
+go on, and a worker killed after writing its journal never makes a hook
+deny the next tool, whenever it died. A process already holding a lock
+when it meets the journal refuses as today; the next one finishes it. A
+journal a manual pull left keeps today's refusal and advice.
+
+#### Classifying moves
+
+For each ref of the mapping's Git remotes that moved or appeared since
+the cursor (from `O`, none for a new ref, to `N`; a deleted ref is
+ignored), the worker reads its transitions from the repository's own
+records, and only acts on a transition it can tie to that ref:
+
+* **Git**: the ref's reflog (`git reflog show --format=…`, newest first).
+  Its new entries are the newest *count now − anchor count* ones, and
+  the next older entry must be the anchor's entry exactly (old and new
+  oid, time and message): entries are only ever added at the new end, so
+  a position, unlike an entry's fields (which a repeated move within one
+  second can duplicate), tells occurrences apart. A reflog that doesn't
+  match its anchor so (expired, deleted, rewritten) makes the move a
+  gap. The new entries must form an unbroken chain from `O` to `N` (each
+  entry's new value the next one's old), else the move is a gap. An entry `update by push` is a push transition; one starting
+  `fetch` or `pull` a fetch transition. A new ref's whole reflog is its
+  chain. A ref whose reflog changed with its tip unchanged is read the
+  same way.
+* **jj** (colocated): jj writes every remote-tracking ref it changes with
+  the message `export from jj`, for a push and a fetch alike. Such an
+  entry `A → B` of ref `refs/remotes/R/X` is tied through jj's operation
+  log (`jj op log --ignore-working-copy`, newest first, back to the
+  cursor's operation, at most 200): an operation described `push …` or
+  `fetch from git remote…` is a push or fetch transition of that entry if
+  the remote bookmark `X@R` was at `A` in its parent operation and at `B`
+  in it (`jj --at-op OP --ignore-working-copy bookmark list
+  --all-remotes` with a template giving name, remote and target). A `jj
+  git push --all` names no bookmark in its description but is still tied
+  to every ref it moved; a tag-only push ties to none.
+* **Anything else** (a manual `update-ref`, an entry no operation
+  explains, a cursor whose oid or operation is gone because a reflog
+  expired or jj's operation log was collected, reflogs turned off) is a
+  **gap**: neither direction is requested for that move, the gap is kept
+  in the state for `status`, and the cursor advances.
+
+Both directions in one interval are both acted on (pull first). A fetch
+never publishes: a push is requested only by a push transition.
+
+#### Status
+
+`status` (and `--json`) shows, for the project of the checkout, its
+mapping (remote, Git remotes, switches), why it does nothing (a missing
+remote), the last trigger (ref and direction), pending, claimed or
+running work (the worker's lock held) and the retry time, the last push
+and pull (time, outcome, generation or reason, guard hold), and recent
+gaps.
+
 ### Configuration and locks
 
 ```
@@ -4014,7 +4294,13 @@ $PAIRTREE_HOME/remotes/
                           rebuilt from the generations when missing)
   <name>/push-pending.json  an interrupted push's generation (Push)
   pull-pending.json       an unfinished pull's journal
+$PAIRTREE_HOME/projects/<id>/auto.json        a project's automatic push
+                                              and pull mapping (local)
+$PAIRTREE_HOME/projects/<id>/auto-state.json  its cursors, requests and
+                                              outcomes
 $PAIRTREE_HOME/locks/remote/<name>.lock
+$PAIRTREE_HOME/locks/auto.lock        the automatic worker's
+$PAIRTREE_HOME/locks/auto-state.lock  around auto-state.json's updates
 ```
 
 A remote's lock serializes everything that reads or writes its
@@ -4023,7 +4309,10 @@ It is taken first, before the blob guard, and nothing holds another lock
 while taking it; like every lock file it is never deleted. A pull that
 finds a journal for another remote takes that remote's lock to finish it,
 then releases it before taking its own. `remote remove` refuses the remote
-a journal names.
+a journal names. The worker's lock is taken without waiting and before
+any other; the state lock is held only around one update of a project's
+mapping or state, and taken last: after the worker's lock or a remote's
+lock, never with a lock set or the blob guard held.
 
 ### Remote storage interface
 
@@ -4209,6 +4498,10 @@ pair-tree remote pull [NAME] [--fork] [--ours SPEC]... [--theirs SPEC]...
                        [--dry-run]       --fork splits diverged logs
                                          (Divergence); --ours/--theirs settle
                                          conflicting fields
+pair-tree remote auto [NAME] [--project[=REF]] [--git-remote R]... [--push] [--pull] [--pull-all]
+                       | --off     a project's automatic push and pull
+                                   (Automatic push and pull); with no
+                                   switch, prints the mapping
 pair-tree remote status [NAME]     per thread, worktree and project: in sync,
                                    ahead (to push), behind (to pull), local
                                    only (never pushed), deleted here or
@@ -4223,8 +4516,8 @@ machine-readable output. Push and pull exit 1 on a refusal.
 What this slice leaves room for: other backends behind the same interface
 (an artifact repository, a Git host); resumable uploads for large objects
 and ranged reads that resume a failed download, for GCS;
-pulling a selection (a project's history only, for pushing and pulling
-it with the project's code); sharing threads with other people (a remote per
+pulling a selection (a project's history only, so an automatic pull of a
+shared remote needn't refuse other projects' history); sharing threads with other people (a remote per
 audience, so a generation chain never names what its readers can't read,
 with the backend's own access control); claims that stop two people writing
 one worktree before they diverge; settling diverged project alias logs;
@@ -4613,6 +4906,10 @@ pair-tree remote pull [NAME] [--fork] [--ours SPEC]... [--theirs SPEC]...
                        [--dry-run]       --fork splits diverged logs
                                          (Divergence); --ours/--theirs settle
                                          conflicting fields
+pair-tree remote auto [NAME] [--project[=REF]] [--git-remote R]... [--push] [--pull] [--pull-all] | --off
+                                        push and pull a project's history when
+                                        its code is pushed and fetched (see
+                                        Automatic push and pull)
 pair-tree remote status [NAME]
 
 pair-tree hook claude-code|codex|antigravity   an agent's native hook entry point (stdin JSON)
