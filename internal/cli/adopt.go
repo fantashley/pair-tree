@@ -52,7 +52,7 @@ command that works in one (sync, status, add, resolve, watch, blame), and
 			if err != nil {
 				return err
 			}
-			a.eng = engine.New(s)
+			a.eng = newEngine(s)
 			res, err := a.eng.AdoptFolder(cmd.Context(), dir)
 			if err != nil {
 				return err

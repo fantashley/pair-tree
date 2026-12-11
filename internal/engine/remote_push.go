@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/fantashley/pair-tree/internal/remote"
 	"github.com/fantashley/pair-tree/internal/store"
@@ -27,6 +28,8 @@ type PushOptions struct {
 	Select PushSelection
 	// Jobs is how many objects to upload at once (0: DefaultRemoteJobs).
 	Jobs int
+	// Auto, if set, makes this an automatic push: see AutoConsent.
+	Auto *AutoConsent
 }
 
 // PushResult is what a push published (or, with DryRun, would).
@@ -45,6 +48,8 @@ type PushResult struct {
 	// Included lists a selection's objects and what brought each in
 	// (none for --all).
 	Included []PushInclusion `json:"included,omitempty"`
+	// Held is how long the push held the blob guard exclusive.
+	Held time.Duration `json:"held_ns,omitempty"`
 }
 
 // pushPlan is what a push publishes.
@@ -64,7 +69,7 @@ func (p *pushPlan) empty() bool {
 // selection, to the remote named name: see docs/DESIGN.md, "Push" and
 // "Push selections".
 func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) (*PushResult, error) {
-	_, r, unlock, err := e.remoteSession(ctx, name)
+	_, r, unlock, err := e.autoSession(ctx, name, opts.Auto)
 	if err != nil {
 		return nil, err
 	}
@@ -72,6 +77,15 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 	rec, err := e.readReceipt(name)
 	if err != nil {
 		return nil, err
+	}
+	if a := opts.Auto; a != nil {
+		// An automatic push settles only its own project's automatic
+		// intent, under the same mapping.
+		if in, err := e.livePushIntent(name, rec); err != nil {
+			return nil, err
+		} else if in != nil && (in.Auto == nil || in.Auto.Project != a.Project || in.Auto.Mapping != a.Mapping) {
+			return nil, ErrForeignIntent
+		}
 	}
 	if !opts.DryRun {
 		if rec, err = e.finishPush(ctx, name, r, rec, opts.Jobs); err != nil {
@@ -91,10 +105,11 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 	}
 
 	// 2. A consistent snapshot, under the guard held exclusive.
-	ex, err := e.s.LockExclusive(ctx, false)
+	ex, err := e.lockExclusive(ctx, opts.Auto)
 	if err != nil {
 		return nil, err
 	}
+	took := time.Now()
 	db, err := e.readLocal()
 	var pub *publication
 	if err == nil {
@@ -106,6 +121,7 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 	if rerr := ex.Release(); err == nil {
 		err = rerr
 	}
+	res.Held = time.Since(took)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +246,11 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 	// The intent first: if the generation is created but the receipt
 	// isn't saved, the next push or pull finds it and records it as this
 	// machine's, so the fields it published are agreed ones.
-	if err := e.savePushIntent(name, &pushIntent{Gen: g.Gen, Data: data}); err != nil {
+	in := &pushIntent{Gen: g.Gen, Data: data}
+	if a := opts.Auto; a != nil {
+		in.Auto = &intentAuto{Project: a.Project, Mapping: a.Mapping}
+	}
+	if err := e.savePushIntent(name, in); err != nil {
 		return nil, err
 	}
 	if err := e.atStep("remote-push-intent"); err != nil {
@@ -283,6 +303,43 @@ func advanceReceipt(rec *receipt, g *generation, digest string) {
 type pushIntent struct {
 	Gen  int64  `json:"gen"`
 	Data []byte `json:"data"` // the generation object's bytes
+	// Auto names the project and mapping of the automatic push that
+	// saved it, if one did.
+	Auto *intentAuto `json:"auto,omitempty"`
+}
+
+type intentAuto struct {
+	Project string `json:"project"`
+	Mapping string `json:"mapping"`
+}
+
+// ErrForeignIntent is returned by an automatic push or pull that finds
+// an interrupted push it may not settle: a manual push's, another
+// project's, or one whose mapping changed since.
+var ErrForeignIntent = errors.New("the remote has an interrupted push this automatic transfer may not finish: run pair-tree remote push (or pull) to settle it")
+
+// livePushIntent returns the remote's interrupted push intent if it
+// could still create a generation (the next after the receipt's), else
+// nil: one the receipt is past is only removed by finishPush.
+func (e *Engine) livePushIntent(name string, rec *receipt) (*pushIntent, error) {
+	p, err := e.remoteFile(name, remotePushIntentFile)
+	if err != nil {
+		return nil, err
+	}
+	var in pushIntent
+	if err := store.ReadJSON(p, &in); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	var g generation
+	if err := json.Unmarshal(in.Data, &g); err != nil || g.Gen != in.Gen {
+		return &in, nil // damaged: finishPush says so
+	}
+	if g.Gen != rec.Gen+1 || g.Prev != rec.Digest {
+		return nil, nil
+	}
+	return &in, nil
 }
 
 const remotePushIntentFile = "push-pending.json"

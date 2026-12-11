@@ -69,7 +69,10 @@ split into forks and conflicting fields settled (#78, done), and
 diverged commit-alias logs combined (#86, done); a Google
 Cloud Storage backend is built (`remote add NAME gs://BUCKET[/PREFIX]`,
 #84), and push selects a project, thread or worktree (`remote push
---project[=REF]|--thread T|--worktree W`, #85, done). The rest are
+--project[=REF]|--thread T|--worktree W`, #85, done), and a project's
+history follows its code: pushed after a code push, pulled after a fetch,
+when turned on per project and machine (`remote auto`, #92, done; off by
+default). The rest are
 follow-up issues: other backends #84, remote gc and
 delete propagation #79, streaming pulls #80,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
@@ -1684,6 +1687,72 @@ Parallel transfers (#91), `internal/engine/remote_transfer.go`; CLI
 * Alias overlaps (#90): `combineAliases` counts a remote batch as the
   remote's change only when its identity isn't in the local log
   (`TestRemoteAliasesOverlapOwnCopy`).
+
+Automatic push and pull (#92), `internal/engine/auto.go`,
+`auto_worker.go`; `internal/gitx/tracking.go`; jjx `OpLog`,
+`RemoteBookmarksAt`; CLI `internal/cli/auto.go` (`remote auto`, hidden
+`remote auto-run`); DESIGN.md, "Automatic push and pull":
+
+* Local only, off by default: `projects/<id>/auto.json`
+  (`AutoMapping{ID, Remote, Kind, Location, GitRemotes, Push, Pull,
+  PullAll}`, a new random `ID` per write; `AutoMappingOf`,
+  `AutoUsable`), written by `e.AutoConfigure(ctx, AutoOptions{…})` under
+  the remote's lock (`Off` removes it), with a baseline of the folder
+  `Dir`'s refs in the mapping itself (`AutoMapping.Baseline`,
+  `AutoState.cursor`). `projects/<id>/auto-state.json` (`AutoState{Repos
+  map[commonDir]*AutoCursor, Inspect, Push, Pull, LastPush, LastPull,
+  Trigger, Gaps}`, outcomes marked `Reported` once warned) changes
+  only through `updateAutoState` (`store.LockAutoState`, taken last,
+  never with a lock set or the guard held).
+* `e.AutoDispatch(ctx, project, dir)` (after `Engine.Sync`, a hook
+  handler's syncs, owned and guest (`handler.synced`, `autoDispatch`,
+  after its locks are released), and every idle `watch` tick): no
+  mapping → nothing (one stat);
+  else `autoSignature` (tracking ref tips plus reflog sizes) against the
+  cursor → an `AutoInspect` request, and `startAuto` (`Engine.StartAuto`,
+  set by the CLI's `newEngine` to `spawnAuto`: a detached `pair-tree
+  remote auto-run`; tests run `AutoRun` in place) when something is due
+  and no worker holds `store.LockAuto`; returns unreported failures once
+  (`reportAuto`).
+* `e.AutoRun(ctx)`: one worker per PairDB (`LockAuto`, nonblocking,
+  `ErrLockBusy`); passes over projects until nothing is due, rechecking
+  after releasing. `autoInspect` observes (`observe`: refs, reflogs
+  (`gitx.ReadReflogFile`, with old oids; `RefReflog` for reftables,
+  whose moves are gaps),
+  jj's operation log, bracketed) and `classify`s each ref's new reflog
+  entries after its anchor (`RefAnchor{Tip, Count, Entry}`; the chain
+  checked by `brokenChain`): "update by push" is
+  a push, fetch/pull a pull, "export from jj" tied to jj operations
+  (`classifyJJ`, in order per ref), anything else unexplained (young:
+  retried; else an `AutoGap`). An observation under a replaced mapping
+  is dropped and made again; a cursor of another mapping is a baseline.
+  `AutoConfigure` → `configureLocked` (locks the old and new remotes'
+  names, existing or not; retries while the mapping changes).
+  `autoTransfer` claims a request (durable), then runs pull before push
+  (`runTransfer`) with `PushOptions.Auto` / `PullOptions.Auto`
+  (`AutoConsent{Project, Mapping, Check, GuardWait}`, checked under the
+  remote's lock before it is opened, `autoSession`: `ErrAutoStale`);
+  push `Select` is the project; pull
+  `Scope` the project unless `PullAll` (`RemoteRefusal.Scope`). An
+  automatic push settles only its own interrupted intent
+  (`pushIntent.Auto`, else `ErrForeignIntent`); an automatic pull none
+  (`ErrPushIntentPending`, skipped). The guard wait is bounded
+  (`ErrGuardBusy`, skipped). Outcomes `AutoOK` / `AutoSkipped` /
+  `AutoFailed`; retries back off 1m → 1h; a pull polls again after 1, 2,
+  4 and 8 minutes (`autoPollDelays`) within `autoPullWindow`. Steps
+  `auto-inspect`, `auto-claim`, `auto-record`.
+* An automatic pull's journal (`pullJournal.Auto`) is finished by the
+  next lock taker that holds nothing (`store.SetPullRecovery`:
+  `recoverAutoPull`, from `Lock`, `LockExclusive`, `LockGCExclusive`);
+  a manual one still refuses with `ErrPullPending`, and an automatic
+  pull never applies one.
+* `CheckoutStatus.Auto` (`ProjectAutoStatus` → `AutoStatus{Mapping,
+  Disabled, Running, …}`), shown by `status` and `remote auto`.
+* Tests: `auto_test.go` (`autoScene`: a bare origin, two adopted
+  clones, two PairDBs, a folder remote; Git and jj pushes and fetches, a
+  round trip, consent, each step interrupted, intents, scope, busy,
+  journal recovery, the GCS fake), `internal/hooks/auto_test.go`,
+  `internal/cli/auto_test.go`.
 
 ## How to work
 

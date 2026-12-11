@@ -80,7 +80,7 @@ func NewRootCommand(stdout, stderr io.Writer) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			a.eng = engine.New(s)
+			a.eng = newEngine(s)
 			return nil
 		},
 	}

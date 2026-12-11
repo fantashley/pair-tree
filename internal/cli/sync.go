@@ -287,10 +287,11 @@ close. Interrupt it (Ctrl-C) to stop: a sync in progress finishes first.`,
 }
 
 func (a *app) watch(ctx context.Context, dir string, opts engine.SyncOptions, interval time.Duration) error {
-	_, ref, err := a.eng.FindCheckout(dir)
+	w, ref, err := a.eng.FindCheckout(dir)
 	if err != nil {
 		return err
 	}
+	project := w.Project
 	a.diag("watching %s (checkout %s); interrupt to stop", ref.Path, ref.ID)
 	var last, lastErr string
 	// failed is the HEAD whose new commits the last sync failed to
@@ -335,6 +336,9 @@ func (a *app) watch(ctx context.Context, dir string, opts engine.SyncOptions, in
 	sync()
 	for {
 		st, err := a.eng.Status(ctx, ref.Path)
+		// idle: nothing waits to be recorded, so the refs may be looked
+		// at (a sync looks at them itself once it has recorded).
+		idle := false
 		switch {
 		case ctx.Err() != nil:
 		case err != nil:
@@ -375,6 +379,17 @@ func (a *app) watch(ctx context.Context, dir string, opts engine.SyncOptions, in
 		default:
 			waiting = false
 			last = ""
+			idle = true
+		}
+		if idle && ctx.Err() == nil {
+			// A code push or fetch changes no file: look at the refs
+			// every idle tick (docs/DESIGN.md, "Automatic push and
+			// pull"). A tick with changes waiting doesn't, so a push
+			// isn't acted on before the edits and commits that went
+			// with it are recorded.
+			for _, w := range a.eng.AutoDispatch(ctx, project, ref.Path) {
+				a.diag("pair-tree: warning: %s", w)
+			}
 		}
 		t := time.NewTimer(interval)
 		select {
@@ -587,6 +602,9 @@ sessions whose process is gone.`,
 			}
 			if len(st.Local) == 0 && len(st.Remote) == 0 && len(st.Rescued) == 0 && st.Pending == nil && !st.HeadMoved {
 				fmt.Fprintf(&b, "nothing to sync\n")
+			}
+			if st.Auto != nil {
+				writeAutoStatus(&b, st.Auto)
 			}
 			_, err = fmt.Fprint(a.stdout, b.String())
 			return err

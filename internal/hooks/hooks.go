@@ -17,6 +17,7 @@
 package hooks
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -158,6 +159,46 @@ type handler struct {
 	// says tool.start recorded its guest windows.
 	joined         map[engine.GuestRef]bool
 	guestsRecorded bool
+	// syncedDirs are the checkouts the handler's syncs synced (owned
+	// and guest ones), by project and folder: automatic push and pull
+	// looks at each once the handler's locks are released.
+	syncedDirs map[[2]string]bool
+}
+
+// synced notes a checkout a sync of the handler synced (nil: none).
+func (h *handler) synced(r *engine.SyncResult) {
+	if r == nil || r.Project == "" || r.Path == "" {
+		return
+	}
+	if h.syncedDirs == nil {
+		h.syncedDirs = map[[2]string]bool{}
+	}
+	h.syncedDirs[[2]string{r.Project, r.Path}] = true
+}
+
+// autoDispatch lets each project the handler synced push or pull its
+// history if its refs moved (docs/DESIGN.md, "Automatic push and pull"),
+// once the handler's locks are released. A project without a mapping
+// costs one stat; warnings go to the person.
+func (h *handler) autoDispatch() {
+	seen := map[string]bool{}
+	for _, pd := range slices.SortedFunc(maps.Keys(h.syncedDirs), func(a, b [2]string) int {
+		return cmp.Or(cmp.Compare(a[0], b[0]), cmp.Compare(a[1], b[1]))
+	}) {
+		for _, w := range h.eng.AutoDispatch(h.ctx, pd[0], pd[1]) {
+			if seen[w] {
+				continue // a project's warning, once
+			}
+			seen[w] = true
+			h.warn("%s", w)
+			msg := "Pairtree: " + w
+			if h.res.Warning == "" {
+				h.res.Warning = msg
+			} else {
+				h.res.Warning += "\n" + msg
+			}
+		}
+	}
 }
 
 // handle runs the core on one event, returning its result. Errors are
@@ -177,6 +218,9 @@ func (ad *Adapter) handle(ctx context.Context, eng *engine.Engine, ev *Event, op
 		return h.res, err
 	}
 	err = h.dispatch()
+	if err == nil || !errors.Is(err, store.ErrPullPending) {
+		h.autoDispatch()
+	}
 	if errors.Is(err, store.ErrPullPending) {
 		// Nothing can be recorded until the pull is finished, and
 		// nothing must change unrecorded: see docs/DESIGN.md, "Pull".
@@ -678,6 +722,7 @@ func (h *handler) syncThread(held *store.Locks, thread string, opts engine.SyncO
 		return err
 	}
 	for i := range results {
+		h.synced(&results[i])
 		if made := results[i].NewConflicts(); len(made) > 0 {
 			h.warn("the sync of %s made conflicts on %s: they are written in the files (pair-tree status lists them), and pair-tree resolve resolves them",
 				results[i].Path, strings.Join(made, ", "))
@@ -776,6 +821,11 @@ func (h *handler) prompt(held *store.Locks, s *engine.Session, t *engine.Thread)
 		}
 	}
 	ap, err := h.eng.AppendMessageHeld(h.ctx, held, t.ID, msg)
+	if ap != nil {
+		for i := range ap.Syncs {
+			h.synced(&ap.Syncs[i])
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -2068,6 +2118,9 @@ func (h *handler) stop(held *store.Locks, s *engine.Session, t *engine.Thread) e
 		})
 		if err != nil {
 			return err
+		}
+		for i := range ap.Syncs {
+			h.synced(&ap.Syncs[i])
 		}
 		for _, f := range ap.Failed {
 			h.warn("%s", f)

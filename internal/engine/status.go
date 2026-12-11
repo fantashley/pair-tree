@@ -101,7 +101,10 @@ type CheckoutStatus struct {
 	Guests   []GuestStatus `json:"guests,omitempty"`
 	Suspects []Suspect     `json:"suspects,omitempty"`
 	Dirty    bool          `json:"dirty,omitempty"`
-	Warnings []string      `json:"warnings,omitempty"`
+	// Auto is the project's automatic push and pull, if it has a mapping
+	// (see docs/DESIGN.md, "Automatic push and pull").
+	Auto     *AutoStatus `json:"auto,omitempty"`
+	Warnings []string    `json:"warnings,omitempty"`
 }
 
 // ToolRunning reports whether a tool window that isn't abandoned is open:
@@ -197,6 +200,9 @@ func (e *Engine) Status(ctx context.Context, dir string) (*CheckoutStatus, error
 	}
 	if err := e.localStatus(ctx, co, w, head, repo, st); err != nil {
 		return nil, err
+	}
+	if st.Auto, err = e.ProjectAutoStatus(ctx, w.Project); err != nil {
+		st.Warnings = append(st.Warnings, fmt.Sprintf("reading the automatic push and pull state: %v", err))
 	}
 	return st, nil
 }

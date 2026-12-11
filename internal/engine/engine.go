@@ -44,6 +44,10 @@ type Engine struct {
 	// gcsOptions, if set, adjusts a GCS remote's options before it is
 	// opened (tests point it at a fake server). Never set from outside.
 	gcsOptions func(*remote.GCSOptions)
+	// StartAuto, if set, starts the automatic push and pull worker in the
+	// background (the CLI starts a detached pair-tree remote auto-run;
+	// tests run it in process). Nil starts nothing.
+	StartAuto func() error
 }
 
 // failAt returns the failure Fail injects at name, if any.
@@ -80,7 +84,11 @@ func isStopped(err error) bool {
 
 // New returns an engine for s.
 func New(s *store.Store) *Engine {
-	return &Engine{s: s, Now: time.Now}
+	e := &Engine{s: s, Now: time.Now}
+	// Taking locks finishes an automatic pull's journal instead of
+	// refusing (docs/DESIGN.md, "Automatic push and pull").
+	s.SetPullRecovery(e.recoverAutoPull)
+	return e
 }
 
 // Store returns the engine's store.

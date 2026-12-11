@@ -33,6 +33,12 @@ type PullOptions struct {
 	// Jobs is how many objects to download at once (0:
 	// DefaultRemoteJobs).
 	Jobs int
+	// Auto, if set, makes this an automatic pull: see AutoConsent. It
+	// never settles an interrupted push (ErrPushIntentPending instead).
+	Auto *AutoConsent
+	// Scope, if set, is the only project whose history the pull may
+	// write: one that would write another's refuses (RemoteRefusal.Scope).
+	Scope string
 }
 
 // PullResult is what a pull brought in (or, with DryRun, would).
@@ -62,6 +68,8 @@ type PullResult struct {
 	// project's diverged alias log: this machine's last record for each
 	// now decides (docs/DESIGN.md, "Diverged commit aliases").
 	Aliases []AliasOverlap `json:"aliases,omitempty"`
+	// Held is how long the pull held the blob guard exclusive.
+	Held time.Duration `json:"held_ns,omitempty"`
 }
 
 // AliasOverlap is a commit both this machine and the remote aliased or
@@ -88,6 +96,10 @@ type pullJournal struct {
 	// Forks and Moves are a split's (docs/DESIGN.md, "Divergence").
 	Forks []journalFork `json:"forks,omitempty"`
 	Moves *journalMoves `json:"moves,omitempty"`
+	// Auto says an automatic pull wrote it: whatever meets it while
+	// taking its locks holding no other finishes it (see
+	// Engine.recoverAutoPull).
+	Auto bool `json:"auto,omitempty"`
 }
 
 type journalLog struct {
@@ -170,14 +182,21 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 	if _, err := newSettler(opts); err != nil {
 		return nil, err
 	}
-	if !opts.DryRun {
+	if opts.Auto != nil {
+		// An automatic pull finishes only an automatic pull's journal
+		// (checked again under the recovery's locks); any other refuses
+		// (ErrPullPending).
+		if err := e.recoverAutoPull(ctx); err != nil {
+			return nil, err
+		}
+	} else if !opts.DryRun {
 		recovered, err := e.recoverPull(ctx)
 		if err != nil {
 			return nil, err
 		}
 		res.Recovered = recovered
 	}
-	_, r, unlock, err := e.remoteSession(ctx, name)
+	_, r, unlock, err := e.autoSession(ctx, name, opts.Auto)
 	if err != nil {
 		return nil, err
 	}
@@ -185,6 +204,15 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 	rec, err := e.readReceipt(name)
 	if err != nil {
 		return nil, err
+	}
+	if a := opts.Auto; a != nil {
+		// An automatic pull never creates a generation: not even an
+		// interrupted push's.
+		if in, err := e.livePushIntent(name, rec); err != nil {
+			return nil, err
+		} else if in != nil {
+			return nil, ErrPushIntentPending
+		}
 	}
 	if !opts.DryRun {
 		if rec, err = e.finishPush(ctx, name, r, rec, opts.Jobs); err != nil {
@@ -259,11 +287,14 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 			if err != nil {
 				return nil, err
 			}
-			_, need, err := e.planPull(name, db, nv, rec, touched, dl, opts, false)
+			plan, need, err := e.planPull(name, db, nv, rec, touched, dl, opts, false)
 			if err != nil {
 				return nil, err
 			}
 			if need.empty() {
+				if err := checkScope(plan, db, nv, opts); err != nil {
+					return nil, err
+				}
 				break
 			}
 			if dl.has(need) {
@@ -274,14 +305,16 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 			}
 		}
 		// Plan again under the guard held exclusive, and apply.
-		ex, err := e.s.LockExclusive(ctx, false)
+		ex, err := e.lockExclusive(ctx, opts.Auto)
 		if err != nil {
 			return nil, err
 		}
+		took := time.Now()
 		done, err := e.pullHeld(ctx, ex, name, nv, rec, touched, dl, opts, res)
 		if rerr := ex.Release(); err == nil {
 			err = rerr
 		}
+		res.Held += time.Since(took)
 		if err != nil {
 			return nil, err
 		}
@@ -310,6 +343,10 @@ func (e *Engine) pullHeld(ctx context.Context, ex *store.Locks, name string, nv 
 	if !need.empty() {
 		return false, nil
 	}
+	if err := checkScope(plan, db, nv, opts); err != nil {
+		return false, err
+	}
+	plan.journal.Auto = opts.Auto != nil
 	res.Appended, res.Imported, res.Docs, res.Skipped, res.Blobs = plan.appended, plan.imported, plan.docs, plan.skipped, len(plan.blobs)
 	res.Settled, res.Aliases = plan.settled, plan.aliases
 	if sp := plan.split; sp != nil {
@@ -358,7 +395,7 @@ func (e *Engine) recoverPull(ctx context.Context) (string, error) {
 		if err != nil || j == nil {
 			return "", err
 		}
-		done, err := e.recoverPullFrom(ctx, j.Remote)
+		done, err := e.recoverPullFrom(ctx, j.Remote, false)
 		if err != nil || done {
 			return j.Remote, err
 		}
@@ -369,8 +406,9 @@ func (e *Engine) recoverPull(ctx context.Context) (string, error) {
 
 // recoverPullFrom finishes the journal if it is still name's, holding
 // name's lock and the guard exclusive. It returns false if the journal
-// is another remote's now.
-func (e *Engine) recoverPullFrom(ctx context.Context, name string) (bool, error) {
+// is another remote's now. With onlyAuto it refuses (ErrPullPending) a
+// journal an automatic pull didn't write, as found under the locks.
+func (e *Engine) recoverPullFrom(ctx context.Context, name string, onlyAuto bool) (bool, error) {
 	unlock, err := e.s.LockRemote(ctx, name)
 	if err != nil {
 		return false, err
@@ -387,6 +425,9 @@ func (e *Engine) recoverPullFrom(ctx context.Context, name string) (bool, error)
 	}
 	if j.Remote != name {
 		return false, nil
+	}
+	if onlyAuto && !j.Auto {
+		return false, fmt.Errorf("%w", store.ErrPullPending)
 	}
 	// A journal whose receipt is saved was applied whole: it is one whose
 	// removal a crash undid, and later writes may have followed it.

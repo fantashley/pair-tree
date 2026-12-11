@@ -207,6 +207,38 @@ func (s *Store) lockPath(k LockKey) (string, error) {
 // A set holding only the blob guard is the exception: the guard comes
 // first in the order, and a process holding it doesn't lock it again.
 func (s *Store) Lock(ctx context.Context, keys ...LockKey) (*Locks, error) {
+	held, err := s.lock(ctx, keys)
+	if err == nil || !errors.Is(err, ErrPullPending) {
+		return held, err
+	}
+	if fn := s.mayRecover(); fn != nil {
+		// Nothing else is held: finish an automatic pull's journal, then
+		// take the locks again (see PullRecovery).
+		if rerr := fn(ctx); rerr != nil {
+			return nil, rerr
+		}
+		return s.lock(ctx, keys)
+	}
+	return held, err
+}
+
+// mayRecover returns the PullRecovery that may finish a pull's journal
+// met while taking locks: the one set, if this handle holds no lock;
+// else nil.
+func (s *Store) mayRecover() PullRecovery {
+	fn := s.recovery.Load()
+	if fn == nil || s.outside.Load() > 0 {
+		return nil
+	}
+	s.guard.mu.Lock()
+	defer s.guard.mu.Unlock()
+	if s.guard.n != 0 {
+		return nil
+	}
+	return *fn
+}
+
+func (s *Store) lock(ctx context.Context, keys []LockKey) (*Locks, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -421,6 +453,20 @@ func unlockClose(f *os.File) error {
 // ErrPullPending while a pull's journal exists, unless recovering (the
 // pull that finishes it). It must be taken holding no other lock.
 func (s *Store) LockExclusive(ctx context.Context, recovering bool) (*Locks, error) {
+	held, err := s.lockExclusive(ctx, recovering)
+	if err == nil || recovering || !errors.Is(err, ErrPullPending) {
+		return held, err
+	}
+	if fn := s.mayRecover(); fn != nil {
+		if rerr := fn(ctx); rerr != nil {
+			return nil, rerr
+		}
+		return s.lockExclusive(ctx, recovering)
+	}
+	return held, err
+}
+
+func (s *Store) lockExclusive(ctx context.Context, recovering bool) (*Locks, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -459,11 +505,78 @@ func (s *Store) LockRemote(ctx context.Context, name string) (func() error, erro
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return nil, err
 	}
-	f, err := s.lockFile(ctx, p, LockKey{Class: LockFolder, ID: "remote:" + name}, syscall.LOCK_EX)
+	return s.lockOutside(ctx, p, "remote:"+name, true)
+}
+
+// lockOutside takes the lock file at p, outside every lock set, waiting
+// for it if wait, and counts it as held outside sets (Store.outside)
+// until the returned function releases it. Without wait it fails with
+// ErrLockBusy when another holds it.
+func (s *Store) lockOutside(ctx context.Context, p, id string, wait bool) (func() error, error) {
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return nil, err
+	}
+	var f *os.File
+	var err error
+	if wait {
+		f, err = s.lockFile(ctx, p, LockKey{Class: LockFolder, ID: id}, syscall.LOCK_EX)
+	} else {
+		if f, err = os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o644); err == nil {
+			if ferr := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); ferr != nil {
+				f.Close()
+				f, err = nil, ferr
+				if ferr == syscall.EWOULDBLOCK {
+					err = ErrLockBusy
+				}
+			}
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	return func() error { return unlockClose(f) }, nil
+	s.outside.Add(1)
+	var once sync.Once
+	return func() error {
+		var err error
+		once.Do(func() {
+			err = unlockClose(f)
+			s.outside.Add(-1)
+		})
+		return err
+	}, nil
+}
+
+// ErrLockBusy is returned by a lock taken without waiting that another
+// holds.
+var ErrLockBusy = errors.New("held by another process")
+
+// LockAuto takes the automatic push and pull worker's lock
+// (locks/auto.lock) without waiting: ErrLockBusy if another worker holds
+// it. It is taken before any other lock. See docs/DESIGN.md, "Automatic
+// push and pull".
+func (s *Store) LockAuto(ctx context.Context) (func() error, error) {
+	return s.lockOutside(ctx, filepath.Join(s.root, "locks", "auto.lock"), "auto", false)
+}
+
+// AutoRunning reports whether a worker holds the automatic worker's
+// lock, without keeping it.
+func (s *Store) AutoRunning(ctx context.Context) (bool, error) {
+	unlock, err := s.LockAuto(ctx)
+	if errors.Is(err, ErrLockBusy) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, unlock()
+}
+
+// LockAutoState takes the lock around one update of a project's
+// automatic mapping or state (locks/auto-state.lock). It is taken last:
+// after the worker's lock or a remote's, never holding a lock set or the
+// blob guard.
+func (s *Store) LockAutoState(ctx context.Context) (func() error, error) {
+	return s.lockOutside(ctx, filepath.Join(s.root, "locks", "auto-state.lock"), "auto-state", true)
 }
 
 // releaseGuard ends a shared hold of the blob guard.
@@ -526,6 +639,22 @@ func (g *GCLock) Release() error {
 // between storing a blob and publishing what names it. Only gc takes it,
 // and it must hold no other lock.
 func (s *Store) LockGCExclusive(ctx context.Context) (*GCLock, error) {
+	l, err := s.lockGCExclusive(ctx)
+	if err == nil || !errors.Is(err, ErrPullPending) {
+		return l, err
+	}
+	// An automatic pull's journal is finished here too (see
+	// PullRecovery); any other still refuses.
+	if fn := s.mayRecover(); fn != nil {
+		if rerr := fn(ctx); rerr != nil {
+			return nil, rerr
+		}
+		return s.lockGCExclusive(ctx)
+	}
+	return l, err
+}
+
+func (s *Store) lockGCExclusive(ctx context.Context) (*GCLock, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

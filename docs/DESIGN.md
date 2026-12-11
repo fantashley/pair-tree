@@ -4060,9 +4060,12 @@ doesn't have; what comes after goes with the next push.
 
 Each of these **dispatches**, after it has released its locks, for the
 project of each checkout it synced: a `sync` that succeeded; a hook call
-whose handler synced (each checkout its syncs named); and every `watch`
-tick, a clean one too, since a push or fetch changes no file and may not
-move `HEAD`. Dispatching is cheap and does no inspection:
+whose handler synced (each checkout its syncs named, owned and guest
+ones); and every `watch` tick with nothing waiting to be recorded, since
+a push or fetch changes no file and may not move `HEAD` (a tick that
+finds changes or a moved `HEAD` dispatches only through the sync that
+records them, so a push is never acted on before the edits and commits
+that went with it). Dispatching is cheap and does no inspection:
 
 1. No `projects/<id>/auto.json`: stop. That one missing-file stat is all a
    project without a mapping costs: no Git call, no state read.
@@ -4128,17 +4131,23 @@ below), then repeats until there is nothing to do:
    request pending a few seconds: jj may write a ref before it publishes
    the operation that explains it. Otherwise save the new cursor with the
    push and pull requests it makes in one write, each tagged with the
-   mapping ID. **Consent binds observations too**: the inspection
-   request's mapping ID, the cursor's and the current mapping's must be
-   the same one, checked again under the state lock when the results are
-   saved (`remote auto` writes the mapping under that lock too);
-   otherwise nothing is requested and the observation only becomes the
-   repository's new cursor, a **baseline** under the current mapping.
+   mapping ID. **Consent binds observations too**: the observation is
+   made under the current mapping, and the cursor's mapping ID must be
+   that mapping's, checked again under the state lock when the results
+   are saved (`remote auto` writes the mapping under that lock too). An
+   observation made under a mapping replaced meanwhile is dropped (its
+   Git remote filter may differ) and the repository looked at again
+   under the current one; one whose cursor is another mapping's (or
+   that has none) requests nothing and only becomes the repository's
+   new cursor, a **baseline** under the current mapping.
    So a repository seen for the first time, or first seen since the
    mapping was replaced, has its moves before that never acted on, and a
    move noticed under an old mapping never publishes under a new one.
-   `remote auto` records the baseline of the folder it runs in; other
-   clones get theirs at their first inspection.
+   `remote auto` records the baseline of the folder it runs in, in the
+   mapping's own document (one write puts both in force; the old
+   mapping's cursors stay until then), used until the worker saves a
+   cursor under the mapping; other clones get theirs at their first
+   inspection.
 2. **Transfer**, per project with a request that is due: mark the
    requests `claimed` (saved), pull first if a pull is requested, then
    push if a push is. A claimed request stays in the state until its
@@ -4241,7 +4250,11 @@ the cursor (from `O`, none for a new ref, to `N`; a deleted ref is
 ignored), the worker reads its transitions from the repository's own
 records, and only acts on a transition it can tie to that ref:
 
-* **Git**: the ref's reflog (`git reflog show --format=…`, newest first).
+* **Git**: the ref's reflog, newest first: its reflog file
+  (`logs/<ref>` in the common folder), which gives each entry's old and
+  new oid. For refs stored as reftables, `git reflog show --format=…`
+  gives no old oid, so no chain can be proved: every move there is a
+  gap (automatic transfers need the files ref storage).
   Its new entries are the newest *count now − anchor count* ones, and
   the next older entry must be the anchor's entry exactly (old and new
   oid, time and message): entries are only ever added at the new end, so
@@ -4261,7 +4274,11 @@ records, and only acts on a transition it can tie to that ref:
   `fetch from git remote…` is a push or fetch transition of that entry if
   the remote bookmark `X@R` was at `A` in its parent operation and at `B`
   in it (`jj --at-op OP --ignore-working-copy bookmark list
-  --all-remotes` with a template giving name, remote and target). A `jj
+  --all-remotes` with a template giving name, remote and target). A
+  ref's entries, oldest first, are matched in order: each to the first
+  such operation after the one the previous entry matched; a pair `A →
+  B` that more operations made than the reflog shows, some pushes and
+  some fetches, can't be told apart, and those entries are gaps. A `jj
   git push --all` names no bookmark in its description but is still tied
   to every ref it moved; a tag-only push ties to none.
 * **Anything else** (a manual `update-ref`, an entry no operation

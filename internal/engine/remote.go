@@ -86,10 +86,20 @@ type RemoteRefusal struct {
 	// that its references would publish, each with the chain that
 	// reached it.
 	Crossing []string `json:"crossing,omitempty"`
+	// Scope are objects of other projects an automatic pull scoped to a
+	// project would write (see docs/DESIGN.md, "Automatic push and
+	// pull").
+	Scope []string `json:"scope,omitempty"`
 }
 
 func (r *RemoteRefusal) empty() bool {
-	return len(r.Diverged)+len(r.Conflicts)+len(r.Busy)+len(r.Missing)+len(r.Damaged)+len(r.Crossing) == 0
+	return len(r.Diverged)+len(r.Conflicts)+len(r.Busy)+len(r.Missing)+len(r.Damaged)+len(r.Crossing)+len(r.Scope) == 0
+}
+
+// onlyBusy reports whether the refusal is for busy objects alone, which
+// a later try may not meet.
+func (r *RemoteRefusal) onlyBusy() bool {
+	return len(r.Busy) > 0 && len(r.Diverged)+len(r.Conflicts)+len(r.Missing)+len(r.Damaged)+len(r.Crossing)+len(r.Scope) == 0
 }
 
 func (r *RemoteRefusal) Error() string {
@@ -105,6 +115,7 @@ func (r *RemoteRefusal) Error() string {
 	add("missing", r.Missing)
 	add("damaged", r.Damaged)
 	add("other projects' worktrees", r.Crossing)
+	add("other projects' history (an automatic pull is scoped to its project)", r.Scope)
 	return fmt.Sprintf("remote %s %s; %s", r.Op, ErrRemoteRefused, strings.Join(parts, "; "))
 }
 
@@ -749,6 +760,13 @@ func (e *Engine) RemoteRemove(ctx context.Context, name string) error {
 
 // remoteSession takes a remote's lock and opens it.
 func (e *Engine) remoteSession(ctx context.Context, name string) (*RemoteConfig, remote.Remote, func() error, error) {
+	return e.autoSession(ctx, name, nil)
+}
+
+// autoSession is remoteSession for a transfer that may be automatic: with
+// a set, its consent is checked under the remote's lock before the
+// remote is opened, so a stale request never reaches the backend.
+func (e *Engine) autoSession(ctx context.Context, name string, a *AutoConsent) (*RemoteConfig, remote.Remote, func() error, error) {
 	unlock, err := e.s.LockRemote(ctx, name)
 	if err != nil {
 		return nil, nil, nil, err
@@ -757,6 +775,12 @@ func (e *Engine) remoteSession(ctx context.Context, name string) (*RemoteConfig,
 	if err != nil {
 		unlock()
 		return nil, nil, nil, err
+	}
+	if a != nil {
+		if err := a.Check(); err != nil {
+			unlock()
+			return nil, nil, nil, err
+		}
 	}
 	r, err := e.openRemote(ctx, c)
 	if err != nil {

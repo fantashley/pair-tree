@@ -184,11 +184,13 @@ func (h *handler) openGuests(held *store.Locks, s *engine.Session, thread string
 		}
 		// Credited as the windows already open there say: the
 		// incoming call hasn't run yet.
-		if _, err := h.eng.SyncHeld(h.ctx, held, t.Checkout, engine.SyncOptions{
+		res, err := h.eng.SyncHeld(h.ctx, held, t.Checkout, engine.SyncOptions{
 			Hook: true, IfChanged: true, GuestThread: thread, Session: self,
-		}); err != nil {
+		})
+		if err != nil {
 			h.warn("syncing checkout %s before the tool: %v", t.Checkout, err)
 		}
+		h.synced(res)
 	}
 	return ""
 }
@@ -299,6 +301,7 @@ func (h *handler) settleGuests(held *store.Locks, s *engine.Session, thread, cal
 		if res == nil {
 			continue
 		}
+		h.synced(res)
 		if made := res.NewConflicts(); len(made) > 0 {
 			h.warn("the sync of %s made conflicts on %v: they are written in the files (pair-tree status lists them), and pair-tree resolve resolves them", res.Path, made)
 		}

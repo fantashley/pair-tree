@@ -48,7 +48,7 @@ being reverted.`,
 				a.diag("pair-tree: warning: %v", err)
 				return nil
 			}
-			a.eng = engine.New(s)
+			a.eng = newEngine(s)
 			return nil
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {

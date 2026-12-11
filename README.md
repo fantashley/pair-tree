@@ -757,6 +757,47 @@ that. `remote list` and `remote remove NAME` manage the remotes
 (removing one leaves its folder or bucket alone). `pair-tree gc` doesn't
 delete the remote's copy of anything. See [docs/DESIGN.md, "Remotes"](docs/DESIGN.md#remotes).
 
+### Following your code: automatic push and pull
+
+A project can carry its history whenever its code moves: after you push
+the code, Pairtree pushes the project's history to a PairDB remote; after
+you fetch, it pulls. It is **off** until you turn it on, per project and
+only on this machine (nothing is committed, so a clone elsewhere does
+nothing until it is set up there too):
+
+```console
+$ cd ~/src/proj
+$ pair-tree remote auto shared --push --pull
+proj_3k8d2m1x9q0p: automatic push and pull with remote shared, watching every Git remote
+a push publishes the project's whole recorded history to shared, its conversations and uncommitted edits included
+$ pair-tree remote auto            # show the setting
+$ pair-tree remote auto --off      # turn it off
+```
+
+An automatic push publishes what `remote push --project` would: the
+project's whole recorded history, not only what the pushed commits
+contain. `--git-remote NAME` (repeatable) watches only those Git remotes;
+`--project=ID` names another project. An automatic pull skips a remote
+that holds other projects' history it would bring in, unless you add
+`--pull-all`.
+
+There are no Git hooks or wrappers: whenever Pairtree syncs (`sync`, each
+`watch` tick, an agent's hooks) it checks whether the repository's
+remote-tracking refs moved, and tells a push from a fetch by Git's reflog
+(and, in a jj repository, jj's operation log; a repository whose refs
+are stored as reftables can't be read this way, and its moves are only
+reported). The transfer then runs in
+a background `pair-tree` process, one at a time, so neither your code
+push nor an agent's tool call waits for it. It never makes a command
+fail: a failure is a warning, shown once, and `pair-tree status` shows
+the last push and pull, anything pending or retried, and moves it
+couldn't tell apart (which it leaves for you to push or pull by hand). A
+pull that would touch something busy (an agent mid-turn, a live
+session) is skipped and retried; one that finds the remote diverged
+waits for you (`remote pull --fork`). After a fetch it pulls again for a
+few minutes, for history the other machine is still pushing. See
+[docs/DESIGN.md, "Automatic push and pull"](docs/DESIGN.md#automatic-push-and-pull).
+
 ### Google Cloud Storage remotes
 
 A remote can be a bucket, or a prefix in one, that every machine can

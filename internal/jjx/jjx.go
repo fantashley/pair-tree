@@ -393,3 +393,72 @@ func (j *JJ) CommitOrigins(ctx context.Context, dir, revset string) (map[string]
 	}
 	return m, nil
 }
+
+// Op is an operation of jj's operation log.
+type Op struct {
+	ID          string
+	Parents     []string
+	Description string
+}
+
+// OpLog returns up to n of the newest operations of the repository at
+// dir, newest first, without snapshotting its working copy.
+func (j *JJ) OpLog(ctx context.Context, dir string, n int) ([]Op, error) {
+	out, err := j.run(ctx, dir, "--ignore-working-copy", "op", "log", "--no-graph", "-n", strconv.Itoa(n), "-T",
+		`id ++ "\t" ++ parents.map(|p| p.id()).join(",") ++ "\t" ++ json(description) ++ "\n"`)
+	if err != nil {
+		return nil, err
+	}
+	var ops []Op
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			continue
+		}
+		f := strings.SplitN(line, "\t", 3)
+		if len(f) != 3 {
+			return nil, fmt.Errorf("jj op log: unexpected line %q", line)
+		}
+		op := Op{ID: f[0]}
+		if f[1] != "" {
+			op.Parents = strings.Split(f[1], ",")
+		}
+		if err := json.Unmarshal([]byte(f[2]), &op.Description); err != nil {
+			return nil, fmt.Errorf("jj op log: %q: %w", line, err)
+		}
+		ops = append(ops, op)
+	}
+	return ops, nil
+}
+
+// RemoteBookmarksAt returns the remote bookmarks of the repository at dir
+// as they were at operation op, as "NAME@REMOTE" → the commit each points
+// at ("" for a conflicted one). jj's own "git" remote is left out.
+func (j *JJ) RemoteBookmarksAt(ctx context.Context, dir, op string) (map[string]string, error) {
+	out, err := j.run(ctx, dir, "--at-op", op, "--ignore-working-copy", "bookmark", "list", "--all-remotes", "-T",
+		`if(remote, json(name) ++ "\t" ++ json(remote) ++ "\t" ++ if(normal_target, normal_target.commit_id(), "") ++ "\n")`)
+	if err != nil {
+		return nil, err
+	}
+	m := map[string]string{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if line == "" {
+			continue
+		}
+		f := strings.SplitN(line, "\t", 3)
+		if len(f) != 3 {
+			return nil, fmt.Errorf("jj bookmark list: unexpected line %q", line)
+		}
+		var name, remote string
+		if err := json.Unmarshal([]byte(f[0]), &name); err != nil {
+			return nil, fmt.Errorf("jj bookmark list: %q: %w", line, err)
+		}
+		if err := json.Unmarshal([]byte(f[1]), &remote); err != nil {
+			return nil, fmt.Errorf("jj bookmark list: %q: %w", line, err)
+		}
+		if remote == "git" {
+			continue
+		}
+		m[name+"@"+remote] = f[2]
+	}
+	return m, nil
+}

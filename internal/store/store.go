@@ -6,6 +6,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 )
 
@@ -27,6 +29,31 @@ import (
 type Store struct {
 	root  string
 	guard guard
+	// outside counts the locks outside lock sets this handle holds (a
+	// remote's, the automatic worker's, the automatic state's), so that
+	// recovering a pull at the lock-taking boundary (PullRecovery) runs
+	// only while it holds nothing.
+	outside atomic.Int64
+	// recovery is the PullRecovery set by SetPullRecovery.
+	recovery atomic.Pointer[PullRecovery]
+}
+
+// PullRecovery is called when taking a lock set or the blob guard alone
+// meets a pull's journal while the handle holds no other lock. It
+// returns nil if it finished the journal, so the locks are taken again;
+// an error (wrapping ErrPullPending for a journal it leaves) is the
+// refusal. The engine sets it to finish automatic pulls: see
+// docs/DESIGN.md, "Automatic push and pull".
+type PullRecovery func(ctx context.Context) error
+
+// SetPullRecovery sets the handle's PullRecovery (nil: none). Several
+// engines may share a handle: the last one set is used.
+func (s *Store) SetPullRecovery(fn PullRecovery) {
+	if fn == nil {
+		s.recovery.Store(nil)
+		return
+	}
+	s.recovery.Store(&fn)
 }
 
 // DefaultHome returns the PairDB folder to use: $PAIRTREE_HOME, else

@@ -31,7 +31,7 @@ refuses, naming what diverged, and both histories stay as they were.
 See docs/DESIGN.md, "Remotes".`,
 	}
 	cmd.AddCommand(a.remoteAddCommand(), a.remoteListCommand(), a.remoteRemoveCommand(),
-		a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand())
+		a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand(), a.remoteAutoCommand(), a.remoteAutoRunCommand())
 	return cmd
 }
 

@@ -90,6 +90,7 @@ type SyncOptions struct {
 type SyncResult struct {
 	Checkout string `json:"checkout"`
 	Worktree string `json:"worktree"`
+	Project  string `json:"project,omitempty"`
 	Path     string `json:"path"`
 	// Thread is the thread the edits name: the worktree's owner, or a
 	// guest's (Guest); "" if the worktree is detached or no one could be
@@ -340,6 +341,11 @@ func (e *Engine) Sync(ctx context.Context, dir string, opts SyncOptions) (*SyncR
 			res.Warnings = append(res.Warnings, idx.Warnings...)
 		}
 	}
+	if err == nil {
+		// The project's history may follow its code (docs/DESIGN.md,
+		// "Automatic push and pull"); nothing without a mapping.
+		res.Warnings = append(res.Warnings, e.AutoDispatch(ctx, w.Project, ref.Path)...)
+	}
 	return res, err
 }
 
@@ -431,7 +437,7 @@ func (e *Engine) syncHeldGuests(ctx context.Context, held *store.Locks, checkout
 	if err != nil {
 		return nil, err
 	}
-	res := &SyncResult{Checkout: co.ID, Worktree: w.ID, Path: co.Path, Thread: thread, Guest: opts.guest, Author: author, Batches: []BatchResult{}}
+	res := &SyncResult{Checkout: co.ID, Worktree: w.ID, Project: w.Project, Path: co.Path, Thread: thread, Guest: opts.guest, Author: author, Batches: []BatchResult{}}
 
 	// While a tool window is open, only the hooks capture: see
 	// docs/DESIGN.md, "Attribution".
