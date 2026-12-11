@@ -30,9 +30,11 @@ type RemoteObjectStatus struct {
 // RemoteStatusResult compares PairDB with a remote.
 type RemoteStatusResult struct {
 	Remote string `json:"remote"`
-	// Pulled is the generation this machine has pulled to; Gen the
-	// remote's latest.
+	// Pulled is the generation this machine has pulled to (everything
+	// in it is here), Read the one it has read to (a selected pull's or
+	// a push's, at least Pulled); Gen the remote's latest.
 	Pulled int64 `json:"pulled"`
+	Read   int64 `json:"read"`
 	Gen    int64 `json:"gen"`
 	// Pending names the remote of an interrupted pull, if any.
 	Pending string               `json:"pending,omitempty"`
@@ -72,7 +74,8 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 	if _, err := fetchGens(ctx, r, view); err != nil {
 		return nil, err
 	}
-	res := &RemoteStatusResult{Remote: name, Pulled: rec.Gen, Gen: view.Gen, Objects: []RemoteObjectStatus{}}
+	read, _ := rec.readTo()
+	res := &RemoteStatusResult{Remote: name, Pulled: rec.Gen, Read: read, Gen: view.Gen, Objects: []RemoteObjectStatus{}}
 	if j, err := e.readJournal(); err != nil {
 		return nil, err
 	} else if j != nil {
@@ -131,6 +134,12 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 			if len(conflicts) == 0 && kind != objProject {
 				behind = behind || !docEqual(merged, d)
 				ahead = ahead || !docEqual(merged, rem)
+			}
+			// What push's check and a whole pull call behind: fields
+			// never agreed, or agreed before the remote's changed
+			// (docs/DESIGN.md, "The receipt").
+			if len(o.Diverged) == 0 && len(conflicts) == 0 {
+				behind = behind || db.behind(view, rec, k, true)
 			}
 		}
 		if o.State == "" {

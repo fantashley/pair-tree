@@ -36,9 +36,13 @@ type PullOptions struct {
 	// Auto, if set, makes this an automatic pull: see AutoConsent. It
 	// never settles an interrupted push (ErrPushIntentPending instead).
 	Auto *AutoConsent
-	// Scope, if set, is the only project whose history the pull may
-	// write: one that would write another's refuses (RemoteRefusal.Scope).
-	Scope string
+	// Select chooses what to pull; its zero value pulls everything
+	// (docs/DESIGN.md, "Pull selections").
+	Select PushSelection
+	// Allow, if set, are the only projects a selection may bring in
+	// worktrees or alias logs of, instead of those its roots allow: an
+	// automatic pull's (its mapping's project), whatever else it selects.
+	Allow []string
 }
 
 // PullResult is what a pull brought in (or, with DryRun, would).
@@ -68,6 +72,9 @@ type PullResult struct {
 	// project's diverged alias log: this machine's last record for each
 	// now decides (docs/DESIGN.md, "Diverged commit aliases").
 	Aliases []AliasOverlap `json:"aliases,omitempty"`
+	// Included lists a selection's objects and what brought each in
+	// (none for a whole pull).
+	Included []PushInclusion `json:"included,omitempty"`
 	// Held is how long the pull held the blob guard exclusive.
 	Held time.Duration `json:"held_ns,omitempty"`
 }
@@ -172,6 +179,48 @@ type pullPlan struct {
 	split    *split
 	settled  []string
 	aliases  []AliasOverlap
+	included []PushInclusion
+}
+
+// nothing reports whether the plan writes nothing: no log, document,
+// start or split, and the same agreed fields as rec.
+func (p *pullPlan) nothing(rec *receipt) bool {
+	j := p.journal
+	if len(j.Logs)+len(j.Docs)+len(j.Starts)+len(j.Forks) > 0 || j.Moves != nil || len(p.blobs) > 0 {
+		return false
+	}
+	if len(j.Receipt.Agreed) != len(rec.Agreed) {
+		return false
+	}
+	for k, d := range j.Receipt.Agreed {
+		if a, ok := rec.Agreed[k]; !ok || !docEqual(a, d) {
+			return false
+		}
+	}
+	return true
+}
+
+// upToDate records, when nothing was pulled, that the remote was read to
+// nv (and, whole, pulled to it): the receipt and the view cache. Never
+// while a journal of this remote's exists: its recovery compares the
+// receipt.
+func (e *Engine) upToDate(name string, rec *receipt, nv *remoteView, whole bool) error {
+	if read, _ := rec.readTo(); read != nv.Gen || (whole && rec.Gen != nv.Gen) {
+		j, err := e.readJournal()
+		if err != nil {
+			return err
+		}
+		if j != nil {
+			return nil
+		}
+		next := rec.clone()
+		next.setRead(nv.Gen, nv.Digest, whole)
+		if err := e.saveReceipt(name, next); err != nil {
+			return err
+		}
+	}
+	e.saveView(name, nv)
+	return nil
 }
 
 // RemotePull brings in every generation of the remote named name after
@@ -224,41 +273,15 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 		return nil, err
 	}
 	nv := view.clone()
-	n, err := fetchGens(ctx, r, nv)
+	_, err = fetchGens(ctx, r, nv)
 	if err != nil {
 		return nil, err
 	}
 	res.Gen = nv.Gen
-	// The objects the new generations touch, and those here whose log
-	// doesn't extend the remote's: diverged, or a strict prefix of it
-	// (a split against another remote may have cut it, even to
-	// nothing). Pull plans whenever either has any.
+	whole := opts.Select.everything()
+	// What the new generations touch: objects deleted here among them
+	// are listed as skipped.
 	touched := map[string]bool{}
-	if db, err := e.readLocal(); err != nil {
-		return nil, err
-	} else {
-		for k, l := range db.logs {
-			if !batchPrefix(nv.Logs[k], l) {
-				touched[objectOfLog(k)] = true
-			}
-		}
-		for k, l := range nv.Logs {
-			if _, ok := db.logs[k]; ok || len(l) == 0 || !db.has(objectOfLog(k)) {
-				continue
-			}
-			touched[objectOfLog(k)] = true
-		}
-	}
-	if n == 0 && len(touched) == 0 {
-		if s, _ := newSettler(opts); len(s.specs) > 0 {
-			return nil, s.unused()
-		}
-		res.UpToDate = true
-		if !opts.DryRun {
-			e.saveView(name, nv)
-		}
-		return res, nil
-	}
 	for k := range nv.Logs {
 		if len(nv.Logs[k]) != len(view.Logs[k]) {
 			touched[objectOfLog(k)] = true
@@ -274,8 +297,38 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 			touched[worktreeKey(wt)] = true
 		}
 	}
+	if whole {
+		// Everything behind here: how far each object is pulled is
+		// derived (docs/DESIGN.md, "The receipt"), so what a selected
+		// pull or a push left behind is found too.
+		db, err := e.readLocal()
+		if err != nil {
+			return nil, err
+		}
+		for k := range db.behindSet(nv, rec) {
+			touched[k] = true
+		}
+		if len(touched) == 0 {
+			if s, _ := newSettler(opts); len(s.specs) > 0 {
+				return nil, s.unused()
+			}
+			res.UpToDate = true
+			if !opts.DryRun {
+				if err := e.upToDate(name, rec, nv, true); err != nil {
+					return nil, err
+				}
+			}
+			return res, nil
+		}
+	}
 
 	dl := &downloads{batches: map[string][]json.RawMessage{}, starts: map[string][]byte{}, blobs: map[string][]byte{}}
+	var idx *ownerIndex
+	if !whole {
+		if idx, err = e.loadOwners(ctx, name, r, nv, opts.Jobs, dl, !opts.DryRun); err != nil {
+			return nil, err
+		}
+	}
 	// Rounds that only download what the plan found it needs don't
 	// count: each fetches something new, so they end. Retries because
 	// PairDB changed between the plans do.
@@ -287,13 +340,19 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 			if err != nil {
 				return nil, err
 			}
-			plan, need, err := e.planPull(name, db, nv, rec, touched, dl, opts, false)
+			plan, need, err := e.planPull(name, db, nv, rec, idx, touched, dl, opts, false)
 			if err != nil {
 				return nil, err
 			}
 			if need.empty() {
-				if err := checkScope(plan, db, nv, opts); err != nil {
-					return nil, err
+				if !whole && plan.nothing(rec) {
+					res.UpToDate, res.Included = true, plan.included
+					if !opts.DryRun {
+						if err := e.upToDate(name, rec, nv, false); err != nil {
+							return nil, err
+						}
+					}
+					return res, nil
 				}
 				break
 			}
@@ -310,7 +369,7 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 			return nil, err
 		}
 		took := time.Now()
-		done, err := e.pullHeld(ctx, ex, name, nv, rec, touched, dl, opts, res)
+		done, err := e.pullHeld(ctx, ex, name, nv, rec, idx, touched, dl, opts, res)
 		if rerr := ex.Release(); err == nil {
 			err = rerr
 		}
@@ -331,21 +390,19 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 
 // pullHeld plans and applies a pull holding the guard exclusive in ex. It
 // returns false if the plan needs more downloads.
-func (e *Engine) pullHeld(ctx context.Context, ex *store.Locks, name string, nv *remoteView, rec *receipt, touched map[string]bool, dl *downloads, opts PullOptions, res *PullResult) (bool, error) {
+func (e *Engine) pullHeld(ctx context.Context, ex *store.Locks, name string, nv *remoteView, rec *receipt, idx *ownerIndex, touched map[string]bool, dl *downloads, opts PullOptions, res *PullResult) (bool, error) {
 	db, err := e.readLocal()
 	if err != nil {
 		return false, err
 	}
-	plan, need, err := e.planPull(name, db, nv, rec, touched, dl, opts, true)
+	plan, need, err := e.planPull(name, db, nv, rec, idx, touched, dl, opts, true)
 	if err != nil {
 		return false, err
 	}
 	if !need.empty() {
 		return false, nil
 	}
-	if err := checkScope(plan, db, nv, opts); err != nil {
-		return false, err
-	}
+	res.Included = plan.included
 	plan.journal.Auto = opts.Auto != nil
 	res.Appended, res.Imported, res.Docs, res.Skipped, res.Blobs = plan.appended, plan.imported, plan.docs, plan.skipped, len(plan.blobs)
 	res.Settled, res.Aliases = plan.settled, plan.aliases
@@ -439,7 +496,7 @@ func (e *Engine) recoverPullFrom(ctx context.Context, name string, onlyAuto bool
 	if err != nil {
 		return false, err
 	}
-	if rec.Gen > j.Gen || (rec.Gen == j.Gen && rec.Digest == j.Digest && (j.Op == "" || rec.Op == j.Op)) {
+	if read, digest := rec.readTo(); read > j.Gen || (read == j.Gen && digest == j.Digest && (j.Op == "" || rec.Op == j.Op)) {
 		// The receipt's rename must be durable before the journal goes.
 		dir, err := e.s.RemoteDir(name)
 		if err != nil {
@@ -664,15 +721,15 @@ func download(ctx context.Context, r remote.Remote, need *pullNeed, dl *download
 // planPull plans a pull of nv into db. It returns what it still needs
 // downloaded, if anything; with strict (holding the guard exclusive) it
 // also checks that nothing affected is busy and that the result replays.
-func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt, touched map[string]bool, dl *downloads, opts PullOptions, strict bool) (*pullPlan, *pullNeed, error) {
+func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt, idx *ownerIndex, touched map[string]bool, dl *downloads, opts PullOptions, strict bool) (*pullPlan, *pullNeed, error) {
 	need := &pullNeed{batches: map[string]string{}, starts: map[string]string{}, blobs: map[string]bool{}}
 	ref := &RemoteRefusal{Op: "pull"}
 	plan := &pullPlan{appended: map[string]int{}}
 	j := &pullJournal{Remote: name, Gen: nv.Gen, Digest: nv.Digest, Starts: map[string][]byte{}, Op: store.NewID(store.PrefixOp)}
-	newRec := &receipt{Gen: nv.Gen, Digest: nv.Digest, Agreed: map[string]doc{}, Op: j.Op}
-	for k, d := range rec.Agreed {
-		newRec.Agreed[k] = d
-	}
+	whole := opts.Select.everything()
+	newRec := rec.clone()
+	newRec.setRead(nv.Gen, nv.Digest, whole)
+	newRec.Op = j.Op
 	j.Receipt = newRec
 	settle, err := newSettler(opts)
 	if err != nil {
@@ -680,15 +737,94 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 	}
 	var sp *split
 	orig := db // with a split, db becomes its view; alias spans map against this one
-	if opts.Fork {
-		if sp, err = e.planSplit(db, nv, rec, strict, ref); err != nil {
+	// A selection's pull set, closed over its references and, with a
+	// split, over what the split requires: whatever joins is treated as
+	// selected, and the split planned again, until nothing more joins.
+	var pub *publication
+	var allowed map[string]bool
+	extra := map[string]string{}
+	for round := 0; ; round++ {
+		if round > 32 {
+			return nil, nil, fmt.Errorf("pulling from %s: the selection kept growing", name)
+		}
+		if !whole {
+			if pub, allowed, err = e.selectPull(orig, nv, rec, idx, dl, need, opts.Select, opts.Allow, extra); err != nil {
+				return nil, nil, err
+			}
+			if !need.empty() {
+				return nil, need, nil
+			}
+		}
+		if !opts.Fork {
+			break
+		}
+		sref := &RemoteRefusal{Op: "pull"}
+		var only map[string]bool
+		if pub != nil {
+			only = pub.objs
+		}
+		if sp, err = e.planSplit(orig, nv, rec, strict, sref, only); err != nil {
 			return nil, nil, err
+		}
+		if !sref.empty() {
+			return nil, nil, sref
+		}
+		if sp == nil || pub == nil {
+			break
+		}
+		grew := false
+		joins := slices.Concat(slices.Collect(mapsKeys(sp.members)), slices.Collect(mapsKeys(sp.follow)), sp.rewritten)
+		for _, k := range slices.Compact(slices.Sorted(slices.Values(joins))) {
+			if pub.objs[k] || extra[k] != "" {
+				continue
+			}
+			kind, id, _ := parseObjectKey(k)
+			proj := id
+			if kind == objWorktree {
+				proj = projectOfWorktree(orig, nv, id)
+			}
+			if kind != objThread && !allowed[proj] {
+				ref.Crossing = append(ref.Crossing, fmt.Sprintf("%s (project %s) ← the split of what the pull brings in", k, proj))
+				continue
+			}
+			extra[k] = "the split of what the pull brings in"
+			grew = true
+		}
+		// The alias logs of the projects whose worktrees split come too:
+		// their spans naming a split worktree's local line move to its
+		// fork, which a diverged alias log only gets when it is combined.
+		for _, k := range slices.Concat(joins, slices.Collect(mapsKeys(sp.forked))) {
+			kind, id, _ := parseObjectKey(k)
+			if kind != objWorktree {
+				continue
+			}
+			proj := projectOfWorktree(orig, nv, id)
+			pk := projectKey(proj)
+			if proj == "" || pub.aliases[proj] || extra[pk] != "" {
+				continue
+			}
+			if !allowed[proj] {
+				ref.Crossing = append(ref.Crossing, fmt.Sprintf("%s (its commit aliases) ← the split of %s", pk, k))
+				continue
+			}
+			extra[pk] = "the commit aliases of " + k + ", which splits"
+			grew = true
 		}
 		if !ref.empty() {
 			return nil, nil, ref
 		}
-		if sp != nil {
-			db, plan.split = sp.db, sp
+		if !grew {
+			break
+		}
+	}
+	if sp != nil {
+		db, plan.split = sp.db, sp
+	}
+	if pub != nil {
+		plan.included = pub.inclusions()
+		touched = map[string]bool{}
+		for k := range pub.objs {
+			touched[k] = true
 		}
 	}
 
@@ -703,6 +839,11 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 	var queue []string
 	for _, k := range slices.Sorted(mapsKeys(touched)) {
 		queue = append(queue, k)
+		if pub != nil && !db.has(k) {
+			// A selection brings in an object deleted here only for a
+			// replay reference, which needs it.
+			needed[k] = pub.why[k].from != ""
+		}
 	}
 	if sp != nil {
 		queue = append(queue, slices.Sorted(mapsKeys(sp.forked))...)
@@ -755,8 +896,12 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 			mode[k] = modeImport
 			plan.skipped = slices.DeleteFunc(plan.skipped, func(s string) bool { return s == k })
 		}
-		// Logs.
+		// Logs: a project that comes in by reference brings its
+		// document only.
 		for _, lk := range logsOf(k) {
+			if pub != nil && kind == objProject && !pub.aliases[id] {
+				continue
+			}
 			rem, local := nv.Logs[lk], db.logs[lk]
 			if mode[k] == modeImport {
 				local = nil
@@ -1065,6 +1210,11 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 	}
 	if !ref.empty() {
 		return nil, nil, ref
+	}
+	if pub != nil {
+		if err := checkAllowed(j, orig, nv, allowed); err != nil {
+			return nil, nil, err
+		}
 	}
 	plan.journal = j
 	slices.Sort(plan.skipped)

@@ -69,12 +69,14 @@ split into forks and conflicting fields settled (#78, done), and
 diverged commit-alias logs combined (#86, done); a Google
 Cloud Storage backend is built (`remote add NAME gs://BUCKET[/PREFIX]`,
 #84), and push selects a project, thread or worktree (`remote push
---project[=REF]|--thread T|--worktree W`, #85, done), and a project's
-history follows its code: pushed after a code push, pulled after a fetch,
+--project[=REF]|--thread T|--worktree W`, #85, done), and pull the
+same selections (#99, done), and a project's
+history follows its code: pushed after a code push, pulled (its project
+only) after a fetch,
 when turned on per project and machine (`remote auto`, #92, done; off by
 default). The rest are
 follow-up issues: other backends #84, remote gc and
-delete propagation #79, streaming pulls #80, pulling a selection #99,
+delete propagation #79, streaming pulls #80,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
 the default `$PAIRTREE_HOME`** while trying remotes: use temporary
 PairDBs (`PAIRTREE_HOME=$(mktemp -d)`).
@@ -1744,8 +1746,9 @@ Automatic push and pull (#92), `internal/engine/auto.go`,
   (`runTransfer`) with `PushOptions.Auto` / `PullOptions.Auto`
   (`AutoConsent{Project, Mapping, Check, GuardWait}`, checked under the
   remote's lock before it is opened, `autoSession`: `ErrAutoStale`);
-  push `Select` is the project; pull
-  `Scope` the project unless `PullAll` (`RemoteRefusal.Scope`). An
+  push `Select` is the project; pull `Select` and `Allow` the project
+  unless `PullAll` (a push refusal's `RemoteBehindError.Keys` join the
+  retry's selection, not `Allow`). An
   automatic push settles only its own interrupted intent
   (`pushIntent.Auto`, else `ErrForeignIntent`); an automatic pull none
   (`ErrPushIntentPending`, skipped). The guard wait is bounded
@@ -1765,6 +1768,46 @@ Automatic push and pull (#92), `internal/engine/auto.go`,
   round trip, consent, each step interrupted, intents, scope, busy,
   journal recovery, the GCS fake), `internal/hooks/auto_test.go`,
   `internal/cli/auto_test.go`.
+
+Pull selections (#99), `internal/engine/remote_pullsel.go`; CLI `remote
+pull --all|--project[=REF]|--thread T|--worktree W` (`app.selection`,
+shared with push); DESIGN.md, "Pull selections" and "The receipt":
+
+* `PullOptions.Select` (a `PushSelection`), `PullOptions.Allow` (the
+  only projects allowed, else the roots' projects: the automatic pull's
+  mapping), `PullResult.Included`. How far an object is pulled is
+  derived (`localDB.behind`, `behindSet`): its remote log not a prefix of
+  the local one, its remote fields not the agreed ones, or never here.
+* `receipt.Gen`/`Digest` = pulled to (only a whole pull moves it; a push
+  only when `Gen` was the generation it read); `Read`/`ReadDigest`
+  (`read`, `read_digest`, omitted when equal) = read to; `readTo()`,
+  `setRead(gen, digest, whole)`, `clone()`. `loadView`, `finishPush`,
+  `livePushIntent` and `recoverPullFrom` use `readTo`. A whole pull adds
+  `behindSet` to what it plans; up to date saves the receipt only when
+  no journal exists (`upToDate`).
+* Ownership index `remotes/<name>/owners.json` (`ownerIndex{Threads
+  map[id]*ownerThread{Batches, Changes []ownerChange{Batch,
+  Worktree}}}`, `loadOwners`: reused while its batches prefix the
+  remote's, local batches read, the rest downloaded; `names(wt)`,
+  `unpulled(wt, db, nv)`). Only selections load it.
+* `selectRoots` → `pullRoots{keys, allowed, aliases}`; `selectPull` (a
+  `pullSelector`: `refer`, `followWorktree`/`Thread`/`Project` over the
+  remote's records past the common prefix, `newRecords` asks the rest in
+  `need`; coverage by `localReach` (same start, common prefix), `atEnd`
+  for revert edits and alias spans, `ownBehind` for ownership) →
+  `publication`. `planPull` loops `selectPull` and `planSplit(…, only)`
+  to a fixed point (split joins outside the allowed projects cross);
+  `checkAllowed` refuses a journal writing elsewhere.
+* Push: `checkNotBehind` → `RemoteBehindError{Keys}` (unwraps to
+  `ErrRemoteAhead`) for the publication and the same selection's pull
+  roots (`--all`: every object); `remoteReach` covers a remote log that
+  extends the local one; push saves `read` before its intent.
+  `RemoteRefusal.Scope` and `checkScope` are gone; `Crossing` serves
+  both directions. `RemoteStatusResult.Read`.
+* Tests: `remote_pullsel_test.go` (`newTwoProjects`, `pullSel`: a
+  project, a worktree's ownership, crossing and `Allow`, dry run, each
+  pull step interrupted under a selection, the GCS fake, a split),
+  `TestAutoSharedRemote`, `TestAutoScope`, `TestRemotePullSelectionCLI`.
 
 ## How to work
 

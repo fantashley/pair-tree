@@ -590,8 +590,9 @@ func TestAutoIntents(t *testing.T) {
 	}
 }
 
-// TestAutoScope: an automatic pull doesn't bring in another project's
-// history unless the mapping allows it.
+// TestAutoScope: an automatic pull brings in its project's history only
+// (a selection), leaving another project's on the remote, unless the
+// mapping allows everything.
 func TestAutoScope(t *testing.T) {
 	a, b, _, _ := autoScene(t)
 	a.configure(AutoOptions{Pull: true})
@@ -606,11 +607,8 @@ func TestAutoScope(t *testing.T) {
 	git(t, a.dir, "fetch", "-q")
 	a.sync()
 	st := a.state()
-	if a.has(ow.Worktree.ID) || st.LastPull == nil || st.LastPull.Outcome != AutoFailed || !strings.Contains(st.LastPull.Message, "scoped") {
-		t.Fatalf("scoped pull: has the other project %v, %+v", a.has(ow.Worktree.ID), st.LastPull)
-	}
-	if st.Pull != nil {
-		t.Fatalf("a scope refusal stays requested: %+v", st.Pull)
+	if a.has(ow.Worktree.ID) || !a.has(b.wt) || st.LastPull == nil || st.LastPull.Outcome != AutoOK {
+		t.Fatalf("scoped pull: has the other project %v, its own %v, %+v", a.has(ow.Worktree.ID), a.has(b.wt), st.LastPull)
 	}
 	a.configure(AutoOptions{Pull: true, PullAll: true})
 	b.pushCode("two.txt")
@@ -618,6 +616,54 @@ func TestAutoScope(t *testing.T) {
 	a.sync()
 	if st := a.state(); !a.has(ow.Worktree.ID) || !a.has(b.wt) {
 		t.Fatalf("--pull-all: %+v", st.LastPull)
+	}
+}
+
+// TestAutoSharedRemote: on a remote another project's history is pushed
+// to, an automatic push of this project isn't refused for it, and an
+// automatic pull leaves it there; this project's own new history is
+// pulled first when the push meets it.
+func TestAutoSharedRemote(t *testing.T) {
+	a, b, _, remoteDir := autoScene(t)
+	ctx := context.Background()
+	a.configure(AutoOptions{Push: true, Pull: true})
+	other := gittest.Init(t)
+	other.Write("x.txt", "x\n", 0o644)
+	other.Commit("x")
+	other.Git("remote", "add", "origin", "https://example.com/team/x.git")
+	ow := create(t, b.e, CreateOptions{Repo: other.Dir})
+	if _, err := b.e.RemotePush(ctx, "shared", PushOptions{Select: PushSelection{Projects: []string{ow.Worktree.Project}}}); err != nil {
+		t.Fatal(err)
+	}
+	a.pushCode("one.txt")
+	if w := a.sync(); len(w) > 0 {
+		t.Fatalf("warnings: %v", w)
+	}
+	st := a.state()
+	if st.LastPush == nil || st.LastPush.Outcome != AutoOK || a.has(ow.Worktree.ID) {
+		t.Fatalf("push beside another project: %+v, has it %v", st.LastPush, a.has(ow.Worktree.ID))
+	}
+	if g := remoteGen(t, remoteDir); g != 2 {
+		t.Fatalf("generations %d, want 2", g)
+	}
+	// b pushes this project's history; a's next push pulls it (the
+	// project only) and pushes again.
+	if _, err := b.e.RemotePush(ctx, "shared", PushOptions{Select: PushSelection{Projects: []string{b.project}}}); !errors.Is(err, ErrRemoteAhead) {
+		t.Fatalf("b's push behind a's: %v", err)
+	}
+	if _, err := b.e.RemotePull(ctx, "shared", PullOptions{Select: PushSelection{Projects: []string{b.project}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.e.RemotePush(ctx, "shared", PushOptions{Select: PushSelection{Projects: []string{b.project}}}); err != nil {
+		t.Fatal(err)
+	}
+	a.pushCode("two.txt")
+	if w := a.sync(); len(w) > 0 {
+		t.Fatalf("warnings: %v", w)
+	}
+	st = a.state()
+	if st.LastPush == nil || st.LastPush.Outcome != AutoOK || !a.has(b.wt) || a.has(ow.Worktree.ID) {
+		t.Fatalf("push after b's: %+v, has b's %v, the other %v", st.LastPush, a.has(b.wt), a.has(ow.Worktree.ID))
 	}
 }
 

@@ -152,3 +152,42 @@ func TestRemotePushSelectionCLI(t *testing.T) {
 		t.Fatalf("push --thread: %s", out)
 	}
 }
+
+// TestRemotePullSelectionCLI pulls a project of a remote, then the rest.
+func TestRemotePullSelectionCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	r.Git("remote", "add", "origin", "https://example.com/team/proj.git")
+	shared := filepath.Join(t.TempDir(), "shared")
+	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "a"))
+	out, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt := strings.TrimSpace(out)
+	out, _ = mustRun(t, "thread", "create", "--title", "in the project", "--worktree", wt)
+	thread := strings.TrimSpace(out)
+	out, _ = mustRun(t, "thread", "create", "--title", "private")
+	private := strings.TrimSpace(out)
+	mustRun(t, "remote", "add", "shared", shared)
+	mustRun(t, "remote", "push", "--all")
+
+	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "b"))
+	mustRun(t, "remote", "add", "shared", shared)
+	mustFail(t, "give it alone", "remote", "pull", "--all", "--thread", thread)
+	t.Chdir(r.Dir)
+	out, _ = mustRun(t, "remote", "pull", "--project", "--dry-run")
+	if !strings.HasPrefix(out, "would pull") || !strings.Contains(out, "t/"+thread+": selected") || strings.Contains(out, private) {
+		t.Fatalf("dry run:\n%s", out)
+	}
+	mustRun(t, "remote", "pull", "--project")
+	out, _ = mustRun(t, "remote", "status")
+	if !strings.Contains(out, "pulled to 0, read to 1") || !strings.Contains(out, "t/"+private) || !strings.Contains(out, "behind") {
+		t.Fatalf("status after a selected pull:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "pull")
+	if !strings.HasPrefix(out, "pulled shared") {
+		t.Fatalf("whole pull: %s", out)
+	}
+	out, _ = mustRun(t, "remote", "status")
+	if !strings.Contains(out, "pulled to 1\n") {
+		t.Fatalf("status after a whole pull:\n%s", out)
+	}
+}

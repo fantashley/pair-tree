@@ -60,9 +60,10 @@ var (
 	// ErrNoRemote is returned for a remote name that isn't configured,
 	// or when none is given and there isn't exactly one.
 	ErrNoRemote = errors.New("no such remote")
-	// ErrRemoteAhead is returned by push when the remote has
-	// generations this machine hasn't pulled.
-	ErrRemoteAhead = errors.New("the remote has generations this machine hasn't pulled: run pair-tree remote pull first")
+	// ErrRemoteAhead is returned by push when what it would publish
+	// over is behind the remote (RemoteBehindError names it), or another
+	// machine created the generation it was about to.
+	ErrRemoteAhead = errors.New("the remote has history this machine hasn't pulled: run pair-tree remote pull first")
 	// ErrRemoteRefused is wrapped by a RemoteRefusal.
 	ErrRemoteRefused = errors.New("refused")
 	// ErrRemoteChanged is returned when the remote's history doesn't
@@ -82,24 +83,20 @@ type RemoteRefusal struct {
 	Busy      []string `json:"busy,omitempty"`
 	Missing   []string `json:"missing,omitempty"`
 	Damaged   []string `json:"damaged,omitempty"`
-	// Crossing are worktrees of projects a push selection didn't name
-	// that its references would publish, each with the chain that
-	// reached it.
+	// Crossing are worktrees of projects a selection didn't name that
+	// its references would publish (push) or bring in (pull), each with
+	// the chain that reached it.
 	Crossing []string `json:"crossing,omitempty"`
-	// Scope are objects of other projects an automatic pull scoped to a
-	// project would write (see docs/DESIGN.md, "Automatic push and
-	// pull").
-	Scope []string `json:"scope,omitempty"`
 }
 
 func (r *RemoteRefusal) empty() bool {
-	return len(r.Diverged)+len(r.Conflicts)+len(r.Busy)+len(r.Missing)+len(r.Damaged)+len(r.Crossing)+len(r.Scope) == 0
+	return len(r.Diverged)+len(r.Conflicts)+len(r.Busy)+len(r.Missing)+len(r.Damaged)+len(r.Crossing) == 0
 }
 
 // onlyBusy reports whether the refusal is for busy objects alone, which
 // a later try may not meet.
 func (r *RemoteRefusal) onlyBusy() bool {
-	return len(r.Busy) > 0 && len(r.Diverged)+len(r.Conflicts)+len(r.Missing)+len(r.Damaged)+len(r.Crossing)+len(r.Scope) == 0
+	return len(r.Busy) > 0 && len(r.Diverged)+len(r.Conflicts)+len(r.Missing)+len(r.Damaged)+len(r.Crossing) == 0
 }
 
 func (r *RemoteRefusal) Error() string {
@@ -115,7 +112,6 @@ func (r *RemoteRefusal) Error() string {
 	add("missing", r.Missing)
 	add("damaged", r.Damaged)
 	add("other projects' worktrees", r.Crossing)
-	add("other projects' history (an automatic pull is scoped to its project)", r.Scope)
 	return fmt.Sprintf("remote %s %s; %s", r.Op, ErrRemoteRefused, strings.Join(parts, "; "))
 }
 
@@ -146,14 +142,51 @@ func (c *RemoteConfig) Location() string {
 type doc map[string]json.RawMessage
 
 // receipt is remotes/<name>/receipt.json: the generation this machine
-// has pulled to, and each exchanged object's portable fields as agreed.
+// has pulled to (everything the remote held then is here, or was deleted
+// here), the one it has read to, and each exchanged object's portable
+// fields as agreed. How far each object is pulled is derived, not
+// stored (behind).
 type receipt struct {
-	Gen    int64          `json:"gen"`
-	Digest string         `json:"digest,omitempty"`
-	Agreed map[string]doc `json:"agreed,omitempty"`
+	Gen    int64  `json:"gen"`
+	Digest string `json:"digest,omitempty"`
+	// Read and ReadDigest are the generation read to, when it is past
+	// Gen: a selected pull, or a push on top of generations not pulled,
+	// moves only these. An older version reads Gen alone, and drops them.
+	Read       int64          `json:"read,omitempty"`
+	ReadDigest string         `json:"read_digest,omitempty"`
+	Agreed     map[string]doc `json:"agreed,omitempty"`
 	// Op is the op of the pull that saved it, if a pull did: a split
 	// can apply a journal without moving the generation.
 	Op string `json:"op,omitempty"`
+}
+
+// readTo returns the generation read to and its digest.
+func (r *receipt) readTo() (int64, string) {
+	if r.Read > r.Gen {
+		return r.Read, r.ReadDigest
+	}
+	return r.Gen, r.Digest
+}
+
+// setRead records gen (with digest) as read to; with whole, as pulled
+// to as well.
+func (r *receipt) setRead(gen int64, digest string, whole bool) {
+	if whole || gen == r.Gen {
+		r.Gen, r.Digest = gen, digest
+		r.Read, r.ReadDigest = 0, ""
+		return
+	}
+	r.Read, r.ReadDigest = gen, digest
+}
+
+// clone returns a copy of r whose Agreed map can change.
+func (r *receipt) clone() *receipt {
+	c := *r
+	c.Agreed = make(map[string]doc, len(r.Agreed))
+	for k, d := range r.Agreed {
+		c.Agreed[k] = d
+	}
+	return &c
 }
 
 // viewBatch is a batch as a generation names it.
@@ -840,33 +873,34 @@ func readGen(ctx context.Context, r remote.Remote, n int64) (*generation, string
 	return &g, sha(data), nil
 }
 
-// loadView returns the remote's state at the receipt's generation: the
-// cache if it matches, else replayed from generation 1.
+// loadView returns the remote's state at the receipt's generation read
+// to: the cache if it matches, else replayed from generation 1.
 func (e *Engine) loadView(ctx context.Context, name string, r remote.Remote, rec *receipt) (*remoteView, error) {
 	p, err := e.remoteFile(name, remoteViewFile)
 	if err != nil {
 		return nil, err
 	}
+	gen, want := rec.readTo()
 	// The remote must still hold the generation this machine last read:
 	// a folder replaced by another remote mustn't pass for this one.
-	if rec.Gen > 0 {
-		g, digest, err := readGen(ctx, r, rec.Gen)
+	if gen > 0 {
+		g, digest, err := readGen(ctx, r, gen)
 		if err != nil {
 			return nil, err
 		}
 		if g == nil {
-			return nil, fmt.Errorf("%w: generation %d is gone", ErrRemoteChanged, rec.Gen)
+			return nil, fmt.Errorf("%w: generation %d is gone", ErrRemoteChanged, gen)
 		}
-		if digest != rec.Digest {
-			return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, rec.Gen)
+		if digest != want {
+			return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, gen)
 		}
 	}
 	var v remoteView
-	if err := store.ReadJSON(p, &v); err == nil && v.Gen == rec.Gen && v.Digest == rec.Digest && v.Logs != nil && v.Docs != nil && v.Starts != nil {
+	if err := store.ReadJSON(p, &v); err == nil && v.Gen == gen && v.Digest == want && v.Logs != nil && v.Docs != nil && v.Starts != nil {
 		return &v, nil
 	}
 	nv := newView()
-	for n := int64(1); n <= rec.Gen; n++ {
+	for n := int64(1); n <= gen; n++ {
 		g, digest, err := readGen(ctx, r, n)
 		if err != nil {
 			return nil, err
@@ -878,8 +912,8 @@ func (e *Engine) loadView(ctx context.Context, name string, r remote.Remote, rec
 			return nil, err
 		}
 	}
-	if nv.Digest != rec.Digest {
-		return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, rec.Gen)
+	if nv.Digest != want {
+		return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, gen)
 	}
 	return nv, nil
 }

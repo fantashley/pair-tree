@@ -711,12 +711,31 @@ credited with its edits, the worktrees its events record. A push that would
 reach another project's worktree that way refuses, naming the references
 that led there: add that project to the selection (`--project=ID`) to
 publish it. `remote status` shows objects never pushed as `local only`.
-Pull still brings in everything the remote holds.
+
+**Pulling part of a remote.** A remote several projects push to holds
+more than you may want here. Pull takes the same selections, and brings
+in what they need the same way, leaving the rest on the remote for a
+later pull:
+
+```console
+$ pair-tree remote pull --project            # the project of the current folder
+$ pair-tree remote pull --thread thread_4h7d2k9m1x0q
+$ pair-tree remote pull --project --dry-run  # what it would bring in, and why
+$ pair-tree remote status
+remote shared: generation 7, pulled to 3, read to 7
+```
+
+A project can be named by an ID only the remote has. `remote status`
+shows what you left on the remote as `behind`; `pulled to` is the last
+generation pulled whole, `read to` the newest a selection read. A pull
+with no selection (or `--all`) brings in everything behind.
 
 What stays local: checkouts, sessions and their leases, open turns and
 tool windows, locks and caches, and anything mid-change. Push refuses
-while a revert, delete or rename is unfinished, and while the remote has
-history you haven't pulled (pull first). Remote objects are written once
+while a revert, delete or rename is unfinished, and while what it would
+publish over is behind the remote: it names those objects (pull them
+first). A selected push looks only at what it and the same selection's
+pull cover, so other projects' history on the remote doesn't stop it. Remote objects are written once
 and never changed, so a push interrupted anywhere is finished by running
 it again.
 
@@ -777,9 +796,13 @@ $ pair-tree remote auto --off      # turn it off
 An automatic push publishes what `remote push --project` would: the
 project's whole recorded history, not only what the pushed commits
 contain. `--git-remote NAME` (repeatable) watches only those Git remotes;
-`--project=ID` names another project. An automatic pull skips a remote
-that holds other projects' history it would bring in, unless you add
-`--pull-all`.
+`--project=ID` names another project. An automatic pull is a `remote
+pull --project` of the project: other projects' history stays on the
+remote, unless you add `--pull-all` (a whole pull). When an automatic
+push finds the project's history behind the remote, it pulls the project
+(and what the refusal named) and pushes again; it never brings in another
+project's worktrees that way, so a reference to one waits for a manual
+pull.
 
 There are no Git hooks or wrappers: whenever Pairtree syncs (`sync`, each
 `watch` tick, an agent's hooks) it checks whether the repository's

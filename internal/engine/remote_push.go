@@ -92,16 +92,22 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 			return nil, err
 		}
 	}
+	// 1. Read the remote: every generation, and for a selection the
+	// ownership index.
 	view, err := e.loadView(ctx, name, r, rec)
 	if err != nil {
 		return nil, err
 	}
-	res := &PushResult{Remote: name, Gen: view.Gen, DryRun: opts.DryRun}
-	// 1. Everything on the remote must be pulled first.
-	if ok, err := r.Exists(ctx, genKey(view.Gen+1)); err != nil {
+	readGen, _ := rec.readTo()
+	if _, err := fetchGens(ctx, r, view); err != nil {
 		return nil, err
-	} else if ok {
-		return nil, ErrRemoteAhead
+	}
+	res := &PushResult{Remote: name, Gen: view.Gen, DryRun: opts.DryRun}
+	var idx *ownerIndex
+	if !opts.Select.everything() {
+		if idx, err = e.loadOwners(ctx, name, r, view, opts.Jobs, nil, !opts.DryRun); err != nil {
+			return nil, err
+		}
 	}
 
 	// 2. A consistent snapshot, under the guard held exclusive.
@@ -127,11 +133,18 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 	}
 	res.Included = pub.inclusions()
 
-	// 3. Compare.
+	// 3. Compare: nothing it publishes over may be behind.
+	if err := e.checkNotBehind(db, view, rec, idx, opts.Select, pub); err != nil {
+		return nil, err
+	}
 	plan, err := e.planPush(db, view, rec, pub)
 	if err != nil {
 		return nil, err
 	}
+	// The receipt reads to the generation read, so the one this push
+	// creates is its next.
+	whole := view.Gen == readGen && readGen == rec.Gen
+	rec.setRead(view.Gen, view.Digest, whole)
 	if plan.empty() {
 		res.UpToDate = true
 		if !opts.DryRun {
@@ -231,7 +244,12 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 		return nil, err
 	}
 
-	// 5. The generation.
+	// 5. The generation, after the receipt reads to the one before it.
+	if view.Gen != readGen {
+		if err := e.saveReceipt(name, rec); err != nil {
+			return nil, err
+		}
+	}
 	g := &generation{Format: RemoteFormat, Gen: view.Gen + 1, Prev: view.Digest, Time: e.now(), Logs: plan.logs, Docs: plan.docs}
 	if len(plan.starts) > 0 {
 		g.Starts = map[string]string{}
@@ -289,10 +307,12 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 	return res, nil
 }
 
-// advanceReceipt records generation g, this machine's own, in rec: its
-// fields were this machine's, so they are agreed.
+// advanceReceipt records generation g, this machine's own and the next
+// after the receipt's read, in rec: its fields were this machine's, so
+// they are agreed. It is pulled to as well when everything before it was.
 func advanceReceipt(rec *receipt, g *generation, digest string) {
-	rec.Gen, rec.Digest = g.Gen, digest
+	read, _ := rec.readTo()
+	rec.setRead(g.Gen, digest, read == rec.Gen)
 	for k, d := range g.Docs {
 		rec.Agreed[k] = d
 	}
@@ -336,7 +356,7 @@ func (e *Engine) livePushIntent(name string, rec *receipt) (*pushIntent, error) 
 	if err := json.Unmarshal(in.Data, &g); err != nil || g.Gen != in.Gen {
 		return &in, nil // damaged: finishPush says so
 	}
-	if g.Gen != rec.Gen+1 || g.Prev != rec.Digest {
+	if read, digest := rec.readTo(); g.Gen != read+1 || g.Prev != digest {
 		return nil, nil
 	}
 	return &in, nil
@@ -388,7 +408,8 @@ func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, r
 	if err := json.Unmarshal(in.Data, &g); err != nil || g.Gen != in.Gen {
 		return nil, fmt.Errorf("%s is damaged: %v", p, err)
 	}
-	if g.Gen != rec.Gen+1 || g.Prev != rec.Digest {
+	read, readDigest := rec.readTo()
+	if g.Gen != read+1 || g.Prev != readDigest {
 		// The receipt is past it already.
 		return rec, e.removePushIntent(name)
 	}
@@ -398,13 +419,13 @@ func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, r
 		return nil, store.ErrPullPending
 	}
 	// The remote must be the one this machine last read.
-	if rec.Gen > 0 {
-		have, digest, err := readGen(ctx, r, rec.Gen)
+	if read > 0 {
+		have, digest, err := readGen(ctx, r, read)
 		if err != nil {
 			return nil, err
 		}
-		if have == nil || digest != rec.Digest {
-			return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, rec.Gen)
+		if have == nil || digest != readDigest {
+			return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, read)
 		}
 	}
 	have, err := remote.ReadAll(ctx, r, genKey(g.Gen))
@@ -432,10 +453,7 @@ func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, r
 		// Another machine took the number: nothing was published.
 		return rec, e.removePushIntent(name)
 	}
-	next := &receipt{Agreed: map[string]doc{}}
-	for k, d := range rec.Agreed {
-		next.Agreed[k] = d
-	}
+	next := rec.clone()
 	advanceReceipt(next, &g, sha(in.Data))
 	if err := e.saveReceipt(name, next); err != nil {
 		return nil, err

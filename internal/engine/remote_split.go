@@ -185,7 +185,7 @@ func diverged(local []localBatch, rem []viewBatch) bool {
 
 // planSplit plans the split of everything that diverged between db and
 // nv. Refusals go to ref.
-func (e *Engine) planSplit(db *localDB, nv *remoteView, rec *receipt, strict bool, ref *RemoteRefusal) (*split, error) {
+func (e *Engine) planSplit(db *localDB, nv *remoteView, rec *receipt, strict bool, ref *RemoteRefusal, only map[string]bool) (*split, error) {
 	sp := &split{members: map[string]bool{}, follow: map[string]bool{}, forked: map[string]string{}, keep: map[string]int{}, pseq: map[string]int64{},
 		wt: map[string]splitWT{}, th: map[string]string{}, stayed: map[string][]CheckoutRef{}, cuts: map[string][]viewBatch{}, moves: &journalMoves{}}
 
@@ -200,7 +200,7 @@ func (e *Engine) planSplit(db *localDB, nv *remoteView, rec *receipt, strict boo
 	slices.Sort(keys)
 	for _, k := range keys {
 		rem, onRemote := nv.Docs[k]
-		if !onRemote {
+		if !onRemote || only != nil && !only[k] {
 			continue
 		}
 		if diverged(db.logs[k], nv.Logs[k]) {

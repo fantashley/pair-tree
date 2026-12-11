@@ -3469,8 +3469,9 @@ version only a longer read). An interrupted push is the exception: an
 older version settles an intent only when it is the generation after
 `gen`, and drops any other, forgetting which published fields were this
 machine's. So before an older version opens the PairDB, finish every
-remote's interrupted push and pull with this one (`pair-tree remote
-push` or `pull` on each remote settles both).
+remote's interrupted push and pull with this one: `pair-tree remote pull
+NAME` on each remote settles both (a push refuses while a pull's journal
+waits).
 
 ### Push
 
@@ -4188,6 +4189,10 @@ are followed, and its own divergence or `owner`/`epoch` conflict seeds
 the split, which is planned again, until nothing more joins (a worktree
 of an allowed project rewritten in place because its local merge read a
 member's local-only state, and which diverged too, becomes a member).
+The project of a worktree in the split brings its alias log too, as if
+selected: its spans naming the worktree's local line must move to the
+fork, which a diverged alias log only gets when it is
+[combined](#diverged-commit-aliases).
 Settling, the busy checks and the
 replay checks run on the whole transaction, as planned again under the
 exclusive guard. The journal holds the plan as for any pull, so an

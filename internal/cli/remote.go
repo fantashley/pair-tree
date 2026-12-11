@@ -173,35 +173,8 @@ the remote.`,
 			if opts.Jobs < 1 {
 				return fmt.Errorf("--jobs must be at least 1")
 			}
-			sel := &opts.Select
-			bare := slices.Contains(projects, ".")
-			misplaced := func(arg string) bool {
-				_, err := a.eng.Remote(arg)
-				return strings.HasPrefix(arg, "proj_") && err != nil
-			}
-			if len(args) > 1 || len(args) == 1 && bare && misplaced(args[0]) {
-				if bare {
-					return fmt.Errorf("a project ID goes after an equals sign: --project=%s", args[len(args)-1])
-				}
-				return fmt.Errorf("push takes at most one remote name, got %d arguments", len(args))
-			}
-			sel.Threads = slices.Compact(slices.Sorted(slices.Values(sel.Threads)))
-			sel.Worktrees = slices.Compact(slices.Sorted(slices.Values(sel.Worktrees)))
-			chosen := len(projects)+len(sel.Threads)+len(sel.Worktrees) > 0
-			switch {
-			case sel.All && chosen:
-				return errors.New("--all publishes everything: give it alone, or a selection without it")
-			case !sel.All && !chosen:
-				return errors.New("push needs --all, or a selection: --project, --thread or --worktree")
-			}
-			for _, ref := range projects {
-				id, err := a.projectRef(cmd, ref)
-				if err != nil {
-					return err
-				}
-				if !slices.Contains(sel.Projects, id) {
-					sel.Projects = append(sel.Projects, id)
-				}
+			if err := a.selection(cmd, "push", &opts.Select, projects, args, true); err != nil {
+				return err
 			}
 			name, err := a.eng.RemoteName(optName(args))
 			if err != nil {
@@ -242,6 +215,42 @@ the remote.`,
 	return cmd
 }
 
+// selection checks and completes a push's or pull's selection: --all
+// alone, or projects (resolved), threads and worktrees; with needAll,
+// one of them must be given.
+func (a *app) selection(cmd *cobra.Command, op string, sel *engine.PushSelection, projects, args []string, needAll bool) error {
+	bare := slices.Contains(projects, ".")
+	misplaced := func(arg string) bool {
+		_, err := a.eng.Remote(arg)
+		return strings.HasPrefix(arg, "proj_") && err != nil
+	}
+	if len(args) > 1 || len(args) == 1 && bare && misplaced(args[0]) {
+		if bare {
+			return fmt.Errorf("a project ID goes after an equals sign: --project=%s", args[len(args)-1])
+		}
+		return fmt.Errorf("%s takes at most one remote name, got %d arguments", op, len(args))
+	}
+	sel.Threads = slices.Compact(slices.Sorted(slices.Values(sel.Threads)))
+	sel.Worktrees = slices.Compact(slices.Sorted(slices.Values(sel.Worktrees)))
+	chosen := len(projects)+len(sel.Threads)+len(sel.Worktrees) > 0
+	switch {
+	case sel.All && chosen:
+		return errors.New("--all is everything: give it alone, or a selection without it")
+	case needAll && !sel.All && !chosen:
+		return fmt.Errorf("%s needs --all, or a selection: --project, --thread or --worktree", op)
+	}
+	for _, ref := range projects {
+		id, err := a.projectRef(cmd, ref)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(sel.Projects, id) {
+			sel.Projects = append(sel.Projects, id)
+		}
+	}
+	return nil
+}
+
 // projectRef resolves --project's value: a project ID, or a folder in a
 // clone of the project.
 func (a *app) projectRef(cmd *cobra.Command, ref string) (string, error) {
@@ -269,12 +278,33 @@ func countBatches(logs map[string]int) string {
 
 func (a *app) remotePullCommand() *cobra.Command {
 	var opts engine.PullOptions
+	var projects []string
 	cmd := &cobra.Command{
-		Use:   "pull [NAME] [--fork] [--ours SPEC]... [--theirs SPEC]... [--dry-run]",
+		Use:   "pull [NAME] [--all | --project[=REF] | --thread T | --worktree W]... [--fork] [--ours SPEC]... [--theirs SPEC]... [--dry-run]",
 		Short: "Bring a remote's history into PairDB",
 		Long: `Bring in everything the remote NAME (the only remote if there is one) has
 that this machine hasn't pulled, as one transaction: new threads and
 worktrees, new batches of the ones here, and their changed fields.
+
+A selection brings in part of it, closed over what that history refers
+to, and leaves the rest on the remote for a later pull:
+
+  --project[=REF]  a project: its worktrees, its commit aliases and the
+                   threads that own or owned its worktrees. REF is a
+                   project ID (one here or on the remote) or a folder in
+                   a clone of it; a bare --project is the project of the
+                   current folder (write --project=ID, with the equals
+                   sign)
+  --thread T       a thread and the worktrees it owns or shares
+  --worktree W     a worktree
+
+They can be repeated and combined; --all, or none, pulls everything.
+What the selection refers to comes along: owners and the threads that
+changed a worktree's ownership, fork origins, merge sources, threads
+credited with its edits, worktrees whose heads its events record. A
+worktree of another project refuses the pull, naming the references
+that reached it: add that project to the selection. --dry-run lists
+every object and what brought it in.
 
 Pull refuses, changing nothing, when a thread's or worktree's log here
 and on the remote diverged, a field changed differently on both sides, or what it would
@@ -303,10 +333,13 @@ create a worktree in a clone of it, then mount the pulled worktrees.
 An interrupted pull blocks every other command until pull finishes it.
 
 Objects are downloaded --jobs at a time (16 by default).`,
-		Args: cobra.MaximumNArgs(1),
+		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if opts.Jobs < 1 {
 				return fmt.Errorf("--jobs must be at least 1")
+			}
+			if err := a.selection(cmd, "pull", &opts.Select, projects, args, false); err != nil {
+				return err
 			}
 			name, err := a.eng.RemoteName(optName(args))
 			if err != nil {
@@ -326,6 +359,13 @@ Objects are downloaded --jobs at a time (16 by default).`,
 				fmt.Fprintf(a.stdout, "%s has nothing new (generation %d)\n", name, res.Gen)
 				return nil
 			}
+			defer func() {
+				if res.DryRun {
+					for _, in := range res.Included {
+						fmt.Fprintf(a.stdout, "  %s: %s\n", in.Key, in.Why)
+					}
+				}
+			}()
 			verb := "pulled"
 			if res.DryRun {
 				verb = "would pull"
@@ -362,6 +402,11 @@ Objects are downloaded --jobs at a time (16 by default).`,
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&opts.Select.All, "all", false, "pull everything (as with no selection)")
+	cmd.Flags().StringArrayVar(&projects, "project", nil, "pull a project's history (`REF`: an ID or a folder; bare: the current folder's)")
+	cmd.Flags().Lookup("project").NoOptDefVal = "."
+	cmd.Flags().StringArrayVar(&opts.Select.Threads, "thread", nil, "pull a thread and the worktrees it owns or shares")
+	cmd.Flags().StringArrayVar(&opts.Select.Worktrees, "worktree", nil, "pull a worktree")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "plan the pull, changing nothing")
 	cmd.Flags().BoolVar(&opts.Fork, "fork", false, "split diverged logs: this machine's line becomes forks")
 	cmd.Flags().StringArrayVar(&opts.Ours, "ours", nil, "keep this machine's value of a conflicting field (ID.FIELD, ID or all)")
@@ -392,7 +437,11 @@ remote and writes nothing.`,
 			if a.json {
 				return a.printJSON(res)
 			}
-			fmt.Fprintf(a.stdout, "remote %s: generation %d, pulled to %d\n", name, res.Gen, res.Pulled)
+			if res.Read > res.Pulled {
+				fmt.Fprintf(a.stdout, "remote %s: generation %d, pulled to %d, read to %d\n", name, res.Gen, res.Pulled, res.Read)
+			} else {
+				fmt.Fprintf(a.stdout, "remote %s: generation %d, pulled to %d\n", name, res.Gen, res.Pulled)
+			}
 			if res.Pending != "" {
 				fmt.Fprintf(a.stdout, "an interrupted pull from %s: run pair-tree remote pull\n", res.Pending)
 			}
@@ -442,7 +491,11 @@ func (a *app) remoteError(err error) error {
 		}
 	}
 	if len(ref.Crossing) > 0 {
-		a.diag("add that project (--project=ID) or worktree (--worktree W) to the selection to publish it")
+		verb := "publish"
+		if ref.Op == "pull" {
+			verb = "bring it in"
+		}
+		a.diag("add that project (--project=ID) or worktree (--worktree W) to the selection to %s", verb)
 	}
 	if ref.Op == "pull" && len(ref.Diverged) > 0 {
 		a.diag("pair-tree remote pull --fork keeps both lines: this machine's becomes forks")

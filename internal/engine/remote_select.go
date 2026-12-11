@@ -252,15 +252,17 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection) (*
 }
 
 // remoteReach returns the highest record sequence of the log lk the
-// remote holds, or -1 when the remote's log isn't a prefix of this
-// machine's (push then refuses it as diverged).
+// remote holds as this machine does, or -1 when the two logs diverged
+// (push then refuses it as diverged).
 func (s *selector) remoteReach(lk string) (int64, error) {
 	if r, ok := s.reach[lk]; ok {
 		return r, nil
 	}
 	rem, local := s.view.Logs[lk], s.db.logs[lk]
 	var r int64 = -1
-	same := batchPrefix(rem, local)
+	// The remote's log is a prefix of this one, or extends it (this
+	// machine is behind on it): the records both hold are one history.
+	same := batchPrefix(rem, local) || localPrefix(local, rem)
 	if kind, id, _ := parseLogKey(lk); same && kind == objWorktree {
 		// The same history starts from the same state.
 		p, err := s.e.worktreePath(id, StartFile)
@@ -275,7 +277,7 @@ func (s *selector) remoteReach(lk string) (int64, error) {
 	}
 	if same {
 		r = 0
-		for _, b := range local[:len(rem)] {
+		for _, b := range local[:min(len(rem), len(local))] {
 			for _, raw := range b.Records {
 				var rec struct {
 					Seq int64 `json:"seq"`

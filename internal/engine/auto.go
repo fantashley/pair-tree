@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -680,70 +679,6 @@ func (e *Engine) lockExclusive(ctx context.Context, a *AutoConsent) (*store.Lock
 		return nil, ErrGuardBusy
 	}
 	return ex, err
-}
-
-// checkScope refuses a pull plan that writes another project's history
-// than opts.Scope's.
-func checkScope(plan *pullPlan, db *localDB, nv *remoteView, opts PullOptions) error {
-	if opts.Scope == "" || plan == nil || plan.journal == nil {
-		return nil
-	}
-	j := plan.journal
-	docs := map[string]json.RawMessage{}
-	for _, d := range j.Docs {
-		docs[d.Key] = d.Doc
-	}
-	projectOf := func(k, id string) string {
-		var w struct {
-			Project string `json:"project"`
-		}
-		if d, ok := docs[k]; ok && json.Unmarshal(d, &w) == nil && w.Project != "" {
-			return w.Project
-		}
-		if d, ok := nv.Docs[k]; ok {
-			if raw, ok := d["project"]; ok && json.Unmarshal(raw, &w.Project) == nil && w.Project != "" {
-				return w.Project
-			}
-		}
-		if lw := db.worktrees[id]; lw != nil {
-			return lw.Project
-		}
-		return ""
-	}
-	out := map[string]bool{}
-	check := func(k string) {
-		kind, id, err := parseObjectKey(k)
-		if err != nil {
-			out[k] = true
-			return
-		}
-		switch kind {
-		case objProject:
-			if id != opts.Scope {
-				out[k] = true
-			}
-		case objWorktree:
-			if projectOf(k, id) != opts.Scope {
-				out[k] = true
-			}
-		}
-	}
-	for wt := range j.Starts {
-		check(worktreeKey(wt))
-	}
-	for _, l := range j.Logs {
-		check(objectOfLog(l.Key))
-	}
-	for k := range docs {
-		check(k)
-	}
-	if len(j.Forks) > 0 || j.Moves != nil {
-		out["forks"] = true
-	}
-	if len(out) == 0 {
-		return nil
-	}
-	return &RemoteRefusal{Op: "pull", Scope: slices.Sorted(mapsKeys(out))}
 }
 
 // recoverAutoPull is the store's PullRecovery: it finishes an automatic

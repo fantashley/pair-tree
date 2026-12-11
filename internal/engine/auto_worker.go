@@ -787,12 +787,12 @@ func remedy(err error) string {
 		return "pair-tree remote pull --fork splits what diverged"
 	case errors.As(err, &ref) && len(ref.Conflicts) > 0:
 		return "pair-tree remote pull --ours or --theirs settles the fields"
+	case errors.As(err, &ref) && len(ref.Crossing) > 0 && ref.Op == "pull":
+		return "pull those projects with pair-tree remote pull --project=ID, or let automatic pulls bring in everything with pair-tree remote auto --pull-all"
 	case errors.As(err, &ref) && len(ref.Crossing) > 0:
 		return "push those projects with pair-tree remote push --project=ID"
-	case errors.As(err, &ref) && len(ref.Scope) > 0:
-		return "pair-tree remote pull brings in everything, or pair-tree remote auto --pull-all lets automatic pulls do so"
 	case errors.Is(err, ErrRemoteAhead):
-		return "pair-tree remote pull, or pair-tree remote auto --pull"
+		return "pair-tree remote pull --project=ID (with what it names), or pair-tree remote auto --pull"
 	}
 	return ""
 }
@@ -832,16 +832,28 @@ func (e *Engine) runTransfer(ctx context.Context, m *AutoMapping, req *AutoReque
 			return nil
 		}}
 	}
-	pull := func() (*PullResult, error) {
+	// pull pulls the project (everything with --pull-all), and the
+	// objects a push refusal named.
+	pull := func(behind []string) (*PullResult, error) {
 		opts := PullOptions{Auto: consent(DirPull)}
 		if !m.PullAll {
-			opts.Scope = m.Project
+			opts.Select = PushSelection{Projects: []string{m.Project}}
+			opts.Allow = []string{m.Project}
+			for _, k := range behind {
+				switch kind, id, err := parseObjectKey(k); {
+				case err != nil:
+				case kind == objThread:
+					opts.Select.Threads = append(opts.Select.Threads, id)
+				case kind == objWorktree:
+					opts.Select.Worktrees = append(opts.Select.Worktrees, id)
+				}
+			}
 		}
 		return e.RemotePull(ctx, m.Remote, opts)
 	}
 	var held time.Duration
 	if dir == DirPull {
-		res, err := pull()
+		res, err := pull(nil)
 		if res != nil {
 			held = res.Held
 		}
@@ -855,7 +867,12 @@ func (e *Engine) runTransfer(ctx context.Context, m *AutoMapping, req *AutoReque
 	}
 	res, err := push()
 	if errors.Is(err, ErrRemoteAhead) && m.Pull {
-		pres, perr := pull()
+		var behind *RemoteBehindError
+		var keys []string
+		if errors.As(err, &behind) {
+			keys = behind.Keys
+		}
+		pres, perr := pull(keys)
 		if pres != nil {
 			held += pres.Held
 		}
