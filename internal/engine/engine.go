@@ -33,7 +33,9 @@ type Engine struct {
 	// stop it as a crash would). Tests set it. Names: "commits" (recording
 	// the commits made in a checkout, once HEAD has moved), and a
 	// handover's steps ("handover-commit" … "handover-clear"), which
-	// leave it interrupted.
+	// leave it interrupted. At "owners-local" (before the ownership index
+	// reads this machine's copies of a thread's batches) a test may change
+	// the log instead, returning nil.
 	Fail func(name string) error
 	// clone, if set, replaces the system's file cloning in mounts (see
 	// cloneFunc). Tests set it.

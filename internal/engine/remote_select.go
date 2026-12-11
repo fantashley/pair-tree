@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -121,7 +122,7 @@ type selector struct {
 	allowed map[string]bool // projects a reference may add worktrees of
 	queue   []string
 	reach   map[string]int64            // log → the highest seq the remote holds; -1 when it diverged
-	events  map[string][]Event          // thread → its events
+	reverts map[string]*threadReverts   // thread → its revert events
 	binds   map[string]map[string]int64 // worktree → commit\x00path\x00seq → the commit record's seq
 	// changes maps a worktree to the threads with ownership changes
 	// naming it that the remote doesn't hold.
@@ -155,7 +156,7 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection) (*
 		ref:     &RemoteRefusal{Op: "push"},
 		allowed: map[string]bool{},
 		reach:   map[string]int64{},
-		events:  map[string][]Event{},
+		reverts: map[string]*threadReverts{},
 		binds:   map[string]map[string]int64{},
 		crossed: map[string]bool{},
 	}
@@ -194,22 +195,25 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection) (*
 		// Threads whose events recorded one of them as owned: the
 		// worktrees' earlier conversations.
 		for _, t := range slices.Sorted(mapsKeys(db.threads)) {
-			evs, err := s.threadEvents(t)
-			if err != nil {
-				return nil, err
-			}
-		events:
-			for _, ev := range evs {
+			err := eachRecord(db.logs[threadKey(t)], func(raw json.RawMessage) error {
+				var ev Event
+				if err := json.Unmarshal(raw, &ev); err != nil {
+					return fmt.Errorf("%s: %w", threadKey(t), err)
+				}
 				if ownershipChange(ev) && mine[ev.Worktree] {
 					root(threadKey(t))
-					break
+					return errStopScan
 				}
 				for w := range ev.Heads {
 					if mine[w] {
 						root(threadKey(t))
-						break events
+						return errStopScan
 					}
 				}
+				return nil
+			})
+			if err != nil && !errors.Is(err, errStopScan) {
+				return nil, err
 			}
 		}
 	}
@@ -276,17 +280,9 @@ func (s *selector) remoteReach(lk string) (int64, error) {
 		same = s.view.Starts[id] == sha(data)
 	}
 	if same {
-		r = 0
-		for _, b := range local[:min(len(rem), len(local))] {
-			for _, raw := range b.Records {
-				var rec struct {
-					Seq int64 `json:"seq"`
-				}
-				if err := json.Unmarshal(raw, &rec); err != nil {
-					return 0, fmt.Errorf("%s: %w", lk, err)
-				}
-				r = max(r, rec.Seq)
-			}
+		var err error
+		if r, err = maxSeq(lk, local[:min(len(rem), len(local))]); err != nil {
+			return 0, err
 		}
 	}
 	s.reach[lk] = r
@@ -354,22 +350,34 @@ func (s *selector) newBatches(lk string) []localBatch {
 	return local[len(rem):]
 }
 
-func (s *selector) threadEvents(t string) ([]Event, error) {
-	if evs, ok := s.events[t]; ok {
-		return evs, nil
+// threadReverts is what revertEvent needs of a thread's events: its
+// revert events' numbers and heads, in order, and its last event.
+type threadReverts struct {
+	reverts []Event // Seq and Heads only
+	last    int64
+}
+
+func (s *selector) threadReverts(t string) (*threadReverts, error) {
+	if tr, ok := s.reverts[t]; ok {
+		return tr, nil
 	}
-	var evs []Event
-	for _, b := range s.db.logs[threadKey(t)] {
-		for _, raw := range b.Records {
-			var ev Event
-			if err := json.Unmarshal(raw, &ev); err != nil {
-				return nil, fmt.Errorf("%s: %w", threadKey(t), err)
-			}
-			evs = append(evs, ev)
+	tr := &threadReverts{}
+	err := eachRecord(s.db.logs[threadKey(t)], func(raw json.RawMessage) error {
+		var ev Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			return fmt.Errorf("%s: %w", threadKey(t), err)
 		}
+		if ev.Kind == EventRevert {
+			tr.reverts = append(tr.reverts, Event{Seq: ev.Seq, Kind: ev.Kind, Heads: ev.Heads})
+		}
+		tr.last = max(tr.last, ev.Seq)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	s.events[t] = evs
-	return evs, nil
+	s.reverts[t] = tr
+	return tr, nil
 }
 
 // docChanged reports whether the push publishes k's document.
@@ -437,52 +445,50 @@ func (s *selector) followWorktree(k, id string) error {
 			}
 		}
 	}
-	for _, b := range s.newBatches(k) {
-		for _, raw := range b.Records {
-			var r struct {
-				Seq    int64      `json:"seq"`
-				Thread string     `json:"thread"`
-				Event  *int64     `json:"event"`
-				Src    *StateRef  `json:"src"`
-				Base   *MergeBase `json:"base"`
-				Origin string     `json:"origin"`
-				Undo   []int64    `json:"undo"`
-			}
-			if err := json.Unmarshal(raw, &r); err != nil {
-				return fmt.Errorf("%s: %w", k, err)
-			}
-			if r.Src != nil && r.Src.Worktree != id {
-				if err := s.refer(k, worktreeKey(r.Src.Worktree), r.Src.Seq, refReplay, fmt.Sprintf("a source in %s seq %d", k, r.Seq)); err != nil {
-					return err
-				}
-			}
-			if r.Base != nil && r.Base.State != nil && r.Base.State.Worktree != id {
-				if err := s.refer(k, worktreeKey(r.Base.State.Worktree), r.Base.State.Seq, refReplay, fmt.Sprintf("a merge base in %s seq %d", k, r.Seq)); err != nil {
-					return err
-				}
-			}
-			if r.Thread != "" {
-				var ev int64
-				if r.Event != nil {
-					ev = *r.Event
-				}
-				desc := fmt.Sprintf("a credit in %s seq %d", k, r.Seq)
-				if r.Origin == OriginRevert && len(r.Undo) == 0 {
-					// Restored files travel with the revert that
-					// restored them.
-					at, err := s.revertEvent(r.Thread, id, r.Seq)
-					if err != nil {
-						return err
-					}
-					ev, desc = max(ev, at), fmt.Sprintf("a revert in %s seq %d", k, r.Seq)
-				}
-				if err := s.refer(k, threadKey(r.Thread), ev, refCredit, desc); err != nil {
-					return err
-				}
+	return eachRecord(s.newBatches(k), func(raw json.RawMessage) error {
+		var r struct {
+			Seq    int64      `json:"seq"`
+			Thread string     `json:"thread"`
+			Event  *int64     `json:"event"`
+			Src    *StateRef  `json:"src"`
+			Base   *MergeBase `json:"base"`
+			Origin string     `json:"origin"`
+			Undo   []int64    `json:"undo"`
+		}
+		if err := json.Unmarshal(raw, &r); err != nil {
+			return fmt.Errorf("%s: %w", k, err)
+		}
+		if r.Src != nil && r.Src.Worktree != id {
+			if err := s.refer(k, worktreeKey(r.Src.Worktree), r.Src.Seq, refReplay, fmt.Sprintf("a source in %s seq %d", k, r.Seq)); err != nil {
+				return err
 			}
 		}
-	}
-	return nil
+		if r.Base != nil && r.Base.State != nil && r.Base.State.Worktree != id {
+			if err := s.refer(k, worktreeKey(r.Base.State.Worktree), r.Base.State.Seq, refReplay, fmt.Sprintf("a merge base in %s seq %d", k, r.Seq)); err != nil {
+				return err
+			}
+		}
+		if r.Thread != "" {
+			var ev int64
+			if r.Event != nil {
+				ev = *r.Event
+			}
+			desc := fmt.Sprintf("a credit in %s seq %d", k, r.Seq)
+			if r.Origin == OriginRevert && len(r.Undo) == 0 {
+				// Restored files travel with the revert that
+				// restored them.
+				at, err := s.revertEvent(r.Thread, id, r.Seq)
+				if err != nil {
+					return err
+				}
+				ev, desc = max(ev, at), fmt.Sprintf("a revert in %s seq %d", k, r.Seq)
+			}
+			if err := s.refer(k, threadKey(r.Thread), ev, refCredit, desc); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (s *selector) followThread(k, id string) error {
@@ -494,69 +500,65 @@ func (s *selector) followThread(k, id string) error {
 			return err
 		}
 	}
-	for _, b := range s.newBatches(k) {
-		for _, raw := range b.Records {
-			var ev Event
-			if err := json.Unmarshal(raw, &ev); err != nil {
-				return fmt.Errorf("%s: %w", k, err)
+	return eachRecord(s.newBatches(k), func(raw json.RawMessage) error {
+		var ev Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			return fmt.Errorf("%s: %w", k, err)
+		}
+		at := fmt.Sprintf("%s event %d", k, ev.Seq)
+		for _, w := range slices.Sorted(mapsKeys(ev.Heads)) {
+			if err := s.refer(k, worktreeKey(w), ev.Heads[w], refHead, "the heads of "+at); err != nil {
+				return err
 			}
-			at := fmt.Sprintf("%s event %d", k, ev.Seq)
-			for _, w := range slices.Sorted(mapsKeys(ev.Heads)) {
-				if err := s.refer(k, worktreeKey(w), ev.Heads[w], refHead, "the heads of "+at); err != nil {
+		}
+		if ev.Worktree != "" && ev.Head != nil {
+			if err := s.refer(k, worktreeKey(ev.Worktree), *ev.Head, refHead, "the head of "+at); err != nil {
+				return err
+			}
+		}
+		for _, w := range ownedBy(ev) {
+			if err := s.refer(k, worktreeKey(w), 0, refOwnership, "an ownership change in "+at); err != nil {
+				return err
+			}
+		}
+		for _, o := range []string{ev.From, ev.To} {
+			// A copy without a head is no ownership change: its
+			// handover's other thread stays an ID.
+			if o != "" && ownershipChange(ev) {
+				if err := s.refer(k, threadKey(o), 0, refOwnership, "a handover in "+at); err != nil {
 					return err
-				}
-			}
-			if ev.Worktree != "" && ev.Head != nil {
-				if err := s.refer(k, worktreeKey(ev.Worktree), *ev.Head, refHead, "the head of "+at); err != nil {
-					return err
-				}
-			}
-			for _, w := range ownedBy(ev) {
-				if err := s.refer(k, worktreeKey(w), 0, refOwnership, "an ownership change in "+at); err != nil {
-					return err
-				}
-			}
-			for _, o := range []string{ev.From, ev.To} {
-				// A copy without a head is no ownership change: its
-				// handover's other thread stays an ID.
-				if o != "" && ownershipChange(ev) {
-					if err := s.refer(k, threadKey(o), 0, refOwnership, "a handover in "+at); err != nil {
-						return err
-					}
 				}
 			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 func (s *selector) followProject(k, id string) error {
 	if !s.pub.aliases[id] {
 		return nil
 	}
-	for _, b := range s.newBatches(aliasesKey(id)) {
-		for _, raw := range b.Records {
-			var a CommitAlias
-			if err := json.Unmarshal(raw, &a); err != nil {
-				return fmt.Errorf("%s: %w", aliasesKey(id), err)
-			}
-			for _, path := range slices.Sorted(mapsKeys(a.Paths)) {
-				for _, sp := range a.Paths[path] {
-					if sp.Worktree == "" {
-						continue
-					}
-					pos, err := s.binding(sp, path)
-					if err != nil {
-						return err
-					}
-					if err := s.refer(k, worktreeKey(sp.Worktree), pos, refHead, fmt.Sprintf("an alias of %s in %s", a.To, aliasesKey(id))); err != nil {
-						return err
-					}
+	return eachRecord(s.newBatches(aliasesKey(id)), func(raw json.RawMessage) error {
+		var a CommitAlias
+		if err := json.Unmarshal(raw, &a); err != nil {
+			return fmt.Errorf("%s: %w", aliasesKey(id), err)
+		}
+		for _, path := range slices.Sorted(mapsKeys(a.Paths)) {
+			for _, sp := range a.Paths[path] {
+				if sp.Worktree == "" {
+					continue
+				}
+				pos, err := s.binding(sp, path)
+				if err != nil {
+					return err
+				}
+				if err := s.refer(k, worktreeKey(sp.Worktree), pos, refHead, fmt.Sprintf("an alias of %s in %s", a.To, aliasesKey(id))); err != nil {
+					return err
 				}
 			}
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // binding returns the sequence of the commit record that binds an alias
@@ -569,22 +571,24 @@ func (s *selector) binding(sp AliasSpan, path string) (int64, error) {
 	m, ok := s.binds[sp.Worktree]
 	if !ok {
 		m = map[string]int64{}
-		for _, b := range s.db.logs[worktreeKey(sp.Worktree)] {
-			for _, raw := range b.Records {
-				var r CommitRecord
-				if err := json.Unmarshal(raw, &r); err != nil {
-					return 0, fmt.Errorf("%s: %w", worktreeKey(sp.Worktree), err)
-				}
-				if r.Kind != KindCommit {
-					continue
-				}
-				for p, seq := range r.Paths {
-					key := r.Commit + "\x00" + p + "\x00" + fmt.Sprint(seq)
-					if _, seen := m[key]; !seen {
-						m[key] = r.Seq
-					}
+		err := eachRecord(s.db.logs[worktreeKey(sp.Worktree)], func(raw json.RawMessage) error {
+			var r CommitRecord
+			if err := json.Unmarshal(raw, &r); err != nil {
+				return fmt.Errorf("%s: %w", worktreeKey(sp.Worktree), err)
+			}
+			if r.Kind != KindCommit {
+				return nil
+			}
+			for p, seq := range r.Paths {
+				key := r.Commit + "\x00" + p + "\x00" + fmt.Sprint(seq)
+				if _, seen := m[key]; !seen {
+					m[key] = r.Seq
 				}
 			}
+			return nil
+		})
+		if err != nil {
+			return 0, err
 		}
 		s.binds[sp.Worktree] = m
 	}
@@ -618,18 +622,20 @@ func (s *selector) indexChanges() error {
 	for _, t := range slices.Sorted(mapsKeys(s.db.threads)) {
 		k := threadKey(t)
 		local := s.db.logs[k]
-		for _, b := range local[commonPrefix(local, s.view.Logs[k]):] {
-			for _, raw := range b.Records {
-				var ev Event
-				if err := json.Unmarshal(raw, &ev); err != nil {
-					return fmt.Errorf("%s: %w", k, err)
-				}
-				for _, w := range ownedBy(ev) {
-					if !slices.Contains(s.changes[w], t) {
-						s.changes[w] = append(s.changes[w], t)
-					}
+		err := eachRecord(local[commonPrefix(local, s.view.Logs[k]):], func(raw json.RawMessage) error {
+			var ev Event
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				return fmt.Errorf("%s: %w", k, err)
+			}
+			for _, w := range ownedBy(ev) {
+				if !slices.Contains(s.changes[w], t) {
+					s.changes[w] = append(s.changes[w], t)
 				}
 			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 	}
 	return nil
@@ -639,18 +645,14 @@ func (s *selector) indexChanges() error {
 // whose edit in worktree w is at seq: its first revert event whose heads
 // give w at seq or later, else its last event.
 func (s *selector) revertEvent(t, w string, seq int64) (int64, error) {
-	evs, err := s.threadEvents(t)
+	tr, err := s.threadReverts(t)
 	if err != nil {
 		return 0, err
 	}
-	var last int64
-	for _, ev := range evs {
-		if ev.Kind == EventRevert {
-			if h, ok := ev.Heads[w]; ok && h >= seq {
-				return ev.Seq, nil
-			}
+	for _, ev := range tr.reverts {
+		if h, ok := ev.Heads[w]; ok && h >= seq {
+			return ev.Seq, nil
 		}
-		last = max(last, ev.Seq)
 	}
-	return last, nil
+	return tr.last, nil
 }

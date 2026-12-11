@@ -3631,8 +3631,10 @@ steps 2 and 3 to the objects it publishes.
    index](#pull-selections) up to the last generation.
 2. **Snapshot**, holding the blob guard exclusive (gc's lock: no lock set
    is held anywhere, so no operation is half done): every published
-   thread, worktree and project document and every complete batch of every
-   log, read into memory. It refuses, naming them, when a thread has an
+   thread, worktree and project document, and every complete batch of
+   every log by its ID, digest, record count and offsets (its records are
+   read again when a step needs them: [Staging](#staging), Memory). It
+   refuses, naming them, when a thread has an
    unfinished revert, delete or rename, or a worktree a pending owner event
    or a reservation: finish those first. Then it releases the guard and
    takes it shared, so gc can't delete the blobs it reads; a delete and a
@@ -4055,8 +4057,37 @@ file contents never enter memory, and the journal names its payloads
 instead of holding them. What still grows with the number of objects
 rather than their size: the remote's view and the ownership index (IDs and
 digests), and the snapshot of local history that push, pull and status
-take (every local log's records), which is PairDB-wide and not read on
-demand yet (Later).
+take, which is PairDB-wide but holds no records.
+
+**The local snapshot.** Push (step 2), pull (each plan) and status read
+every local log once, a batch at a time, keeping per batch only its ID,
+its digest (computed as for its remote object), its record count and its
+offsets in the log. Status needs nothing more. What reads records reads
+them again from the log, a run of batches in one pass and one batch in
+memory at a time: the common prefix's highest sequence, a selection's
+ownership changes and references, the ownership index's local batches,
+the blobs push uploads, the split's mapped and rewritten batches, an
+alias log's combination, and each batch object push uploads, made in its
+upload task (`--jobs` at a time). Every batch read again must be the one
+the snapshot named: the same ID, offsets, record count and digest. Only a
+split (a pull of any remote), a thread delete or gc can change a complete
+batch, and each holds the blob guard, so under the exclusive guard the
+check never fails but for damage. Push plans, compares and uploads after
+releasing it: a batch changed since fails the push before it creates a
+generation ("PairDB changed during the push: run it again"), and an
+append since is not published by it (the next push publishes it). A
+pull's plan without locks plans again on such a change (its retries are
+bounded), and the plan under the guard decides; the ownership index,
+built before it, takes the batches it can't read here again from the
+remote (they are the same batches). What planners keep
+besides is derived and compact: the selection's per-thread revert
+events (number and heads) and per-worktree commit bindings, the split's
+per-worktree commit bindings (the first and last batch holding each),
+and a forked worktree's prefix writes that still hold at the split point
+(those a moving record or alias span may bind: at most one per edit of
+the prefix, usually far fewer). A split's forked thread is the exception:
+its copied events are one batch, so one such thread's events are held
+while its fork is made.
 
 ### Divergence
 
@@ -5012,9 +5043,7 @@ shared remote needn't refuse other projects' history); sharing threads with othe
 audience, so a generation chain never names what its readers can't read,
 with the backend's own access control); claims that stop two people writing
 one worktree before they diverge; settling diverged project alias logs;
-a snapshot of local history for push, pull and status that reads each
-log's records on demand instead of holding them; remote garbage
-collection; and live
+remote garbage collection; and live
 collaboration, which needs notifications that a generation chain alone
 doesn't give.
 

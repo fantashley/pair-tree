@@ -75,7 +75,8 @@ history follows its code: pushed after a code push, pulled (its project
 only) after a fetch,
 when turned on per project and machine (`remote auto`, #92, done; off by
 default), and a pull streams its downloads through a staging folder
-(#80, done). The rest are
+(#80, done), and push, pull and status read local history's records on
+demand (#101, done). The rest are
 follow-up issues: other backends #84, remote gc and
 delete propagation #79,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
@@ -1919,6 +1920,38 @@ Staged pulls (#80), `internal/engine/remote_stage.go`; DESIGN.md,
   heap while pulling 48 MiB of events, a forged alias batch refused
   before any journal (import and fast-forward), a truncated staged blob
   downloaded again).
+
+On-demand local history (#101), `internal/engine/remote.go`; DESIGN.md,
+"Staging", The local snapshot:
+
+* `localBatch{ID, SHA, Count, Start, End, log}` holds no records:
+  `readLog` streams a log once for the digests. `readBatches(bs, fn(i,
+  recs))` reads a run of a snapshot's batches again (one
+  `store.Log.ReadRange(from, to, fn)` pass per contiguous run: only that
+  range is read, never the tail) and checks each against the snapshot
+  (ID, offsets, count, digest), else `errLocalChanged`; `eachRecord`,
+  `eachEvent`, `maxSeq`; `errStopScan` ends a scan early. Use
+  `recordCount` / `Count`, never the records, for counts.
+* Push: `RemotePush` wraps `remotePush` and turns `errLocalChanged` into
+  `ErrPushChanged` (wrapping both); `localBatchObject(b)` makes a batch's
+  object in its upload task. Pull: the unlocked plan plans again on
+  `errLocalChanged` (counted against `maxRetries`); under the guard it is
+  damage. `loadOwners` (before both) downloads the batches it couldn't
+  read here again (`Engine.Fail` point `owners-local` lets a test change
+  the log first).
+* Planners keep compact indexes only: `selector.reverts`
+  (`threadReverts`: revert events' seq and heads, the last seq; the old
+  `threadEvents` cache is gone), `split.bindings` (per worktree, commit
+  bindings → first and last batch, used by `commitBinding`),
+  `prefixWrites(start, atP, bs)` (only the writes that still hold at the
+  split point); `planRewrites` maps twice (find the first changed batch,
+  then map, encode and stage from it). A split's thread fork still holds
+  that thread's events (its copies are one batch).
+* Tests: `remote_snapshot_test.go` (`heapGrowth`, `bigThread`: the heap
+  of a selected and a whole push, status, a selected and a whole pull
+  with 48 MiB of local events; an append after the snapshot; a batch
+  replaced, cut or removed before upload; a log cut while the ownership
+  index reads it), `TestLogReadRange`.
 
 ## How to work
 

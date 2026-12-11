@@ -640,6 +640,54 @@ func TestLogReadBatchesFrom(t *testing.T) {
 	}
 }
 
+func TestLogReadRange(t *testing.T) {
+	_, l, held := newLog(t)
+	if err := l.ReadRange(0, 0, func(Batch) error { return nil }); err != nil {
+		t.Errorf("missing log, empty range: %v", err)
+	}
+	if err := l.ReadRange(0, 5, func(Batch) error { return nil }); !errors.Is(err, ErrLogCorrupt) {
+		t.Errorf("missing log to 5: %v", err)
+	}
+	b1 := appendN(t, l, held, "b_1", 2, "x")
+	b2 := appendN(t, l, held, "b_2", 1, "y")
+	b3 := appendN(t, l, held, "b_3", 3, "z")
+	ids := func(from, to int64) ([]string, error) {
+		var out []string
+		err := l.ReadRange(from, to, func(b Batch) error {
+			out = append(out, b.ID)
+			return nil
+		})
+		return out, err
+	}
+	for _, c := range []struct {
+		from, to int64
+		want     string
+	}{{0, b1.End, "b_1"}, {b1.End, b3.End, "b_2 b_3"}, {b2.End, b2.End, ""}, {0, b3.End, "b_1 b_2 b_3"}} {
+		got, err := ids(c.from, c.to)
+		if err != nil || strings.Join(got, " ") != c.want {
+			t.Errorf("%d to %d: %v, %v; want %s", c.from, c.to, got, err, c.want)
+		}
+	}
+	// A range that isn't batches, or past the end: corrupt.
+	data, _ := os.ReadFile(l.Path())
+	second := int64(strings.IndexByte(string(data), '\n') + 1)
+	for _, r := range [][2]int64{{0, second}, {0, b1.End - 1}, {second, b1.End}, {b2.End, b2.End - 1}, {0, b3.End + 1}, {b1.End + 2, b2.End}} {
+		if _, err := ids(r[0], r[1]); !errors.Is(err, ErrLogCorrupt) {
+			t.Errorf("%d to %d: %v", r[0], r[1], err)
+		}
+	}
+	// What follows the range isn't read: a torn append after it.
+	f, err := os.OpenFile(l.Path(), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString(`{"batch":"b_4","x":`)
+	f.Close()
+	if got, err := ids(b1.End, b2.End); err != nil || strings.Join(got, " ") != "b_2" {
+		t.Errorf("before a torn tail: %v, %v", got, err)
+	}
+}
+
 func TestLogTruncate(t *testing.T) {
 	_, l, held := newLog(t)
 	if err := l.Truncate(held, 0); err != nil {

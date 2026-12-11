@@ -69,6 +69,16 @@ func (p *pushPlan) empty() bool {
 // selection, to the remote named name: see docs/DESIGN.md, "Push" and
 // "Push selections".
 func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) (*PushResult, error) {
+	res, err := e.remotePush(ctx, name, opts)
+	if errors.Is(err, errLocalChanged) && !errors.Is(err, ErrPushChanged) {
+		// A batch the snapshot named was cut or removed since (a split,
+		// a delete): what the push planned can't be published.
+		err = fmt.Errorf("%w: %w", ErrPushChanged, err)
+	}
+	return res, err
+}
+
+func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) (*PushResult, error) {
 	_, r, unlock, err := e.autoSession(ctx, name, opts.Auto)
 	if err != nil {
 		return nil, err
@@ -230,7 +240,7 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 	}
 	for _, k := range slices.Sorted(mapsKeys(plan.records)) {
 		for _, b := range plan.records[k] {
-			ups = append(ups, upload{batchKey(k, b.ID), func() ([]byte, error) { return batchObject(b.ID, b.Records) }})
+			ups = append(ups, upload{batchKey(k, b.ID), func() ([]byte, error) { return localBatchObject(b) }})
 		}
 	}
 	err = transfer(ctx, jobs, ups, func(ctx context.Context, u upload) error {
@@ -657,10 +667,13 @@ func (e *Engine) planPush(db *localDB, view *remoteView, rec *receipt, pub *publ
 		plan.logs[k] = gl
 		plan.records[k] = add
 		if kind, _, _ := parseLogKey(k); kind == objWorktree {
-			for _, b := range add {
-				if err := recordHashes(b.Records, plan.blobs); err != nil {
-					return nil, fmt.Errorf("%s: %w", k, err)
+			if err := readBatches(add, func(_ int, recs []json.RawMessage) error {
+				if err := recordHashes(recs, plan.blobs); err != nil {
+					return fmt.Errorf("%s: %w", k, err)
 				}
+				return nil
+			}); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -729,6 +742,18 @@ func (e *Engine) planPush(db *localDB, view *remoteView, rec *receipt, pub *publ
 		return nil, ref
 	}
 	return plan, nil
+}
+
+// localBatchObject returns the remote object of a batch of the
+// snapshot, read from its log again (readBatches checks its digest).
+func localBatchObject(b localBatch) ([]byte, error) {
+	var obj []byte
+	err := readBatches([]localBatch{b}, func(_ int, recs []json.RawMessage) error {
+		var err error
+		obj, err = batchObject(b.ID, recs)
+		return err
+	})
+	return obj, err
 }
 
 // batchPrefix reports whether a is a prefix of b: the same batch IDs with

@@ -124,7 +124,7 @@ func TestRemoteAliasesCombine(t *testing.T) {
 		t.Fatalf("b's log has %d batches", len(got))
 	}
 	for i, ob := range ours {
-		if nb := got[5+i]; nb.ID == ob.ID || len(nb.Records) != 1 {
+		if nb := got[5+i]; nb.ID == ob.ID || nb.Count != 1 {
 			t.Errorf("batch %d: %s kept its ID %s", 5+i, nb.ID, ob.ID)
 		}
 	}

@@ -97,6 +97,9 @@ type split struct {
 	th      map[string]string // forked thread → its fork
 	stayed  map[string][]CheckoutRef
 	own     map[string]*ownLog // forked worktree → how its moving records map
+	// bindings indexes, per worktree, its commit records' (commit, path,
+	// seq) bindings: the first and last batch holding each.
+	bindings map[string]map[string][2]int
 
 	cuts     map[string][]viewBatch // forked member's log key → this machine's line, cut
 	rewrites []journalLog
@@ -151,7 +154,7 @@ func commonPrefix(local []localBatch, rem []viewBatch) int {
 func recordCount(bs []localBatch) int64 {
 	var n int64
 	for _, b := range bs {
-		n += int64(len(b.Records))
+		n += int64(b.Count)
 	}
 	return n
 }
@@ -167,19 +170,16 @@ func localOnly(db *localDB, nv *remoteView, obj, lk string) (from int, bs []loca
 	return c, loc[c:]
 }
 
-// localEvents decodes a thread's local batches.
-func localEvents(bs []localBatch) ([]Event, error) {
-	var out []Event
-	for _, b := range bs {
-		for _, raw := range b.Records {
-			var ev Event
-			if err := json.Unmarshal(raw, &ev); err != nil {
-				return nil, err
-			}
-			out = append(out, ev)
+// eachEvent calls fn with each event of a thread's local batches, read
+// one batch at a time.
+func eachEvent(bs []localBatch, fn func(Event) error) error {
+	return eachRecord(bs, func(raw json.RawMessage) error {
+		var ev Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			return err
 		}
-	}
-	return out, nil
+		return fn(ev)
+	})
 }
 
 // diverged reports whether a log here and on the remote both extend
@@ -231,11 +231,7 @@ func (e *Engine) planSplit(db *localDB, nv *remoteView, rec *receipt, strict boo
 	for _, id := range slices.Sorted(maps.Keys(db.threads)) {
 		k := threadKey(id)
 		_, bs := localOnly(db, nv, k, k)
-		evs, err := localEvents(bs)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", k, err)
-		}
-		for _, ev := range evs {
+		err := eachEvent(bs, func(ev Event) error {
 			var ws []string
 			if ev.Kind == EventAttach || ev.Kind == EventDetach {
 				ws = append(ws, ev.Worktree)
@@ -247,6 +243,10 @@ func (e *Engine) planSplit(db *localDB, nv *remoteView, rec *receipt, strict boo
 					owns[id] = append(owns[id], w)
 				}
 			}
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", k, err)
 		}
 	}
 	for changed := true; changed; {
@@ -609,42 +609,48 @@ func encodeBatch(id string, recs []json.RawMessage) (journalBatch, error) {
 	return jb, nil
 }
 
-// prefixWrites returns, per edit of records, the path it wrote and
-// what it wrote (nil for a delete); a rename writes its old path too.
-// Sequence 0 is the worktree's start: a record (an earlier split's)
-// may bind a path there.
-func prefixWrites(start Manifest, recs []json.RawMessage) (map[int64]map[string]*Entry, error) {
+// prefixWrites returns, per edit of the batches bs (read one at a
+// time), the path it wrote and what it wrote (nil for a delete), when
+// that is what the worktree holds there at the split point atP (what
+// samePrefixWrite asks); a rename writes its old path too. Sequence 0 is
+// the worktree's start: a record (an earlier split's) may bind a path
+// there.
+func prefixWrites(start, atP Manifest, bs []localBatch) (map[int64]map[string]*Entry, error) {
 	out := map[int64]map[string]*Entry{0: {}}
-	for p, ent := range start {
-		out[0][p] = &ent
+	add := func(seq int64, p string, w *Entry) {
+		cur, has := atP[p]
+		if w == nil && has || w != nil && (!has || !cur.Equal(w)) {
+			return
+		}
+		if out[seq] == nil {
+			out[seq] = map[string]*Entry{}
+		}
+		out[seq][p] = w
 	}
-	for _, raw := range recs {
+	for p, ent := range start {
+		add(0, p, &ent)
+	}
+	err := eachRecord(bs, func(raw json.RawMessage) error {
 		var h RecordHead
 		if err := json.Unmarshal(raw, &h); err != nil {
-			return nil, err
+			return err
 		}
 		if h.Kind != KindEdit {
-			continue
+			return nil
 		}
 		var ed Edit
 		if err := json.Unmarshal(raw, &ed); err != nil {
-			return nil, err
+			return err
 		}
-		m := map[string]*Entry{ed.Path: ed.After}
+		// A later write of the same sequence replaces an earlier one's.
+		delete(out, ed.Seq)
+		add(ed.Seq, ed.Path, ed.After)
 		if ed.From != "" {
-			m[ed.From] = nil
+			add(ed.Seq, ed.From, nil)
 		}
-		out[ed.Seq] = m
-	}
-	return out, nil
-}
-
-func flatten(bs []localBatch) []json.RawMessage {
-	var out []json.RawMessage
-	for _, b := range bs {
-		out = append(out, b.Records...)
-	}
-	return out
+		return nil
+	})
+	return out, err
 }
 
 // planForks plans each fork: its start, its log and its document.
@@ -668,7 +674,7 @@ func (e *Engine) planForks(sp *split, db *localDB, nv *remoteView) error {
 			if err != nil {
 				return err
 			}
-			writes, err := prefixWrites(st0.Manifest, flatten(loc[:c]))
+			writes, err := prefixWrites(st0.Manifest, st.Manifest, loc[:c])
 			if err != nil {
 				return fmt.Errorf("%s: %w", k, err)
 			}
@@ -683,9 +689,11 @@ func (e *Engine) planForks(sp *split, db *localDB, nv *remoteView) error {
 			}
 			jf := journalFork{Key: worktreeKey(fid), From: k, StartSHA: startSHA}
 			replay := &State{Manifest: maps.Clone(st.Manifest)}
-			for _, b := range loc[c:] {
+			// The forked part, one batch at a time: read, mapped,
+			// replayed and staged.
+			err = readBatches(loc[c:], func(_ int, raws []json.RawMessage) error {
 				var recs []json.RawMessage
-				for _, raw := range b.Records {
+				for _, raw := range raws {
 					out, _, err := sp.mapRecord(raw, own)
 					if err != nil {
 						return fmt.Errorf("%s: %w", k, err)
@@ -705,6 +713,10 @@ func (e *Engine) planForks(sp *split, db *localDB, nv *remoteView) error {
 					return err
 				}
 				jf.Batches = append(jf.Batches, jb)
+				return nil
+			})
+			if err != nil {
+				return err
 			}
 			nw := &Worktree{
 				ID: fid, Project: w.Project, Repo: w.Repo, Source: w.Source, Rev: w.Rev, BaseCommit: w.BaseCommit,
@@ -721,13 +733,13 @@ func (e *Engine) planForks(sp *split, db *localDB, nv *remoteView) error {
 			continue
 		}
 		t := db.threads[id]
-		evs, err := localEvents(loc)
-		if err != nil {
-			return fmt.Errorf("%s: %w", k, err)
-		}
-		copies := make([]Event, 0, len(evs))
-		for _, ev := range evs {
+		// The fork's events are one batch: this holds one thread's.
+		copies := make([]Event, 0, recordCount(loc))
+		if err := eachEvent(loc, func(ev Event) error {
 			copies = append(copies, sp.mapEvent(ev, true))
+			return nil
+		}); err != nil {
+			return fmt.Errorf("%s: %w", k, err)
 		}
 		var last int64
 		if n := len(copies); n > 0 {
@@ -785,6 +797,7 @@ func (e *Engine) planForks(sp *split, db *localDB, nv *remoteView) error {
 		}
 		nt := &Thread{ID: fid, Title: title, Parent: &ThreadParent{Thread: id, Event: lastCommon}, Archived: t.Archived,
 			Epoch: t.Epoch, Created: now, Shares: sp.mapShares(t.Shares)}
+		var err error
 		if jf.Doc, err = json.Marshal(nt); err != nil {
 			return err
 		}
@@ -887,11 +900,13 @@ func (e *Engine) planRewrites(sp *split, db *localDB, nv *remoteView, ref *Remot
 				from, bs = c, db.logs[lk][c:]
 			}
 		}
-		first := -1
-		var mapped [][]json.RawMessage
-		for i, b := range bs {
+		// Each batch is mapped as it is read: once to find the first
+		// that changes, then again from it, encoded and staged one at a
+		// time.
+		mapBatch := func(raws []json.RawMessage) ([]json.RawMessage, bool, error) {
 			var recs []json.RawMessage
-			for _, raw := range b.Records {
+			some := false
+			for _, raw := range raws {
 				var out json.RawMessage
 				var changed bool
 				var err error
@@ -911,14 +926,27 @@ func (e *Engine) planRewrites(sp *split, db *localDB, nv *remoteView, ref *Remot
 					out, changed, err = sp.mapAlias(raw, db, nv)
 				}
 				if err != nil {
-					return fmt.Errorf("%s: %w", lk, err)
+					return nil, false, fmt.Errorf("%s: %w", lk, err)
 				}
-				if changed && first < 0 {
-					first = i
-				}
+				some = some || changed
 				recs = append(recs, out)
 			}
-			mapped = append(mapped, recs)
+			return recs, some, nil
+		}
+		first := -1
+		err := readBatches(bs, func(i int, raws []json.RawMessage) error {
+			_, changed, err := mapBatch(raws)
+			if err != nil {
+				return err
+			}
+			if changed {
+				first = i
+				return errStopScan
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, errStopScan) {
+			return err
 		}
 		if first < 0 {
 			continue
@@ -932,9 +960,14 @@ func (e *Engine) planRewrites(sp *split, db *localDB, nv *remoteView, ref *Remot
 			}
 			replay = st
 		}
-		for i := first; i < len(bs); i++ {
-			jl.Cut = append(jl.Cut, viewBatch{ID: bs[i].ID, SHA: bs[i].SHA})
-			jb, err := encodeBatch(store.NewID(store.PrefixBatch), mapped[i])
+		err = readBatches(bs[first:], func(i int, raws []json.RawMessage) error {
+			b := bs[first+i]
+			jl.Cut = append(jl.Cut, viewBatch{ID: b.ID, SHA: b.SHA})
+			recs, _, err := mapBatch(raws)
+			if err != nil {
+				return err
+			}
+			jb, err := encodeBatch(store.NewID(store.PrefixBatch), recs)
 			if err != nil {
 				return err
 			}
@@ -949,8 +982,11 @@ func (e *Engine) planRewrites(sp *split, db *localDB, nv *remoteView, ref *Remot
 			if err := sp.stage.stageBatch(&jb); err != nil {
 				return err
 			}
-			mapped[i] = nil
 			jl.Batches = append(jl.Batches, jb)
+			return nil
+		})
+		if err != nil {
+			return err
 		}
 		sp.rewrites = append(sp.rewrites, jl)
 		sp.addRewritten(k)
@@ -1038,29 +1074,50 @@ func (sp *split) mapAlias(raw json.RawMessage, db *localDB, nv *remoteView) (jso
 // (moved).
 func (sp *split) commitBinding(db *localDB, s AliasSpan) (bound, moved bool, err error) {
 	k := worktreeKey(s.Worktree)
-	loc, c := db.logs[k], sp.keep[k]
-	for i, b := range loc {
-		for _, raw := range b.Records {
-			var r CommitRecord
-			if err := json.Unmarshal(raw, &r); err != nil {
-				return false, false, err
+	idx, ok := sp.bindings[s.Worktree]
+	if !ok {
+		idx = map[string][2]int{}
+		loc := db.logs[k]
+		err := readBatches(loc, func(i int, recs []json.RawMessage) error {
+			for _, raw := range recs {
+				var r CommitRecord
+				if err := json.Unmarshal(raw, &r); err != nil {
+					return err
+				}
+				if r.Kind != KindCommit {
+					continue
+				}
+				for p, seq := range r.Paths {
+					key := r.Commit + "\x00" + p + "\x00" + fmt.Sprint(seq)
+					if at, seen := idx[key]; seen {
+						idx[key] = [2]int{at[0], i}
+					} else {
+						idx[key] = [2]int{i, i}
+					}
+				}
 			}
-			if r.Kind != KindCommit || r.Commit != s.Commit {
-				continue
-			}
-			seq, has := r.Paths[s.Path]
-			if !has || seq != s.Seq {
-				continue
-			}
-			if i < c {
-				return true, false, nil
-			}
-			if own := sp.own[s.Worktree]; own != nil && own.samePrefixWrite(seq, s.Path) {
-				moved = true
-			}
+			return nil
+		})
+		if err != nil {
+			return false, false, err
 		}
+		if sp.bindings == nil {
+			sp.bindings = map[string]map[string][2]int{}
+		}
+		sp.bindings[s.Worktree] = idx
 	}
-	return false, moved, nil
+	at, ok := idx[s.Commit+"\x00"+s.Path+"\x00"+fmt.Sprint(s.Seq)]
+	if !ok {
+		return false, false, nil
+	}
+	// One in the prefix binds it; else one that moves into the fork
+	// with that path as it was at the split point.
+	c := sp.keep[k]
+	if at[0] < c {
+		return true, false, nil
+	}
+	own := sp.own[s.Worktree]
+	return false, own != nil && own.samePrefixWrite(s.Seq, s.Path), nil
 }
 
 // planMoves plans what of this machine's state follows the forks:

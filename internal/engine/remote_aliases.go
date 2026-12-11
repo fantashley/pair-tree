@@ -19,7 +19,8 @@ import (
 // fold, each commit's last record, then decides: for a commit both sides
 // changed, this machine's. It returns nil while remote batches are still
 // to download (added to need); else the log (the remote's batches
-// staged, read one at a time; this machine's re-encoded in memory) and
+// staged, read one at a time; this machine's read again from its log and
+// re-encoded one batch at a time) and
 // the commits both sides changed: a remote record counts as the
 // remote's change only when this machine's log doesn't hold its
 // statement.
@@ -31,15 +32,19 @@ func combineAliases(project, lk string, local []localBatch, rem []viewBatch, dl 
 	}
 	known := map[string]bool{} // identities of the remote's batches
 	mine := map[string]bool{}  // identities of this machine's
-	for i, b := range local {
-		id, err := batchIdentity(b.ID, b.Records)
+	if err := readBatches(local, func(i int, recs []json.RawMessage) error {
+		b := local[i]
+		id, err := batchIdentity(b.ID, recs)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", lk, err)
+			return fmt.Errorf("%s: %w", lk, err)
 		}
 		mine[b.ID], mine[id] = true, true
 		if i < c {
 			known[b.ID], known[id] = true, true
 		}
+		return nil
+	}); err != nil {
+		return nil, nil, err
 	}
 	theirs := map[string]bool{}
 	missing := false
@@ -76,19 +81,20 @@ func combineAliases(project, lk string, local []localBatch, rem []viewBatch, dl 
 		return nil, nil, nil
 	}
 	ours := map[string]string{} // commit → this machine's last record kind
-	for _, b := range local[c:] {
-		id, err := batchIdentity(b.ID, b.Records)
+	if err := readBatches(local[c:], func(i int, recs []json.RawMessage) error {
+		b := local[c+i]
+		id, err := batchIdentity(b.ID, recs)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", lk, err)
+			return fmt.Errorf("%s: %w", lk, err)
 		}
 		if known[id] || known[b.ID] {
-			continue // the remote has this statement already
+			return nil // the remote has this statement already
 		}
 		var out []json.RawMessage
-		for _, raw := range b.Records {
+		for _, raw := range recs {
 			to, kind, err := aliasTarget(raw)
 			if err != nil {
-				return nil, nil, fmt.Errorf("%s: %w", lk, err)
+				return fmt.Errorf("%s: %w", lk, err)
 			}
 			ours[to] = kind
 			var mapped json.RawMessage
@@ -98,18 +104,21 @@ func combineAliases(project, lk string, local []localBatch, rem []viewBatch, dl 
 				mapped, err = movedAlias(raw)
 			}
 			if err != nil {
-				return nil, nil, fmt.Errorf("%s: %w", lk, err)
+				return fmt.Errorf("%s: %w", lk, err)
 			}
 			out = append(out, mapped)
 		}
 		jb, err := encodeBatch(store.NewID(store.PrefixBatch), out)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
 		if err := dl.stageBatch(&jb); err != nil {
-			return nil, nil, err
+			return err
 		}
 		jl.Batches = append(jl.Batches, jb)
+		return nil
+	}); err != nil {
+		return nil, nil, err
 	}
 	var overlap []AliasOverlap
 	for _, to := range slices.Sorted(mapsKeys(ours)) {

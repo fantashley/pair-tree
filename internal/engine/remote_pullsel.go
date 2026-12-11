@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -212,21 +213,12 @@ func (e *Engine) loadOwners(ctx context.Context, name string, r remote.Remote, n
 		lk := threadKey(w.id)
 		rem := nv.Logs[lk]
 		ot := idx.Threads[w.id]
-		for i := w.from; i < len(rem); i++ {
-			var recs []json.RawMessage
-			if i < len(w.local) {
-				recs = w.local[i].Records
-			} else {
-				var err error
-				if recs, err = dl.records(journalBatch{ID: rem[i].ID, SHA: rem[i].SHA}); err != nil {
-					return nil, fmt.Errorf("%s: %w", lk, err)
-				}
-			}
+		index := func(i int, recs []json.RawMessage) error {
 			seen := map[string]bool{}
 			for _, raw := range recs {
 				var ev Event
 				if err := json.Unmarshal(raw, &ev); err != nil {
-					return nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, lk, err)
+					return fmt.Errorf("%w: %s: %v", ErrRemoteChanged, lk, err)
 				}
 				for _, wt := range ownedBy(ev) {
 					if !seen[wt] {
@@ -236,6 +228,47 @@ func (e *Engine) loadOwners(ctx context.Context, name string, r remote.Remote, n
 				}
 			}
 			ot.Batches = append(ot.Batches, rem[i])
+			return nil
+		}
+		// The batches this machine has, read from its log; the rest
+		// staged.
+		local := w.local
+		if w.from < len(local) {
+			nb, nc := len(ot.Batches), len(ot.Changes)
+			err := e.failAt("owners-local")
+			if err == nil {
+				err = readBatches(local[w.from:], func(i int, recs []json.RawMessage) error {
+					return index(w.from+i, recs)
+				})
+			}
+			if errors.Is(err, errLocalChanged) {
+				// A split or a delete changed the log since: the
+				// remote's copies of those batches index the same.
+				ot.Batches, ot.Changes = ot.Batches[:nb], ot.Changes[:nc]
+				local = nil
+				more := &pullNeed{batches: map[string]string{}, starts: map[string]string{}, blobs: map[string]bool{}}
+				for i := w.from; i < len(rem); i++ {
+					if !dl.hasObject(rem[i].SHA) {
+						more.batches[batchKey(lk, rem[i].ID)] = rem[i].SHA
+					}
+				}
+				if len(more.batches) > 0 {
+					if err := e.download(ctx, r, more, dl, jobs); err != nil {
+						return nil, err
+					}
+				}
+			} else if err != nil {
+				return nil, err
+			}
+		}
+		for i := max(w.from, len(local)); i < len(rem); i++ {
+			recs, err := dl.records(journalBatch{ID: rem[i].ID, SHA: rem[i].SHA})
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", lk, err)
+			}
+			if err := index(i, recs); err != nil {
+				return nil, err
+			}
 		}
 		changed = true
 	}
@@ -347,20 +380,21 @@ func selectRoots(db *localDB, nv *remoteView, idx *ownerIndex, sel PushSelection
 		}
 		for _, t := range slices.Sorted(mapsKeys(db.threads)) {
 			k := threadKey(t)
-		events:
-			for _, b := range db.logs[k] {
-				for _, raw := range b.Records {
-					var ev Event
-					if err := json.Unmarshal(raw, &ev); err != nil {
-						return nil, fmt.Errorf("%s: %w", k, err)
-					}
-					for _, w := range ownedBy(ev) {
-						if mine[w] {
-							root(k)
-							break events
-						}
+			err := eachRecord(db.logs[k], func(raw json.RawMessage) error {
+				var ev Event
+				if err := json.Unmarshal(raw, &ev); err != nil {
+					return fmt.Errorf("%s: %w", k, err)
+				}
+				for _, w := range ownedBy(ev) {
+					if mine[w] {
+						root(k)
+						return errStopScan
 					}
 				}
+				return nil
+			})
+			if err != nil && !errors.Is(err, errStopScan) {
+				return nil, err
 			}
 		}
 	}
@@ -560,16 +594,9 @@ func (s *pullSelector) localReach(k string) (int64, error) {
 			r = 0
 			if kind != objProject {
 				local := s.db.logs[k]
-				for _, b := range local[:commonPrefix(local, s.nv.Logs[k])] {
-					for _, raw := range b.Records {
-						var rec struct {
-							Seq int64 `json:"seq"`
-						}
-						if err := json.Unmarshal(raw, &rec); err != nil {
-							return 0, fmt.Errorf("%s: %w", k, err)
-						}
-						r = max(r, rec.Seq)
-					}
+				var err error
+				if r, err = maxSeq(k, local[:commonPrefix(local, s.nv.Logs[k])]); err != nil {
+					return 0, err
 				}
 			}
 		}

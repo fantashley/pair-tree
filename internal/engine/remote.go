@@ -939,16 +939,88 @@ func fetchGens(ctx context.Context, r remote.Remote, v *remoteView) (int, error)
 
 // The local snapshot.
 
-// localBatch is a complete batch of a local log.
+// localBatch is a complete batch of a local log, as the snapshot read
+// it: what the planners compare, without its records, which readBatches
+// reads again when one needs them (docs/DESIGN.md, "Staging", Memory).
 type localBatch struct {
-	ID      string
-	SHA     string
-	Records []json.RawMessage
-	End     int64 // the offset after it in the log
+	ID         string
+	SHA        string
+	Count      int   // its records
+	Start, End int64 // its offsets in the log
+	log        *store.Log
+}
+
+// errLocalChanged is returned when a batch of the snapshot isn't in its
+// log as the snapshot read it any more: a split or a delete ran since.
+var errLocalChanged = errors.New("PairDB changed since it was read")
+
+// readBatches calls fn with the records of each of the batches bs, a run
+// of one log's snapshot, in order, read from the log one at a time: each
+// must be the batch the snapshot read (its ID, offsets, record count and
+// digest), else errLocalChanged.
+func readBatches(bs []localBatch, fn func(i int, recs []json.RawMessage) error) error {
+	for i := 0; i < len(bs); {
+		// A contiguous run is read in one pass.
+		j := i + 1
+		for j < len(bs) && bs[j].log == bs[i].log && bs[j].Start == bs[j-1].End {
+			j++
+		}
+		n := i
+		var fnErr error // fn's own, passed on as it is
+		err := bs[i].log.ReadRange(bs[i].Start, bs[j-1].End, func(b store.Batch) error {
+			if n >= j {
+				return fmt.Errorf("%w: %s: batch %s follows the range read", errLocalChanged, bs[i].log.Path(), b.ID)
+			}
+			want := bs[n]
+			if b.ID != want.ID || b.Start != want.Start || b.End != want.End || len(b.Records) != want.Count {
+				return fmt.Errorf("%w: %s: batch %s isn't where it was", errLocalChanged, want.log.Path(), want.ID)
+			}
+			obj, err := batchObject(b.ID, b.Records)
+			if err != nil {
+				return err
+			}
+			if sha(obj) != want.SHA {
+				return fmt.Errorf("%w: %s: batch %s isn't the one read", errLocalChanged, want.log.Path(), want.ID)
+			}
+			if err := fn(n, b.Records); err != nil {
+				fnErr = err
+				return err
+			}
+			n++
+			return nil
+		})
+		if fnErr != nil {
+			return fnErr
+		}
+		if errors.Is(err, store.ErrLogCorrupt) {
+			return fmt.Errorf("%w: %v", errLocalChanged, err)
+		}
+		if err != nil {
+			return err
+		}
+		if n != j {
+			return fmt.Errorf("%w: %s: batch %s is gone", errLocalChanged, bs[n].log.Path(), bs[n].ID)
+		}
+		i = j
+	}
+	return nil
+}
+
+// eachRecord calls fn with each record of the batches bs (readBatches).
+func eachRecord(bs []localBatch, fn func(json.RawMessage) error) error {
+	return readBatches(bs, func(_ int, recs []json.RawMessage) error {
+		for _, raw := range recs {
+			if err := fn(raw); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // localDB is what push, pull and status compare with a remote: every
-// published thread, worktree and project, and their logs' batches.
+// published thread, worktree and project, and their logs' batches (by
+// ID and digest: readBatches reads their records).
 type localDB struct {
 	threads   map[string]*Thread
 	worktrees map[string]*Worktree
@@ -991,6 +1063,29 @@ func parseBatchObject(data []byte, id string) ([]json.RawMessage, error) {
 	return b.Records, nil
 }
 
+// errStopScan ends a readBatches or eachRecord scan early, from fn.
+var errStopScan = errors.New("scan stopped")
+
+// maxSeq returns the highest seq of the records of the batches bs of log
+// lk, or 0 if they hold none.
+func maxSeq(lk string, bs []localBatch) (int64, error) {
+	var r int64
+	err := eachRecord(bs, func(raw json.RawMessage) error {
+		var rec struct {
+			Seq int64 `json:"seq"`
+		}
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return fmt.Errorf("%s: %w", lk, err)
+		}
+		r = max(r, rec.Seq)
+		return nil
+	})
+	return r, err
+}
+
+// readLog reads a log's batches into the snapshot: each batch's records
+// are read to compute its digest, one batch at a time, and only what
+// localBatch holds is kept.
 func (e *Engine) readLog(log *store.Log) ([]localBatch, error) {
 	var out []localBatch
 	err := log.ReadBatches(func(b store.Batch) error {
@@ -998,7 +1093,7 @@ func (e *Engine) readLog(log *store.Log) ([]localBatch, error) {
 		if err != nil {
 			return err
 		}
-		out = append(out, localBatch{ID: b.ID, SHA: sha(obj), Records: b.Records, End: b.End})
+		out = append(out, localBatch{ID: b.ID, SHA: sha(obj), Count: len(b.Records), Start: b.Start, End: b.End, log: log})
 		return nil
 	})
 	if errors.Is(err, fs.ErrNotExist) {

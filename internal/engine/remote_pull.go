@@ -390,12 +390,19 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 	const maxRetries = 8
 	for range maxRetries {
 		// Plan without locks to learn what to download.
+		changed := false
 		for {
 			db, err := e.readLocal()
 			if err != nil {
 				return nil, err
 			}
 			plan, need, err := e.planPull(name, db, nv, rec, idx, touched, dl, opts, false)
+			if errors.Is(err, errLocalChanged) {
+				// A batch the snapshot named was cut or removed
+				// while this plan read it: plan again.
+				changed = true
+				break
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -417,6 +424,9 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 			if err := e.download(ctx, r, need, dl, opts.Jobs); err != nil {
 				return nil, err
 			}
+		}
+		if changed {
+			continue
 		}
 		// Plan again under the guard held exclusive, and apply.
 		ex, err := e.lockExclusive(ctx, opts.Auto)
@@ -1238,10 +1248,7 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 	// What the result holds must replay and refer to what exists.
 	var countErr error
 	count := func(wk string) int64 {
-		var n int64
-		for _, b := range db.logs[wk] {
-			n += int64(len(b.Records))
-		}
+		n := recordCount(db.logs[wk])
 		if mode[wk] == modeImport {
 			n = 0
 		}
@@ -1391,9 +1398,7 @@ func recordSources(records []json.RawMessage) ([]StateRef, error) {
 func checkEventSeqs(local []localBatch, imported bool, dl *pullStage, bs []journalBatch) error {
 	var n int64
 	if !imported {
-		for _, b := range local {
-			n += int64(len(b.Records))
-		}
+		n = recordCount(local)
 	}
 	return dl.eachRecord(bs, func(raw json.RawMessage) error {
 		var ev struct {

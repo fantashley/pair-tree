@@ -377,14 +377,31 @@ func (l *Log) ReadBatches(fn func(Batch) error) error {
 // end of the log, or one that isn't where a batch starts, is reported as
 // ErrLogCorrupt.
 func (l *Log) ReadBatchesFrom(from int64, fn func(Batch) error) error {
+	return l.readBatches(from, -1, fn)
+}
+
+// ReadRange calls fn with each complete batch from offset from to offset
+// to, in order: from must be where a batch starts (or to), and to where
+// one ends, as a reader saw them earlier. A log that no longer reaches
+// to, or whose batches don't end there, is reported as ErrLogCorrupt.
+func (l *Log) ReadRange(from, to int64, fn func(Batch) error) error {
+	if to < from {
+		return fmt.Errorf("%w: %s: range %d to %d", ErrLogCorrupt, l.path, from, to)
+	}
+	return l.readBatches(from, to, fn)
+}
+
+// readBatches reads the batches from offset from to offset to, or to the
+// end of the log when to is negative.
+func (l *Log) readBatches(from, to int64, fn func(Batch) error) error {
 	if from < 0 {
 		return fmt.Errorf("%w: %s: negative offset %d", ErrLogCorrupt, l.path, from)
 	}
 	f, err := os.Open(l.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			if from > 0 {
-				return fmt.Errorf("%w: %s is missing, but offset %d was asked for", ErrLogCorrupt, l.path, from)
+			if off := max(from, to); off > 0 {
+				return fmt.Errorf("%w: %s is missing, but offset %d was asked for", ErrLogCorrupt, l.path, off)
 			}
 			return nil
 		}
@@ -395,9 +412,15 @@ func (l *Log) ReadBatchesFrom(from int64, fn func(Batch) error) error {
 	if err != nil {
 		return err
 	}
-	end, err := validEnd(f, st.Size())
-	if err != nil {
-		return err
+	// A range is read as it is: what follows it (an append under way)
+	// isn't looked at.
+	end := to
+	if to < 0 {
+		if end, err = validEnd(f, st.Size()); err != nil {
+			return err
+		}
+	} else if to > st.Size() {
+		return fmt.Errorf("%w: %s ends at %d, before offset %d", ErrLogCorrupt, l.path, st.Size(), to)
 	}
 	if from > end {
 		return fmt.Errorf("%w: %s ends at %d, before offset %d", ErrLogCorrupt, l.path, end, from)
@@ -444,6 +467,9 @@ func (l *Log) ReadBatchesFrom(from int64, fn func(Batch) error) error {
 			cur = Batch{}
 		}
 		off += int64(len(line))
+	}
+	if cur.ID != "" {
+		return fmt.Errorf("%w: %s: no batch ends at offset %d", ErrLogCorrupt, l.path, end)
 	}
 	return nil
 }
