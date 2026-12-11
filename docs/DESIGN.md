@@ -5521,10 +5521,10 @@ version's, or damaged) changes nothing for that object.
 * **Pull** ignores it: it isn't in the remote's state, so it is never
   behind and never brought in.
 * **`remote status`** shows a copy here as **deleted on the remote**.
-* A copy here is never removed by a pull: deleting it here too is
-  `thread delete`. Applying a remote delete here automatically (only
-  where the copy matches the deleted positions exactly, with `thread
-  delete`'s checks) is left to later work.
+* A copy here is never removed by a plain pull: deleting it here too is
+  `thread delete`, or `remote pull --apply-deletes` ([Applying a delete
+  here](#applying-a-delete-here), below), which deletes the copies that
+  are exactly what was deleted and that nothing kept here needs.
 
 #### Left out of a push
 
@@ -5613,6 +5613,111 @@ everything else, a push that didn't name it leaves it out:
   could, and retrying changes nothing), and its outcome records the
   left-out objects, so `status` and `remote auto` show them; it neither
   backs off nor pulls for them.
+
+#### Applying a delete here
+
+`pair-tree remote pull [NAME] --apply-deletes [--dry-run]` also deletes
+this machine's copies of what the remote deleted, where a copy is
+exactly what was deleted, nobody works in it, and nothing kept here
+needs it; every other copy stays and is reported. It is the only way a
+pull removes anything here, and it is opt-in: an automatic pull never
+applies a delete, and nor does a plain pull.
+
+* **When.** Only on a whole pull (`--all` or no selection; `--fork`,
+  `--ours` and `--theirs` are allowed) of a remote this machine doesn't
+  [restrict](#restricted-remotes): anything else is refused before the
+  pull starts, so before it finishes an interrupted journal. The apply
+  runs after the pull proper has finished (its journal removed and the
+  receipt saved, or nothing to pull); a pull that refuses applies
+  nothing. Every deletion in the remote's state is considered each
+  time, including ones an earlier pull read, so running it again later
+  applies what has since become eligible.
+* **The proof.** When a format-2 generation deletes an object, this
+  machine's replay of the remote's state (its view, cached in
+  `view-2.json`) keeps, with the deletion, the object as it was just
+  before: each of its logs' batch list (IDs and digests, in order), a
+  worktree's start digest, and its portable fields. All of it is in the
+  generations, so nothing is fetched and the generation's format is
+  unchanged; a cached view without it is rebuilt from the first
+  generation; it must agree with the deletion's own positions (`logs`,
+  `start`), else there is no proof. A copy **matches** when every log
+  of it holds exactly those complete batches in that order, a
+  worktree's `start.json` has that digest, and its portable fields
+  equal those. Anything recorded here since (an event, an edit, a
+  commit record, an archive or another field change, a split's
+  rewrite) fails it, as does an object with no proof. A copy tombstoned
+  here isn't a candidate, and stays (local deletes manage it).
+* **Units.** A deleted thread here and every worktree it owns here are
+  one **unit**: each of them must be deleted on the remote and match,
+  else the whole unit stays. A deleted worktree no thread owns here is a
+  unit of its own. A unit is removed whole or kept whole: the apply
+  makes no tombstones.
+* **Busy units stay.** A unit stays, reported with the reason, while
+  any of these holds: a worktree of it has a registered checkout here
+  (a folder someone set up to work in: `thread delete` it by hand,
+  which unregisters the checkout and leaves the folder); a session
+  holds a live lease on the thread, or the thread has an open turn or
+  tool windows, or a guest window or a live guest join of its sessions
+  is open anywhere, or one is open on one of its worktrees; an
+  unfinished operation names a member: the thread's revert, rename or
+  delete, any thread's revert plan, a pending owner event or handover
+  (of any worktree) naming the thread or held by a member worktree, a
+  reservation, a `workspace add --fork` or adopt intent.
+* **Nothing kept may need it.** Everything here that the apply doesn't
+  remove is kept: every other thread and worktree, tombstones included,
+  and the units that stay. The apply reads the whole local history of
+  every kept object and keeps a unit whenever a kept object needs one
+  of its members, by [Deleting on a remote](#deleting-on-a-remote)'s
+  rules read from the other side: a kept worktree's `fork_origin`, or
+  an edit's or merge record's `src` or merge `base`, in a member; a
+  kept thread's event naming a member worktree (its `worktree`, a
+  `heads` key, a revert's `detached` or `left`), its `parent` a member
+  thread, or its `shares` naming a member worktree; a member worktree
+  owned here by a kept thread; a member thread's event that changed the
+  ownership of a kept worktree or restored one; a kept worktree's
+  revert edit (without `undo`) of a member thread. What stays an ID on
+  the remote stays one here (credits, a handover's other thread, a
+  revert's `guests`, commit-alias spans). Keeping a unit makes its
+  members kept too, so this runs to a fixed point: a deleted parent
+  stays while its deleted child does, a local fork recorded since the
+  delete (left out of pushes, above) keeps the unit it forked from, and
+  the units removed are exactly a set nothing kept refers to.
+* **Applying** happens under the blob guard taken exclusive (as a pull
+  applies), with the remote's lock held: no lock set is held elsewhere
+  while it plans and writes, so nothing can be recorded in, or start to
+  refer to, a unit between the decision and its end. It plans
+  everything above from PairDB as it is then, and if anything is to be
+  removed writes the **journal** (`remotes/pull-pending.json`, which
+  every lock taker already refuses while it exists, `remote pull`
+  advising) with `op` `apply-deletes`, a new ID, and every unit
+  removed: each thread and worktree folder, in the order removed
+  (worktrees first, then their thread). Its `logs` is the string `"apply-deletes"`, which
+  earlier versions refuse to read, so they change nothing until a
+  version that knows it finishes it. Then each folder is removed
+  (renamed aside, fsynced, deleted: `RemoveTree`), the projects' commit
+  indexes catch up as after `thread delete`; then the remote's receipt
+  records the journal's ID as done (`applied`), and only then is the
+  journal removed.
+* **An interrupted apply** is finished as any pull's journal is: by the
+  next manual `remote pull` of that remote that isn't a dry run (with or
+  without `--apply-deletes`), before anything else, holding the same
+  locks: it removes each listed folder that is still there or whose
+  renamed-aside leftover is (the journal blocked every other writer
+  since, so neither can have been made again), records it done, then
+  removes the journal. A journal whose ID the receipt already records
+  as done was finished, and a crash undid its removal (later writes may
+  have followed, a pull bringing a removed object back among them): it
+  is only removed. An
+  automatic pull doesn't finish it (it refuses, as for a manual pull's
+  journal). A dry run finishes nothing and applies nothing.
+* **Reporting.** The result lists the removed units and the kept copies
+  with their reasons (checkout paths, and what needs a unit, included);
+  `--dry-run` lists the same from a snapshot and writes nothing.
+  `remote status` stays read-only and says, for each copy "deleted on
+  the remote", whether it matches what was deleted (only a dry run of
+  the apply says whether it would go). Removed history's blobs go at
+  the next `pair-tree gc`. A pull from another remote that still holds
+  a removed object brings it back, as after `thread delete`.
 
 ### Remote garbage collection
 
@@ -5768,11 +5873,15 @@ pair-tree remote push [NAME] --all | (--project[=REF] | --thread T | --worktree 
                                          selections)
 pair-tree remote pull [NAME] [--all | (--project[=REF] | --thread T | --worktree W)...]
                        [--fork] [--ours SPEC]... [--theirs SPEC]...
-                       [--dry-run]       a selection brings in what it names,
+                       [--apply-deletes] [--dry-run]
+                                         a selection brings in what it names,
                                          closed over its references (Pull
                                          selections); --fork splits diverged
                                          logs (Divergence); --ours/--theirs
-                                         settle conflicting fields
+                                         settle conflicting fields;
+                                         --apply-deletes deletes the copies
+                                         here of what the remote deleted
+                                         (Applying a delete here)
 pair-tree remote delete [NAME] (--thread T | --worktree W)... [--dry-run]
                                    deletes threads (with the worktrees
                                    they own) and worktrees from the
@@ -6202,7 +6311,10 @@ pair-tree remote push [NAME] --all | (--project[=REF] | --thread T | --worktree 
                        [--dry-run]       a selection: see Push selections
 pair-tree remote pull [NAME] [--all | (--project[=REF] | --thread T | --worktree W)...]
                        [--fork] [--ours SPEC]... [--theirs SPEC]...
-                       [--dry-run]       a selection: see Pull selections
+                       [--apply-deletes] [--dry-run]
+                                         a selection: see Pull selections;
+                                         --apply-deletes: see Applying a
+                                         delete here
 pair-tree remote auto [NAME] [--project[=REF]] [--git-remote R]... [--push] [--pull] [--pull-all] | --off
                                         push and pull a project's history when
                                         its code is pushed and fetched (see
