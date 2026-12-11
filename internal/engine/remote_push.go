@@ -105,7 +105,13 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 	res := &PushResult{Remote: name, Gen: view.Gen, DryRun: opts.DryRun}
 	var idx *ownerIndex
 	if !opts.Select.everything() {
-		if idx, err = e.loadOwners(ctx, name, r, view, opts.Jobs, nil, !opts.DryRun); err != nil {
+		// Batches downloaded to index go to the remote's staging
+		// folder, where a later pull finds them.
+		st, err := e.openStage(name)
+		if err != nil {
+			return nil, err
+		}
+		if idx, err = e.loadOwners(ctx, name, r, view, opts.Jobs, st, !opts.DryRun); err != nil {
 			return nil, err
 		}
 	}

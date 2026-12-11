@@ -3982,8 +3982,10 @@ as GCS does, has checked it), and verified while it is written: a batch or
 start object by the SHA-256 of its bytes; a blob by inflating it as it
 arrives into a SHA-256 that must give its name, the zlib stream ending
 cleanly (its checksum included) with no byte after it. Only then is the
-file fsynced and renamed to its name, so a staged name is always whole and
-verified. A failure removes its temporary file. Each transfer holds a copy
+file fsynced and renamed to its name, and its folder fsynced (the folders
+above it once per pull and folder), so a staged name is whole, verified and
+durable when the download counts it. A failure removes its temporary
+file. Each transfer holds a copy
 buffer and an inflate window, whatever the object's size; no PairDB lock
 is held.
 
@@ -3994,7 +3996,11 @@ ownership index (Pull selections), a selection's references, combining
 alias logs, the references, blobs and event numbers the plan checks, and
 the replay check, which holds one worktree's state at a time. Blobs are
 never read: the plan only asks whether one is staged, or already in
-`blobs/`. The batches and starts a plan derives from local history (a
+`blobs/`. A staged blob counts only once this pull has checked it: one
+it downloaded, or one an earlier attempt left, which the pull checks
+before it plans, outside PairDB's locks, as a download does (a file
+that fails is removed and downloaded again), so a staged blob damaged
+since never enters `blobs/`. The batches and starts a plan derives from local history (a
 split's forks and rewrites, a combined alias log's re-encoded batches)
 are written to `objects/` as each is made, and kept only by ID and
 digest: every plan stages its own, a dry run's and one that is refused
@@ -4002,7 +4008,11 @@ or planned again included; they are content-addressed like the rest,
 and go with the folder.
 
 **Into PairDB.** Holding the guard exclusive, after the plan (step 3):
-`objects/` and the folders above it are fsynced. Each
+every staged batch the journal will name is read whole, its digest,
+batch ID and records checked as planning does, if planning didn't read
+it (an alias log's imported or appended batches), and every start
+object its digest checked, so recovery never meets an object that fails;
+then `blobs/`, `objects/` and the folders above them are fsynced. Each
 staged blob the plan needs and PairDB lacks is renamed into `blobs/` (its
 bytes were fsynced when staged), and the shards are fsynced as for any
 stored blob: no copy, and no second footprint. A blob enters `blobs/` only
@@ -4020,8 +4030,8 @@ never applies a journal it can't finish; its commands still refuse while
 the journal exists.
 
 **Cleanup.** A pull that applies a journal (its own, or an interrupted
-one it finishes) removes the staging folder once the journal's removal
-is durable (its folder fsynced), still holding the remote's lock. A pull
+one it finishes, or drops because its receipt was saved) removes the
+staging folder once the journal's removal is durable (its folder fsynced), still holding the remote's lock. A pull
 that finds nothing to bring in removes it only after reading, under the
 remote's lock, that no journal of that remote exists: one a pull of it
 left (it may have stopped after applying enough that nothing is behind)

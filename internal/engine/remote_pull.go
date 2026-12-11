@@ -2,20 +2,15 @@ package engine
 
 import (
 	"bytes"
-	"compress/zlib"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
-	"sync"
 	"time"
 
-	"github.com/fantashley/pair-tree/internal/remote"
 	"github.com/fantashley/pair-tree/internal/store"
 )
 
@@ -89,15 +84,24 @@ type AliasOverlap struct {
 }
 
 // pullJournal is remotes/pull-pending.json: everything an interrupted
-// pull needs to finish, without the remote.
+// pull needs to finish, without the remote. A staged journal (Staged)
+// names its batches and starts by digest, each a staged object of the
+// remote's staging folder; one written before staging holds them inline
+// (Starts, and each batch's Records). See docs/DESIGN.md, "Staging".
 type pullJournal struct {
-	Remote  string            `json:"remote"`
-	Gen     int64             `json:"gen"`
-	Digest  string            `json:"digest"`
-	Starts  map[string][]byte `json:"starts,omitempty"`
-	Logs    []journalLog      `json:"logs,omitempty"`
-	Docs    []journalDoc      `json:"docs,omitempty"`
-	Receipt *receipt          `json:"receipt"`
+	Remote string `json:"remote"`
+	Gen    int64  `json:"gen"`
+	Digest string `json:"digest"`
+	// Starts are an inline journal's new worktrees' start.json.
+	Starts map[string][]byte `json:"starts,omitempty"`
+	// StartRefs are a staged journal's: each start's digest.
+	StartRefs map[string]string `json:"start_refs,omitempty"`
+	// Logs are written as an array inline, and as {"staged": [...]} in
+	// a staged journal, which an older version refuses to read.
+	Logs    []journalLog `json:"-"`
+	Staged  bool         `json:"-"`
+	Docs    []journalDoc `json:"docs,omitempty"`
+	Receipt *receipt     `json:"receipt"`
 	// Op names this pull: a split may not move the generation.
 	Op string `json:"op,omitempty"`
 	// Forks and Moves are a split's (docs/DESIGN.md, "Divergence").
@@ -109,6 +113,67 @@ type pullJournal struct {
 	Auto bool `json:"auto,omitempty"`
 }
 
+type journalAlias pullJournal
+
+type journalWire struct {
+	*journalAlias
+	Logs json.RawMessage `json:"logs,omitempty"`
+}
+
+type stagedLogs struct {
+	Staged []journalLog `json:"staged"`
+}
+
+func (j pullJournal) MarshalJSON() ([]byte, error) {
+	w := journalWire{journalAlias: (*journalAlias)(&j)}
+	var err error
+	switch {
+	case j.Staged:
+		logs := j.Logs
+		if logs == nil {
+			logs = []journalLog{}
+		}
+		w.Logs, err = json.Marshal(stagedLogs{logs})
+	case len(j.Logs) > 0:
+		w.Logs, err = json.Marshal(j.Logs)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(w)
+}
+
+func (j *pullJournal) UnmarshalJSON(data []byte) error {
+	w := journalWire{journalAlias: (*journalAlias)(j)}
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	j.Logs, j.Staged = nil, false
+	logs := bytes.TrimSpace(w.Logs)
+	switch {
+	case len(logs) == 0 || bytes.Equal(logs, []byte("null")):
+	case logs[0] == '{':
+		var sl stagedLogs
+		if err := json.Unmarshal(logs, &sl); err != nil {
+			return err
+		}
+		j.Logs, j.Staged = sl.Staged, true
+	default:
+		if err := json.Unmarshal(logs, &j.Logs); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// startKeys returns the worktrees whose start.json the journal writes.
+func (j *pullJournal) startKeys() []string {
+	keys := slices.Collect(mapsKeys(j.Starts))
+	keys = append(keys, slices.Collect(mapsKeys(j.StartRefs))...)
+	slices.Sort(keys)
+	return slices.Compact(keys)
+}
+
 type journalLog struct {
 	Key  string `json:"key"`
 	From int    `json:"from"`
@@ -118,22 +183,19 @@ type journalLog struct {
 	Batches []journalBatch `json:"batches"`
 }
 
+// journalBatch is a batch a journal appends: by ID and digest, with its
+// records inline in an inline journal. While a pull plans, a batch
+// without Records is a staged one, read from the staging folder when
+// needed.
 type journalBatch struct {
 	ID      string            `json:"id"`
 	SHA     string            `json:"sha256"`
-	Records []json.RawMessage `json:"records"`
+	Records []json.RawMessage `json:"records,omitempty"`
 }
 
 type journalDoc struct {
 	Key string          `json:"key"`
 	Doc json.RawMessage `json:"doc"`
-}
-
-// downloads holds what a pull fetched, verified.
-type downloads struct {
-	batches map[string][]json.RawMessage // by batch object key
-	starts  map[string][]byte            // by worktree
-	blobs   map[string][]byte            // by hash
 }
 
 // pullNeed is what a plan needs that isn't downloaded yet.
@@ -143,26 +205,6 @@ type pullNeed struct {
 	blobs   map[string]bool
 }
 
-// has reports whether dl holds everything n names.
-func (dl *downloads) has(n *pullNeed) bool {
-	for k := range n.batches {
-		if _, ok := dl.batches[k]; !ok {
-			return false
-		}
-	}
-	for k := range n.starts {
-		if _, ok := dl.starts[k]; !ok {
-			return false
-		}
-	}
-	for k := range n.blobs {
-		if _, ok := dl.blobs[k]; !ok {
-			return false
-		}
-	}
-	return true
-}
-
 func (n *pullNeed) empty() bool {
 	return len(n.batches)+len(n.starts)+len(n.blobs) == 0
 }
@@ -170,7 +212,7 @@ func (n *pullNeed) empty() bool {
 // pullPlan is a planned pull.
 type pullPlan struct {
 	journal  *pullJournal
-	blobs    []string // downloaded blobs to store
+	blobs    []string // staged blobs to store
 	kept     []string // blobs already here, made durable with them
 	appended map[string]int
 	imported []string
@@ -186,7 +228,7 @@ type pullPlan struct {
 // start or split, and the same agreed fields as rec.
 func (p *pullPlan) nothing(rec *receipt) bool {
 	j := p.journal
-	if len(j.Logs)+len(j.Docs)+len(j.Starts)+len(j.Forks) > 0 || j.Moves != nil || len(p.blobs) > 0 {
+	if len(j.Logs)+len(j.Docs)+len(j.Starts)+len(j.StartRefs)+len(j.Forks) > 0 || j.Moves != nil || len(p.blobs) > 0 {
 		return false
 	}
 	if len(j.Receipt.Agreed) != len(rec.Agreed) {
@@ -205,11 +247,11 @@ func (p *pullPlan) nothing(rec *receipt) bool {
 // while a journal of this remote's exists: its recovery compares the
 // receipt.
 func (e *Engine) upToDate(name string, rec *receipt, nv *remoteView, whole bool) error {
+	j, err := e.readJournal()
+	if err != nil {
+		return err
+	}
 	if read, _ := rec.readTo(); read != nv.Gen || (whole && rec.Gen != nv.Gen) {
-		j, err := e.readJournal()
-		if err != nil {
-			return err
-		}
 		if j != nil {
 			return nil
 		}
@@ -220,6 +262,11 @@ func (e *Engine) upToDate(name string, rec *receipt, nv *remoteView, whole bool)
 		}
 	}
 	e.saveView(name, nv)
+	if j == nil || j.Remote != name {
+		// Nothing staged is needed: a journal of this remote would name
+		// its staged objects.
+		return e.removeStage(name)
+	}
 	return nil
 }
 
@@ -322,7 +369,15 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 		}
 	}
 
-	dl := &downloads{batches: map[string][]json.RawMessage{}, starts: map[string][]byte{}, blobs: map[string][]byte{}}
+	// Downloads go to the remote's staging folder, and what an earlier
+	// attempt staged is used (docs/DESIGN.md, "Staging").
+	dl, err := e.openStage(name)
+	if err != nil {
+		return nil, err
+	}
+	if err := dl.checkBlobs(ctx); err != nil {
+		return nil, err
+	}
 	var idx *ownerIndex
 	if !whole {
 		if idx, err = e.loadOwners(ctx, name, r, nv, opts.Jobs, dl, !opts.DryRun); err != nil {
@@ -359,7 +414,7 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 			if dl.has(need) {
 				return nil, fmt.Errorf("pulling from %s: the plan needs what it has downloaded", name)
 			}
-			if err := download(ctx, r, need, dl, opts.Jobs); err != nil {
+			if err := e.download(ctx, r, need, dl, opts.Jobs); err != nil {
 				return nil, err
 			}
 		}
@@ -390,7 +445,7 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 
 // pullHeld plans and applies a pull holding the guard exclusive in ex. It
 // returns false if the plan needs more downloads.
-func (e *Engine) pullHeld(ctx context.Context, ex *store.Locks, name string, nv *remoteView, rec *receipt, idx *ownerIndex, touched map[string]bool, dl *downloads, opts PullOptions, res *PullResult) (bool, error) {
+func (e *Engine) pullHeld(ctx context.Context, ex *store.Locks, name string, nv *remoteView, rec *receipt, idx *ownerIndex, touched map[string]bool, dl *pullStage, opts PullOptions, res *PullResult) (bool, error) {
 	db, err := e.readLocal()
 	if err != nil {
 		return false, err
@@ -412,10 +467,17 @@ func (e *Engine) pullHeld(ctx context.Context, ex *store.Locks, name string, nv 
 	if opts.DryRun {
 		return true, nil
 	}
+	// Every batch and start the journal names is a staged object.
+	if err := e.spool(dl, plan.journal); err != nil {
+		return false, err
+	}
+	if err := e.atStep("remote-pull-spool"); err != nil {
+		return false, err
+	}
 	// Store the blobs before the journal names records that need them.
 	blobs := e.s.NewBlobBatch(ex)
 	for _, h := range plan.blobs {
-		if _, err := blobs.Put(dl.blobs[h]); err != nil {
+		if _, err := blobs.PutStaged(h, dl.blobPath(h)); err != nil {
 			return false, err
 		}
 	}
@@ -505,7 +567,10 @@ func (e *Engine) recoverPullFrom(ctx context.Context, name string, onlyAuto bool
 		if err := store.SyncDir(dir); err != nil {
 			return false, err
 		}
-		return true, e.s.RemoveFile(e.s.PullPendingPath())
+		if err := e.s.RemoveFile(e.s.PullPendingPath()); err != nil {
+			return false, err
+		}
+		return true, e.removeStage(name)
 	}
 	// The journal's own rename may not be durable yet.
 	if err := store.SyncDir(filepath.Dir(e.s.PullPendingPath())); err != nil {
@@ -573,7 +638,7 @@ func (e *Engine) applyPull(ctx context.Context, j *pullJournal) error {
 	for _, d := range j.Docs {
 		keys = append(keys, lockKeyOf(d.Key))
 	}
-	for wt := range j.Starts {
+	for _, wt := range j.startKeys() {
 		keys = append(keys, store.WorktreeLock(wt))
 	}
 	keys = append(keys, splitLocks(j)...)
@@ -582,19 +647,27 @@ func (e *Engine) applyPull(ctx context.Context, j *pullJournal) error {
 		return err
 	}
 	defer held.Release()
-	for _, wt := range slices.Sorted(mapsKeys(j.Starts)) {
+	st, err := e.stagingOf(j.Remote)
+	if err != nil {
+		return err
+	}
+	for _, wt := range j.startKeys() {
+		data, err := j.start(st, j.Starts[wt], j.StartRefs[wt])
+		if err != nil {
+			return fmt.Errorf("the start of %s: %w", wt, err)
+		}
 		p, err := e.worktreePath(wt, StartFile)
 		if err != nil {
 			return err
 		}
-		if have, err := os.ReadFile(p); err == nil && bytes.Equal(have, j.Starts[wt]) {
+		if have, err := os.ReadFile(p); err == nil && bytes.Equal(have, data) {
 			continue
 		}
-		if err := e.s.WriteFile(p, j.Starts[wt], 0o644); err != nil {
+		if err := e.s.WriteFile(p, data, 0o644); err != nil {
 			return err
 		}
 	}
-	if err := e.applySplit(held, j); err != nil {
+	if err := e.applySplit(held, j, st); err != nil {
 		return err
 	}
 	var logs []*store.Log
@@ -611,7 +684,7 @@ func (e *Engine) applyPull(ctx context.Context, j *pullJournal) error {
 			return err
 		}
 		logs = append(logs, log)
-		if err := e.completeLog(held, log, jl); err != nil {
+		if err := e.completeLog(held, log, jl, j.loader(st)); err != nil {
 			return err
 		}
 	}
@@ -641,91 +714,121 @@ func (e *Engine) applyPull(ctx context.Context, j *pullJournal) error {
 	if err := e.atStep("remote-pull-clear"); err != nil {
 		return err
 	}
-	return e.s.RemoveFile(e.s.PullPendingPath())
+	if err := e.s.RemoveFile(e.s.PullPendingPath()); err != nil {
+		return err
+	}
+	if err := e.atStep("remote-pull-unstage"); err != nil {
+		return err
+	}
+	// Nothing names a staged object any more: the journal is gone, and
+	// this holds the remote's lock, so no pull of it is downloading.
+	return e.removeStage(j.Remote)
 }
 
-// download fetches what need names into dl, jobs objects at once,
-// verifying each digest and blob hash.
-func download(ctx context.Context, r remote.Remote, need *pullNeed, dl *downloads, jobs int) error {
-	type object struct {
-		kind byte // 'b' batch, 's' start, 'o' blob
-		key  string
+// loader returns how the journal's batches' records are read: inline,
+// or from the staging folder st, checking each digest.
+func (j *pullJournal) loader(st *pullStage) func(journalBatch) ([]json.RawMessage, error) {
+	return func(b journalBatch) ([]json.RawMessage, error) {
+		if !j.Staged {
+			return b.Records, nil
+		}
+		recs, err := st.records(journalBatch{ID: b.ID, SHA: b.SHA})
+		if err != nil {
+			return nil, fmt.Errorf("%w: %s: %v", store.ErrLogCorrupt, b.ID, err)
+		}
+		return recs, nil
 	}
-	var objs []object
-	for _, k := range slices.Sorted(mapsKeys(need.batches)) {
-		objs = append(objs, object{'b', k})
+}
+
+// start returns a start the journal writes: inline, or staged under
+// digest.
+func (j *pullJournal) start(st *pullStage, inline []byte, digest string) ([]byte, error) {
+	if !j.Staged || digest == "" {
+		if inline == nil {
+			return nil, fmt.Errorf("the journal doesn't hold it")
+		}
+		return inline, nil
 	}
-	for _, wt := range slices.Sorted(mapsKeys(need.starts)) {
-		objs = append(objs, object{'s', wt})
-	}
-	for _, h := range slices.Sorted(mapsKeys(need.blobs)) {
-		objs = append(objs, object{'o', h})
-	}
-	var mu sync.Mutex
-	return transfer(ctx, jobs, objs, func(ctx context.Context, o object) error {
-		switch o.kind {
-		case 'b':
-			data, err := remote.ReadAll(ctx, r, o.key)
+	return st.start(digest)
+}
+
+// spool makes j a staged journal: each batch and start it would hold is
+// written to the staging folder st (the remote's are there already),
+// and the folder made durable. See docs/DESIGN.md, "Staging".
+func (e *Engine) spool(st *pullStage, j *pullJournal) error {
+	batches := func(bs []journalBatch) error {
+		for i := range bs {
+			b := &bs[i]
+			if b.Records == nil {
+				// Every batch the journal names is read whole before it
+				// is written, those planning didn't read included (an
+				// alias log's), so recovery never meets a bad one.
+				if err := st.check(*b); err != nil {
+					return err
+				}
+				continue
+			}
+			obj, err := batchObject(b.ID, b.Records)
 			if err != nil {
-				return fmt.Errorf("reading %s: %w", o.key, err)
+				return err
 			}
-			if sha(data) != need.batches[o.key] {
-				return fmt.Errorf("%w: %s doesn't match its digest", ErrRemoteChanged, o.key)
-			}
-			recs, err := parseBatchObject(data, path.Base(o.key))
+			digest, err := st.putObject(obj)
 			if err != nil {
-				return fmt.Errorf("%w: %s: %v", ErrRemoteChanged, o.key, err)
+				return err
 			}
-			mu.Lock()
-			dl.batches[o.key] = recs
-			mu.Unlock()
-		case 's':
-			data, err := remote.ReadAll(ctx, r, startKey(o.key))
-			if err != nil {
-				return fmt.Errorf("reading the start of %s: %w", o.key, err)
+			if digest != b.SHA {
+				return fmt.Errorf("batch %s: its records don't give its digest", b.ID)
 			}
-			if sha(data) != need.starts[o.key] {
-				return fmt.Errorf("%w: the start of %s doesn't match its digest", ErrRemoteChanged, o.key)
-			}
-			mu.Lock()
-			dl.starts[o.key] = data
-			mu.Unlock()
-		default:
-			rc, err := r.Get(ctx, blobKey(o.key))
-			if err != nil {
-				return fmt.Errorf("reading blob %s: %w", o.key, err)
-			}
-			zr, err := zlib.NewReader(rc)
-			var data []byte
-			if err == nil {
-				data, err = io.ReadAll(zr)
-			}
-			rc.Close()
-			if err != nil && ctx.Err() != nil {
-				return ctx.Err()
-			}
-			if err != nil {
-				return fmt.Errorf("%w: blob %s is damaged (%v)", ErrRemoteChanged, o.key, err)
-			}
-			if store.HashBytes(data) != o.key {
-				return fmt.Errorf("%w: blob %s is damaged", ErrRemoteChanged, o.key)
-			}
-			mu.Lock()
-			dl.blobs[o.key] = data
-			mu.Unlock()
+			b.Records = nil
 		}
 		return nil
-	})
+	}
+	for i := range j.Logs {
+		if err := batches(j.Logs[i].Batches); err != nil {
+			return err
+		}
+	}
+	for i := range j.Forks {
+		jf := &j.Forks[i]
+		if err := batches(jf.Batches); err != nil {
+			return err
+		}
+		if jf.Start != nil {
+			digest, err := st.putObject(jf.Start)
+			if err != nil {
+				return err
+			}
+			jf.Start, jf.StartSHA = nil, digest
+		}
+	}
+	for wt, digest := range j.StartRefs {
+		if _, err := st.start(digest); err != nil {
+			return fmt.Errorf("the start of %s: %w", wt, err)
+		}
+	}
+	for wt, data := range j.Starts {
+		digest, err := st.putObject(data)
+		if err != nil {
+			return err
+		}
+		if j.StartRefs == nil {
+			j.StartRefs = map[string]string{}
+		}
+		j.StartRefs[wt] = digest
+	}
+	j.Starts = nil
+	j.Staged = true
+	return st.sync()
 }
 
 // planPull plans a pull of nv into db. It returns what it still needs
 // downloaded, if anything; with strict (holding the guard exclusive) it
 // also checks that nothing affected is busy and that the result replays.
-func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt, idx *ownerIndex, touched map[string]bool, dl *downloads, opts PullOptions, strict bool) (*pullPlan, *pullNeed, error) {
+func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt, idx *ownerIndex, touched map[string]bool, dl *pullStage, opts PullOptions, strict bool) (*pullPlan, *pullNeed, error) {
 	need := &pullNeed{batches: map[string]string{}, starts: map[string]string{}, blobs: map[string]bool{}}
 	ref := &RemoteRefusal{Op: "pull"}
 	plan := &pullPlan{appended: map[string]int{}}
-	j := &pullJournal{Remote: name, Gen: nv.Gen, Digest: nv.Digest, Starts: map[string][]byte{}, Op: store.NewID(store.PrefixOp)}
+	j := &pullJournal{Remote: name, Gen: nv.Gen, Digest: nv.Digest, StartRefs: map[string]string{}, Op: store.NewID(store.PrefixOp)}
 	whole := opts.Select.everything()
 	newRec := rec.clone()
 	newRec.setRead(nv.Gen, nv.Digest, whole)
@@ -763,7 +866,7 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 		if pub != nil {
 			only = pub.objs
 		}
-		if sp, err = e.planSplit(orig, nv, rec, strict, sref, only); err != nil {
+		if sp, err = e.planSplit(orig, nv, rec, strict, sref, only, dl); err != nil {
 			return nil, nil, err
 		}
 		if !sref.empty() {
@@ -849,7 +952,9 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 		queue = append(queue, slices.Sorted(mapsKeys(sp.forked))...)
 		queue = append(queue, slices.Sorted(mapsKeys(sp.follow))...)
 	}
-	newRecords := map[string][]json.RawMessage{} // per log, the records it gains
+	// Per log, the batches it gains: staged ones are read one at a time
+	// when their records are needed.
+	newBatches := map[string][]journalBatch{}
 	refer := func(from, k string) {
 		if k == "" || mode[k] != "" || db.has(k) {
 			return
@@ -916,14 +1021,14 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 				}
 				// A diverged alias log combines: the remote's batches,
 				// then this machine's under new IDs.
-				jl, recs, overlap, err := combineAliases(id, lk, local, rem, dl, need, sp, orig, nv)
+				jl, overlap, err := combineAliases(id, lk, local, rem, dl, need, sp, orig, nv)
 				if err != nil {
 					return nil, nil, err
 				}
 				if jl != nil {
 					j.Logs = append(j.Logs, *jl)
 					plan.appended[lk] = len(jl.Batches)
-					newRecords[lk] = recs
+					newBatches[lk] = jl.Batches
 					plan.aliases = append(plan.aliases, overlap...)
 				}
 				continue
@@ -931,14 +1036,13 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 			add := rem[len(local):]
 			jl := journalLog{Key: lk, From: len(local)}
 			for _, b := range add {
-				bk := batchKey(lk, b.ID)
-				recs, ok := dl.batches[bk]
-				if !ok {
-					need.batches[bk] = b.SHA
+				if !dl.hasObject(b.SHA) {
+					need.batches[batchKey(lk, b.ID)] = b.SHA
 					continue
 				}
-				jl.Batches = append(jl.Batches, journalBatch{ID: b.ID, SHA: b.SHA, Records: recs})
-				newRecords[lk] = append(newRecords[lk], recs...)
+				jb := journalBatch{ID: b.ID, SHA: b.SHA}
+				jl.Batches = append(jl.Batches, jb)
+				newBatches[lk] = append(newBatches[lk], jb)
 			}
 			if len(jl.Batches) == len(add) {
 				j.Logs = append(j.Logs, jl)
@@ -951,10 +1055,10 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 			switch {
 			case !ok:
 				ref.Damaged = append(ref.Damaged, k+" (no start)")
-			case dl.starts[id] == nil:
+			case !dl.hasObject(s):
 				need.starts[id] = s
 			default:
-				j.Starts[id] = dl.starts[id]
+				j.StartRefs[id] = s
 			}
 		}
 		// What the worktree refers to.
@@ -974,9 +1078,9 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 					refer(k, projectKey(w.Project))
 				}
 			}
-			srcs, err := recordSources(newRecords[k])
+			srcs, err := stagedSources(dl, newBatches[k])
 			if err != nil {
-				return nil, nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
+				return nil, nil, fmt.Errorf("%s: %w", k, err)
 			}
 			for _, s := range srcs {
 				refer(k, worktreeKey(s.Worktree))
@@ -988,29 +1092,31 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 	}
 	// Blobs of the new records and starts.
 	hashes := map[string]bool{}
-	for lk, recs := range newRecords {
-		if kind, _, _ := parseLogKey(lk); kind == objWorktree {
+	for _, lk := range slices.Sorted(mapsKeys(newBatches)) {
+		if kind, _, _ := parseLogKey(lk); kind != objWorktree {
+			continue
+		}
+		for _, b := range newBatches[lk] {
+			recs, err := dl.records(b)
+			if err != nil {
+				return nil, nil, fmt.Errorf("%s: %w", lk, err)
+			}
 			if err := recordHashes(recs, hashes); err != nil {
 				return nil, nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, lk, err)
 			}
 		}
 	}
-	starts := map[string]*Start{}
-	for wt, data := range j.Starts {
-		var st Start
-		if err := json.Unmarshal(data, &st); err != nil {
-			return nil, nil, fmt.Errorf("%w: the start of %s: %v", ErrRemoteChanged, wt, err)
+	for _, wt := range slices.Sorted(mapsKeys(j.StartRefs)) {
+		st, err := stagedStart(dl, wt, j.StartRefs[wt])
+		if err != nil {
+			return nil, nil, err
 		}
-		if st.Manifest == nil {
-			st.Manifest = Manifest{}
-		}
-		starts[wt] = &st
 		for _, ent := range st.Manifest {
 			entryHashes(&ent, hashes)
 		}
 	}
 	for _, h := range slices.Sorted(mapsKeys(hashes)) {
-		if _, ok := dl.blobs[h]; ok {
+		if dl.hasBlob(h) {
 			plan.blobs = append(plan.blobs, h)
 			continue
 		}
@@ -1130,6 +1236,7 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 	})
 
 	// What the result holds must replay and refer to what exists.
+	var countErr error
 	count := func(wk string) int64 {
 		var n int64
 		for _, b := range db.logs[wk] {
@@ -1138,13 +1245,20 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 		if mode[wk] == modeImport {
 			n = 0
 		}
-		return n + int64(len(newRecords[wk]))
+		c, err := dl.count(newBatches[wk])
+		if err != nil && countErr == nil {
+			countErr = fmt.Errorf("%s: %w", wk, err)
+		}
+		return n + c
 	}
 	exists := func(k string) bool { return mode[k] != "" || db.has(k) }
 	for _, k := range slices.Sorted(mapsKeys(mode)) {
 		kind, id, _ := parseObjectKey(k)
 		if kind == objThread {
-			if err := checkEventSeqs(db.logs[k], mode[k] == modeImport, newRecords[k]); err != nil {
+			if err := checkEventSeqs(db.logs[k], mode[k] == modeImport, dl, newBatches[k]); err != nil {
+				if errors.Is(err, errUnstaged) {
+					return nil, nil, fmt.Errorf("%s: %w", k, err)
+				}
 				ref.Damaged = append(ref.Damaged, fmt.Sprintf("%s (%v)", k, err))
 			}
 			continue
@@ -1167,9 +1281,9 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 				ref.Missing = append(ref.Missing, fmt.Sprintf("%s (the project of %s)", w.Project, id))
 			}
 		}
-		srcs, err := recordSources(newRecords[k])
+		srcs, err := stagedSources(dl, newBatches[k])
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, fmt.Errorf("%s: %w", k, err)
 		}
 		for _, s := range srcs {
 			sk := worktreeKey(s.Worktree)
@@ -1180,10 +1294,14 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 				ref.Missing = append(ref.Missing, fmt.Sprintf("%s at %d (a source of %s)", s.Worktree, s.Seq, id))
 			}
 		}
-		if len(newRecords[k]) > 0 && strict {
+		if len(newBatches[k]) > 0 && strict {
 			var st *State
 			if mode[k] == modeImport {
-				st = &State{Manifest: starts[id].Manifest}
+				start, err := stagedStart(dl, id, j.StartRefs[id])
+				if err != nil {
+					return nil, nil, err
+				}
+				st = &State{Manifest: start.Manifest}
 			} else if sp != nil && sp.forked[k] != "" {
 				// A member's remote batches follow its prefix.
 				if st, err = e.StateAt(id, sp.pseq[k]); err != nil {
@@ -1195,13 +1313,23 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 					return nil, nil, err
 				}
 			}
-			for _, raw := range newRecords[k] {
+			// One batch at a time; the first record that doesn't apply
+			// stops the replay.
+			errReplay := errors.New("replay")
+			err := dl.eachRecord(newBatches[k], func(raw json.RawMessage) error {
 				if err := st.apply(raw); err != nil {
 					ref.Damaged = append(ref.Damaged, fmt.Sprintf("%s (%v)", k, err))
-					break
+					return errReplay
 				}
+				return nil
+			})
+			if err != nil && !errors.Is(err, errReplay) {
+				return nil, nil, fmt.Errorf("%s: %w", k, err)
 			}
 		}
+	}
+	if countErr != nil {
+		return nil, nil, countErr
 	}
 	if strict {
 		if err := e.checkPullBusy(db, nv, j, ref); err != nil {
@@ -1258,16 +1386,16 @@ func recordSources(records []json.RawMessage) ([]StateRef, error) {
 	return out, nil
 }
 
-// checkEventSeqs checks that a thread's new events continue its
-// numbering.
-func checkEventSeqs(local []localBatch, imported bool, recs []json.RawMessage) error {
+// checkEventSeqs checks that a thread's new events, the batches bs,
+// continue its numbering.
+func checkEventSeqs(local []localBatch, imported bool, dl *pullStage, bs []journalBatch) error {
 	var n int64
 	if !imported {
 		for _, b := range local {
 			n += int64(len(b.Records))
 		}
 	}
-	for _, raw := range recs {
+	return dl.eachRecord(bs, func(raw json.RawMessage) error {
 		var ev struct {
 			Seq int64 `json:"seq"`
 		}
@@ -1278,8 +1406,42 @@ func checkEventSeqs(local []localBatch, imported bool, recs []json.RawMessage) e
 			return fmt.Errorf("event %d follows event %d", ev.Seq, n)
 		}
 		n = ev.Seq
+		return nil
+	})
+}
+
+// stagedSources returns recordSources of the batches bs, read one at a
+// time.
+func stagedSources(dl *pullStage, bs []journalBatch) ([]StateRef, error) {
+	var out []StateRef
+	for _, b := range bs {
+		recs, err := dl.records(b)
+		if err != nil {
+			return nil, err
+		}
+		srcs, err := recordSources(recs)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrRemoteChanged, err)
+		}
+		out = append(out, srcs...)
 	}
-	return nil
+	return out, nil
+}
+
+// stagedStart reads and decodes worktree wt's staged start object.
+func stagedStart(dl *pullStage, wt, digest string) (*Start, error) {
+	data, err := dl.start(digest)
+	if err != nil {
+		return nil, fmt.Errorf("the start of %s: %w", wt, err)
+	}
+	var st Start
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, fmt.Errorf("%w: the start of %s: %v", ErrRemoteChanged, wt, err)
+	}
+	if st.Manifest == nil {
+		st.Manifest = Manifest{}
+	}
+	return &st, nil
 }
 
 // newObject returns the document of an object new to this machine.

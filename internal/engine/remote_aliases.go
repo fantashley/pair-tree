@@ -18,10 +18,12 @@ import (
 // appended again: the remote has that statement in its place. The usual
 // fold, each commit's last record, then decides: for a commit both sides
 // changed, this machine's. It returns nil while remote batches are still
-// to download (added to need), the records the log gains, and the
-// commits both sides changed: a remote record counts as the remote's
-// change only when this machine's log doesn't hold its statement.
-func combineAliases(project, lk string, local []localBatch, rem []viewBatch, dl *downloads, need *pullNeed, sp *split, db *localDB, nv *remoteView) (*journalLog, []json.RawMessage, []AliasOverlap, error) {
+// to download (added to need); else the log (the remote's batches
+// staged, read one at a time; this machine's re-encoded in memory) and
+// the commits both sides changed: a remote record counts as the
+// remote's change only when this machine's log doesn't hold its
+// statement.
+func combineAliases(project, lk string, local []localBatch, rem []viewBatch, dl *pullStage, need *pullNeed, sp *split, db *localDB, nv *remoteView) (*journalLog, []AliasOverlap, error) {
 	c := commonPrefix(local, rem)
 	jl := &journalLog{Key: lk, From: c}
 	for _, b := range local[c:] {
@@ -32,27 +34,28 @@ func combineAliases(project, lk string, local []localBatch, rem []viewBatch, dl 
 	for i, b := range local {
 		id, err := batchIdentity(b.ID, b.Records)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("%s: %w", lk, err)
+			return nil, nil, fmt.Errorf("%s: %w", lk, err)
 		}
 		mine[b.ID], mine[id] = true, true
 		if i < c {
 			known[b.ID], known[id] = true, true
 		}
 	}
-	var recs []json.RawMessage
 	theirs := map[string]bool{}
 	missing := false
 	for _, b := range rem[c:] {
-		bk := batchKey(lk, b.ID)
-		rs, ok := dl.batches[bk]
+		rs, ok, err := dl.batch(b.ID, b.SHA)
+		if err != nil {
+			return nil, nil, err
+		}
 		if !ok {
-			need.batches[bk] = b.SHA
+			need.batches[batchKey(lk, b.ID)] = b.SHA
 			missing = true
 			continue
 		}
 		id, err := batchIdentity(b.ID, rs)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, lk, err)
+			return nil, nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, lk, err)
 		}
 		known[b.ID], known[id] = true, true
 		// A copy of a statement this machine holds (it reached the
@@ -61,23 +64,22 @@ func combineAliases(project, lk string, local []localBatch, rem []viewBatch, dl 
 		for _, raw := range rs {
 			to, _, err := aliasTarget(raw)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, lk, err)
+				return nil, nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, lk, err)
 			}
 			if !ownCopy {
 				theirs[to] = true
 			}
 		}
-		jl.Batches = append(jl.Batches, journalBatch{ID: b.ID, SHA: b.SHA, Records: rs})
-		recs = append(recs, rs...)
+		jl.Batches = append(jl.Batches, journalBatch{ID: b.ID, SHA: b.SHA})
 	}
 	if missing {
-		return nil, nil, nil, nil
+		return nil, nil, nil
 	}
 	ours := map[string]string{} // commit → this machine's last record kind
 	for _, b := range local[c:] {
 		id, err := batchIdentity(b.ID, b.Records)
 		if err != nil {
-			return nil, nil, nil, fmt.Errorf("%s: %w", lk, err)
+			return nil, nil, fmt.Errorf("%s: %w", lk, err)
 		}
 		if known[id] || known[b.ID] {
 			continue // the remote has this statement already
@@ -86,7 +88,7 @@ func combineAliases(project, lk string, local []localBatch, rem []viewBatch, dl 
 		for _, raw := range b.Records {
 			to, kind, err := aliasTarget(raw)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("%s: %w", lk, err)
+				return nil, nil, fmt.Errorf("%s: %w", lk, err)
 			}
 			ours[to] = kind
 			var mapped json.RawMessage
@@ -96,16 +98,18 @@ func combineAliases(project, lk string, local []localBatch, rem []viewBatch, dl 
 				mapped, err = movedAlias(raw)
 			}
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("%s: %w", lk, err)
+				return nil, nil, fmt.Errorf("%s: %w", lk, err)
 			}
 			out = append(out, mapped)
 		}
 		jb, err := encodeBatch(store.NewID(store.PrefixBatch), out)
 		if err != nil {
-			return nil, nil, nil, err
+			return nil, nil, err
+		}
+		if err := dl.stageBatch(&jb); err != nil {
+			return nil, nil, err
 		}
 		jl.Batches = append(jl.Batches, jb)
-		recs = append(recs, jb.Records...)
 	}
 	var overlap []AliasOverlap
 	for _, to := range slices.Sorted(mapsKeys(ours)) {
@@ -113,7 +117,7 @@ func combineAliases(project, lk string, local []localBatch, rem []viewBatch, dl 
 			overlap = append(overlap, AliasOverlap{Project: project, To: to, Kind: ours[to]})
 		}
 	}
-	return jl, recs, overlap, nil
+	return jl, overlap, nil
 }
 
 // aliasTarget returns an alias log record's commit and kind.

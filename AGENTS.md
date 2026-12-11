@@ -74,9 +74,10 @@ same selections (#99, done), and a project's
 history follows its code: pushed after a code push, pulled (its project
 only) after a fetch,
 when turned on per project and machine (`remote auto`, #92, done; off by
-default). The rest are
+default), and a pull streams its downloads through a staging folder
+(#80, done). The rest are
 follow-up issues: other backends #84, remote gc and
-delete propagation #79, streaming pulls #80,
+delete propagation #79,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
 the default `$PAIRTREE_HOME`** while trying remotes: use temporary
 PairDBs (`PAIRTREE_HOME=$(mktemp -d)`).
@@ -1853,7 +1854,7 @@ shared with push); DESIGN.md, "Pull selections" and "The receipt":
   `unpulled(wt, db, nv)`). Only selections load it.
 * `selectRoots` → `pullRoots{keys, allowed, aliases}`; `selectPull` (a
   `pullSelector`: `refer`, `followWorktree`/`Thread`/`Project` over the
-  remote's records past the common prefix, `newRecords` asks the rest in
+  remote's records past the common prefix, `eachNew` asks the rest in
   `need`; coverage by `localReach` (same start, common prefix), `atEnd`
   for revert edits and alias spans, `ownBehind` for ownership) →
   `publication`. `planPull` loops `selectPull` and `planSplit(…, only)`
@@ -1869,6 +1870,55 @@ shared with push); DESIGN.md, "Pull selections" and "The receipt":
   project, a worktree's ownership, crossing and `Allow`, dry run, each
   pull step interrupted under a selection, the GCS fake, a split),
   `TestAutoSharedRemote`, `TestAutoScope`, `TestRemotePullSelectionCLI`.
+
+Staged pulls (#80), `internal/engine/remote_stage.go`; DESIGN.md,
+"Staging":
+
+* `remotes/<name>/staging/` (`stagingFolder`; `blobs/<sha>` in stored
+  zlib form, `objects/<sha>` batch and start objects by digest, `tmp/`),
+  used only under the remote's lock. `pullStage` (`e.stagingOf`,
+  `e.openStage` clears `tmp/`, `e.removeStage`) replaces the in-memory
+  `downloads`: `e.download` stages what a `pullNeed` names
+  (`fetchObject` checks the digest as it streams; `fetchBlob` inflates
+  through `teeReader`, a `flate.Reader` that copies only consumed
+  bytes, into a SHA-256, refusing bytes after the zlib end; fsync, then
+  rename; `st.place` fsyncs the folder, those above once per folder), step
+  `remote-pull-staged` after each. `checkBlobs` (a pull, before
+  planning, outside locks) checks staged blobs an earlier attempt left
+  (`checkStagedBlob`), removing failures; `hasBlob` counts only checked
+  or downloaded ones (`pullStage.blobs`). Reads: `batch`,
+  `records(journalBatch)` (a batch without `Records` is staged),
+  `eachRecord`, `count`, `start` (digest checked again; a mismatch is
+  removed, `errUnstaged`). Push's `loadOwners` stages too.
+* Planning holds batches by reference (`newBatches`): `stagedSources`,
+  `stagedStart`, `checkEventSeqs(…, dl, bs)`, the replay one batch at a
+  time; `selectPull`'s `eachNew`; `combineAliases` returns the log only.
+  Derived batches and starts are staged as made (`stageBatch`,
+  `putObject`; `split.stage`: forks, rewrites; combined alias batches),
+  so `pullJournal` holds no payload: `Staged` (wire: `logs` as
+  `{"staged": [...]}`, which older versions refuse), `StartRefs`,
+  `journalFork.StartSHA`; inline journals (`Starts`, `Records`) still
+  apply (`j.loader(st)`, `j.start`). `pullHeld`: `spool` (stages what
+  is left, reads whole every staged batch planning didn't
+  (`check`, `pullStage.parsed`: alias logs), checks start digests, fsyncs
+  `blobs/`, `objects/` and up; step `remote-pull-spool`), then
+  `BlobBatch.PutStaged(hash, path)` (store: rename into `blobs/` under
+  the guard, or keep the stored one), `Commit`, the journal.
+  `completeLog` takes a loader.
+* Cleanup: `applyPull` removes the staging folder after the journal's
+  removal (step `remote-pull-unstage`), and so does `recoverPull` when
+  it drops a journal whose receipt is saved; `upToDate` only when no journal
+  of the remote exists; refusals, failed downloads and dry runs keep it
+  for the next pull. `RemoteStatusResult.Staged` / `StagedBytes`
+  (`stageSize`), shown by `remote status`.
+* Tests: `remote_stage_test.go` (resume after a cut blob on the GCS
+  fake with the staged objects refused, each new step interrupted,
+  kept on refusal and dry run and under a journal, journal forms (an
+  older reader refuses; an inline journal recovers), a missing staged
+  object is damage, trailing bytes, a 24 MiB blob's `TotalAlloc`, the
+  heap while pulling 48 MiB of events, a forged alias batch refused
+  before any journal (import and fast-forward), a truncated staged blob
+  downloaded again).
 
 ## How to work
 

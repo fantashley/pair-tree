@@ -37,8 +37,13 @@ type RemoteStatusResult struct {
 	Read   int64 `json:"read"`
 	Gen    int64 `json:"gen"`
 	// Pending names the remote of an interrupted pull, if any.
-	Pending string               `json:"pending,omitempty"`
-	Objects []RemoteObjectStatus `json:"objects"`
+	Pending string `json:"pending,omitempty"`
+	// Staged and StagedBytes are what the remote's staging folder holds:
+	// objects an unfinished pull downloaded, which the next pull uses
+	// (docs/DESIGN.md, "Staging").
+	Staged      int                  `json:"staged,omitempty"`
+	StagedBytes int64                `json:"staged_bytes,omitempty"`
+	Objects     []RemoteObjectStatus `json:"objects"`
 }
 
 // Counts returns how many objects are in each state other than in sync.
@@ -80,6 +85,9 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 		return nil, err
 	} else if j != nil {
 		res.Pending = j.Remote
+	}
+	if res.Staged, res.StagedBytes, err = e.stageSize(name); err != nil {
+		return nil, err
 	}
 	db, err := e.readLocal()
 	if err != nil {

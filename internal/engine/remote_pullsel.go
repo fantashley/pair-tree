@@ -145,10 +145,11 @@ func viewPrefix(a, b []viewBatch) bool {
 
 // loadOwners brings the ownership index up to the view: cached threads
 // whose batches still prefix the remote's log keep them, the rest are
-// read from the local log where it has the same batches and downloaded
-// otherwise (into dl too, if given). With save it saves the cache (a dry
-// run doesn't); a failure there only costs a rebuild.
-func (e *Engine) loadOwners(ctx context.Context, name string, r remote.Remote, nv *remoteView, jobs int, dl *downloads, save bool) (*ownerIndex, error) {
+// read from the local log where it has the same batches and otherwise
+// from the staging folder dl, downloaded there first, one batch at a
+// time. With save it saves the cache (a dry run doesn't); a failure
+// there only costs a rebuild.
+func (e *Engine) loadOwners(ctx context.Context, name string, r remote.Remote, nv *remoteView, jobs int, dl *pullStage, save bool) (*ownerIndex, error) {
 	p, err := e.remoteFile(name, remoteOwnersFile)
 	if err != nil {
 		return nil, err
@@ -195,17 +196,15 @@ func (e *Engine) loadOwners(ctx context.Context, name string, r remote.Remote, n
 			if i < c {
 				continue
 			}
-			bk := batchKey(lk, rem[i].ID)
-			if dl != nil && dl.batches[bk] != nil {
+			if dl.hasObject(rem[i].SHA) {
 				continue
 			}
-			need.batches[bk] = rem[i].SHA
+			need.batches[batchKey(lk, rem[i].ID)] = rem[i].SHA
 		}
 		work = append(work, todo{id: id, from: len(ot.Batches), local: local[:c]})
 	}
-	got := &downloads{batches: map[string][]json.RawMessage{}, starts: map[string][]byte{}, blobs: map[string][]byte{}}
 	if len(need.batches) > 0 {
-		if err := download(ctx, r, need, got, jobs); err != nil {
+		if err := e.download(ctx, r, need, dl, jobs); err != nil {
 			return nil, err
 		}
 	}
@@ -215,16 +214,13 @@ func (e *Engine) loadOwners(ctx context.Context, name string, r remote.Remote, n
 		ot := idx.Threads[w.id]
 		for i := w.from; i < len(rem); i++ {
 			var recs []json.RawMessage
-			switch bk := batchKey(lk, rem[i].ID); {
-			case i < len(w.local):
+			if i < len(w.local) {
 				recs = w.local[i].Records
-			case got.batches[bk] != nil:
-				recs = got.batches[bk]
-				if dl != nil {
-					dl.batches[bk] = recs
+			} else {
+				var err error
+				if recs, err = dl.records(journalBatch{ID: rem[i].ID, SHA: rem[i].SHA}); err != nil {
+					return nil, fmt.Errorf("%s: %w", lk, err)
 				}
-			case dl != nil:
-				recs = dl.batches[bk]
 			}
 			seen := map[string]bool{}
 			for _, raw := range recs {
@@ -420,7 +416,7 @@ type pullSelector struct {
 	nv      *remoteView
 	rec     *receipt
 	idx     *ownerIndex
-	dl      *downloads
+	dl      *pullStage
 	need    *pullNeed
 	pub     *publication
 	ref     *RemoteRefusal
@@ -435,7 +431,7 @@ type pullSelector struct {
 // set (objs), the projects whose alias logs come (aliases) and why each
 // came. If need isn't empty afterwards the set isn't complete: download
 // it and select again.
-func (e *Engine) selectPull(db *localDB, nv *remoteView, rec *receipt, idx *ownerIndex, dl *downloads, need *pullNeed, sel PushSelection, allow []string, extra map[string]string) (*publication, map[string]bool, error) {
+func (e *Engine) selectPull(db *localDB, nv *remoteView, rec *receipt, idx *ownerIndex, dl *pullStage, need *pullNeed, sel PushSelection, allow []string, extra map[string]string) (*publication, map[string]bool, error) {
 	rs, err := selectRoots(db, nv, idx, sel)
 	if err != nil {
 		return nil, nil, err
@@ -498,28 +494,31 @@ func (e *Engine) selectPull(db *localDB, nv *remoteView, rec *receipt, idx *owne
 	return s.pub, s.allowed, nil
 }
 
-// newRecords returns the remote's records of log lk past its common
-// prefix with the local log, if all are downloaded; else it asks for
-// them in need and returns false.
-func (s *pullSelector) newRecords(lk string) ([]json.RawMessage, bool) {
+// eachNew calls fn with each of the remote's records of log lk past its
+// common prefix with the local log, one staged batch at a time; the
+// batches not staged yet it asks for in need.
+func (s *pullSelector) eachNew(lk string, fn func(json.RawMessage) error) error {
 	rem := s.nv.Logs[lk]
 	c := 0
 	if s.db.has(objectOfLog(lk)) {
 		c = commonPrefix(s.db.logs[lk], rem)
 	}
-	var out []json.RawMessage
-	ok := true
 	for _, b := range rem[c:] {
-		bk := batchKey(lk, b.ID)
-		recs, have := s.dl.batches[bk]
+		recs, have, err := s.dl.batch(b.ID, b.SHA)
+		if err != nil {
+			return err
+		}
 		if !have {
-			s.need.batches[bk] = b.SHA
-			ok = false
+			s.need.batches[batchKey(lk, b.ID)] = b.SHA
 			continue
 		}
-		out = append(out, recs...)
+		for _, raw := range recs {
+			if err := fn(raw); err != nil {
+				return err
+			}
+		}
 	}
-	return out, ok
+	return nil
 }
 
 // sameStart reports whether a worktree here starts as the remote's.
@@ -721,8 +720,7 @@ func (s *pullSelector) followWorktree(k, id string) error {
 			}
 		}
 	}
-	recs, _ := s.newRecords(k)
-	for _, raw := range recs {
+	if err := s.eachNew(k, func(raw json.RawMessage) error {
 		var r struct {
 			Seq    int64      `json:"seq"`
 			Thread string     `json:"thread"`
@@ -760,6 +758,9 @@ func (s *pullSelector) followWorktree(k, id string) error {
 				return err
 			}
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	return nil
 }
@@ -776,8 +777,7 @@ func (s *pullSelector) followThread(k, id string) error {
 			}
 		}
 	}
-	recs, _ := s.newRecords(k)
-	for _, raw := range recs {
+	if err := s.eachNew(k, func(raw json.RawMessage) error {
 		var ev Event
 		if err := json.Unmarshal(raw, &ev); err != nil {
 			return fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
@@ -805,6 +805,9 @@ func (s *pullSelector) followThread(k, id string) error {
 				}
 			}
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	return nil
 }
@@ -813,8 +816,7 @@ func (s *pullSelector) followProject(k, id string) error {
 	if !s.pub.aliases[id] {
 		return nil
 	}
-	recs, _ := s.newRecords(aliasesKey(id))
-	for _, raw := range recs {
+	if err := s.eachNew(aliasesKey(id), func(raw json.RawMessage) error {
 		var a CommitAlias
 		if err := json.Unmarshal(raw, &a); err != nil {
 			return fmt.Errorf("%w: %s: %v", ErrRemoteChanged, aliasesKey(id), err)
@@ -829,6 +831,9 @@ func (s *pullSelector) followProject(k, id string) error {
 				}
 			}
 		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	return nil
 }

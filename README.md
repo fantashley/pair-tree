@@ -770,6 +770,13 @@ unfinished sync). A thread deleted on this machine isn't brought back,
 unless something pulled needs its worktree. An interrupted pull blocks
 every other command until `pair-tree remote pull` finishes it.
 
+A pull downloads into a staging folder in PairDB, checking each object as
+it arrives, and never holds file contents in memory, so a large pull
+runs in little memory. If a pull fails part way, is refused, or is a dry
+run, what it downloaded stays there, and the next pull uses it instead
+of downloading it again; `remote status` shows it, and the folder is
+removed once a pull completes.
+
 `remote push --dry-run` and `remote pull --dry-run` say what would
 change. Push and pull transfer 16 objects at a time; `--jobs N` changes
 that. `remote list` and `remote remove NAME` manage the remotes

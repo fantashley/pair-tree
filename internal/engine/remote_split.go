@@ -31,11 +31,14 @@ type RemoteFork struct {
 // journalFork is a fork a split makes: a new object's start, batches and
 // document.
 type journalFork struct {
-	Key     string          `json:"key"`
-	From    string          `json:"from"`
-	Start   []byte          `json:"start,omitempty"`
-	Batches []journalBatch  `json:"batches"`
-	Doc     json.RawMessage `json:"doc"`
+	Key  string `json:"key"`
+	From string `json:"from"`
+	// Start is a worktree fork's start.json: inline, or in a staged
+	// journal its digest (StartSHA).
+	Start    []byte          `json:"start,omitempty"`
+	StartSHA string          `json:"start_sha256,omitempty"`
+	Batches  []journalBatch  `json:"batches"`
+	Doc      json.RawMessage `json:"doc"`
 }
 
 // journalMoves is what of this machine's state follows the forks.
@@ -97,9 +100,12 @@ type split struct {
 
 	cuts     map[string][]viewBatch // forked member's log key → this machine's line, cut
 	rewrites []journalLog
-	forks    []journalFork
-	docs     []journalDoc
-	moves    *journalMoves
+	// stage is where the batches and starts the split makes go, as
+	// each is made (docs/DESIGN.md, "Staging").
+	stage *pullStage
+	forks []journalFork
+	docs  []journalDoc
+	moves *journalMoves
 
 	result    []RemoteFork
 	rewritten []string
@@ -185,9 +191,9 @@ func diverged(local []localBatch, rem []viewBatch) bool {
 
 // planSplit plans the split of everything that diverged between db and
 // nv. Refusals go to ref.
-func (e *Engine) planSplit(db *localDB, nv *remoteView, rec *receipt, strict bool, ref *RemoteRefusal, only map[string]bool) (*split, error) {
+func (e *Engine) planSplit(db *localDB, nv *remoteView, rec *receipt, strict bool, ref *RemoteRefusal, only map[string]bool, stage *pullStage) (*split, error) {
 	sp := &split{members: map[string]bool{}, follow: map[string]bool{}, forked: map[string]string{}, keep: map[string]int{}, pseq: map[string]int64{},
-		wt: map[string]splitWT{}, th: map[string]string{}, stayed: map[string][]CheckoutRef{}, cuts: map[string][]viewBatch{}, moves: &journalMoves{}}
+		wt: map[string]splitWT{}, th: map[string]string{}, stayed: map[string][]CheckoutRef{}, cuts: map[string][]viewBatch{}, moves: &journalMoves{}, stage: stage}
 
 	// The seeds: diverged logs, and owner or epoch conflicts.
 	var keys []string
@@ -671,7 +677,11 @@ func (e *Engine) planForks(sp *split, db *localDB, nv *remoteView) error {
 				sp.own = map[string]*ownLog{}
 			}
 			sp.own[id] = own
-			jf := journalFork{Key: worktreeKey(fid), From: k, Start: start}
+			startSHA, err := sp.stage.putObject(start)
+			if err != nil {
+				return err
+			}
+			jf := journalFork{Key: worktreeKey(fid), From: k, StartSHA: startSHA}
 			replay := &State{Manifest: maps.Clone(st.Manifest)}
 			for _, b := range loc[c:] {
 				var recs []json.RawMessage
@@ -690,6 +700,9 @@ func (e *Engine) planForks(sp *split, db *localDB, nv *remoteView) error {
 					if err := replay.apply(r); err != nil {
 						return fmt.Errorf("the fork of %s doesn't replay: %w", id, err)
 					}
+				}
+				if err := sp.stage.stageBatch(&jb); err != nil {
+					return err
 				}
 				jf.Batches = append(jf.Batches, jb)
 			}
@@ -755,6 +768,9 @@ func (e *Engine) planForks(sp *split, db *localDB, nv *remoteView) error {
 			}
 			jb, err := encodeBatch(store.NewID(store.PrefixBatch), recs)
 			if err != nil {
+				return err
+			}
+			if err := sp.stage.stageBatch(&jb); err != nil {
 				return err
 			}
 			jf.Batches = append(jf.Batches, jb)
@@ -930,6 +946,10 @@ func (e *Engine) planRewrites(sp *split, db *localDB, nv *remoteView, ref *Remot
 					}
 				}
 			}
+			if err := sp.stage.stageBatch(&jb); err != nil {
+				return err
+			}
+			mapped[i] = nil
 			jl.Batches = append(jl.Batches, jb)
 		}
 		sp.rewrites = append(sp.rewrites, jl)
@@ -1219,7 +1239,7 @@ func (sp *split) memberDoc(db *localDB, k string, rem doc) (json.RawMessage, err
 
 // applySplit applies a journal's forks, moves and cuts: steps 1 to 3 of
 // docs/DESIGN.md, "Divergence". held holds every lock they need.
-func (e *Engine) applySplit(held *store.Locks, j *pullJournal) error {
+func (e *Engine) applySplit(held *store.Locks, j *pullJournal, st *pullStage) error {
 	// 1. Forks: starts, logs, threads, then worktrees (which publish).
 	for _, jf := range j.Forks {
 		kind, id, _ := parseObjectKey(jf.Key)
@@ -1229,12 +1249,16 @@ func (e *Engine) applySplit(held *store.Locks, j *pullJournal) error {
 		if err := e.atStep("remote-split-forks"); err != nil {
 			return err
 		}
+		data, err := j.start(st, jf.Start, jf.StartSHA)
+		if err != nil {
+			return fmt.Errorf("the start of %s: %w", jf.Key, err)
+		}
 		p, err := e.worktreePath(id, StartFile)
 		if err != nil {
 			return err
 		}
-		if have, err := os.ReadFile(p); err != nil || !bytes.Equal(have, jf.Start) {
-			if err := e.s.WriteFile(p, jf.Start, 0o644); err != nil {
+		if have, err := os.ReadFile(p); err != nil || !bytes.Equal(have, data) {
+			if err := e.s.WriteFile(p, data, 0o644); err != nil {
 				return err
 			}
 		}
@@ -1244,7 +1268,7 @@ func (e *Engine) applySplit(held *store.Locks, j *pullJournal) error {
 		if err != nil {
 			return err
 		}
-		if err := e.completeLog(held, log, journalLog{Key: jf.Key, Batches: jf.Batches}); err != nil {
+		if err := e.completeLog(held, log, journalLog{Key: jf.Key, Batches: jf.Batches}, j.loader(st)); err != nil {
 			return err
 		}
 	}
@@ -1417,7 +1441,7 @@ func sameBatches(a []localBatch, b []viewBatch) bool {
 
 // completeLog appends the batches of jl the log lacks: its batches past
 // jl.From must be a prefix of jl's.
-func (e *Engine) completeLog(held *store.Locks, log *store.Log, jl journalLog) error {
+func (e *Engine) completeLog(held *store.Locks, log *store.Log, jl journalLog, load func(journalBatch) ([]json.RawMessage, error)) error {
 	local, err := e.readLog(log)
 	if err != nil {
 		return err
@@ -1438,8 +1462,12 @@ func (e *Engine) completeLog(held *store.Locks, log *store.Log, jl journalLog) e
 		if err := e.atStep("remote-pull-append"); err != nil {
 			return err
 		}
-		recs := make([]any, len(b.Records))
-		for i, r := range b.Records {
+		records, err := load(b)
+		if err != nil {
+			return err
+		}
+		recs := make([]any, len(records))
+		for i, r := range records {
 			recs[i] = r
 		}
 		if _, err := log.Append(held, b.ID, recs); err != nil {

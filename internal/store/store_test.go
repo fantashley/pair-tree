@@ -2,6 +2,7 @@ package store
 
 import (
 	"bytes"
+	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
@@ -282,6 +283,46 @@ func TestBlobBatch(t *testing.T) {
 		}
 	}
 	if _, err := os.Stat(filepath.Join(s.Root(), "blobs", hashes[0][:2])); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBlobPutStaged(t *testing.T) {
+	s := newStore(t)
+	stage := func(data string) (string, string) {
+		var buf bytes.Buffer
+		zw := zlib.NewWriter(&buf)
+		zw.Write([]byte(data))
+		zw.Close()
+		p := filepath.Join(t.TempDir(), "staged")
+		if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return HashBytes([]byte(data)), p
+	}
+	h, p := stage("staged blob")
+	if _, err := (&BlobBatch{s: s, held: &Locks{}, shards: map[string]bool{}}).PutStaged(h, p); !errors.Is(err, ErrNoGuard) {
+		t.Fatalf("PutStaged without the guard: %v", err)
+	}
+	b := s.NewBlobBatch(guarded(t, s))
+	if moved, err := b.PutStaged(h, p); err != nil || !moved {
+		t.Fatalf("PutStaged: %v, %v", moved, err)
+	}
+	if err := b.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.GetBlob(h); err != nil || string(got) != "staged blob" {
+		t.Fatalf("GetBlob: %q, %v", got, err)
+	}
+	if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("staged file left: %v", err)
+	}
+	// One the store holds stays as it is; the staged file is left.
+	_, p2 := stage("staged blob")
+	if moved, err := b.PutStaged(h, p2); err != nil || moved {
+		t.Fatalf("PutStaged of a stored blob: %v, %v", moved, err)
+	}
+	if _, err := os.Lstat(p2); err != nil {
 		t.Fatal(err)
 	}
 }

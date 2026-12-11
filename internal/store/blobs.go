@@ -164,6 +164,47 @@ func (b *BlobBatch) Put(data []byte) (string, error) {
 	return hash, nil
 }
 
+// PutStaged stores the blob named hash from the file at path, which
+// holds its stored form (zlib) and whose contents are durable: a remote
+// pull's staged blob, verified when it was staged. The file is renamed
+// into place unless the store holds the blob already (then it is left
+// where it is). Like Put, it needs the blob guard, and the blob is
+// durable only after Commit. It reports whether it moved the file.
+func (b *BlobBatch) PutStaged(hash, path string) (bool, error) {
+	if b.mem != nil {
+		return false, errors.New("a memory batch can't take a staged blob")
+	}
+	if !b.held.HoldsIn(b.s, GuardKey) {
+		return false, ErrNoGuard
+	}
+	p, err := b.s.blobPath(hash)
+	if err != nil {
+		return false, err
+	}
+	shard := filepath.Dir(p)
+	b.shards[shard] = true
+	if _, err := os.Stat(p); err == nil {
+		return false, nil
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return false, err
+	}
+	if !fi.Mode().IsRegular() {
+		return false, fmt.Errorf("staged blob %s isn't a file", hash)
+	}
+	if err := os.Chmod(path, 0o444); err != nil {
+		return false, err
+	}
+	if err := os.Mkdir(shard, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+		return false, err
+	}
+	if err := os.Rename(path, p); err != nil {
+		return false, fmt.Errorf("storing blob %s: %w", hash, err)
+	}
+	return true, nil
+}
+
 // Keep adds a blob the store already holds, which the batch's writer
 // reuses without putting it (a cached hash), to the blobs Commit makes
 // durable: whoever stored it may not have synced it yet.

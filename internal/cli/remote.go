@@ -445,6 +445,9 @@ remote and writes nothing.`,
 			if res.Pending != "" {
 				fmt.Fprintf(a.stdout, "an interrupted pull from %s: run pair-tree remote pull\n", res.Pending)
 			}
+			if res.Staged > 0 {
+				fmt.Fprintf(a.stdout, "staged: %d %s (%s) an unfinished pull downloaded; the next pull uses them\n", res.Staged, plural(res.Staged, "object", "objects"), sizeString(res.StagedBytes))
+			}
 			counts := res.Counts()
 			if len(counts) == 0 {
 				fmt.Fprintf(a.stdout, "all %d %s in sync\n", len(res.Objects), plural(len(res.Objects), "object", "objects"))
