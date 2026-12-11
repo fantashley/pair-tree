@@ -55,7 +55,7 @@ installed).
 
 | pi event | What Pairtree does |
 |---|---|
-| `session_start` | Binds the session to the checkout's owner thread (making one for a detached worktree), with a lease on pi's process. After a revert, the conversation as it stands goes to the model with the next run (`before_agent_start`); a revoked session is told so. |
+| `session_start` | Binds the session to the checkout's owner thread (making one for a detached worktree), with a lease on pi's process. After a revert, the conversation as it stands goes to the model with the next run (`before_agent_start`); a revoked session is told so. A new conversation (a session Pairtree hasn't seen before) records nothing until its first prompt, which starts a thread of its own that takes the checkout over from the one before, unless that thread is still waiting for its first prompt; a resumed session continues its own thread (see the main README). |
 | `message_end` of a user message | Syncs your edits, then records the message as a prompt and opens a turn for it. Every message pi hands the model counts once: a typed prompt, and steering and follow-up messages you queued while pi was working. A message queued after pi replied ends the turn before with that reply. |
 | `tool_call` | Opens a tool window (syncing your edits first). Blocks the tool if a revert of the thread revoked this session, or while the thread is being reverted. A `write` or `edit` of a file in another adopted repository opens a guest window there too, so the edit is recorded in that repository's worktree, credited to this thread (see the main README, "Guest checkouts"). |
 | `tool_execution_end` | Records the tool's changes as pi's, with its model, and closes its window. A call that never ran (blocked, unknown tool, bad arguments) closes its window without a sync. |
@@ -117,7 +117,7 @@ with a virtual model, the model it dispatched to. `blame` shows
 The lease names pi's own process (`process.pid`), so the session holds
 the thread for as long as pi runs it. `/new` and `/resume` end the
 session before (pi sends `session_shutdown` first), and the new one binds
-afresh. A second pi in the same checkout is told it isn't recorded while
+afresh: after `/new`, its first prompt starts a thread of its own. A second pi in the same checkout is told it isn't recorded while
 the first one's session is live, and to start it in a folder of its own
 made by `pair-tree workspace add`.
 
@@ -171,7 +171,8 @@ temporary repository and `PAIRTREE_HOME`. It checks that a session
 records a prompt, a tool's edit (`pi (faux/faux-1)` in `blame`) and the
 reply; through pi's RPC mode (`test/live-rpc.ts`), that your `!` command
 is yours (run through a `shellPath` setting), parallel tool calls, a follow-up and a steering message, an
-aborted tool, that `/fork` and `/clone` are cancelled, and that `/new`
+aborted tool, that `/fork` and `/clone` are cancelled, that a new pi
+process and `/new` each start a thread of their own, and that `/new`
 ends the session before; and that after a revert, the resumed session is
 told it was revoked and its tool is blocked. `/tree` needs pi's
 interactive mode: in a recorded session, `/tree` to an earlier entry

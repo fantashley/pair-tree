@@ -70,24 +70,38 @@ node "$ext/test/live-rpc.ts" "$pi" "$ext" "$work/repo" >"$work/rpc.log" 2>&1 || 
 rpc=$(cat "$work/rpc.log")
 has "rpc" "$rpc" "fork: cancelled"
 has "rpc" "$rpc" "clone: cancelled"
-has "rpc" "$rpc" "notify: Pairtree records this session in thread $thread, so /fork and /clone are turned off"
+# A new pi process is a new conversation: its first prompt starts a
+# thread of its own, which takes the checkout over; /new starts another.
+rpcthread=$(printf '%s\n' "$rpc" | sed -n 's/^notify: Pairtree records this session in thread \([a-z0-9_]*\), so \/fork and \/clone are turned off.*/\1/p' | head -1)
+[ -n "$rpcthread" ] || fail "rpc: no notify naming the session's thread in:
+$rpc"
+[ "$rpcthread" != "$thread" ] || fail "the RPC session's conversation was recorded in the first one's thread $thread"
+has "thread show" "$("$pt" thread show "$thread")" "handed over to $rpcthread"
 has "blame human.txt" "$("$pt" blame human.txt)" "Test Person"
 has "shellPath" "$(cat "$work/shell.log" 2>&1)" "echo by hand > human.txt"
-has "blame a.txt" "$("$pt" blame a.txt)" "pi (faux/faux-1)"
+has "blame a.txt" "$("$pt" blame a.txt)" "pi (faux/faux-1)  $rpcthread#"
 has "blame b.txt" "$("$pt" blame b.txt)" "pi (faux/faux-1)"
-show=$("$pt" thread show "$thread")
-for text in "two files written" "Something slow" "slow done" "And then this" "Steer this way" "Go to sleep" "Hello in the new session"; do
+show=$("$pt" thread show "$rpcthread")
+for text in "two files written" "Something slow" "slow done" "And then this" "Steer this way" "Go to sleep"; do
 	has "thread show" "$show" "$text"
 done
+newthread=$("$pt" --json thread list | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s)[0].id))')
+[ "$newthread" != "$rpcthread" ] || fail "/new's conversation was recorded in thread $rpcthread"
+has "thread show" "$("$pt" thread show "$newthread")" "Hello in the new session"
 events=$(cat "$work/events.jsonl")
 has "events" "$events" '"event":"turn.aborted".*"stopped":true'
 has "events" "$events" '"event":"session.end".*"reason":"new"'
 has "events" "$events" '"event":"session.start".*"source":"new"'
 has "events" "$events" '"tool":"user_bash".*"actor":"human"'
 
-# After a revert, the first session is revoked: resumed, its tool is denied.
+# After a revert, the first session is revoked: resumed, its tool is
+# denied. The revert leaves the checkout alone: its thread handed it over
+# after the target.
 first=$(sed -n 's/.*"session":"\([^"]*\)".*"event":"session.start".*"source":"startup".*/\1/p' "$work/events.jsonl" | head -1)
+before=$(cat a.txt)
 "$pt" thread revert "$thread" --to 3 >/dev/null
+[ "$(cat a.txt)" = "$before" ] || fail "the first thread's revert rewound the checkout another conversation took over"
+rm a.txt
 out=$("$pi" -p --session "$first" -e "$ext/index.ts" -e "$ext/test/faux-provider.ts" --provider faux --model faux-1 \
 	"Now two files" </dev/null 2>&1) || fail "pi -p --session: $out"
 has "revoked session" "$out" "this session was revoked"
