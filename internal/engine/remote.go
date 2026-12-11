@@ -129,9 +129,14 @@ type RemoteConfig struct {
 	// Path is a folder remote's folder.
 	Path string `json:"path,omitempty"`
 	// Bucket and Prefix are a GCS remote's. No credentials are kept: they
-	// come from Application Default Credentials when it is opened.
+	// come from CredentialsFile when it is set, else from Application
+	// Default Credentials, when it is opened.
 	Bucket string `json:"bucket,omitempty"`
 	Prefix string `json:"prefix,omitempty"`
+	// CredentialsFile is the absolute path of a GCS remote's own
+	// credentials file, read at every open; never its contents
+	// (docs/DESIGN.md, "GCS backend").
+	CredentialsFile string `json:"credentials_file,omitempty"`
 	// Projects, if set, are the only projects whose history the remote
 	// takes and gives (docs/DESIGN.md, "Restricted remotes"); never
 	// empty. Unset, it is unrestricted.
@@ -618,9 +623,9 @@ func (e *Engine) openRemote(ctx context.Context, c *RemoteConfig) (remote.Remote
 		}
 		r = f
 	case c.Kind == RemoteKindGCS:
-		g, err := e.openGCS(ctx, c.Bucket, c.Prefix)
+		g, err := e.openGCS(ctx, c.Bucket, c.Prefix, c.CredentialsFile)
 		if err != nil {
-			return nil, fmt.Errorf("remote %s: %w", c.Name, err)
+			return nil, credentialsAdvice(c.Name, err)
 		}
 		r = g
 	default:
@@ -650,13 +655,39 @@ func formatObject() []byte {
 	return []byte(fmt.Sprintf("{\"format\":%d}\n", RemoteFormat))
 }
 
-// openGCS opens the GCS remote at bucket and prefix.
-func (e *Engine) openGCS(ctx context.Context, bucket, prefix string) (*remote.GCS, error) {
-	opts := remote.GCSOptions{Bucket: bucket, Prefix: prefix}
+// openGCS opens the GCS remote at bucket and prefix, with the
+// credentials file creds if it is set, else Application Default
+// Credentials.
+func (e *Engine) openGCS(ctx context.Context, bucket, prefix, creds string) (*remote.GCS, error) {
+	opts := remote.GCSOptions{Bucket: bucket, Prefix: prefix, CredentialsFile: creds}
 	if e.gcsOptions != nil {
 		e.gcsOptions(&opts)
 	}
 	return remote.OpenGCS(ctx, opts)
+}
+
+// credentialsAdvice returns err, from opening the remote named name,
+// prefixed by the remote, with how to make a missing credentials file.
+func credentialsAdvice(name string, err error) error {
+	var ce *remote.CredentialsFileError
+	if errors.As(err, &ce) && ce.Missing {
+		return fmt.Errorf("remote %s: %w: create it with CLOUDSDK_CONFIG=~/.config/pairtree/gcloud gcloud auth application-default login, or run pair-tree remote credentials %s --file FILE", name, err, name)
+	}
+	return fmt.Errorf("remote %s: %w", name, err)
+}
+
+// ErrNotGCS is returned for a credentials file given to a remote that
+// isn't a GCS remote.
+var ErrNotGCS = errors.New("only a GCS remote takes a credentials file")
+
+// RemoteAddOptions are RemoteAddWith's options.
+type RemoteAddOptions struct {
+	// Only limits the remote to these projects (docs/DESIGN.md,
+	// "Restricted remotes").
+	Only []string
+	// Credentials is a GCS remote's credentials file: an absolute path,
+	// checked locally first (remote.ReadCredentialsFile).
+	Credentials string
 }
 
 // ErrRemoteOccupied is returned by RemoteAdd for a bucket prefix that
@@ -672,9 +703,24 @@ var ErrRemoteOccupied = errors.New("holds objects but isn't a PairDB remote")
 // With only, the remote is limited to those projects (docs/DESIGN.md,
 // "Restricted remotes").
 func (e *Engine) RemoteAdd(ctx context.Context, name, target string, only ...string) (*RemoteConfig, error) {
-	projects, err := checkProjectList(only)
+	return e.RemoteAddWith(ctx, name, target, RemoteAddOptions{Only: only})
+}
+
+// RemoteAddWith is RemoteAdd with options: a GCS remote's credentials
+// file, used for the format check too, and kept by path in remote.json.
+func (e *Engine) RemoteAddWith(ctx context.Context, name, target string, opts RemoteAddOptions) (*RemoteConfig, error) {
+	projects, err := checkProjectList(opts.Only)
 	if err != nil {
 		return nil, err
+	}
+	gcs := RemoteKindOf(target) == RemoteKindGCS
+	if opts.Credentials != "" {
+		if !gcs {
+			return nil, fmt.Errorf("remote %s: %w", name, ErrNotGCS)
+		}
+		if _, _, err := remote.ReadCredentialsFile(opts.Credentials); err != nil {
+			return nil, credentialsAdvice(name, err)
+		}
 	}
 	unlock, err := e.s.LockRemote(ctx, name)
 	if err != nil {
@@ -693,8 +739,11 @@ func (e *Engine) RemoteAdd(ctx context.Context, name, target string, only ...str
 		return nil, err
 	}
 	var c *RemoteConfig
-	if RemoteKindOf(target) == RemoteKindGCS {
-		if c, err = e.addGCS(ctx, name, target); err != nil {
+	if gcs {
+		if c, err = e.addGCS(ctx, name, target, opts.Credentials); err != nil {
+			if !strings.HasPrefix(err.Error(), "remote "+name+":") {
+				err = fmt.Errorf("remote %s: %w", name, err)
+			}
 			return nil, err
 		}
 	} else if c, err = e.addFolder(ctx, name, target); err != nil {
@@ -740,14 +789,14 @@ func (e *Engine) addFolder(ctx context.Context, name, dir string) (*RemoteConfig
 
 // addGCS opens the GCS remote at url, writing its format when nothing is
 // under its prefix.
-func (e *Engine) addGCS(ctx context.Context, name, url string) (*RemoteConfig, error) {
+func (e *Engine) addGCS(ctx context.Context, name, url, creds string) (*RemoteConfig, error) {
 	bucket, prefix, err := remote.ParseGCSURL(url)
 	if err != nil {
 		return nil, err
 	}
-	g, err := e.openGCS(ctx, bucket, prefix)
+	g, err := e.openGCS(ctx, bucket, prefix, creds)
 	if err != nil {
-		return nil, err
+		return nil, credentialsAdvice(name, err)
 	}
 	data, err := remote.ReadAll(ctx, g, remoteFormatKey)
 	if errors.Is(err, remote.ErrNotFound) {
@@ -774,7 +823,45 @@ func (e *Engine) addGCS(ctx context.Context, name, url string) (*RemoteConfig, e
 	if err := checkFormat(data); err != nil {
 		return nil, fmt.Errorf("%s: %w", g.URL(), err)
 	}
-	return &RemoteConfig{Name: name, Kind: RemoteKindGCS, Bucket: bucket, Prefix: prefix}, nil
+	return &RemoteConfig{Name: name, Kind: RemoteKindGCS, Bucket: bucket, Prefix: prefix, CredentialsFile: creds}, nil
+}
+
+// RemoteSetCredentials sets the credentials file of the GCS remote named
+// name to path (absolute), or with path empty removes it, so the remote
+// uses Application Default Credentials again. The file is checked
+// locally, never against the remote, so a broken one can be replaced
+// offline or while a transfer is interrupted; the receipt, intents,
+// journal, staging folder and automatic mappings stay as they are.
+func (e *Engine) RemoteSetCredentials(ctx context.Context, name, path string) (*RemoteConfig, error) {
+	unlock, err := e.s.LockRemote(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	c, err := e.Remote(name)
+	if err != nil {
+		return nil, err
+	}
+	if c.Kind != RemoteKindGCS {
+		return nil, fmt.Errorf("remote %s: %w", name, ErrNotGCS)
+	}
+	if path != "" {
+		if _, _, err := remote.ReadCredentialsFile(path); err != nil {
+			return nil, credentialsAdvice(name, err)
+		}
+	}
+	if c.CredentialsFile == path {
+		return c, nil
+	}
+	c.CredentialsFile = path
+	p, err := e.remoteFile(name, remoteConfigFile)
+	if err != nil {
+		return nil, err
+	}
+	if err := e.s.WriteJSON(p, c); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 // ErrPullPendingHere is returned by RemoteRemove for the remote an

@@ -30,6 +30,10 @@ type RemoteObjectStatus struct {
 // RemoteStatusResult compares PairDB with a remote.
 type RemoteStatusResult struct {
 	Remote string `json:"remote"`
+	Kind   string `json:"kind"`
+	// CredentialsFile is a GCS remote's own credentials file, if it has
+	// one (else Application Default Credentials).
+	CredentialsFile string `json:"credentials_file,omitempty"`
 	// Pulled is the generation this machine has pulled to (everything
 	// in it is here), Read the one it has read to (a selected pull's or
 	// a push's, at least Pulled); Gen the remote's latest.
@@ -86,7 +90,7 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 		return nil, err
 	}
 	read, _ := rec.readTo()
-	res := &RemoteStatusResult{Remote: name, Pulled: rec.Gen, Read: read, Gen: view.Gen, Objects: []RemoteObjectStatus{}}
+	res := &RemoteStatusResult{Remote: name, Kind: c.Kind, CredentialsFile: c.CredentialsFile, Pulled: rec.Gen, Read: read, Gen: view.Gen, Objects: []RemoteObjectStatus{}}
 	if j, err := e.readJournal(); err != nil {
 		return nil, err
 	} else if j != nil {

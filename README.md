@@ -874,7 +874,37 @@ a command uses the remote, and never written to PairDB (`remote.json`
 names only the bucket and prefix): run `gcloud auth application-default
 login` on each machine, or set `GOOGLE_APPLICATION_CREDENTIALS` to a
 service account's key file, or run on Google Cloud, where the metadata
-server provides them. Transient failures (rate limits, server errors,
+server provides them.
+
+**A credentials file per remote.** When this machine's default Google
+account isn't the one that may use the bucket (a work laptop syncing
+personal history), give the remote a credentials file of its own
+instead of changing Application Default Credentials for every tool.
+Make one for the other account with gcloud under a separate
+configuration folder, so your default login is untouched, and name it
+when you add the remote, or later:
+
+```console
+$ CLOUDSDK_CONFIG=~/.config/pairtree/gcloud gcloud auth application-default login
+$ pair-tree remote add personal gs://my-pairtree/pairdb \
+    --credentials ~/.config/pairtree/gcloud/application_default_credentials.json
+$ pair-tree remote credentials personal --file ~/.config/pairtree/gcloud/application_default_credentials.json
+$ pair-tree remote credentials personal          # prints it; --adc goes back to ADC
+```
+
+Every use of that remote (push, pull, status, and the automatic worker
+that agent hooks start) reads the file; other remotes keep Application
+Default Credentials. PairDB keeps only the path (`~/` expanded, symbolic
+links kept as written), never the credentials, and the file is checked
+each time without falling back to ADC: a regular file no group or other
+may write (`0600`), of type `authorized_user` (what the command above
+writes), `service_account` (a key), or `impersonated_service_account`
+(what `gcloud auth application-default login
+--impersonate-service-account SA` writes), naming only Google's token
+and IAM endpoints. `remote list` and `remote status` show which
+credentials each GCS remote uses.
+
+Transient failures (rate limits, server errors,
 dropped connections, timeouts) are retried with backoff, and a create
 whose answer was lost is recognized as this machine's on the retry.
 

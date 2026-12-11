@@ -77,7 +77,10 @@ when turned on per project and machine (`remote auto`, #92, done; off by
 default), and a pull streams its downloads through a staging folder
 (#80, done), and push, pull and status read local history's records on
 demand (#101, done), and a remote can be limited to chosen projects
-(`remote add --only-project`, `remote projects`, #103, done). The rest are
+(`remote add --only-project`, `remote projects`, #103, done), and a GCS
+remote can name a credentials file of its own instead of Application
+Default Credentials (`remote add --credentials`, `remote credentials
+NAME --file|--adc`, #102, done). The rest are
 follow-up issues: other backends #84, remote gc and
 delete propagation #79,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
@@ -1699,6 +1702,32 @@ DESIGN.md, "GCS backend":
   Downloads: a watchdog (start, then idle per read) and CRC32C checked
   against `x-goog-hash`. `export_test.go`'s `DeleteGCSObject` cleans up
   live tests.
+* Credentials files (#102), `internal/remote/gcscreds.go`:
+  `GCSOptions.CredentialsFile` (absolute) replaces ADC, with no
+  fallback; `ReadCredentialsFile(path)` → bytes, type (local checks
+  only: opened non-blocking, a regular file, no group/other write bit, types
+  `authorized_user`, `service_account`, `impersonated_service_account`
+  over `authorized_user`, no `installed`/`web` block, Google's token
+  and IAM endpoints (`credTokenURLs`, `credImpersonationBase`;
+  `AllowCredentialEndpoints` for tests in any package), the typed
+  loader's offline parse and a service account's key), naming fields,
+  never their values; `CredentialsFileError{Path, Problem, Missing}` wraps
+  `ErrCredentialsFile`; the token source is wrapped
+  (`fileTokenSource`) so a refused token is a `TokenError` whose text
+  keeps only the HTTP status and a standard OAuth error code
+  (`oauthErrorCodes`). gcsfake:
+  `Server.Token` (the only bearer accepted). engine:
+  `RemoteConfig.CredentialsFile` (`credentials_file`),
+  `RemoteAddWith(ctx, name, target, RemoteAddOptions{Only,
+  Credentials})` (`RemoteAdd` wraps it), `RemoteSetCredentials(ctx,
+  name, path)` ("" is ADC; remote lock, local check only),
+  `ErrNotGCS`, `credentialsAdvice` (the missing-file hint);
+  `RemoteStatusResult.Kind` / `CredentialsFile`. CLI `remote
+  credentials NAME [--file FILE | --adc]`, `remote add --credentials`,
+  `credentialsPath` (`~/` expansion, absolute, links kept). Tests:
+  `gcscreds_test.go` (a fake token endpoint and IAM API, generated
+  keys), `remote_creds_test.go` (`newCredsScene`: two buckets, two
+  accounts), `TestRemoteCredentialsCLI`.
 * engine: `RemoteKindGCS`, `RemoteKindOf(target)`, `RemoteConfig.Bucket`
   / `Prefix` / `Location()`; `RemoteAdd` dispatches to `addFolder` /
   `addGCS` (`ErrRemoteOccupied`); `Engine.gcsOptions` (unexported) points

@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -23,7 +24,8 @@ It is a PairDB remote, not a Git remote.
 
 A remote is a folder, on this machine or a shared or network file
 system, or a Google Cloud Storage bucket (or a prefix in one), reached
-with Application Default Credentials. Its objects are written once and
+with Application Default Credentials or a credentials file of its own.
+Its objects are written once and
 never changed;
 numbered generations order the changes. Two machines that both record in
 the same thread or worktree between a push and a pull diverge: pull
@@ -31,15 +33,15 @@ refuses, naming what diverged, and both histories stay as they were.
 See docs/DESIGN.md, "Remotes".`,
 	}
 	cmd.AddCommand(a.remoteAddCommand(), a.remoteListCommand(), a.remoteRemoveCommand(), a.remoteProjectsCommand(),
-		a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand(), a.remoteAutoCommand(), a.remoteAutoRunCommand())
+		a.remoteCredentialsCommand(), a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand(), a.remoteAutoCommand(), a.remoteAutoRunCommand())
 	return cmd
 }
 
 func (a *app) remoteAddCommand() *cobra.Command {
-	var kind string
+	var kind, creds string
 	var only []string
 	cmd := &cobra.Command{
-		Use:   "add NAME DIR|gs://BUCKET[/PREFIX] [--only-project REF]...",
+		Use:   "add NAME DIR|gs://BUCKET[/PREFIX] [--only-project REF]... [--credentials FILE]",
 		Short: "Add a folder or Google Cloud Storage remote",
 		Long: `Add a remote named NAME.
 
@@ -52,8 +54,11 @@ bucket: a prefix with no objects under it becomes a remote; one that is
 a remote already is used as it is; one holding other objects is refused.
 Credentials are Application Default Credentials (gcloud auth
 application-default login, GOOGLE_APPLICATION_CREDENTIALS, or the
-metadata server) and are never stored in PairDB; the principal needs to
-create, read and list objects in the bucket.
+metadata server), or with --credentials FILE a credentials file of the
+remote's own, which every use of the remote reads instead (change it
+with pair-tree remote credentials). PairDB keeps only the file's path,
+never credentials; the principal needs to create, read and list
+objects in the bucket.
 
 The kind follows from the target; --kind, if given, must agree.
 
@@ -78,7 +83,13 @@ projects.`,
 			if err != nil {
 				return err
 			}
-			c, err := a.eng.RemoteAdd(cmd.Context(), args[0], args[1], projects...)
+			var path string
+			if cmd.Flags().Changed("credentials") {
+				if path, err = credentialsPath(creds); err != nil {
+					return err
+				}
+			}
+			c, err := a.eng.RemoteAddWith(cmd.Context(), args[0], args[1], engine.RemoteAddOptions{Only: projects, Credentials: path})
 			if err != nil {
 				return err
 			}
@@ -89,10 +100,14 @@ projects.`,
 			if len(c.Projects) > 0 {
 				fmt.Fprintf(a.stdout, "limited to %s\n", strings.Join(c.Projects, ", "))
 			}
+			if c.CredentialsFile != "" {
+				fmt.Fprintf(a.stdout, "credentials: %s\n", c.CredentialsFile)
+			}
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&kind, "kind", "", "the kind of remote: folder or gcs")
+	cmd.Flags().StringVar(&creds, "credentials", "", "a GCS remote's own credentials `FILE`, instead of Application Default Credentials")
 	cmd.Flags().StringArrayVar(&only, "only-project", nil, "limit the remote to a project (`REF`: an ID or a folder); repeatable")
 	return cmd
 }
@@ -214,11 +229,101 @@ func (a *app) remoteListCommand() *cobra.Command {
 				if len(c.Projects) > 0 {
 					line += "\tprojects: " + strings.Join(c.Projects, ", ")
 				}
+				if c.Kind == engine.RemoteKindGCS {
+					line += "\tcredentials: " + credentialsLabel(c.CredentialsFile)
+				}
 				fmt.Fprintln(a.stdout, line)
 			}
 			return nil
 		},
 	}
+}
+
+// credentialsLabel is how a GCS remote's credentials are shown: the
+// file's path, or ADC.
+func credentialsLabel(path string) string {
+	if path == "" {
+		return "ADC"
+	}
+	return path
+}
+
+// credentialsPath returns the absolute path a --credentials or --file
+// value names: a leading ~/ (or a bare ~) is the home folder, which no
+// shell expands in --flag=~/…; a relative path is the current folder's.
+// Symbolic links are kept as written.
+func credentialsPath(p string) (string, error) {
+	if p == "" {
+		return "", errors.New("the credentials file's path is empty")
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("expanding %s: %w", p, err)
+		}
+		p = filepath.Join(home, strings.TrimPrefix(p, "~"))
+	}
+	return filepath.Abs(p)
+}
+
+func (a *app) remoteCredentialsCommand() *cobra.Command {
+	var file string
+	var adc bool
+	cmd := &cobra.Command{
+		Use:   "credentials NAME [--file FILE | --adc]",
+		Short: "Show or change a GCS remote's credentials file",
+		Long: `With no flag, print the credentials the GCS remote NAME uses: its own
+credentials file, or ADC (Application Default Credentials).
+
+--file FILE makes every use of the remote (push, pull, status, the
+automatic worker) read FILE instead of Application Default Credentials;
+--adc goes back to them. PairDB keeps only the path (~/ is expanded, a
+relative path made absolute, symbolic links kept), never credentials.
+
+The file is checked here, without reaching the remote: a regular file
+no group or other may write, of type authorized_user (what gcloud auth
+application-default login writes), service_account, or
+impersonated_service_account over authorized_user source credentials,
+naming only Google's endpoints. To make one for another Google account
+without touching your default one:
+
+  CLOUDSDK_CONFIG=~/.config/pairtree/gcloud gcloud auth application-default login
+  pair-tree remote credentials NAME --file ~/.config/pairtree/gcloud/application_default_credentials.json`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			set := cmd.Flags().Changed("file")
+			if set && adc {
+				return errors.New("give --file or --adc, not both")
+			}
+			var c *engine.RemoteConfig
+			var err error
+			switch {
+			case set:
+				path, perr := credentialsPath(file)
+				if perr != nil {
+					return perr
+				}
+				c, err = a.eng.RemoteSetCredentials(cmd.Context(), args[0], path)
+			case adc:
+				c, err = a.eng.RemoteSetCredentials(cmd.Context(), args[0], "")
+			default:
+				if c, err = a.eng.Remote(args[0]); err == nil && c.Kind != engine.RemoteKindGCS {
+					err = fmt.Errorf("remote %s: %w", args[0], engine.ErrNotGCS)
+				}
+			}
+			if err != nil {
+				return err
+			}
+			if a.json {
+				return a.printJSON(map[string]string{"remote": c.Name, "credentials_file": c.CredentialsFile})
+			}
+			fmt.Fprintf(a.stdout, "remote %s: credentials: %s\n", c.Name, credentialsLabel(c.CredentialsFile))
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&file, "file", "", "use this credentials `FILE`")
+	cmd.Flags().BoolVar(&adc, "adc", false, "use Application Default Credentials")
+	return cmd
 }
 
 func (a *app) remoteRemoveCommand() *cobra.Command {
@@ -559,6 +664,9 @@ remote and writes nothing.`,
 				fmt.Fprintf(a.stdout, "remote %s: generation %d, pulled to %d, read to %d\n", name, res.Gen, res.Pulled, res.Read)
 			} else {
 				fmt.Fprintf(a.stdout, "remote %s: generation %d, pulled to %d\n", name, res.Gen, res.Pulled)
+			}
+			if res.Kind == engine.RemoteKindGCS {
+				fmt.Fprintf(a.stdout, "credentials: %s\n", credentialsLabel(res.CredentialsFile))
 			}
 			if res.Pending != "" {
 				fmt.Fprintf(a.stdout, "an interrupted pull from %s: run pair-tree remote pull\n", res.Pending)

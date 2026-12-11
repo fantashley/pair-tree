@@ -134,9 +134,14 @@ func (r GCSRetry) withDefaults() GCSRetry {
 type GCSOptions struct {
 	Bucket string
 	Prefix string // "" or a valid key
-	// Client sends the requests, authenticated. Nil finds Application
-	// Default Credentials.
+	// Client sends the requests, authenticated. Nil uses
+	// CredentialsFile, else finds Application Default Credentials.
 	Client *http.Client
+	// CredentialsFile, if set, is an absolute path to the remote's own
+	// credentials file, read and checked by ReadCredentialsFile. A
+	// failure is an error: it never falls back to Application Default
+	// Credentials.
+	CredentialsFile string
 	// Endpoint replaces GCSEndpoint (tests).
 	Endpoint string
 	Retry    GCSRetry
@@ -144,7 +149,7 @@ type GCSOptions struct {
 
 // ErrNoCredentials wraps the error OpenGCS returns when no Application
 // Default Credentials are found.
-var ErrNoCredentials = errors.New("no Google credentials found: run gcloud auth application-default login, or set GOOGLE_APPLICATION_CREDENTIALS to a credentials file")
+var ErrNoCredentials = errors.New("no Google credentials found: run gcloud auth application-default login, set GOOGLE_APPLICATION_CREDENTIALS to a credentials file, or give the remote its own (pair-tree remote credentials NAME --file FILE)")
 
 // OpenGCS returns the GCS remote for opts. It checks the names and finds
 // credentials; it sends no request.
@@ -171,9 +176,19 @@ func OpenGCS(ctx context.Context, opts GCSOptions) (*GCS, error) {
 		// given to FindDefaultCredentials carries. That context outlives
 		// ctx, since tokens are refreshed later.
 		tctx := context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Timeout: g.retry.Attempt})
-		creds, err := google.FindDefaultCredentials(tctx, GCSScope)
-		if err != nil {
-			return nil, fmt.Errorf("%w (%v)", ErrNoCredentials, err)
+		var creds *google.Credentials
+		if opts.CredentialsFile != "" {
+			c, err := credentialsFromFile(tctx, opts.CredentialsFile)
+			if err != nil {
+				return nil, err
+			}
+			creds = c
+		} else {
+			c, err := google.FindDefaultCredentials(tctx, GCSScope)
+			if err != nil {
+				return nil, fmt.Errorf("%w (%v)", ErrNoCredentials, err)
+			}
+			creds = c
 		}
 		// A push or pull sends many requests at once (DefaultRemoteJobs
 		// in the engine): keep that many connections for reuse.

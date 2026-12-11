@@ -266,3 +266,81 @@ func TestRemoteProjectsCLI(t *testing.T) {
 		t.Fatalf("list after: %s", out)
 	}
 }
+
+// TestRemoteCredentialsCLI shows and changes a GCS remote's credentials
+// file, which needs no network, and lists it.
+func TestRemoteCredentialsCLI(t *testing.T) {
+	gittest.Setup(t)
+	home := filepath.Join(t.TempDir(), "pairdb")
+	t.Setenv("PAIRTREE_HOME", home)
+	userHome := t.TempDir()
+	t.Setenv("HOME", userHome)
+	// A GCS remote, configured as remote add leaves it.
+	if err := os.MkdirAll(filepath.Join(home, "remotes", "personal"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "remotes", "personal", "remote.json"), []byte(`{"name":"personal","kind":"gcs","bucket":"b","prefix":"p"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := mustRun(t, "remote", "credentials", "personal")
+	if strings.TrimSpace(out) != "remote personal: credentials: ADC" {
+		t.Fatalf("credentials: %q", out)
+	}
+	creds := filepath.Join(userHome, "gcloud", "adc.json")
+	os.MkdirAll(filepath.Dir(creds), 0o700)
+	if err := os.WriteFile(creds, []byte(`{"type":"authorized_user","client_id":"i","client_secret":"s","refresh_token":"r"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// ~/ is expanded even where no shell does it.
+	out, _ = mustRun(t, "remote", "credentials", "personal", "--file=~/gcloud/adc.json")
+	if !strings.Contains(out, creds) {
+		t.Fatalf("set: %q", out)
+	}
+	out, _ = mustRun(t, "--json", "remote", "list")
+	var list []engine.RemoteConfig
+	if err := json.Unmarshal([]byte(out), &list); err != nil || len(list) != 1 || list[0].CredentialsFile != creds {
+		t.Fatalf("list: %s (%v)", out, err)
+	}
+	out, _ = mustRun(t, "remote", "list")
+	if !strings.Contains(out, "credentials: "+creds) {
+		t.Fatalf("list: %q", out)
+	}
+	// Refusals leave the setting as it was.
+	os.Chmod(creds, 0o666)
+	mustFail(t, "writable by others", "remote", "credentials", "personal", "--file", creds)
+	os.Chmod(creds, 0o600)
+	mustFail(t, "is missing", "remote", "credentials", "personal", "--file", filepath.Join(userHome, "none.json"))
+	mustFail(t, "empty", "remote", "credentials", "personal", "--file", "")
+	mustFail(t, "not both", "remote", "credentials", "personal", "--file", creds, "--adc")
+	out, _ = mustRun(t, "remote", "credentials", "personal")
+	if !strings.Contains(out, creds) {
+		t.Fatalf("after refusals: %q", out)
+	}
+	out, _ = mustRun(t, "remote", "credentials", "personal", "--adc")
+	if !strings.Contains(out, "ADC") {
+		t.Fatalf("--adc: %q", out)
+	}
+	// Folder remotes take none.
+	folder := filepath.Join(t.TempDir(), "folder")
+	mustFail(t, "only a GCS remote", "remote", "add", "f", folder, "--credentials", creds)
+	mustRun(t, "remote", "add", "f", folder)
+	mustFail(t, "only a GCS remote", "remote", "credentials", "f")
+	mustFail(t, "only a GCS remote", "remote", "credentials", "f", "--file", creds)
+}
+
+func TestCredentialsPath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	cwd, _ := os.Getwd()
+	for in, want := range map[string]string{
+		"~":           home,
+		"~/a/b.json":  filepath.Join(home, "a/b.json"),
+		"rel.json":    filepath.Join(cwd, "rel.json"),
+		"/abs/x.json": "/abs/x.json",
+		"~other/x":    filepath.Join(cwd, "~other/x"),
+	} {
+		if got, err := credentialsPath(in); err != nil || got != want {
+			t.Errorf("credentialsPath(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+}

@@ -87,6 +87,9 @@ type Server struct {
 	// ForbidOverwrite answers an upload to an existing name with 403,
 	// as GCS may for a principal that may not delete.
 	ForbidOverwrite bool
+	// Token, if set, is the only bearer token accepted: any other
+	// request is answered 401.
+	Token string
 
 	latency  atomic.Int64 // SetLatency
 	mu       sync.Mutex
@@ -242,6 +245,10 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		case <-time.After(d):
 		}
+	}
+	if s.Token != "" && r.Header.Get("Authorization") != "Bearer "+s.Token {
+		writeError(w, http.StatusUnauthorized, "Invalid Credentials")
+		return
 	}
 	path := r.URL.EscapedPath()
 	var op Op
