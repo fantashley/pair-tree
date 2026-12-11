@@ -684,16 +684,36 @@ history you haven't pulled (pull first). Remote objects are written once
 and never changed, so a push interrupted anywhere is finished by running
 it again.
 
-**Divergence is refused, never merged silently.** If both machines record
-in the same thread or worktree between a push and a pull, their logs
-diverge: pull refuses, naming them, and changes nothing; each machine
-keeps its own history. Fields such as a title or the archived flag merge
-when only one side changed them, and refuse when both changed them
-differently. Pull also refuses while what it would change is busy (an
-agent's turn or tool open, a live session, an unfinished sync). A thread
-deleted on this machine isn't brought back, unless something pulled
-needs its worktree. An interrupted pull blocks every other command until
-`pair-tree remote pull` finishes it.
+**Divergence is never merged silently.** If both machines record in the
+same thread or worktree between a push and a pull, their logs diverge:
+pull refuses, naming them, and changes nothing; each machine keeps its
+own history. `pair-tree remote pull --fork` keeps both lines: the remote's
+keeps the IDs, and this machine's becomes forks (new threads and
+worktrees, forked where the lines part). Your checkouts and sessions
+follow the forks, so you go on working in the same folders; push
+publishes the forks, and `worktree merge` brings the lines together:
+
+```console
+$ pair-tree remote pull --fork
+pulled shared to generation 4: 2 batches in 2 logs, 0 new objects, 2 changed
+forked t/thread_4h7d2k9m1x0q at 6: this machine's line is now thread_k2m9q4x1c0p
+forked w/wt_5p2n8r3c6v1b at 3: this machine's line is now wt_7k2m9q4x1c0p
+  bring them together: pair-tree worktree merge wt_5p2n8r3c6v1b --into wt_7k2m9q4x1c0p
+checkout co_9w3e6t1y4u8i → wt_7k2m9q4x1c0p
+$ pair-tree worktree merge wt_5p2n8r3c6v1b --into wt_7k2m9q4x1c0p
+$ pair-tree remote push --all
+```
+
+Fields such as a title or the archived flag merge when only one side
+changed them, and refuse when both changed them differently: settle them
+with `--ours ID.FIELD` (keep this machine's value; the next push
+publishes it) or `--theirs ID.FIELD` (take the remote's), or `ID` or
+`all` for every conflicting field there. A worktree's owner changed on
+both sides is settled with `--fork`. Pull also refuses while what it
+would change is busy (an agent's turn or tool open, a live session, an
+unfinished sync). A thread deleted on this machine isn't brought back,
+unless something pulled needs its worktree. An interrupted pull blocks
+every other command until `pair-tree remote pull` finishes it.
 
 `remote push --dry-run` and `remote pull --dry-run` say what would
 change; `remote list` and `remote remove NAME` manage the remotes

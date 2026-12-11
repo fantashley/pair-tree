@@ -163,7 +163,7 @@ func countBatches(logs map[string]int) string {
 func (a *app) remotePullCommand() *cobra.Command {
 	var opts engine.PullOptions
 	cmd := &cobra.Command{
-		Use:   "pull [NAME] [--dry-run]",
+		Use:   "pull [NAME] [--fork] [--ours SPEC]... [--theirs SPEC]... [--dry-run]",
 		Short: "Bring a remote's history into PairDB",
 		Long: `Bring in everything the remote NAME (the only remote if there is one) has
 that this machine hasn't pulled, as one transaction: new threads and
@@ -175,6 +175,17 @@ change is busy: a thread with an open turn or tool, a live session, an
 unfinished revert, delete or rename, a checkout with an unfinished sync.
 A thread or worktree deleted here isn't brought back unless something
 pulled needs it.
+
+--fork splits what diverged: the remote's line keeps the IDs, and this
+machine's line becomes forks (new threads and worktrees, forked where the
+two lines part), which this machine's checkouts and sessions follow. Push
+then publishes the forks; bring the lines together with
+pair-tree worktree merge W --into W' (W' the fork of W).
+
+--ours SPEC keeps this machine's value of a conflicting field, --theirs
+SPEC takes the remote's; SPEC is ID.FIELD (as the refusal names it), ID
+(all its conflicting fields) or all. A worktree's owner and a thread's
+epoch go with the threads' events: --fork settles those.
 
 Checkout files aren't touched: the next sync of each checkout writes the
 pulled edits. A project new to this machine has no folder yet: adopt or
@@ -210,10 +221,34 @@ An interrupted pull blocks every other command until pull finishes it.`,
 			if len(res.Skipped) > 0 {
 				fmt.Fprintf(a.stdout, "skipped, deleted here: %s\n", strings.Join(res.Skipped, ", "))
 			}
+			for _, f := range res.Forked {
+				what := "forked"
+				if res.DryRun {
+					what = "would fork"
+				}
+				fmt.Fprintf(a.stdout, "%s %s at %d: this machine's line is now %s\n", what, f.Object, f.At, f.Fork)
+			}
+			for _, f := range res.Forked {
+				if strings.HasPrefix(f.Object, "w/") && !res.DryRun {
+					fmt.Fprintf(a.stdout, "  bring them together: pair-tree worktree merge %s --into %s\n", strings.TrimPrefix(f.Object, "w/"), f.Fork)
+				}
+			}
+			if len(res.Rewritten) > 0 {
+				fmt.Fprintf(a.stdout, "rewritten to name the forks: %s\n", strings.Join(res.Rewritten, ", "))
+			}
+			for _, m := range res.Moved {
+				fmt.Fprintf(a.stdout, "checkout %s\n", m)
+			}
+			for _, s := range res.Settled {
+				fmt.Fprintf(a.stdout, "settled %s\n", s)
+			}
 			return nil
 		},
 	}
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "plan the pull, changing nothing")
+	cmd.Flags().BoolVar(&opts.Fork, "fork", false, "split diverged logs: this machine's line becomes forks")
+	cmd.Flags().StringArrayVar(&opts.Ours, "ours", nil, "keep this machine's value of a conflicting field (ID.FIELD, ID or all)")
+	cmd.Flags().StringArrayVar(&opts.Theirs, "theirs", nil, "take the remote's value of a conflicting field (ID.FIELD, ID or all)")
 	return cmd
 }
 
@@ -286,6 +321,12 @@ func (a *app) remoteError(err error) error {
 		for _, it := range slices.Compact(slices.Sorted(slices.Values(g.items))) {
 			a.diag("  %s: %s", g.what, it)
 		}
+	}
+	if ref.Op == "pull" && len(ref.Diverged) > 0 {
+		a.diag("pair-tree remote pull --fork keeps both lines: this machine's becomes forks")
+	}
+	if ref.Op == "pull" && len(ref.Conflicts) > 0 {
+		a.diag("settle fields with --ours SPEC or --theirs SPEC (an owner or epoch with --fork)")
 	}
 	return quietError{err}
 }

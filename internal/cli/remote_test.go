@@ -78,6 +78,28 @@ func TestRemoteCLI(t *testing.T) {
 	if !strings.Contains(out, "nothing new") {
 		t.Fatalf("second pull: %s", out)
 	}
+
+	// Both rename the thread: its log diverges. Pull refuses and says
+	// what --fork does; --fork splits.
+	mustRun(t, "thread", "rename", thread, "renamed on b")
+	t.Setenv("PAIRTREE_HOME", homeA)
+	mustRun(t, "thread", "rename", thread, "renamed on a")
+	mustRun(t, "remote", "push", "--all")
+	t.Setenv("PAIRTREE_HOME", homeB)
+	mustFail(t, "remote pull --fork", "remote", "pull")
+	out, _ = mustRun(t, "remote", "pull", "--fork")
+	if !strings.Contains(out, "forked t/"+thread) {
+		t.Fatalf("pull --fork: %s", out)
+	}
+	out, _ = mustRun(t, "thread", "show", thread)
+	if !strings.Contains(out, "renamed on a") {
+		t.Fatalf("the original after the split:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "push", "--all")
+	if !strings.Contains(out, "as generation 3") {
+		t.Fatalf("push after the split: %s", out)
+	}
+
 	mustRun(t, "remote", "remove", "shared")
 	mustFail(t, "no such remote", "remote", "pull", "shared")
 }

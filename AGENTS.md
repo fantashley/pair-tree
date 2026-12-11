@@ -64,9 +64,10 @@ Copilot CLI (no tool call IDs) and a `pair-tree run` wrapper are deferred;
 
 **Remotes** (#11, roadmap umbrella): the replication model and the
 `remote.Remote` storage interface are designed (DESIGN.md, "Remotes")
-and built against a folder backend (`pair-tree remote`). The rest are
-follow-up issues: backends #84, push selections #85, divergence as a
-fork #78, remote gc and delete propagation #79, streaming pulls #80,
+and built against a folder backend (`pair-tree remote`); divergence is
+split into forks and conflicting fields settled (#78, done). The rest are
+follow-up issues: backends #84, push selections #85, remote gc and
+delete propagation #79, streaming pulls #80,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
 the default `$PAIRTREE_HOME`** while trying remotes: use temporary
 PairDBs (`PAIRTREE_HOME=$(mktemp -d)`).
@@ -1399,6 +1400,46 @@ DESIGN.md, "Remotes":
   here`.
 * Tests: `remote_test.go` (`twoMachines`: two PairDBs, two clones of
   one origin, a folder remote), each push and pull step interrupted.
+
+Remote divergence (#78), `internal/engine/remote_split.go`; CLI `remote
+pull --fork`, `--ours SPEC`, `--theirs SPEC`; DESIGN.md, "Divergence" and
+"Conflicting fields":
+
+* `PullOptions{Fork, Ours, Theirs}`; `PullResult.Forked`
+  (`[]RemoteFork{Object, Fork, At}`), `Rewritten`, `Moved`, `Settled`.
+  `planPull` calls `planSplit(db, nv, rec, strict, ref)` → `*split`
+  (nil when nothing diverged): seeds (diverged logs, `owner`/`epoch`
+  conflicts), the closure (owner, owned, ownership events both ways,
+  worktrees the remote says a member thread owns: `follow` when
+  `followable`, unforked, taking the remote's owner,
+  shares), `forked` members (on the remote) with `keep`/`pseq` (common
+  prefix), `wt`/`th` maps; `split.db` is `db` with forked members' logs
+  cut to their prefix, so the pull's own plan appends the remote's
+  batches. `planForks` (fork start = `StateAt(W, P)`, records through
+  `mapRecord(raw, *ownLog)`: renumbered, `undo` ≤ P → 0, commit `paths`
+  ≤ P → 0 or dropped (`samePrefixWrite`); thread copies through
+  `mapEvent(ev, copy)`), `planRewrites` (in place: local-only members
+  and referrers, new batch IDs; alias spans through `mapAlias` /
+  `commitBinding`), `planMoves` (checkouts with `synced.seq ≥ P`,
+  sessions follow their checkout or are unbound with `UnboundSplit`,
+  claims removed, `guests.json` dirty marks; busy: guest windows,
+  adopt/workspace intents). `split.addTo` puts it in the journal:
+  `journalLog.Cut` (the batches after `From` to truncate), `Forks`
+  (`journalFork`), `Moves` (`journalMoves`), rewritten docs.
+* `applySplit` (forks, moves, head.json and commit index removal, cuts
+  with `store.Log.Truncate`), then `completeLog` per log (the batches
+  past `From` must be a prefix of the planned ones). Steps
+  `remote-split-forks`, `remote-split-moves`, `remote-split-cut`.
+* Pull now plans whenever a local log doesn't extend the remote's (not
+  only on new generations); `pullJournal.Op` and `receipt.Op` tell a
+  split at an unchanged generation from an applied one in
+  `recoverPullFrom`. `settler` (`newSettler`, `side`, `unused`):
+  `--ours`/`--theirs` set the agreed value to the remote's; owner,
+  epoch and project fields refuse. `spanLine` requires the path key.
+* Tests: `remote_split_test.go` (`diverge`: both machines record after
+  a pull), each split step interrupted (and finished with the remote
+  gone), merges both ways, push and pull after, settling both ways, a
+  second remote split at an unchanged generation.
 
 Checked-out commits (#76), `internal/engine/move.go`; DESIGN.md,
 "Checked-out commits":

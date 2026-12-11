@@ -722,3 +722,48 @@ func (l *Log) Last() (*Batch, error) {
 	}
 	return &b, nil
 }
+
+// Truncate cuts the log back to end, the offset just past one of its
+// complete batches (0 removes every batch), and fsyncs it. The caller
+// must hold the log's lock in held. Whatever followed end, complete
+// batches or a torn append, is gone. An end that isn't a batch boundary
+// is refused, changing nothing. A missing log can only be cut to 0.
+func (l *Log) Truncate(held *Locks, end int64) error {
+	if !held.HoldsIn(l.s, l.lock) {
+		return fmt.Errorf("truncating %s: %w: %s", l.path, ErrLockNotHeld, l.lock)
+	}
+	if end != 0 {
+		found := false
+		err := l.ReadBatches(func(b Batch) error {
+			if b.End == end {
+				found = true
+				return errStop
+			}
+			return nil
+		})
+		if errors.Is(err, errStop) {
+			err = nil
+		}
+		if err != nil {
+			return err
+		}
+		if !found {
+			return fmt.Errorf("truncating %s: %d is not the end of a batch", l.path, end)
+		}
+	}
+	f, err := os.OpenFile(l.path, os.O_RDWR, 0)
+	if errors.Is(err, os.ErrNotExist) && end == 0 {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := f.Truncate(end); err != nil {
+		return fmt.Errorf("truncating %s: %w", l.path, err)
+	}
+	if err := f.Sync(); err != nil {
+		return fmt.Errorf("syncing %s: %w", l.path, err)
+	}
+	return nil
+}

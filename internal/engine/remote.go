@@ -108,6 +108,9 @@ type receipt struct {
 	Gen    int64          `json:"gen"`
 	Digest string         `json:"digest,omitempty"`
 	Agreed map[string]doc `json:"agreed,omitempty"`
+	// Op is the op of the pull that saved it, if a pull did: a split
+	// can apply a journal without moving the generation.
+	Op string `json:"op,omitempty"`
 }
 
 // viewBatch is a batch as a generation names it.
@@ -777,6 +780,7 @@ type localBatch struct {
 	ID      string
 	SHA     string
 	Records []json.RawMessage
+	End     int64 // the offset after it in the log
 }
 
 // localDB is what push, pull and status compare with a remote: every
@@ -830,7 +834,7 @@ func (e *Engine) readLog(log *store.Log) ([]localBatch, error) {
 		if err != nil {
 			return err
 		}
-		out = append(out, localBatch{ID: b.ID, SHA: sha(obj), Records: b.Records})
+		out = append(out, localBatch{ID: b.ID, SHA: sha(obj), Records: b.Records, End: b.End})
 		return nil
 	})
 	if errors.Is(err, fs.ErrNotExist) {

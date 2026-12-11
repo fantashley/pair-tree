@@ -639,3 +639,47 @@ func TestLogReadBatchesFrom(t *testing.T) {
 		}
 	}
 }
+
+func TestLogTruncate(t *testing.T) {
+	_, l, held := newLog(t)
+	if err := l.Truncate(held, 0); err != nil {
+		t.Fatalf("missing log to 0: %v", err)
+	}
+	b1 := appendN(t, l, held, "b_1", 2, "x")
+	appendN(t, l, held, "b_2", 1, "y")
+	if err := l.Truncate(held, b1.End+1); err == nil {
+		t.Error("cut mid-batch: no error")
+	}
+	if got := batchIDs(t, l); strings.Join(got, ",") != "b_1,b_2" {
+		t.Fatalf("a refused cut changed the log: %v", got)
+	}
+	// A torn tail goes with the batches it follows.
+	f, err := os.OpenFile(l.Path(), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString(`{"batch":"b_3","seq":1}` + "\n")
+	f.Close()
+	if err := l.Truncate(held, b1.End); err != nil {
+		t.Fatal(err)
+	}
+	if got := batchIDs(t, l); strings.Join(got, ",") != "b_1" {
+		t.Fatalf("after the cut: %v", got)
+	}
+	if end, err := l.End(); err != nil || end != b1.End {
+		t.Errorf("End = %d, %v; want %d", end, err, b1.End)
+	}
+	appendN(t, l, held, "b_4", 1, "z")
+	if got := batchIDs(t, l); strings.Join(got, ",") != "b_1,b_4" {
+		t.Errorf("append after the cut: %v", got)
+	}
+	if err := l.Truncate(held, 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := batchIDs(t, l); len(got) != 0 {
+		t.Errorf("cut to 0: %v", got)
+	}
+	if err := l.Truncate(nil, 0); !errors.Is(err, ErrLockNotHeld) {
+		t.Errorf("without the lock: %v", err)
+	}
+}

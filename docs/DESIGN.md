@@ -3403,7 +3403,16 @@ joins:
    detached `W` here keeps that detach in its fork, and `W`'s local
    (detached) owner goes with it to `W'`, while `W` takes the remote's
    owner with the remote's events;
-4. a thread whose `shares` name a member worktree joins.
+4. a thread whose `shares` name a member worktree joins;
+5. a worktree the remote's document says a member thread owns goes with
+   the remote's line of that thread. If this machine has nothing of its
+   own in it (its log here is a prefix of the remote's, it has no owner
+   here, and no local-only event changes its ownership), it **follows**:
+   it isn't forked: it takes the remote's batches and the remote's owner
+   (its other fields merge as usual), keeping its checkouts, and a
+   guest's tool open in it makes the pull busy, as for a member. (A split against another remote can
+   leave it so: cut back and detached, while this remote's line of the
+   thread still owns it.) Otherwise it joins.
 
 An object's **local-only part** is its batches past the common prefix (or
 past the remote's end, for a log that is ahead), and, for an object the

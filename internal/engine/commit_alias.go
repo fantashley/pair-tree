@@ -125,7 +125,9 @@ func (b *blamer) spanLine(sp AliasSpan, k int) (lineAttr, bool, error) {
 		return lineAttr{}, false, nil
 	}
 	for _, ent := range b.idx.Commits[sp.Commit] {
-		if ent.Worktree != sp.Worktree || ent.Paths[sp.Path] != sp.Seq {
+		// The path must be there: a span a split bound to a fork's
+		// start names sequence 0, which a missing key would match.
+		if s, ok := ent.Paths[sp.Path]; ent.Worktree != sp.Worktree || !ok || s != sp.Seq {
 			continue
 		}
 		return b.recordLine(ent.Worktree, sp.Seq, sp.Path, sp.SrcLine-1+k, sp.Hash)
