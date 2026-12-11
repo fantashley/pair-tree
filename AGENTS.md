@@ -86,8 +86,10 @@ on every machine (`project endpoint`, `adopt --project`, #104, done),
 and threads and worktrees are deleted from a remote and its unreachable
 objects collected (`remote delete`, `remote gc`, #79, done), and whole
 and automatic pushes leave out local history that needs what a remote
-deleted, listing it, instead of refusing (#108, done; applying a
-remote delete to other machines' copies #107, remote tombstones for
+deleted, listing it, instead of refusing (#108, done), and a manual
+whole pull can remove this machine's copies of what a remote deleted
+where each is exactly what was deleted and nothing kept needs it
+(`remote pull --apply-deletes`, #107, done; remote tombstones for
 history kept objects refer to #110, compacting the generations and
 automatic gc #109). **Never run `remote delete` or `remote gc`
 against the lead's real remotes.** The rest are
@@ -2174,6 +2176,43 @@ Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
   alias spans (another machine's alias append too), another machine's
   ownership change in a left-out thread, a restricted remote, an
   automatic push).
+
+* Applying a remote delete here (#107), `internal/engine/remote_apply.go`;
+  CLI `remote pull --apply-deletes [--dry-run]`; DESIGN.md, "Applying a
+  delete here": `PullOptions.ApplyDeletes` (`checkApply`:
+  `ErrApplyNotWhole` for a selection, an automatic pull or a restricted
+  remote, before any recovery, and again under the remote's lock);
+  after the pull (`PullResult.view`, the
+  state it read to) `e.applyDeletes` takes the guard exclusive and
+  `planApply`s: units (`DeleteUnit{Thread, Worktrees, Why,
+  Checkouts}`: a deleted thread here with the worktrees it owns here,
+  or a deleted ownerless worktree), each member checked by
+  `e.mismatch` against `deletedObject.Proof` (`deletedProof{OK, Logs,
+  Start, Doc}`, recorded by `remoteView.proofOf` when the view applies
+  a delete; a cached view without proofs, `proved()`, is replayed
+  again), `checkApplyBusy` (checkouts, reservations, guest windows,
+  turn/revert/delete/rename files, live leases, fork adds naming a
+  member thread or worktree, adopt intents (`adoptIntents`), pending
+  owner events and handovers, revert plans, other threads' windows'
+  guests; in a dry run, `pullChanges`: what the pull would change
+  first), then the needs: `docNeeds` / `logNeeds` (the remote
+  delete's step-3 rules as edges from→to, which `remoteDelete` now
+  uses too) over every local object, kept to a fixed point (an edge
+  keeps only if its source is here, tombstones included).
+  `PullResult.Applied` / `Kept`. The apply's journal is the pull
+  journal (`pullJournal.Op` `opApplyDeletes`, `Remove` keys in order,
+  `ID`; wire `logs` the string `"apply-deletes"`, which older versions
+  refuse); `finishApply` removes each folder (`RemoveTree`), records
+  `receipt.Applied` = the ID, removes the journal; `recoverPullFrom`
+  runs it (only the journal's removal when the receipt has the ID).
+  Steps `remote-apply-plan`, `-journal`, `-remove`, `-done`, `-clear`.
+  `RemoteObjectStatus.MatchesDeleted`. Tests: `remote_apply_test.go`
+  (apply and keep with a checkout, changed and busy copies, a kept
+  child keeping its parent, a local fork, an ownerless worktree,
+  refusals, an old cached view, each step interrupted, a journal a
+  crash brought back after a reimport, a restriction found under the
+  lock, a dry run's pull changes, an adopt intent, history of a
+  worktree already gone), `TestRemoteDeleteGCCLI`.
 
 ## How to work
 

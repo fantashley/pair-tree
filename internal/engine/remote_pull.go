@@ -39,6 +39,11 @@ type PullOptions struct {
 	// worktrees or alias logs of, instead of those its roots allow: an
 	// automatic pull's (its mapping's project), whatever else it selects.
 	Allow []string
+	// ApplyDeletes, on a manual whole pull of an unrestricted remote,
+	// then removes this machine's copies of what the remote deleted
+	// where they are exactly that (docs/DESIGN.md, "Applying a delete
+	// here").
+	ApplyDeletes bool
 	// scoped is the restricted remote's configuration, and optional the
 	// roots its list adds only if in scope (docs/DESIGN.md, "Restricted
 	// remotes"); RemotePull sets them.
@@ -85,6 +90,13 @@ type PullResult struct {
 	Duplicates []ProjectDuplicate `json:"duplicates,omitempty"`
 	// Held is how long the pull held the blob guard exclusive.
 	Held time.Duration `json:"held_ns,omitempty"`
+	// Applied are the units --apply-deletes removed here (or, in a dry
+	// run, would remove); Kept the copies of deleted objects it kept,
+	// with why (docs/DESIGN.md, "Applying a delete here").
+	Applied []DeleteUnit `json:"applied,omitempty"`
+	Kept    []DeleteUnit `json:"kept,omitempty"`
+	// view is the remote's state the pull read to.
+	view *remoteView
 }
 
 // AliasOverlap is a commit both this machine and the remote aliased or
@@ -124,6 +136,11 @@ type pullJournal struct {
 	// taking its locks holding no other finishes it (see
 	// Engine.recoverAutoPull).
 	Auto bool `json:"auto,omitempty"`
+	// Remove are an apply's (Op opApplyDeletes) folders to remove, as
+	// object keys, in order (docs/DESIGN.md, "Applying a delete here").
+	Remove []string `json:"remove,omitempty"`
+	// ID names an apply, recorded in the receipt once it finished.
+	ID string `json:"id,omitempty"`
 }
 
 type journalAlias pullJournal
@@ -141,6 +158,9 @@ func (j pullJournal) MarshalJSON() ([]byte, error) {
 	w := journalWire{journalAlias: (*journalAlias)(&j)}
 	var err error
 	switch {
+	case j.Op == opApplyDeletes:
+		// A string, which a version that doesn't know the apply refuses.
+		w.Logs, err = json.Marshal(opApplyDeletes)
 	case j.Staged:
 		logs := j.Logs
 		if logs == nil {
@@ -165,6 +185,14 @@ func (j *pullJournal) UnmarshalJSON(data []byte) error {
 	logs := bytes.TrimSpace(w.Logs)
 	switch {
 	case len(logs) == 0 || bytes.Equal(logs, []byte("null")):
+	case logs[0] == '"':
+		var op string
+		if err := json.Unmarshal(logs, &op); err != nil {
+			return err
+		}
+		if op != opApplyDeletes || j.Op != opApplyDeletes {
+			return fmt.Errorf("a pull journal of an unknown kind %q", op)
+		}
 	case logs[0] == '{':
 		var sl stagedLogs
 		if err := json.Unmarshal(logs, &sl); err != nil {
@@ -292,6 +320,9 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 	if _, err := newSettler(opts); err != nil {
 		return nil, err
 	}
+	if err := e.checkApply(name, opts); err != nil {
+		return nil, err
+	}
 	if opts.Auto != nil {
 		// An automatic pull finishes only an automatic pull's journal
 		// (checked again under the recovery's locks); any other refuses
@@ -311,6 +342,10 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 		return nil, err
 	}
 	defer unlock()
+	if opts.ApplyDeletes && len(c.Projects) > 0 {
+		// Restricted since checkApply: refused before pulling.
+		return nil, fmt.Errorf("%s: %w", name, ErrApplyNotWhole)
+	}
 	rec, err := e.readReceipt(name)
 	if err != nil {
 		return nil, err
@@ -338,7 +373,10 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 		if err != nil && stale < maxStale && e.movedOn(ctx, name, r, rec, err) {
 			continue
 		}
-		return got, err
+		if err != nil || !opts.ApplyDeletes {
+			return got, err
+		}
+		return got, e.applyDeletes(ctx, name, got, opts.DryRun)
 	}
 }
 
@@ -354,6 +392,7 @@ func (e *Engine) pullFrom(ctx context.Context, name string, c *RemoteConfig, r r
 		return nil, err
 	}
 	res.Gen = nv.Gen
+	res.view = nv
 	if len(c.Projects) > 0 {
 		// A restricted remote's pull is always a selection, of what its
 		// list allows.
@@ -639,6 +678,16 @@ func (e *Engine) recoverPullFrom(ctx context.Context, name string, onlyAuto bool
 	rec, err := e.readReceipt(name)
 	if err != nil {
 		return false, err
+	}
+	if j.Op == opApplyDeletes {
+		// The journal's own rename may not be durable yet.
+		if err := store.SyncDir(filepath.Dir(e.s.PullPendingPath())); err != nil {
+			return false, err
+		}
+		if err := e.finishApply(name, rec, j); err != nil {
+			return false, fmt.Errorf("finishing an interrupted apply of %s's deletes: %w", j.Remote, err)
+		}
+		return true, nil
 	}
 	if read, digest := rec.readTo(); read > j.Gen || (read == j.Gen && digest == j.Digest && (j.Op == "" || rec.Op == j.Op)) {
 		// The receipt's rename must be durable before the journal goes.

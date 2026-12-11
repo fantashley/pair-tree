@@ -5712,12 +5712,16 @@ applies a delete, and nor does a plain pull.
   journal). A dry run finishes nothing and applies nothing.
 * **Reporting.** The result lists the removed units and the kept copies
   with their reasons (checkout paths, and what needs a unit, included);
-  `--dry-run` lists the same from a snapshot and writes nothing.
+  `--dry-run` lists the same from a snapshot and writes nothing, except
+  that a unit with an object the pull itself would change first (a
+  split's rewrite, say) is listed as decided only after the pull.
   `remote status` stays read-only and says, for each copy "deleted on
   the remote", whether it matches what was deleted (only a dry run of
   the apply says whether it would go). Removed history's blobs go at
-  the next `pair-tree gc`. A pull from another remote that still holds
-  a removed object brings it back, as after `thread delete`.
+  the next `pair-tree gc`. A removed object is then as one `thread
+  delete` removed: another remote this machine had already agreed it
+  with (pushed or pulled it) sees it as deleted here, and its pulls skip
+  it; one that never brought it here brings it in.
 
 ### Remote garbage collection
 

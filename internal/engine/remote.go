@@ -180,6 +180,9 @@ type receipt struct {
 	// Op is the op of the pull that saved it, if a pull did: a split
 	// can apply a journal without moving the generation.
 	Op string `json:"op,omitempty"`
+	// Applied is the ID of the last apply of the remote's deletes that
+	// finished (docs/DESIGN.md, "Applying a delete here").
+	Applied string `json:"applied,omitempty"`
 }
 
 // readTo returns the generation read to and its digest.
@@ -1068,7 +1071,9 @@ func (e *Engine) loadView(ctx context.Context, name string, r remote.Remote, rec
 			return nil, err
 		}
 		var v remoteView
-		if err := store.ReadJSON(p, &v); err == nil && v.Gen == gen && v.Digest == want && v.Logs != nil && v.Docs != nil && v.Starts != nil {
+		// A view an older version cached holds its deletions without
+		// their proofs: it is replayed again.
+		if err := store.ReadJSON(p, &v); err == nil && v.Gen == gen && v.Digest == want && v.Logs != nil && v.Docs != nil && v.Starts != nil && v.proved() {
 			return &v, nil
 		}
 	}

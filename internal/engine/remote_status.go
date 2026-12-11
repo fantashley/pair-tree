@@ -32,6 +32,10 @@ type RemoteObjectStatus struct {
 	// for a project, its alias log): it needs history the remote
 	// deleted (docs/DESIGN.md, "Left out of a push").
 	LeftOut string `json:"left_out,omitempty"`
+	// MatchesDeleted says, for a copy deleted on the remote, that it is
+	// exactly what was deleted: `remote pull --apply-deletes` may remove
+	// it (docs/DESIGN.md, "Applying a delete here").
+	MatchesDeleted bool `json:"matches_deleted,omitempty"`
 }
 
 // RemoteStatusResult compares PairDB with a remote.
@@ -157,6 +161,13 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 		switch {
 		case !onRemote && view.isDeleted(k):
 			o.State = RemoteDeletedRemote
+			if kind, id, _ := parseObjectKey(k); kind != objProject && local && !(kind == objWorktree && db.worktrees[id].Tombstone) {
+				why, err := e.mismatch(view, k, db.threads, db.worktrees)
+				if err != nil {
+					return nil, err
+				}
+				o.MatchesDeleted = why == ""
+			}
 		case !onRemote:
 			o.State = RemoteLocalOnly
 		case !local:

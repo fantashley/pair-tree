@@ -46,6 +46,21 @@ type deletedObject struct {
 	Gen   int64             `json:"gen,omitempty"` // the generation that deleted it (in the view)
 	Logs  map[string]logPos `json:"logs,omitempty"`
 	Start string            `json:"start,omitempty"`
+	// Proof is the object as the view held it just before the delete
+	// (in the view only; a generation's is ignored): what a copy here
+	// must equal for a pull to apply the delete (docs/DESIGN.md,
+	// "Applying a delete here").
+	Proof *deletedProof `json:"proof,omitempty"`
+}
+
+// deletedProof is a deleted object's state on the remote just before its
+// delete. OK is false when that state disagrees with the delete's own
+// positions: then nothing proves a copy is what was deleted.
+type deletedProof struct {
+	OK    bool                   `json:"ok"`
+	Logs  map[string][]viewBatch `json:"logs,omitempty"`
+	Start string                 `json:"start,omitempty"`
+	Doc   doc                    `json:"doc,omitempty"`
 }
 
 // logPos is a log's position: how many batches, and the last one's
@@ -170,6 +185,7 @@ func (v *remoteView) applyDeleted(g *generation) error {
 			v.Deleted = map[string]deletedObject{}
 		}
 		d.Gen = g.Gen
+		d.Proof = v.proofOf(k, kind, id, d)
 		v.Deleted[k] = d
 		delete(v.Docs, k)
 		for _, lk := range logsOf(k) {
@@ -180,6 +196,48 @@ func (v *remoteView) applyDeleted(g *generation) error {
 		}
 	}
 	return nil
+}
+
+// proofOf records the object k as the view holds it, before the delete
+// d drops it, checked against d's positions.
+func (v *remoteView) proofOf(k, kind, id string, d deletedObject) *deletedProof {
+	p := &deletedProof{OK: true, Logs: map[string][]viewBatch{}, Doc: v.Docs[k]}
+	for _, lk := range logsOf(k) {
+		bs := slices.Clone(v.Logs[lk])
+		if len(bs) > 0 {
+			p.Logs[lk] = bs
+		}
+		pos := d.Logs[lk]
+		if len(bs) != pos.Batches || len(bs) > 0 && bs[len(bs)-1].SHA != pos.SHA {
+			p.OK = false
+		}
+	}
+	for lk := range d.Logs {
+		if objectOfLog(lk) != k || !slices.Contains(logsOf(k), lk) {
+			p.OK = false
+		}
+	}
+	if kind == objWorktree {
+		p.Start = v.Starts[id]
+		if p.Start == "" || p.Start != d.Start {
+			p.OK = false
+		}
+	}
+	if p.Doc == nil {
+		p.OK = false
+	}
+	return p
+}
+
+// proved reports whether every deletion the view holds carries its
+// proof (a view cached by an older version doesn't).
+func (v *remoteView) proved() bool {
+	for _, d := range v.Deleted {
+		if d.Proof == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // applyRetire records the locations g retires.
@@ -507,9 +565,6 @@ func (e *Engine) remoteDelete(ctx context.Context, name string, r remote.Remote,
 			set[k] = true
 		}
 	}
-	inSet := func(kind, id string) bool {
-		return id != "" && set[kind+"/"+id]
-	}
 	// Read every log of the remote: what's kept refers to the set, and
 	// what's deleted to what's kept.
 	rr, err := e.newRemoteReader(name, r, view, opts.Jobs)
@@ -530,93 +585,20 @@ func (e *Engine) remoteDelete(ctx context.Context, name string, r remote.Remote,
 	need := func(format string, args ...any) {
 		refuse.Needed = append(refuse.Needed, fmt.Sprintf(format, args...))
 	}
-	for _, k := range slices.Sorted(mapsKeys(view.Docs)) {
-		if set[k] {
-			if owner := docString(view.Docs[k], "owner"); owner != "" && !set[threadKey(owner)] {
-				need("%s is owned by %s", k, threadKey(owner))
-			}
-			continue
-		}
-		kind, _, _ := parseObjectKey(k)
-		d := view.Docs[k]
-		switch kind {
-		case objWorktree:
-			var fo *StateRef
-			if raw, ok := d["fork_origin"]; ok && !isNull(raw) {
-				if err := json.Unmarshal(raw, &fo); err == nil && fo != nil && inSet(objWorktree, fo.Worktree) {
-					need("%s is forked from %s", k, worktreeKey(fo.Worktree))
-				}
-			}
-		case objThread:
-			var p *ThreadParent
-			if raw, ok := d["parent"]; ok && !isNull(raw) {
-				if err := json.Unmarshal(raw, &p); err == nil && p != nil && inSet(objThread, p.Thread) {
-					need("%s is a fork of %s", k, threadKey(p.Thread))
-				}
-			}
-			var shares []string
-			if raw, ok := d["shares"]; ok && !isNull(raw) {
-				_ = json.Unmarshal(raw, &shares)
-			}
-			for _, w := range shares {
-				if inSet(objWorktree, w) {
-					need("%s shares %s", k, worktreeKey(w))
-				}
-			}
+	// Kept history may not need what the delete removes.
+	emit := func(from, to, why string) {
+		if !set[from] && set[to] {
+			need("%s", why)
 		}
 	}
+	for _, k := range slices.Sorted(mapsKeys(view.Docs)) {
+		docNeeds(k, view.Docs[k], emit)
+	}
 	for _, lk := range readLogs {
-		kind, id, _ := parseLogKey(lk)
-		deleted := set[lk]
-		err := rr.each(lk, func(raw json.RawMessage) error {
-			if kind == objWorktree {
-				if deleted {
-					return nil
-				}
-				var rec struct {
-					Seq    int64      `json:"seq"`
-					Thread string     `json:"thread"`
-					Src    *StateRef  `json:"src"`
-					Base   *MergeBase `json:"base"`
-					Origin string     `json:"origin"`
-					Undo   []int64    `json:"undo"`
-				}
-				if err := json.Unmarshal(raw, &rec); err != nil {
-					return fmt.Errorf("%s: %w", lk, err)
-				}
-				if rec.Src != nil && rec.Src.Worktree != id && inSet(objWorktree, rec.Src.Worktree) {
-					need("%s seq %d takes from %s", lk, rec.Seq, worktreeKey(rec.Src.Worktree))
-				}
-				if rec.Base != nil && rec.Base.State != nil && inSet(objWorktree, rec.Base.State.Worktree) {
-					need("%s seq %d merged with a base in %s", lk, rec.Seq, worktreeKey(rec.Base.State.Worktree))
-				}
-				if rec.Origin == OriginRevert && len(rec.Undo) == 0 && inSet(objThread, rec.Thread) {
-					need("%s seq %d was restored by a revert of %s", lk, rec.Seq, threadKey(rec.Thread))
-				}
-				return nil
-			}
-			var ev Event
-			if err := json.Unmarshal(raw, &ev); err != nil {
-				return fmt.Errorf("%s: %w", lk, err)
-			}
-			at := fmt.Sprintf("%s event %d", lk, ev.Seq)
-			named := slices.Collect(mapsKeys(ev.Heads))
-			if ev.Worktree != "" {
-				named = append(named, ev.Worktree)
-			}
-			named = append(named, ev.Detached...)
-			named = append(named, ev.Left...)
-			slices.Sort(named)
-			for _, w := range slices.Compact(named) {
-				if deleted && !set[worktreeKey(w)] && (ev.Heads != nil && hasKey(ev.Heads, w) || w == ev.Worktree && ev.Head != nil || slices.Contains(ev.Detached, w)) {
-					need("%s, which the delete removes, changed the ownership of %s", at, worktreeKey(w))
-				}
-				if !deleted && set[worktreeKey(w)] {
-					need("%s names %s", at, worktreeKey(w))
-				}
-			}
-			return nil
-		})
+		if kind, _, _ := parseLogKey(lk); kind == objWorktree && set[lk] {
+			continue // what a deleted worktree's records name doesn't matter
+		}
+		err := logNeeds(lk, func(fn func(json.RawMessage) error) error { return rr.each(lk, fn) }, emit)
 		if err != nil {
 			return nil, err
 		}
@@ -951,4 +933,101 @@ func (e *Engine) remoteReachable(ctx context.Context, name string, r remote.Remo
 		reach[view.loc(blobKey(h))] = true
 	}
 	return reach, nil
+}
+
+// docNeeds emits what an object's portable fields make it need, and
+// what needs it: emit(from, to, why) says from needs to (docs/DESIGN.md,
+// "Deleting on a remote", step 3).
+func docNeeds(k string, d doc, emit func(from, to, why string)) {
+	kind, _, _ := parseObjectKey(k)
+	switch kind {
+	case objWorktree:
+		if owner := docString(d, "owner"); owner != "" {
+			emit(threadKey(owner), k, fmt.Sprintf("%s is owned by %s", k, threadKey(owner)))
+		}
+		var fo *StateRef
+		if raw, ok := d["fork_origin"]; ok && !isNull(raw) {
+			if err := json.Unmarshal(raw, &fo); err == nil && fo != nil && fo.Worktree != "" {
+				emit(k, worktreeKey(fo.Worktree), fmt.Sprintf("%s is forked from %s", k, worktreeKey(fo.Worktree)))
+			}
+		}
+	case objThread:
+		var p *ThreadParent
+		if raw, ok := d["parent"]; ok && !isNull(raw) {
+			if err := json.Unmarshal(raw, &p); err == nil && p != nil && p.Thread != "" {
+				emit(k, threadKey(p.Thread), fmt.Sprintf("%s is a fork of %s", k, threadKey(p.Thread)))
+			}
+		}
+		var shares []string
+		if raw, ok := d["shares"]; ok && !isNull(raw) {
+			_ = json.Unmarshal(raw, &shares)
+		}
+		for _, w := range shares {
+			if w != "" {
+				emit(k, worktreeKey(w), fmt.Sprintf("%s shares %s", k, worktreeKey(w)))
+			}
+		}
+	}
+}
+
+// logNeeds emits, as docNeeds does, what a worktree's or thread's log
+// (its records, through each) makes it need, and what needs it.
+func logNeeds(lk string, each func(func(json.RawMessage) error) error, emit func(from, to, why string)) error {
+	kind, id, err := parseLogKey(lk)
+	if err != nil {
+		return err
+	}
+	switch kind {
+	case objWorktree:
+		return each(func(raw json.RawMessage) error {
+			var rec struct {
+				Seq    int64      `json:"seq"`
+				Thread string     `json:"thread"`
+				Src    *StateRef  `json:"src"`
+				Base   *MergeBase `json:"base"`
+				Origin string     `json:"origin"`
+				Undo   []int64    `json:"undo"`
+			}
+			if err := json.Unmarshal(raw, &rec); err != nil {
+				return fmt.Errorf("%s: %w", lk, err)
+			}
+			if rec.Src != nil && rec.Src.Worktree != "" && rec.Src.Worktree != id {
+				emit(lk, worktreeKey(rec.Src.Worktree), fmt.Sprintf("%s seq %d takes from %s", lk, rec.Seq, worktreeKey(rec.Src.Worktree)))
+			}
+			if rec.Base != nil && rec.Base.State != nil && rec.Base.State.Worktree != "" {
+				emit(lk, worktreeKey(rec.Base.State.Worktree), fmt.Sprintf("%s seq %d merged with a base in %s", lk, rec.Seq, worktreeKey(rec.Base.State.Worktree)))
+			}
+			if rec.Origin == OriginRevert && len(rec.Undo) == 0 && rec.Thread != "" {
+				emit(lk, threadKey(rec.Thread), fmt.Sprintf("%s seq %d was restored by a revert of %s", lk, rec.Seq, threadKey(rec.Thread)))
+			}
+			return nil
+		})
+	case objThread:
+		return each(func(raw json.RawMessage) error {
+			var ev Event
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				return fmt.Errorf("%s: %w", lk, err)
+			}
+			at := fmt.Sprintf("%s event %d", lk, ev.Seq)
+			named := slices.Collect(mapsKeys(ev.Heads))
+			if ev.Worktree != "" {
+				named = append(named, ev.Worktree)
+			}
+			named = append(named, ev.Detached...)
+			named = append(named, ev.Left...)
+			slices.Sort(named)
+			for _, w := range slices.Compact(named) {
+				if w == "" {
+					continue
+				}
+				wk := worktreeKey(w)
+				if ev.Heads != nil && hasKey(ev.Heads, w) || w == ev.Worktree && ev.Head != nil || slices.Contains(ev.Detached, w) {
+					emit(wk, lk, fmt.Sprintf("%s, which the delete removes, changed the ownership of %s", at, wk))
+				}
+				emit(lk, wk, fmt.Sprintf("%s names %s", at, wk))
+			}
+			return nil
+		})
+	}
+	return nil
 }

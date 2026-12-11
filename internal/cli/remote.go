@@ -508,7 +508,7 @@ func (a *app) remotePullCommand() *cobra.Command {
 	var opts engine.PullOptions
 	var projects []string
 	cmd := &cobra.Command{
-		Use:   "pull [NAME] [--all | --project[=REF] | --thread T | --worktree W]... [--fork] [--ours SPEC]... [--theirs SPEC]... [--dry-run]",
+		Use:   "pull [NAME] [--all | --project[=REF] | --thread T | --worktree W]... [--fork] [--ours SPEC]... [--theirs SPEC]... [--apply-deletes] [--dry-run]",
 		Short: "Bring a remote's history into PairDB",
 		Long: `Bring in everything the remote NAME (the only remote if there is one) has
 that this machine hasn't pulled, as one transaction: new threads and
@@ -558,7 +558,16 @@ Checkout files aren't touched: the next sync of each checkout writes the
 pulled edits. A project new to this machine has no folder yet: adopt or
 create a worktree in a clone of it, then mount the pulled worktrees.
 
-An interrupted pull blocks every other command until pull finishes it.
+--apply-deletes then removes this machine's copies of the threads and
+worktrees the remote deleted, where each copy is exactly what was
+deleted, nobody works in it (no checkout, live session, open tool or
+unfinished operation), and nothing kept here needs it. A thread goes
+with the worktrees it owns here, or stays with them. It lists what it
+removed and what it kept, and why; with --dry-run it only lists them.
+Only for a whole pull of a remote this machine doesn't restrict.
+
+An interrupted pull, or apply, blocks every other command until pull
+finishes it.
 
 Objects are downloaded --jobs at a time (16 by default).`,
 		Args: cobra.ArbitraryArgs,
@@ -583,6 +592,7 @@ Objects are downloaded --jobs at a time (16 by default).`,
 			if res.Recovered != "" {
 				fmt.Fprintf(a.stdout, "finished an interrupted pull from %s\n", res.Recovered)
 			}
+			defer a.printApplied(res)
 			if res.UpToDate {
 				fmt.Fprintf(a.stdout, "%s has nothing new (generation %d)\n", name, res.Gen)
 				a.printWithheld(res.Withheld)
@@ -640,10 +650,38 @@ Objects are downloaded --jobs at a time (16 by default).`,
 	cmd.Flags().StringArrayVar(&opts.Select.Worktrees, "worktree", nil, "pull a worktree")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "plan the pull, changing nothing")
 	cmd.Flags().BoolVar(&opts.Fork, "fork", false, "split diverged logs: this machine's line becomes forks")
+	cmd.Flags().BoolVar(&opts.ApplyDeletes, "apply-deletes", false, "then remove the copies here of what the remote deleted, where each is exactly that")
 	cmd.Flags().StringArrayVar(&opts.Ours, "ours", nil, "keep this machine's value of a conflicting field (ID.FIELD, ID or all)")
 	cmd.Flags().StringArrayVar(&opts.Theirs, "theirs", nil, "take the remote's value of a conflicting field (ID.FIELD, ID or all)")
 	cmd.Flags().IntVar(&opts.Jobs, "jobs", engine.DefaultRemoteJobs, "how many objects to download at once")
 	return cmd
+}
+
+// printApplied prints what --apply-deletes removed (or would) and kept.
+func (a *app) printApplied(res *engine.PullResult) {
+	unit := func(u engine.DeleteUnit) string {
+		var keys []string
+		if u.Thread != "" {
+			keys = append(keys, "t/"+u.Thread)
+		}
+		for _, w := range u.Worktrees {
+			keys = append(keys, "w/"+w)
+		}
+		return strings.Join(keys, ", ")
+	}
+	verb := "removed here, deleted on the remote"
+	if res.DryRun {
+		verb = "would remove here, deleted on the remote"
+	}
+	for _, u := range res.Applied {
+		fmt.Fprintf(a.stdout, "%s: %s\n", verb, unit(u))
+	}
+	for _, u := range res.Kept {
+		fmt.Fprintf(a.stdout, "kept here, deleted on the remote: %s\n", unit(u))
+		for _, why := range u.Why {
+			fmt.Fprintf(a.stdout, "  %s\n", why)
+		}
+	}
 }
 
 func (a *app) remoteStatusCommand() *cobra.Command {
@@ -706,6 +744,9 @@ remote and writes nothing.`,
 					line += " (its alias log is left out of pushes: needs " + o.LeftOut + ")"
 				case o.LeftOut != "":
 					line += " (left out of pushes: needs " + o.LeftOut + ")"
+				}
+				if o.MatchesDeleted {
+					line += " (the copy here is what was deleted: remote pull --apply-deletes may remove it)"
 				}
 				fmt.Fprintln(a.stdout, line)
 			}

@@ -407,4 +407,21 @@ func TestRemoteDeleteGCCLI(t *testing.T) {
 		t.Fatalf("gc again:\n%s", out)
 	}
 	mustFail(t, "negative", "remote", "gc", "--grace", "-1s")
+
+	// Applying the delete here: the fork keeps the thread until it goes.
+	mustFail(t, "--apply-deletes needs a whole pull", "remote", "pull", "--apply-deletes", "--thread", kept)
+	out, _ = mustRun(t, "remote", "pull", "--apply-deletes", "--dry-run")
+	if !strings.Contains(out, "kept here, deleted on the remote: t/"+thread+", w/"+wt) || !strings.Contains(out, "needed: t/"+fork+" is a fork of t/"+thread) {
+		t.Fatalf("apply dry run:\n%s", out)
+	}
+	mustRun(t, "thread", "delete", fork, "--force")
+	out, _ = mustRun(t, "remote", "status", "-v")
+	if !strings.Contains(out, "t/"+thread+" (the copy here is what was deleted") {
+		t.Fatalf("status before the apply:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "pull", "--apply-deletes")
+	if !strings.Contains(out, "removed here, deleted on the remote: t/"+thread+", w/"+wt) {
+		t.Fatalf("apply:\n%s", out)
+	}
+	mustFail(t, "not found", "thread", "show", thread)
 }
