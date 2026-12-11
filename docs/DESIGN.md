@@ -3088,11 +3088,13 @@ publishes local history to a remote; `pair-tree remote pull` brings the
 remote's history into the local PairDB. A remote is a PairDB remote, not a
 Git remote: it holds threads, worktrees and blobs, never commits.
 
-The first kind of remote is a **folder** (`pair-tree remote add NAME DIR`):
-any folder, on this machine or on a shared or network file system. Later
-kinds (an object store, an artifact repository, the project's Git host)
-implement the same small [storage interface](#remote-storage-interface), so
-the replication model below doesn't depend on the backend.
+A remote is a **folder** (`pair-tree remote add NAME DIR`): any folder,
+on this machine or on a shared or network file system; or a **Google
+Cloud Storage bucket**, or a prefix in one (`pair-tree remote add NAME
+gs://BUCKET[/PREFIX]`). Later kinds (an artifact repository, the
+project's Git host) implement the same small [storage
+interface](#remote-storage-interface), so the replication model below
+doesn't depend on the backend.
 
 ### What replicates
 
@@ -3590,7 +3592,9 @@ fields, and their forks this machine's.
 
 ```
 $PAIRTREE_HOME/remotes/
-  <name>/remote.json      kind ("folder") and its folder
+  <name>/remote.json      its kind and where it is: "folder" and its
+                          folder (path), or "gcs" with bucket and
+                          prefix; never credentials
   <name>/receipt.json     the generation pulled to, and the agreed fields
   <name>/view.json        the remote's state at that generation (a cache,
                           rebuilt from the generations when missing)
@@ -3632,8 +3636,10 @@ or reported existing (created false), and one `Get` or `Exists` reports,
 is complete and durable when the call returns, so nothing ever depends on
 an object a crash could take back. `List` promises neither, and push and
 pull don't use it: generations are found by trying the next number.
-`remote.CheckKey` validates keys; no key is a segment prefix of another
-(`a` and `a/b`), which a folder can't hold.
+`remote.CheckKey` validates each key on its own. PairDB never uses a key
+that is a segment prefix of another (`a` and `a/b`); a folder can't hold
+both and refuses the second, while a backend that can (GCS) may accept
+it.
 
 * **Folder backend**: objects at `DIR/o/<key>`. A put writes a temporary
   file in `DIR/tmp/`, fsyncs it, creates the missing folders on the way
@@ -3642,6 +3648,7 @@ pull don't use it: generations are found by trying the next number.
   that exists, it fsyncs the file and every folder from it up to `DIR/o`,
   since the put that linked it may have stopped before its own fsyncs.
   Folders are `0700` and files `0600`: threads hold conversations.
+* **GCS backend** (`remote.GCS`, kind `gcs`), below.
 * **Memory backend**, for tests.
 * **Conformance suite** (`remote/remotetest.Run(t, newRemote)`), which every
   backend runs: a put then a get returns the bytes; a second put of the
@@ -3650,6 +3657,103 @@ pull don't use it: generations are found by trying the next number.
   sorted and by whole segments (`w/a` doesn't list `w/ab/…`); a cancelled
   context; a put retried after it succeeded (a lost answer) sees created
   false and the first bytes; invalid keys refused; a large object.
+
+### GCS backend
+
+A Google Cloud Storage bucket, optionally a prefix in it, through the
+JSON API over HTTPS (`internal/remote/gcs.go`), authenticated with
+`golang.org/x/oauth2/google`. That library and the metadata-server client
+it needs are the only modules the backend adds; the full storage client
+library would bring in about a hundred.
+
+* **Names**: key `K` is object `PREFIX/K` (`K` with no prefix). The
+  bucket name follows GCS's rules (3 to 63 characters of `[a-z0-9_.-]`,
+  starting and ending with a letter or digit; up to 222 with dots, each
+  dot-separated part at most 63); the prefix must be a valid key of at
+  most 256 bytes, which `remote add` checks, so every PairDB key (about a
+  hundred bytes at most: `blobs/<sha256>`, `p/<project>/aliases/b/<batch>`)
+  fits within GCS's limits on a name, in a flat bucket (1024 bytes) or one
+  with a hierarchical namespace (512 bytes each for the folder path and
+  the last segment). A composed name over 1024 bytes is still refused as a
+  bad key. The name is escaped as one URL path component (`/` as `%2F`).
+* **Create-if-absent**: every upload carries `ifGenerationMatch=0`, which
+  GCS evaluates atomically: a `2xx` means created, a `412` means the name
+  exists. The reader is first spooled to a private temporary file (`0600`,
+  in the user's temporary folder, removed afterwards), so memory stays
+  small, a reader that fails part way sends nothing, and a retry can send
+  the same bytes again. The upload is one `uploadType=multipart` request
+  whose metadata carries the bytes' `crc32c` and `md5Hash` (GCS refuses a
+  body that doesn't match) and a random per-call ID in custom metadata
+  (`pairtree-put`).
+* **Lost answers**: an attempt whose outcome is unknown (a transport
+  error, the attempt's timeout, a `5xx` after the body was sent) is
+  retried. A `412` on the first attempt is created false. A `412` after an
+  unknown attempt reads the object's metadata: created true if its
+  `pairtree-put` is this call's ID (the earlier attempt created it), false
+  if it is another (someone else did, even with the same bytes), and an
+  error if the metadata can't be read, so a push keeps its intent rather
+  than treat its own generation as another machine's. A `403` on an
+  upload (a principal allowed to create but not delete may get one for a
+  name that exists) reads the metadata the same way: an object there is
+  handled as a `412`, else the `403` is returned.
+* **Retries**: transport errors (except a token request refused with a
+  `4xx`), the attempt's timeout, and `408`, `429`, `500`, `502`, `503`,
+  `504` are retried with exponential backoff and full jitter: 250 ms
+  first, doubling, at most 16 s per wait, at most 8 attempts and 2
+  minutes of waiting. An attempt's timeout is 60 s plus 1 s per MiB
+  sent; a download's applies to the response's start, then to each read
+  of its body (an idle timeout), so a large object that keeps arriving
+  is never cut off. A cancelled context stops at once. Every call is safe to repeat:
+  reads, and uploads under the precondition. Anything else (`400`, `401`,
+  `403`, `404` where it isn't an answer) is returned at once.
+* **Get** is `alt=media` (`404` is `ErrNotFound`), retried until the
+  response starts; a failure in the middle of the body is returned (pull
+  checks every object's digest, and is rerun). The body's CRC32C is
+  checked against `x-goog-hash` at its end. **Exists** reads metadata
+  (`404` is false; `a` with an object `a/b` below it isn't an object).
+* **List** checks its prefix as every backend does (empty or a valid
+  key), then follows every `nextPageToken` (an empty page with a token
+  included) of `objects.list` with prefix `PREFIX/KEYPREFIX` (no trailing
+  slash, so an exact key lists itself; `PREFIX/` for an empty key prefix,
+  so a sibling prefix is never scanned), strips `PREFIX/`, keeps keys that
+  pass `CheckKey` and are under the key prefix by whole segments, and
+  sorts them. GCS doesn't refuse both `a` and `a/b`, which the interface
+  allows.
+* **Durability**: GCS acknowledges an upload only once the object is
+  stored redundantly, and reads, metadata and lists are strongly
+  consistent, so an object a call reports is complete and durable when it
+  returns, with nothing more to do.
+* **Credentials** are Application Default Credentials only, found when
+  the remote is opened: `GOOGLE_APPLICATION_CREDENTIALS`, gcloud's
+  application-default file, or the metadata server, with scope
+  `devstorage.read_write`. Nothing about them is stored in PairDB; a
+  missing one is an error naming the variable and `gcloud auth
+  application-default login`. The endpoint is fixed
+  (`https://storage.googleapis.com`); tests reach a fake through an
+  unexported engine hook, never an environment variable.
+* **Add**: `remote add NAME gs://BUCKET[/PREFIX]` opens a valid
+  `format.json` there, or creates it when no object at all is under
+  `PREFIX/` (in the whole bucket without a prefix): a raw listing of one
+  name, not `List`, which leaves out names that aren't keys
+  (`PREFIX/Report.txt`). A prefix that holds objects and, read again,
+  still no `format.json` is refused, like a folder that isn't empty. The marker is checked before
+  `remote.json` is saved.
+* **Setup**: the bucket stays private (uniform bucket-level access,
+  public access prevention), and the prefix is kept out of lifecycle
+  rules that delete objects. Using a remote needs object create, get and
+  list (`roles/storage.objectCreator` and `roles/storage.objectViewer`);
+  no permission to delete or overwrite is needed, so a principal without
+  one can only add to the remote.
+* **Tests**: `internal/remote/gcsfake`, an in-process `httptest` server
+  implementing these calls (preconditions, checksums, custom metadata,
+  pages) with injected faults (transient errors, an answer dropped after
+  the write was applied, an attempt that hangs past its timeout, a
+  competing writer with the same bytes, an empty page with a token, `403`
+  for a name that exists), runs `remotetest.Run` and the backend's own
+  cases; engine tests push and pull through it. A live test runs
+  `remotetest.Run` against a real bucket only when
+  `PAIRTREE_TEST_GCS_BUCKET=BUCKET[/PREFIX]` is set, under a fresh random
+  prefix per run, deleting its objects afterwards when the principal may.
 
 ### Garbage collection and remotes
 
@@ -3662,9 +3766,13 @@ delete propagation are follow-ups.
 ### Commands
 
 ```
-pair-tree remote add NAME DIR      a folder remote: creates DIR and its
+pair-tree remote add [--kind folder|gcs] NAME DIR|gs://BUCKET[/PREFIX]
+                                   a folder remote: creates DIR and its
                                    format.json if missing or empty, refuses
-                                   a folder that isn't a remote
+                                   a folder that isn't a remote; a gs://
+                                   URL is a GCS remote (GCS backend). The
+                                   kind follows from the target; --kind,
+                                   if given, must agree
 pair-tree remote list
 pair-tree remote remove NAME       forgets the remote here; the remote keeps
                                    everything
@@ -3683,7 +3791,9 @@ machine-readable output. Push and pull exit 1 on a refusal.
 
 ### Later
 
-What this slice leaves room for: other backends behind the same interface;
+What this slice leaves room for: other backends behind the same interface
+(an artifact repository, a Git host); resumable uploads for large objects
+and ranged reads that resume a failed download, for GCS;
 pushing a selection (a thread, a worktree, a project) closed over the
 operations that changed it; sharing threads with other people (a remote per
 audience, so a generation chain never names what its readers can't read,
@@ -4882,8 +4992,9 @@ internal/engine/      worktrees, checkouts, sync, merge, revert, fork, blame
 internal/cli/         commands (cobra)
 internal/hooks/       the hook core (contract events, session binding) and native adapters
 internal/proc/        process start times and parents, for session leases
-internal/remote/      the remote storage interface, its folder and memory
-                      backends, and the conformance suite (remotetest)
+internal/remote/      the remote storage interface, its folder, GCS and
+                      memory backends, the conformance suite (remotetest)
+                      and a fake GCS server (gcsfake)
 integrations/claude-code/   plugin manifest and hooks.json
 integrations/codex/   Codex plugin: marketplace, manifest and hooks.json
 integrations/pi/      pi extension (TypeScript), its tests and live check
