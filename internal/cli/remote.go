@@ -196,12 +196,14 @@ func (a *app) remotePullCommand() *cobra.Command {
 that this machine hasn't pulled, as one transaction: new threads and
 worktrees, new batches of the ones here, and their changed fields.
 
-Pull refuses, changing nothing, when a log here and on the remote
-diverged, a field changed differently on both sides, or what it would
+Pull refuses, changing nothing, when a thread's or worktree's log here
+and on the remote diverged, a field changed differently on both sides, or what it would
 change is busy: a thread with an open turn or tool, a live session, an
 unfinished revert, delete or rename, a checkout with an unfinished sync.
 A thread or worktree deleted here isn't brought back unless something
-pulled needs it.
+pulled needs it. A project's commit aliases that diverged are combined:
+the remote's records, then this machine's, so for a commit both sides
+changed, this machine's last word stands (pull names those commits).
 
 --fork splits what diverged: the remote's line keeps the IDs, and this
 machine's line becomes forks (new threads and worktrees, forked where the
@@ -268,6 +270,9 @@ An interrupted pull blocks every other command until pull finishes it.`,
 			}
 			for _, s := range res.Settled {
 				fmt.Fprintf(a.stdout, "settled %s\n", s)
+			}
+			for _, al := range res.Aliases {
+				fmt.Fprintf(a.stdout, "commit %s: both sides changed its alias; this machine's %s stands\n", al.To, al.Kind)
 			}
 			return nil
 		},

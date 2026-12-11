@@ -707,7 +707,7 @@ func TestSplitMapRecord(t *testing.T) {
 		t.Errorf("a prefix reference changed: %s, %v", out, err)
 	}
 	// Alias spans.
-	al := json.RawMessage(`{"kind":"alias","to":"c2","paths":{"f":[{"line":1,"n":1,"commit":"c","path":"f","src_line":1,"hash":"h","worktree":"wt_aaaaaaaaaaaa","seq":5},{"line":2,"n":1,"commit":"c","path":"f","src_line":2,"hash":"h","worktree":"wt_bbbbbbbbbbbb","seq":1},{"line":3,"n":1,"commit":"c","path":"f","src_line":3,"hash":"h","worktree":"wt_aaaaaaaaaaaa","seq":1}]}}`)
+	al := json.RawMessage(`{"kind":"alias","batch":"b_aaaaaaaaaaaa","to":"c2","paths":{"f":[{"line":1,"n":1,"commit":"c","path":"f","src_line":1,"hash":"h","worktree":"wt_aaaaaaaaaaaa","seq":5},{"line":2,"n":1,"commit":"c","path":"f","src_line":2,"hash":"h","worktree":"wt_bbbbbbbbbbbb","seq":1},{"line":3,"n":1,"commit":"c","path":"f","src_line":3,"hash":"h","worktree":"wt_aaaaaaaaaaaa","seq":1}]}}`)
 	db := &localDB{logs: map[string][]localBatch{}}
 	out, changed, err = sp.mapAlias(al, db, nil)
 	if err != nil || !changed {
@@ -718,6 +718,9 @@ func TestSplitMapRecord(t *testing.T) {
 	sp0 := ca.Paths["f"]
 	if len(sp0) != 2 || sp0[0].Worktree != "wt_ffffffffffff" || sp0[0].Seq != 3 || sp0[1].Worktree != "wt_bbbbbbbbbbbb" {
 		t.Errorf("spans: %+v", sp0)
+	}
+	if ca.FirstBatch != "b_aaaaaaaaaaaa" || ca.Batch != "" {
+		t.Errorf("identity: first %q, batch %q", ca.FirstBatch, ca.Batch)
 	}
 }
 

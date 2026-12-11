@@ -854,7 +854,7 @@ func (e *Engine) planRewrites(sp *split, db *localDB, nv *remoteView, ref *Remot
 		if kind == objProject {
 			lk = aliasesKey(id)
 			if diverged(db.logs[lk], nv.Logs[lk]) {
-				continue // the pull refuses it
+				continue // the pull combines it (combineAliases)
 			}
 		}
 		from, bs := localOnly(db, nv, k, lk)
@@ -949,13 +949,16 @@ func (sp *split) addRewritten(k string) {
 	}
 }
 
-// mapAlias maps the spans of a commit alias record.
+// mapAlias maps the spans of a commit alias record, which keeps its
+// identity (first_batch) under the batch it moves to.
 func (sp *split) mapAlias(raw json.RawMessage, db *localDB, nv *remoteView) (json.RawMessage, bool, error) {
 	var m map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return nil, false, err
 	}
-	delete(m, "batch")
+	if err := keepAliasIdentity(m); err != nil {
+		return nil, false, err
+	}
 	changed := false
 	if pr, ok := m["paths"]; ok && !isNull(pr) {
 		var paths map[string][]AliasSpan
@@ -1375,7 +1378,11 @@ func (e *Engine) applySplit(held *store.Locks, j *pullJournal) error {
 		if !sameBatches(tail, jl.Cut) {
 			continue // cut already; completeLog checks what follows
 		}
-		if err := e.atStep("remote-split-cut"); err != nil {
+		step := "remote-split-cut"
+		if kind, _, _ := parseLogKey(jl.Key); kind == objProject {
+			step = "remote-aliases-cut"
+		}
+		if err := e.atStep(step); err != nil {
 			return err
 		}
 		var end int64

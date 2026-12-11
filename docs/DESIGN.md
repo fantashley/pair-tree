@@ -3267,7 +3267,8 @@ receipt's, as one transaction:
      prefix of the remote's (same batch IDs and digests): the remote's
      batches after it are appended. A local log that is longer but agrees
      up to the remote's end has batches to push, and is left. Anything else
-     is a divergence.
+     is a divergence; a project's alias log that diverged is combined
+     instead ([Diverged commit aliases](#diverged-commit-aliases)).
    * **Fields** merge three ways against the receipt.
    * **Local deletes.** An object the receipt lists but that is gone locally
      (`thread delete` removed it) is skipped, its later changes too, unless
@@ -3443,10 +3444,11 @@ the remote doesn't have) and replaces the rest with translated batches
 under **new batch IDs**: an interrupted push may already have uploaded the
 old bytes under the old IDs, and remote objects never change.
 
-A project alias log that diverged still refuses the pull, `--fork` or not
-(alias and unalias records for one commit on both sides need a rule this
-slice doesn't have). So does a split that would include a tombstoned
-worktree (its thread was deleted here).
+A project alias log that diverged is combined, `--fork` or not (see
+[Diverged commit aliases](#diverged-commit-aliases)); with `--fork`, the
+spans of its local-only records go through the map below. A split that
+would include a tombstoned worktree (its thread was deleted here) refuses
+the pull.
 
 **The forks.** A worktree's fork `W'` has `start.json` = `W`'s state at the
 end of the common prefix (sequence `P`) in full, `fork_origin` = `W` at
@@ -3568,6 +3570,44 @@ and the same `op` (a journal without `op`, from an older version, compares
 as before). With several remotes, the same local line may so end up both
 in a fork from one and in the other's original: merge them, and keep
 pushing to one remote.
+
+### Diverged commit aliases
+
+A project's `commit-aliases.jsonl` that diverged doesn't refuse the pull,
+with `--fork` or without: aliases are the person's statements about
+commits, and the log already says how later statements replace earlier
+ones (a commit's last `alias` or `unalias` record decides; see
+[Rewritten commits](#rewritten-commits)). The combined log is the common
+prefix, then the remote's batches as they are (the remote's log is
+append-only), then this machine's batches past the prefix, in their order,
+each under a **new batch ID** with its records unchanged (with `--fork`,
+their spans mapped as a split maps them), as a split rewrites a log.
+
+A moved record keeps its **identity**: `first_batch`, the batch it was
+first appended in (kept as it is when it moves again), so a record's
+identity is its `first_batch`, else its `batch`. A local batch whose
+identity the remote's log already holds, under any batch ID, reached that
+remote through another one (this machine pushed it to one remote, a pull
+from another moved it, and a machine bridging the two published it), and
+isn't appended again: it is cut, and the remote's copy stands in its
+place, so a later removal there isn't undone by an old statement replayed
+as new, and pulling back and forth between remotes adds nothing. A split
+that rewrites an alias log in place records `first_batch` the same way.
+
+So for
+a commit both sides aliased or unaliased since the prefix, this machine's
+last record wins here, and once this machine pushes, every machine that
+pulls has the same log and the same answer: the side that pushes last
+wins. Nothing compares clocks, and nothing is dropped: the other side's
+records stay in the log, earlier. Pull lists those commits (`aliases` in
+`--json`: project, commit, and the kind of this machine's last record for
+it), so the person can make an alias again where the other side's should
+stand. A commit only one side changed keeps that side's statement.
+
+The journal names the log as a split does: `from` the common prefix, `cut`
+this machine's batches past it, then the remote's and the re-encoded ones
+to append. Applying it cuts the log (step `remote-aliases-cut`), then
+appends (`remote-pull-append`); every step can run again, as for a split.
 
 ### Conflicting fields
 

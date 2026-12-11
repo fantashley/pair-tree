@@ -54,6 +54,19 @@ type PullResult struct {
 	// Settled are the conflicting fields settled, as KEY.FIELD=ours or
 	// =theirs.
 	Settled []string `json:"settled,omitempty"`
+	// Aliases are the commits whose alias both sides changed in a
+	// project's diverged alias log: this machine's last record for each
+	// now decides (docs/DESIGN.md, "Diverged commit aliases").
+	Aliases []AliasOverlap `json:"aliases,omitempty"`
+}
+
+// AliasOverlap is a commit both this machine and the remote aliased or
+// unaliased since their alias logs' common prefix. Kind is this
+// machine's last record for it (alias or unalias), which wins.
+type AliasOverlap struct {
+	Project string `json:"project"`
+	To      string `json:"to"`
+	Kind    string `json:"kind"`
 }
 
 // pullJournal is remotes/pull-pending.json: everything an interrupted
@@ -142,6 +155,7 @@ type pullPlan struct {
 	skipped  []string
 	split    *split
 	settled  []string
+	aliases  []AliasOverlap
 }
 
 // RemotePull brings in every generation of the remote named name after
@@ -293,7 +307,7 @@ func (e *Engine) pullHeld(ctx context.Context, ex *store.Locks, name string, nv 
 		return false, nil
 	}
 	res.Appended, res.Imported, res.Docs, res.Skipped, res.Blobs = plan.appended, plan.imported, plan.docs, plan.skipped, len(plan.blobs)
-	res.Settled = plan.settled
+	res.Settled, res.Aliases = plan.settled, plan.aliases
 	if sp := plan.split; sp != nil {
 		res.Forked, res.Rewritten, res.Moved = sp.result, sp.rewritten, sp.moved
 	}
@@ -593,6 +607,7 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 		return nil, nil, err
 	}
 	var sp *split
+	orig := db // with a split, db becomes its view; alias spans map against this one
 	if opts.Fork {
 		if sp, err = e.planSplit(db, nv, rec, strict, ref); err != nil {
 			return nil, nil, err
@@ -678,7 +693,22 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 				continue // the local log has all the remote's, maybe more
 			}
 			if !localPrefix(local, rem) {
-				ref.Diverged = append(ref.Diverged, lk)
+				if kind != objProject || mode[k] != modeUpdate {
+					ref.Diverged = append(ref.Diverged, lk)
+					continue
+				}
+				// A diverged alias log combines: the remote's batches,
+				// then this machine's under new IDs.
+				jl, recs, overlap, err := combineAliases(id, lk, local, rem, dl, need, sp, orig, nv)
+				if err != nil {
+					return nil, nil, err
+				}
+				if jl != nil {
+					j.Logs = append(j.Logs, *jl)
+					plan.appended[lk] = len(jl.Batches)
+					newRecords[lk] = recs
+					plan.aliases = append(plan.aliases, overlap...)
+				}
 				continue
 			}
 			add := rem[len(local):]

@@ -319,7 +319,9 @@ func TestGCSTokenTimeout(t *testing.T) {
 	if _, err := g.Exists(cctx, "k"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("Exists past its deadline: %v", err)
 	}
-	if d := time.Since(start); d > 10*time.Second {
+	// Waiting for the token request would take its whole timeout: half
+	// of it still leaves the 200ms deadline plenty of room.
+	if d := time.Since(start); d >= retry.Attempt/2 {
 		t.Fatalf("a cancelled call waited %v for its token", d)
 	}
 }

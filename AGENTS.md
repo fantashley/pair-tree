@@ -65,7 +65,8 @@ Copilot CLI (no tool call IDs) and a `pair-tree run` wrapper are deferred;
 **Remotes** (#11, roadmap umbrella): the replication model and the
 `remote.Remote` storage interface are designed (DESIGN.md, "Remotes")
 and built against a folder backend (`pair-tree remote`); divergence is
-split into forks and conflicting fields settled (#78, done); a Google
+split into forks and conflicting fields settled (#78, done), and
+diverged commit-alias logs combined (#86, done); a Google
 Cloud Storage backend is built (`remote add NAME gs://BUCKET[/PREFIX]`,
 #84). The rest are follow-up issues: other backends #84, push selections #85, remote gc and
 delete propagation #79, streaming pulls #80,
@@ -1441,6 +1442,22 @@ pull --fork`, `--ours SPEC`, `--theirs SPEC`; DESIGN.md, "Divergence" and
   a pull), each split step interrupted (and finished with the remote
   gone), merges both ways, push and pull after, settling both ways, a
   second remote split at an unchanged generation.
+* Diverged alias logs (#86), `internal/engine/remote_aliases.go`;
+  DESIGN.md, "Diverged commit aliases": `planPull` hands a project's
+  diverged `p/<id>/aliases` log to `combineAliases` (plain pull and
+  `--fork`; `planRewrites` skips it): one `journalLog` with `From` the
+  common prefix, `Cut` the local batches, then the remote's batches
+  and the local ones re-encoded under new IDs (`movedAlias`, or
+  `mapAlias` against the unsplit `db` with a split; both keep the
+  record's identity, `CommitAlias.FirstBatch`, via `keepAliasIdentity`),
+  skipping local batches whose identity (`batchIdentity`) the remote
+  already holds. The fold
+  (`liveAliases`) is unchanged, so the local last record wins;
+  `PullResult.Aliases` (`[]AliasOverlap{Project, To, Kind}`) lists
+  commits both sides changed. An alias log's cut is step
+  `remote-aliases-cut`. Tests: `remote_aliases_test.go` (`addAlias`,
+  `divergeAliases`), every step interrupted, plain and `--fork`, and
+  two remotes bridged by one machine.
 
 Checked-out commits (#76), `internal/engine/move.go`; DESIGN.md,
 "Checked-out commits":

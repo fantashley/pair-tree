@@ -41,14 +41,18 @@ var (
 // files to the lines that wrote them; or (KindUnalias) To's alias is
 // removed.
 type CommitAlias struct {
-	Kind   string                 `json:"kind"`
-	Batch  string                 `json:"batch,omitempty"`
-	To     string                 `json:"to"`
-	From   []string               `json:"from,omitempty"`
-	Base   string                 `json:"base,omitempty"`
-	Time   time.Time              `json:"time"`
-	Author string                 `json:"author,omitempty"`
-	Paths  map[string][]AliasSpan `json:"paths,omitempty"`
+	Kind  string `json:"kind"`
+	Batch string `json:"batch,omitempty"`
+	// FirstBatch is the batch the record was first appended in, when a
+	// pull moved it to another (docs/DESIGN.md, "Diverged commit
+	// aliases"): the record's identity across remotes.
+	FirstBatch string                 `json:"first_batch,omitempty"`
+	To         string                 `json:"to"`
+	From       []string               `json:"from,omitempty"`
+	Base       string                 `json:"base,omitempty"`
+	Time       time.Time              `json:"time"`
+	Author     string                 `json:"author,omitempty"`
+	Paths      map[string][]AliasSpan `json:"paths,omitempty"`
 }
 
 // AliasSpan maps N lines of a file of the alias's commit, from Line
