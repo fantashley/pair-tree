@@ -51,6 +51,50 @@ type Turn struct {
 	// were settled (at most maxSettled), so a repeated tool.end syncs
 	// none of their guest checkouts.
 	Settled []string `json:"settled,omitempty"`
+	// ForgotTopLevel are the latest subagents ExpireSubagents forgot that
+	// were known to be the main agent's (TopLevel), at most
+	// MaxStoppedSubagents, oldest first: one recorded again when it
+	// resumes is the main agent's still (TakeForgotTopLevel), so the
+	// agent's list of its background tasks covers it.
+	ForgotTopLevel []ForgotSubagent `json:"forgot_top_level,omitempty"`
+}
+
+// ForgotSubagent is a subagent ExpireSubagents forgot: its ID and the
+// session that ran it.
+type ForgotSubagent struct {
+	ID      string `json:"id"`
+	Session string `json:"session"`
+	Agent   string `json:"agent"`
+}
+
+// RememberTopLevel adds subagent id, which the caller dropped from
+// Subagents, to ForgotTopLevel if it was the main agent's, keeping the
+// latest MaxStoppedSubagents.
+func (t *Turn) RememberTopLevel(id string, sa Subagent) {
+	if !sa.TopLevel {
+		return
+	}
+	t.ForgotTopLevel = slices.DeleteFunc(t.ForgotTopLevel, func(f ForgotSubagent) bool { return f.ID == id })
+	t.ForgotTopLevel = append(t.ForgotTopLevel, ForgotSubagent{ID: id, Session: sa.Session, Agent: sa.Agent})
+	if n := len(t.ForgotTopLevel) - MaxStoppedSubagents; n > 0 {
+		t.ForgotTopLevel = slices.Delete(t.ForgotTopLevel, 0, n)
+	}
+}
+
+// TakeForgotTopLevel reports whether subagent id of session s was the
+// main agent's when ExpireSubagents forgot it, and if so drops it from
+// ForgotTopLevel: the caller records it again, TopLevel, and saves t.
+func (t *Turn) TakeForgotTopLevel(id string, s *Session) bool {
+	if s == nil {
+		return false
+	}
+	for i, f := range t.ForgotTopLevel {
+		if f.ID == id && f.Session == s.ID && f.Agent == s.Agent {
+			t.ForgotTopLevel = slices.Delete(t.ForgotTopLevel, i, i+1)
+			return true
+		}
+	}
+	return false
 }
 
 // Launch is a tool call that launches subagents: the session and lease
@@ -309,12 +353,15 @@ func (t *Turn) ExpireSubagents(now time.Time, keep func(id string, sa *Subagent)
 		}
 		return strings.Compare(a, b)
 	})
-	for _, id := range stopped[MaxStoppedSubagents:] {
+	// Oldest first, so ForgotTopLevel keeps the latest.
+	for _, id := range slices.Backward(stopped[MaxStoppedSubagents:]) {
 		if now.Sub(*t.Subagents[id].Stopped) < StopGrace {
 			continue
 		}
+		sa := t.Subagents[id]
 		delete(t.Subagents, id)
 		x.Forgot = append(x.Forgot, id)
+		t.RememberTopLevel(id, sa)
 	}
 	slices.Sort(x.Forgot)
 	return x, nil
@@ -582,7 +629,7 @@ func (e *Engine) SaveTurnHeld(held *store.Locks, thread string, t *Turn) error {
 	if err != nil {
 		return err
 	}
-	if t.Open == nil && len(t.Windows) == 0 && t.Closing == nil && len(t.Subagents) == 0 && len(t.Launches) == 0 && len(t.Suspects) == 0 && len(t.Settled) == 0 {
+	if t.Open == nil && len(t.Windows) == 0 && t.Closing == nil && len(t.Subagents) == 0 && len(t.Launches) == 0 && len(t.Suspects) == 0 && len(t.Settled) == 0 && len(t.ForgotTopLevel) == 0 {
 		return e.s.RemoveFile(p)
 	}
 	return e.s.WriteJSON(p, t)

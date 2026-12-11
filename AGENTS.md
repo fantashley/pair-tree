@@ -718,6 +718,14 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   of the session under its lease with `Subagent.TopLevel` (set by
   `launched` when the launching tool's end names no subagent, or by a
   list naming it) that the list leaves out and that have no window open (`background_tasks_test.go`).
+  `ExpireSubagents` remembers the forgotten `TopLevel` ones
+  (`Turn.ForgotTopLevel`, `ForgotSubagent{ID, Session, Agent}`, the
+  latest `MaxStoppedSubagents`); `Turn.TakeForgotTopLevel` gives the
+  classification back to a subagent recorded again (`recoverSubagent`,
+  a new record in `subagentStart` or `subagentStop`), and
+  `RememberTopLevel` puts back one whose provisional record (a late
+  stop no launch explains) `pruneSubagents` drops; `recoverSubagent`
+  upgrades such a record when one of its tools names its prompt (#100).
   `status` lists running subagents and the last hour's stops, and
   counts the rest. `Session.LabelNext` (`label_next`): set at
   a session's first binding (`bind`, `bindShared`), consumed by its

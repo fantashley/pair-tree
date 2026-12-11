@@ -1844,6 +1844,7 @@ func (h *handler) subagentStart(held *store.Locks, s *engine.Session, t *engine.
 	if turn.Subagents == nil {
 		turn.Subagents = map[string]engine.Subagent{}
 	}
+	sa.TopLevel = turn.TakeForgotTopLevel(id, s)
 	turn.Subagents[id] = *sa
 	return h.eng.SaveTurnHeld(held, t.ID, turn)
 }
@@ -1906,7 +1907,7 @@ func (h *handler) subagentStop(held *store.Locks, s *engine.Session, t *engine.T
 		// Its start wasn't recorded (no turn): the tool that launched it
 		// may still say it runs in the background.
 		sa = &engine.Subagent{Session: s.ID, Agent: h.agentName(), Type: h.ev.Type, PromptID: h.ev.Turn,
-			Lease: s.Lease.ID, Started: h.now(), Model: h.ev.Model}
+			Lease: s.Lease.ID, Started: h.now(), Model: h.ev.Model, TopLevel: turn.TakeForgotTopLevel(id, s)}
 	}
 	now := h.now()
 	sa.Stopped = &now
@@ -1975,15 +1976,27 @@ var readPromptIDs = func(eng *engine.Engine, thread string) (map[int64]string, e
 // that launched it, a turn already closed: as a background subagent
 // launched by that prompt's turn (the message that names it,
 // Event.PromptID), so it is credited to that turn again. It reports
-// whether it did; the caller saves turn.
+// whether it did; the caller saves turn. It is the main agent's
+// (TopLevel) if it was when it was forgotten (Turn.ForgotTopLevel): a
+// recovered subagent's hooks don't say, and a guess would let a list of
+// the main agent's tasks stop a nested one.
+//
+// A provisional record (a stop recorded it, no launch explained it: not
+// background, no turn) is upgraded the same way, keeping its
+// classification; the report it held, which no turn could be credited
+// with, is dropped, as pruning it would have.
 func (h *handler) recoverSubagent(turn *engine.Turn, s *engine.Session, thread string) (bool, error) {
 	id := h.ev.Subagent
-	if id == "" || h.ev.Turn == "" || h.ad.SubagentOwnTurns || store.CheckID(id) != nil || turn.Subagent(id, s) != nil {
+	if id == "" || h.ev.Turn == "" || h.ad.SubagentOwnTurns || store.CheckID(id) != nil {
 		// (An agent whose subagents have turns of their own names no
 		// launching prompt.)
 		return false, nil
 	}
-	if _, other := turn.Subagents[id]; other {
+	sa := turn.Subagent(id, s)
+	if sa != nil && (sa.Background || sa.Event > 0 || sa.NoTurn) {
+		return false, nil
+	}
+	if _, other := turn.Subagents[id]; other && sa == nil {
 		return false, nil // another session's or lease's
 	}
 	if o := turn.Open; o != nil && o.Session == s.ID && o.Agent == s.Agent && o.PromptID == h.ev.Turn {
@@ -1993,12 +2006,18 @@ func (h *handler) recoverSubagent(turn *engine.Turn, s *engine.Session, thread s
 	if err != nil || ev <= 0 {
 		return false, err
 	}
+	if sa != nil {
+		sa.Event, sa.Background, sa.PromptID, sa.Report = ev, true, h.ev.Turn, ""
+		turn.Subagents[id] = *sa
+		return true, nil
+	}
 	now := h.now()
 	if turn.Subagents == nil {
 		turn.Subagents = map[string]engine.Subagent{}
 	}
 	turn.Subagents[id] = engine.Subagent{Session: s.ID, Agent: h.agentName(), Type: h.ev.Type, PromptID: h.ev.Turn,
-		Event: ev, Background: true, Lease: s.Lease.ID, Started: now, Seen: &now, Model: h.ev.Model}
+		Event: ev, Background: true, Lease: s.Lease.ID, Started: now, Seen: &now, Model: h.ev.Model,
+		TopLevel: turn.TakeForgotTopLevel(id, s)}
 	return true, nil
 }
 
@@ -2037,6 +2056,10 @@ func (h *handler) pruneSubagents(held *store.Locks, thread, session string) erro
 	for id, sa := range turn.Subagents {
 		if sa.Session == session && sa.Agent == h.agentName() && !sa.Background && !launching && (!sa.Running() || !turn.BackgroundFrom(sa)) {
 			delete(turn.Subagents, id)
+			// A record a lifecycle hook made again for a forgotten
+			// subagent of the main agent's that no launch explained:
+			// it stays remembered for its next recovery.
+			turn.RememberTopLevel(id, sa)
 			pruned = true
 		}
 	}
@@ -2244,7 +2267,8 @@ func (h *handler) stop(held *store.Locks, s *engine.Session, t *engine.Thread) e
 // subagent wrongly marked so runs again at its next tool. One the list
 // names is the main agent's (the list holds only its tasks): it is
 // marked TopLevel, as one recorded again after being forgotten
-// (recoverSubagent) can't otherwise tell.
+// (recoverSubagent) can't otherwise tell once it has dropped out of
+// Turn.ForgotTopLevel.
 func (h *handler) endedSubagents(held *store.Locks, s *engine.Session, thread string) error {
 	if h.ev.RunningSubagents == nil {
 		return nil

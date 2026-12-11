@@ -1227,8 +1227,7 @@ with `legacy_checked`, below):
   its background tasks) and leaves it out, when it is a running
   `background` subagent of the session, under its lease, that the
   session's main agent launched (`top_level`: its launching tool's end
-  named no subagent, or such a list named it, as for one recorded again
-  after being forgotten; the list covers only those) and has no window
+  named no subagent, or such a list named it) and has no window
   open. A `turn.end` without the field concludes nothing. A subagent
   wrongly marked stopped runs again at its next tool.
 * A running subagent with no sign of life for two hours
@@ -1248,7 +1247,16 @@ with `legacy_checked`, below):
   tool of it names the prompt that launched it (`turn`) and a message
   of the thread records that prompt's ID (a message that opens a turn
   keeps the agent's ID for its prompt, `prompt_id`): as a background
-  subagent of that message's turn. A subagent whose launching message records no
+  subagent of that message's turn, and `top_level` if it was when it
+  was forgotten: `turn.json` keeps the latest 64 forgotten subagents
+  that were (`forgot_top_level`: each one's id, session and agent),
+  since a recovered subagent's hooks don't say whose it is, and a guess
+  would let the main agent's task list stop a nested one (a record its
+  start or stop makes again before any launch explains it takes the
+  classification, and gives it back to the list when the next prompt
+  drops it). One that
+  dropped out of that list becomes `top_level` again once a `turn.end`'s
+  list names it. A subagent whose launching message records no
   `prompt_id` (recorded before messages kept it) couldn't be found again
   so: it isn't forgotten (such subagents are finitely many). Whether a
   subagent is one is looked up in the thread's events once, when there
