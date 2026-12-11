@@ -3454,6 +3454,13 @@ steps 2 and 3 to the objects it publishes.
    published whole.
 4. **Upload** the blobs the new batches and start objects name (skipping
    those the remote has), then the start objects and the batch objects.
+   Each of the two phases runs `--jobs` transfers at a time (16 by
+   default), each object's bytes made only when it is sent, so no more
+   than that many are held at once; the second phase starts once every
+   blob is on the remote, and step 5 once every object is. The first
+   upload that fails cancels the others in flight and stops the push,
+   naming the object, before it saves an intent; a rerun skips what
+   arrived.
 5. **Save the intent**, `remotes/<name>/push-pending.json`: the exact
    bytes of the generation it is about to create.
 6. **Create** the next generation. If another machine created it first,
@@ -3469,8 +3476,8 @@ receipt's own generation must still be on the remote with the same bytes
 (else it refuses, as in step 1). If the remote lacks the intent's
 generation but holds every object it names (batch and start objects with
 their digests, and the blobs they name), the generation is created now
-with the same bytes; if some are missing, the intent is dropped and a
-fresh push uploads them. If the remote then holds those bytes at that
+with the same bytes (it reads them `--jobs` at a time); if some are
+missing, the intent is dropped and a fresh push uploads them. If the remote then holds those bytes at that
 number, the receipt records it as this machine's own, its fields agreed,
 before anything is compared. So a field changed here after the interruption is a local
 change, not one the remote made. If another machine took the number, the
@@ -3624,8 +3631,9 @@ receipt's, as one transaction:
 
 1. **Download**, holding no PairDB lock: the new generations (checking
    their `prev`), then the batch objects, start objects and blobs they name
-   that PairDB lacks, verifying each digest and blob hash. This slice keeps
-   them in memory.
+   that PairDB lacks, verifying each digest and blob hash, `--jobs` at a
+   time (16 by default); the first that fails cancels the others and
+   stops the pull, writing nothing. This slice keeps them in memory.
 2. **Plan**, holding the blob guard **exclusive**: no lock set, hook, sync,
    watch iteration or gc runs meanwhile, and commands that read blobs wait.
    * **Logs.** For each log the generations touch, the local log must be a
@@ -4059,7 +4067,8 @@ it.
 * **Conformance suite** (`remote/remotetest.Run(t, newRemote)`), which every
   backend runs: a put then a get returns the bytes; a second put of the
   key, with other bytes, returns created false and changes nothing; racing
-  puts of one key, exactly one created; `Exists` and `ErrNotFound`; `List`
+  puts of one key, exactly one created; concurrent puts and gets of
+  many keys in folders none has made yet; `Exists` and `ErrNotFound`; `List`
   sorted and by whole segments (`w/a` doesn't list `w/ab/…`); a cancelled
   context; a put retried after it succeeded (a lost answer) sees created
   false and the first bytes; invalid keys refused; a large object.
@@ -4114,7 +4123,9 @@ library would bring in about a hundred.
   attempt instead of hanging it, and a call stops waiting for its token
   once its context ends. A cancelled context stops at once.
   Every call is safe to repeat: reads, and uploads under the
-  precondition. Anything else (`400`, `401`, `403`, `404` where it isn't
+  precondition. Calls run concurrently (a push or pull runs `--jobs` at
+  once): each keeps its own put ID, attempts and waits, and the client
+  keeps up to 64 idle connections to the endpoint for reuse. Anything else (`400`, `401`, `403`, `404` where it isn't
   an answer) is returned at once.
 * **Get** is `alt=media` (`404` is `ErrNotFound`), retried until the
   response starts; a failure in the middle of the body is returned (pull
@@ -4162,8 +4173,9 @@ library would bring in about a hundred.
   pages) with injected faults (transient errors, an answer dropped after
   the write was applied, an attempt that hangs past its timeout, a
   competing writer with the same bytes, an empty page with a token, `403`
-  for a name that exists), runs `remotetest.Run` and the backend's own
-  cases; engine tests push and pull through it. A live test runs
+  for a name that exists) and a delay on every request, runs
+  `remotetest.Run` and the backend's own cases; engine tests push and
+  pull through it, with faults spread over concurrent transfers. A live test runs
   `remotetest.Run` against a real bucket only when
   `PAIRTREE_TEST_GCS_BUCKET=BUCKET[/PREFIX]` is set, under a fresh random
   prefix per run, deleting its objects afterwards when the principal may.

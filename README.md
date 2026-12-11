@@ -752,7 +752,8 @@ unless something pulled needs its worktree. An interrupted pull blocks
 every other command until `pair-tree remote pull` finishes it.
 
 `remote push --dry-run` and `remote pull --dry-run` say what would
-change; `remote list` and `remote remove NAME` manage the remotes
+change. Push and pull transfer 16 objects at a time; `--jobs N` changes
+that. `remote list` and `remote remove NAME` manage the remotes
 (removing one leaves its folder or bucket alone). `pair-tree gc` doesn't
 delete the remote's copy of anything. See [docs/DESIGN.md, "Remotes"](docs/DESIGN.md#remotes).
 

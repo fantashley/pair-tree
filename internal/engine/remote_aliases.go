@@ -19,7 +19,8 @@ import (
 // fold, each commit's last record, then decides: for a commit both sides
 // changed, this machine's. It returns nil while remote batches are still
 // to download (added to need), the records the log gains, and the
-// commits both sides changed.
+// commits both sides changed: a remote record counts as the remote's
+// change only when this machine's log doesn't hold its statement.
 func combineAliases(project, lk string, local []localBatch, rem []viewBatch, dl *downloads, need *pullNeed, sp *split, db *localDB, nv *remoteView) (*journalLog, []json.RawMessage, []AliasOverlap, error) {
 	c := commonPrefix(local, rem)
 	jl := &journalLog{Key: lk, From: c}
@@ -27,12 +28,16 @@ func combineAliases(project, lk string, local []localBatch, rem []viewBatch, dl 
 		jl.Cut = append(jl.Cut, viewBatch{ID: b.ID, SHA: b.SHA})
 	}
 	known := map[string]bool{} // identities of the remote's batches
-	for _, b := range local[:c] {
+	mine := map[string]bool{}  // identities of this machine's
+	for i, b := range local {
 		id, err := batchIdentity(b.ID, b.Records)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("%s: %w", lk, err)
 		}
-		known[b.ID], known[id] = true, true
+		mine[b.ID], mine[id] = true, true
+		if i < c {
+			known[b.ID], known[id] = true, true
+		}
 	}
 	var recs []json.RawMessage
 	theirs := map[string]bool{}
@@ -50,12 +55,17 @@ func combineAliases(project, lk string, local []localBatch, rem []viewBatch, dl 
 			return nil, nil, nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, lk, err)
 		}
 		known[b.ID], known[id] = true, true
+		// A copy of a statement this machine holds (it reached the
+		// remote through another) isn't a change the remote made.
+		ownCopy := mine[id] || mine[b.ID]
 		for _, raw := range rs {
 			to, _, err := aliasTarget(raw)
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, lk, err)
 			}
-			theirs[to] = true
+			if !ownCopy {
+				theirs[to] = true
+			}
 		}
 		jl.Batches = append(jl.Batches, journalBatch{ID: b.ID, SHA: b.SHA, Records: rs})
 		recs = append(recs, rs...)

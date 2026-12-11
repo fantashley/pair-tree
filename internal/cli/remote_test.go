@@ -45,7 +45,8 @@ func TestRemoteCLI(t *testing.T) {
 	if !strings.HasPrefix(out, "would publish") {
 		t.Fatalf("dry run: %s", out)
 	}
-	out, _ = mustRun(t, "remote", "push", "--all")
+	mustFail(t, "--jobs must be at least 1", "remote", "push", "--all", "--jobs", "0")
+	out, _ = mustRun(t, "remote", "push", "--all", "--jobs", "3")
 	if !strings.Contains(out, "as generation 1") {
 		t.Fatalf("push: %s", out)
 	}
@@ -65,7 +66,8 @@ func TestRemoteCLI(t *testing.T) {
 	if !strings.HasPrefix(out, "would pull") {
 		t.Fatalf("dry run: %s", out)
 	}
-	out, _ = mustRun(t, "--json", "remote", "pull")
+	mustFail(t, "--jobs must be at least 1", "remote", "pull", "--jobs", "-1")
+	out, _ = mustRun(t, "--json", "remote", "pull", "--jobs", "1")
 	var res engine.PullResult
 	if err := json.Unmarshal([]byte(out), &res); err != nil {
 		t.Fatalf("pull --json %s: %v", out, err)

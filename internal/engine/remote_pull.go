@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/fantashley/pair-tree/internal/remote"
@@ -29,6 +30,9 @@ type PullOptions struct {
 	// (all its conflicting fields) or "all" (docs/DESIGN.md,
 	// "Conflicting fields").
 	Ours, Theirs []string
+	// Jobs is how many objects to download at once (0:
+	// DefaultRemoteJobs).
+	Jobs int
 }
 
 // PullResult is what a pull brought in (or, with DryRun, would).
@@ -183,7 +187,7 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 		return nil, err
 	}
 	if !opts.DryRun {
-		if rec, err = e.finishPush(ctx, name, r, rec); err != nil {
+		if rec, err = e.finishPush(ctx, name, r, rec, opts.Jobs); err != nil {
 			return nil, err
 		}
 	}
@@ -265,7 +269,7 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 			if dl.has(need) {
 				return nil, fmt.Errorf("pulling from %s: the plan needs what it has downloaded", name)
 			}
-			if err := download(ctx, r, need, dl); err != nil {
+			if err := download(ctx, r, need, dl, opts.Jobs); err != nil {
 				return nil, err
 			}
 		}
@@ -542,51 +546,78 @@ func (e *Engine) applyPull(ctx context.Context, j *pullJournal) error {
 	return e.s.RemoveFile(e.s.PullPendingPath())
 }
 
-// download fetches what need names into dl, verifying each digest and
-// blob hash.
-func download(ctx context.Context, r remote.Remote, need *pullNeed, dl *downloads) error {
+// download fetches what need names into dl, jobs objects at once,
+// verifying each digest and blob hash.
+func download(ctx context.Context, r remote.Remote, need *pullNeed, dl *downloads, jobs int) error {
+	type object struct {
+		kind byte // 'b' batch, 's' start, 'o' blob
+		key  string
+	}
+	var objs []object
 	for _, k := range slices.Sorted(mapsKeys(need.batches)) {
-		data, err := remote.ReadAll(ctx, r, k)
-		if err != nil {
-			return fmt.Errorf("reading %s: %w", k, err)
-		}
-		if sha(data) != need.batches[k] {
-			return fmt.Errorf("%w: %s doesn't match its digest", ErrRemoteChanged, k)
-		}
-		id := path.Base(k)
-		recs, err := parseBatchObject(data, id)
-		if err != nil {
-			return fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
-		}
-		dl.batches[k] = recs
+		objs = append(objs, object{'b', k})
 	}
 	for _, wt := range slices.Sorted(mapsKeys(need.starts)) {
-		data, err := remote.ReadAll(ctx, r, startKey(wt))
-		if err != nil {
-			return fmt.Errorf("reading the start of %s: %w", wt, err)
-		}
-		if sha(data) != need.starts[wt] {
-			return fmt.Errorf("%w: the start of %s doesn't match its digest", ErrRemoteChanged, wt)
-		}
-		dl.starts[wt] = data
+		objs = append(objs, object{'s', wt})
 	}
 	for _, h := range slices.Sorted(mapsKeys(need.blobs)) {
-		rc, err := r.Get(ctx, blobKey(h))
-		if err != nil {
-			return fmt.Errorf("reading blob %s: %w", h, err)
-		}
-		zr, err := zlib.NewReader(rc)
-		var data []byte
-		if err == nil {
-			data, err = io.ReadAll(zr)
-		}
-		rc.Close()
-		if err != nil || store.HashBytes(data) != h {
-			return fmt.Errorf("%w: blob %s is damaged", ErrRemoteChanged, h)
-		}
-		dl.blobs[h] = data
+		objs = append(objs, object{'o', h})
 	}
-	return nil
+	var mu sync.Mutex
+	return transfer(ctx, jobs, objs, func(ctx context.Context, o object) error {
+		switch o.kind {
+		case 'b':
+			data, err := remote.ReadAll(ctx, r, o.key)
+			if err != nil {
+				return fmt.Errorf("reading %s: %w", o.key, err)
+			}
+			if sha(data) != need.batches[o.key] {
+				return fmt.Errorf("%w: %s doesn't match its digest", ErrRemoteChanged, o.key)
+			}
+			recs, err := parseBatchObject(data, path.Base(o.key))
+			if err != nil {
+				return fmt.Errorf("%w: %s: %v", ErrRemoteChanged, o.key, err)
+			}
+			mu.Lock()
+			dl.batches[o.key] = recs
+			mu.Unlock()
+		case 's':
+			data, err := remote.ReadAll(ctx, r, startKey(o.key))
+			if err != nil {
+				return fmt.Errorf("reading the start of %s: %w", o.key, err)
+			}
+			if sha(data) != need.starts[o.key] {
+				return fmt.Errorf("%w: the start of %s doesn't match its digest", ErrRemoteChanged, o.key)
+			}
+			mu.Lock()
+			dl.starts[o.key] = data
+			mu.Unlock()
+		default:
+			rc, err := r.Get(ctx, blobKey(o.key))
+			if err != nil {
+				return fmt.Errorf("reading blob %s: %w", o.key, err)
+			}
+			zr, err := zlib.NewReader(rc)
+			var data []byte
+			if err == nil {
+				data, err = io.ReadAll(zr)
+			}
+			rc.Close()
+			if err != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				return fmt.Errorf("%w: blob %s is damaged (%v)", ErrRemoteChanged, o.key, err)
+			}
+			if store.HashBytes(data) != o.key {
+				return fmt.Errorf("%w: blob %s is damaged", ErrRemoteChanged, o.key)
+			}
+			mu.Lock()
+			dl.blobs[o.key] = data
+			mu.Unlock()
+		}
+		return nil
+	})
 }
 
 // planPull plans a pull of nv into db. It returns what it still needs

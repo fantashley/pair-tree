@@ -163,9 +163,16 @@ and what brought it in.
 Push refuses while the remote has history this machine hasn't pulled
 (run pair-tree remote pull first), and while a revert, delete or rename
 in what it publishes is unfinished or a worktree has a pending owner
-change. An interrupted push is finished by running it again.`,
+change. An interrupted push is finished by running it again.
+
+Objects are uploaded --jobs at a time (16 by default); the new
+generation, which makes them visible, is created only once all are on
+the remote.`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if opts.Jobs < 1 {
+				return fmt.Errorf("--jobs must be at least 1")
+			}
 			sel := &opts.Select
 			bare := slices.Contains(projects, ".")
 			misplaced := func(arg string) bool {
@@ -231,6 +238,7 @@ change. An interrupted push is finished by running it again.`,
 	cmd.Flags().StringArrayVar(&opts.Select.Threads, "thread", nil, "publish a thread and the worktrees it owns or shares")
 	cmd.Flags().StringArrayVar(&opts.Select.Worktrees, "worktree", nil, "publish a worktree")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "report what would be published, uploading nothing")
+	cmd.Flags().IntVar(&opts.Jobs, "jobs", engine.DefaultRemoteJobs, "how many objects to upload at once")
 	return cmd
 }
 
@@ -292,9 +300,14 @@ Checkout files aren't touched: the next sync of each checkout writes the
 pulled edits. A project new to this machine has no folder yet: adopt or
 create a worktree in a clone of it, then mount the pulled worktrees.
 
-An interrupted pull blocks every other command until pull finishes it.`,
+An interrupted pull blocks every other command until pull finishes it.
+
+Objects are downloaded --jobs at a time (16 by default).`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if opts.Jobs < 1 {
+				return fmt.Errorf("--jobs must be at least 1")
+			}
 			name, err := a.eng.RemoteName(optName(args))
 			if err != nil {
 				return err
@@ -353,6 +366,7 @@ An interrupted pull blocks every other command until pull finishes it.`,
 	cmd.Flags().BoolVar(&opts.Fork, "fork", false, "split diverged logs: this machine's line becomes forks")
 	cmd.Flags().StringArrayVar(&opts.Ours, "ours", nil, "keep this machine's value of a conflicting field (ID.FIELD, ID or all)")
 	cmd.Flags().StringArrayVar(&opts.Theirs, "theirs", nil, "take the remote's value of a conflicting field (ID.FIELD, ID or all)")
+	cmd.Flags().IntVar(&opts.Jobs, "jobs", engine.DefaultRemoteJobs, "how many objects to download at once")
 	return cmd
 }
 

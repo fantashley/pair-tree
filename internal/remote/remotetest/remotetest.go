@@ -111,6 +111,46 @@ func Run(t *testing.T, newRemote func(t *testing.T) remote.Remote) {
 		}
 	})
 
+	t.Run("ConcurrentKeys", func(t *testing.T) {
+		// A push uploads many objects at once, some in folders none of
+		// them has made yet; a pull reads them at once.
+		r := newRemote(t)
+		const n = 48
+		key := func(i int) string { return fmt.Sprintf("w/wt_%d/b/b_%02d", i%3, i) }
+		var wg sync.WaitGroup
+		errs := make([]error, n)
+		for i := range n {
+			wg.Go(func() {
+				created, err := r.PutIfAbsent(ctx, key(i), bytes.NewReader([]byte(key(i))))
+				if err == nil && !created {
+					err = errors.New("not created")
+				}
+				errs[i] = err
+			})
+		}
+		wg.Wait()
+		for i := range n {
+			if errs[i] != nil {
+				t.Fatalf("put %s: %v", key(i), errs[i])
+			}
+		}
+		for i := range n {
+			wg.Go(func() {
+				data, err := remote.ReadAll(ctx, r, key(i))
+				if err == nil && string(data) != key(i) {
+					err = fmt.Errorf("reads %q", data)
+				}
+				errs[i] = err
+			})
+		}
+		wg.Wait()
+		for i := range n {
+			if errs[i] != nil {
+				t.Fatalf("get %s: %v", key(i), errs[i])
+			}
+		}
+	})
+
 	t.Run("ExistsNotFound", func(t *testing.T) {
 		r := newRemote(t)
 		ok, err := r.Exists(ctx, "blobs/x")

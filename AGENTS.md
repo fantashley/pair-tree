@@ -1661,6 +1661,30 @@ push --project[=REF] --thread T --worktree W` (repeatable, a union;
   `otherProject`), each push step interrupted under a selection, the
   GCS fake; `internal/cli/remote_test.go` (`TestRemotePushSelectionCLI`).
 
+Parallel transfers (#91), `internal/engine/remote_transfer.go`; CLI
+`remote push|pull --jobs N`:
+
+* `transfer(ctx, jobs, items, fn)` runs `fn` at most `jobs` at once;
+  the first failure cancels the rest and is the one returned (failures
+  from that cancellation aren't). `DefaultRemoteJobs` (16),
+  `PushOptions.Jobs` / `PullOptions.Jobs` (0 is the default). Push
+  uploads blobs (exists, read, compress, put per task), then start and
+  batch objects (bytes made in the task), each phase a `transfer`, the
+  step hooks and the intent after; `genComplete(…, jobs)` (and
+  `finishPush(…, jobs)`) reads objects, then checks blobs, in parallel
+  (`errIncomplete` stops early); pull's `download(…, jobs)` fetches
+  batches, starts and blobs in one pool into `dl` under a mutex.
+* GCS: calls are concurrent-safe; the ADC client's transport keeps
+  `gcsIdleConns` (64) idle connections. gcsfake: `SetLatency(d)`,
+  `MaxInFlight()`, `ClearFaults()`. remotetest: `ConcurrentKeys`.
+* Tests: `remote_transfer_test.go` (`TestTransfer`, faults spread over
+  concurrent GCS transfers, a hard failure cancelling hung uploads,
+  `TestRemotePushIntentIncomplete`, `TestRemoteGCSParallelSpeedup`,
+  which logs the times and skips with `-short`).
+* Alias overlaps (#90): `combineAliases` counts a remote batch as the
+  remote's change only when its identity isn't in the local log
+  (`TestRemoteAliasesOverlapOwnCopy`).
+
 ## How to work
 
 * **Build and test:** `go vet ./... && go test -race ./...`. Tests build

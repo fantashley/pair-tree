@@ -36,7 +36,8 @@ import (
 // which tells a lost answer's own object from another writer's.
 // Transient failures are retried with backoff. GCS acknowledges a write
 // only once it is stored redundantly, and reads and lists are strongly
-// consistent, so whatever a call reports is durable.
+// consistent, so whatever a call reports is durable. A GCS is safe for
+// concurrent use: each call keeps its own put ID and retry state.
 type GCS struct {
 	bucket   string
 	prefix   string
@@ -53,6 +54,10 @@ const GCSScope = "https://www.googleapis.com/auth/devstorage.read_write"
 
 // gcsPutID is the custom metadata key holding an upload's per-call ID.
 const gcsPutID = "pairtree-put"
+
+// gcsIdleConns is how many idle connections to the endpoint are kept:
+// enough for the transfers a push or pull runs at once.
+const gcsIdleConns = 64
 
 // gcsMaxName is GCS's limit on an object name, in bytes.
 const gcsMaxName = 1024
@@ -170,9 +175,17 @@ func OpenGCS(ctx context.Context, opts GCSOptions) (*GCS, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w (%v)", ErrNoCredentials, err)
 		}
+		// A push or pull sends many requests at once (DefaultRemoteJobs
+		// in the engine): keep that many connections for reuse.
+		base := http.DefaultTransport
+		if t, ok := base.(*http.Transport); ok {
+			t = t.Clone()
+			t.MaxIdleConnsPerHost = gcsIdleConns
+			base = t
+		}
 		g.client = &http.Client{Transport: &tokenTransport{
 			src:  oauth2.ReuseTokenSource(nil, creds.TokenSource),
-			base: http.DefaultTransport,
+			base: base,
 		}}
 	}
 	return g, nil

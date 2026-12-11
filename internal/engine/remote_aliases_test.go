@@ -373,3 +373,61 @@ func TestRemoteAliasesTwoRemotes(t *testing.T) {
 		t.Errorf("a's live aliases = %v, want %v", got, want)
 	}
 }
+
+// TestRemoteAliasesOverlapOwnCopy: a remote batch that is a copy of a
+// statement this machine holds (it reached the remote through another)
+// isn't counted as the remote's change, so a commit this machine changed
+// again isn't reported as changed on both sides (#90).
+func TestRemoteAliasesOverlapOwnCopy(t *testing.T) {
+	a, b, _ := twoMachines(t)
+	ctx := context.Background()
+	other := filepath.Join(t.TempDir(), "other")
+	pushTo := func(m *machine, name string) {
+		t.Helper()
+		if _, err := m.e.RemotePush(ctx, name, PushOptions{}); err != nil {
+			t.Fatalf("push to %s: %v", name, err)
+		}
+	}
+	pullFrom := func(m *machine, name string) *PullResult {
+		t.Helper()
+		res, err := m.e.RemotePull(ctx, name, PullOptions{})
+		if err != nil {
+			t.Fatalf("pull from %s: %v", name, err)
+		}
+		return res
+	}
+	for _, m := range []*machine{a, b} {
+		if _, err := m.e.RemoteAdd(ctx, "other", other); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wt, _, _ := a.start(t)
+	project := worktreeProject(t, a, wt)
+	addAlias(t, a, project, alias("c0", "a"))
+	pushTo(a, "shared")
+	pushTo(a, "other")
+	pullFrom(b, "shared")
+	pullFrom(b, "other")
+
+	// b states x on other; a states y on shared.
+	addAlias(t, b, project, alias("x", "b"))
+	pushTo(b, "other")
+	addAlias(t, a, project, alias("y", "a"))
+	pushTo(a, "shared")
+	// b takes y from shared and publishes its x there, re-encoded.
+	pullFrom(b, "shared")
+	pushTo(b, "shared")
+	// a takes x from other as it was, then changes x again.
+	pullFrom(a, "other")
+	addAlias(t, a, project, unalias("x"))
+
+	// shared's x is a copy of the statement a holds: only a changed x.
+	res := pullFrom(a, "shared")
+	if len(res.Aliases) != 0 {
+		t.Errorf("overlaps: %+v", res.Aliases)
+	}
+	want := map[string]string{"c0": "a", "y": "a"}
+	if got := liveAuthors(t, a, project); !mapsEqual(got, want) {
+		t.Errorf("a's live aliases = %v, want %v", got, want)
+	}
+}

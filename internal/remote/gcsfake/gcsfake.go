@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -87,11 +88,14 @@ type Server struct {
 	// as GCS may for a principal that may not delete.
 	ForbidOverwrite bool
 
-	mu      sync.Mutex
-	buckets map[string]map[string]*object
-	gen     int64
-	faults  []*Fault
-	counts  map[Op]int
+	latency  atomic.Int64 // SetLatency
+	mu       sync.Mutex
+	inFlight int
+	maxIn    int
+	buckets  map[string]map[string]*object
+	gen      int64
+	faults   []*Fault
+	counts   map[Op]int
 }
 
 // New starts a fake. It is closed when the test ends if t is given.
@@ -112,6 +116,13 @@ func (s *Server) Inject(f Fault) {
 		f.Times = 1
 	}
 	s.faults = append(s.faults, &f)
+}
+
+// ClearFaults drops the faults not used up.
+func (s *Server) ClearFaults() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.faults = nil
 }
 
 // Pending returns how many injected faults haven't been used up.
@@ -204,7 +215,34 @@ func drop(w http.ResponseWriter) {
 	}
 }
 
+// SetLatency delays every request d before it is handled, as a distant
+// endpoint would.
+func (s *Server) SetLatency(d time.Duration) { s.latency.Store(int64(d)) }
+
+// MaxInFlight returns the most requests that were being handled at once.
+func (s *Server) MaxInFlight() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxIn
+}
+
 func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
+	s.mu.Lock()
+	s.inFlight++
+	s.maxIn = max(s.maxIn, s.inFlight)
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.inFlight--
+		s.mu.Unlock()
+	}()
+	if d := time.Duration(s.latency.Load()); d > 0 {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(d):
+		}
+	}
 	path := r.URL.EscapedPath()
 	var op Op
 	var bucket, name string

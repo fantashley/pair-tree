@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
+	"sync/atomic"
 
 	"github.com/fantashley/pair-tree/internal/remote"
 	"github.com/fantashley/pair-tree/internal/store"
@@ -23,6 +25,8 @@ type PushOptions struct {
 	// Select chooses what to publish; its zero value publishes
 	// everything.
 	Select PushSelection
+	// Jobs is how many objects to upload at once (0: DefaultRemoteJobs).
+	Jobs int
 }
 
 // PushResult is what a push published (or, with DryRun, would).
@@ -70,7 +74,7 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 		return nil, err
 	}
 	if !opts.DryRun {
-		if rec, err = e.finishPush(ctx, name, r, rec); err != nil {
+		if rec, err = e.finishPush(ctx, name, r, rec, opts.Jobs); err != nil {
 			return nil, err
 		}
 	}
@@ -132,59 +136,80 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 		return res, nil
 	}
 
-	// 4. Upload, holding the guard shared so gc keeps the blobs.
+	// 4. Upload, holding the guard shared so gc keeps the blobs: the
+	// blobs first, then the start and batch objects that name them, each
+	// phase jobs at a time, and the generation only once both are done.
 	held, err := e.s.Lock(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer held.Release()
-	for _, h := range slices.Sorted(mapsKeys(plan.blobs)) {
+	jobs := remoteJobs(opts.Jobs)
+	var present, uploaded atomic.Int64
+	err = transfer(ctx, jobs, slices.Sorted(mapsKeys(plan.blobs)), func(ctx context.Context, h string) error {
 		ok, err := r.Exists(ctx, blobKey(h))
 		if err != nil {
-			return nil, err
+			return fmt.Errorf("looking for blob %s on the remote: %w", h, err)
 		}
 		if ok {
-			res.Present++
-			continue
+			present.Add(1)
+			return nil
 		}
 		data, err := e.s.GetBlob(h)
 		if errors.Is(err, store.ErrBlobNotFound) {
-			return nil, fmt.Errorf("%w: blob %s is gone", ErrPushChanged, h)
+			return fmt.Errorf("%w: blob %s is gone", ErrPushChanged, h)
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		var buf bytes.Buffer
 		zw := zlib.NewWriter(&buf)
 		if _, err := zw.Write(data); err != nil {
-			return nil, err
+			return err
 		}
 		if err := zw.Close(); err != nil {
-			return nil, err
+			return err
 		}
 		if _, err := r.PutIfAbsent(ctx, blobKey(h), &buf); err != nil {
-			return nil, err
+			return fmt.Errorf("uploading blob %s: %w", h, err)
 		}
-		res.Blobs++
+		uploaded.Add(1)
+		return nil
+	})
+	res.Present, res.Blobs = int(present.Load()), int(uploaded.Load())
+	if err != nil {
+		return nil, err
 	}
 	if err := e.atStep("remote-push-blobs"); err != nil {
 		return nil, err
 	}
+	// Each object's bytes are made only when it is sent, so no more than
+	// jobs of them are held at once.
+	type upload struct {
+		key  string
+		data func() ([]byte, error)
+	}
+	var ups []upload
 	for _, wt := range slices.Sorted(mapsKeys(plan.starts)) {
-		if err := putImmutable(ctx, r, startKey(wt), plan.starts[wt]); err != nil {
-			return nil, err
-		}
+		ups = append(ups, upload{startKey(wt), func() ([]byte, error) { return plan.starts[wt], nil }})
 	}
 	for _, k := range slices.Sorted(mapsKeys(plan.records)) {
 		for _, b := range plan.records[k] {
-			obj, err := batchObject(b.ID, b.Records)
-			if err != nil {
-				return nil, err
-			}
-			if err := putImmutable(ctx, r, batchKey(k, b.ID), obj); err != nil {
-				return nil, err
-			}
+			ups = append(ups, upload{batchKey(k, b.ID), func() ([]byte, error) { return batchObject(b.ID, b.Records) }})
 		}
+	}
+	err = transfer(ctx, jobs, ups, func(ctx context.Context, u upload) error {
+		data, err := u.data()
+		if err != nil {
+			return err
+		}
+		if err := putImmutable(ctx, r, u.key, data); err != nil {
+			return fmt.Errorf("uploading %s: %w", u.key, err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	if err := e.atStep("remote-push-objects"); err != nil {
 		return nil, err
@@ -285,8 +310,8 @@ func (e *Engine) removePushIntent(name string) error {
 // lock: if the remote holds the generation it was about to create, or
 // every object that generation names is there and nobody took its
 // number, the receipt records it as this machine's (its fields agreed).
-// It returns the receipt to go on with.
-func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, rec *receipt) (*receipt, error) {
+// It returns the receipt to go on with. It reads jobs objects at once.
+func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, rec *receipt, jobs int) (*receipt, error) {
 	p, err := e.remoteFile(name, remotePushIntentFile)
 	if err != nil {
 		return nil, err
@@ -328,7 +353,7 @@ func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, r
 	have, err := remote.ReadAll(ctx, r, genKey(g.Gen))
 	switch {
 	case errors.Is(err, remote.ErrNotFound):
-		ok, err := genComplete(ctx, r, &g)
+		ok, err := genComplete(ctx, r, &g, jobs)
 		if err != nil {
 			return nil, err
 		}
@@ -342,7 +367,7 @@ func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, r
 			return nil, err
 		}
 		if !created {
-			return e.finishPush(ctx, name, r, rec) // someone raced: look again
+			return e.finishPush(ctx, name, r, rec, jobs) // someone raced: look again
 		}
 	case err != nil:
 		return nil, err
@@ -362,63 +387,88 @@ func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, r
 }
 
 // genComplete reports whether the remote holds every object g names, and
-// the blobs those name, with the digests g gives.
-func genComplete(ctx context.Context, r remote.Remote, g *generation) (bool, error) {
-	hashes := map[string]bool{}
+// the blobs those name, with the digests g gives. It reads jobs objects
+// at once.
+func genComplete(ctx context.Context, r remote.Remote, g *generation, jobs int) (bool, error) {
+	type object struct {
+		key, sha string
+		batch    string // a batch object's ID, "" for a start object
+		hashes   bool   // whether its records or manifest name blobs
+	}
+	var objs []object
 	for _, k := range slices.Sorted(mapsKeys(g.Logs)) {
 		kind, _, err := parseLogKey(k)
 		if err != nil {
 			return false, nil
 		}
 		for _, b := range g.Logs[k].Batches {
-			data, err := remote.ReadAll(ctx, r, batchKey(k, b.ID))
-			if errors.Is(err, remote.ErrNotFound) {
-				return false, nil
-			}
-			if err != nil {
-				return false, err
-			}
-			if sha(data) != b.SHA {
-				return false, nil
-			}
-			if kind != objWorktree {
-				continue
-			}
-			recs, err := parseBatchObject(data, b.ID)
-			if err != nil {
-				return false, nil
-			}
-			if err := recordHashes(recs, hashes); err != nil {
-				return false, nil
-			}
+			objs = append(objs, object{key: batchKey(k, b.ID), sha: b.SHA, batch: b.ID, hashes: kind == objWorktree})
 		}
 	}
 	for _, wt := range slices.Sorted(mapsKeys(g.Starts)) {
-		data, err := remote.ReadAll(ctx, r, startKey(wt))
+		objs = append(objs, object{key: startKey(wt), sha: g.Starts[wt], hashes: true})
+	}
+	var mu sync.Mutex
+	hashes := map[string]bool{}
+	err := transfer(ctx, jobs, objs, func(ctx context.Context, o object) error {
+		data, err := remote.ReadAll(ctx, r, o.key)
 		if errors.Is(err, remote.ErrNotFound) {
-			return false, nil
+			return errIncomplete
 		}
 		if err != nil {
-			return false, err
+			return fmt.Errorf("reading %s: %w", o.key, err)
 		}
-		if sha(data) != g.Starts[wt] {
-			return false, nil
+		if sha(data) != o.sha {
+			return errIncomplete
 		}
-		var st Start
-		if err := json.Unmarshal(data, &st); err != nil {
-			return false, nil
+		if !o.hashes {
+			return nil
 		}
-		for _, ent := range st.Manifest {
-			entryHashes(&ent, hashes)
+		named := map[string]bool{}
+		if o.batch != "" {
+			recs, err := parseBatchObject(data, o.batch)
+			if err != nil {
+				return errIncomplete
+			}
+			if err := recordHashes(recs, named); err != nil {
+				return errIncomplete
+			}
+		} else {
+			var st Start
+			if err := json.Unmarshal(data, &st); err != nil {
+				return errIncomplete
+			}
+			for _, ent := range st.Manifest {
+				entryHashes(&ent, named)
+			}
 		}
+		mu.Lock()
+		defer mu.Unlock()
+		for h := range named {
+			hashes[h] = true
+		}
+		return nil
+	})
+	if errors.Is(err, errIncomplete) {
+		return false, nil
 	}
-	for _, h := range slices.Sorted(mapsKeys(hashes)) {
+	if err != nil {
+		return false, err
+	}
+	err = transfer(ctx, jobs, slices.Sorted(mapsKeys(hashes)), func(ctx context.Context, h string) error {
 		ok, err := r.Exists(ctx, blobKey(h))
-		if err != nil || !ok {
-			return false, err
+		if err != nil {
+			return fmt.Errorf("looking for blob %s on the remote: %w", h, err)
 		}
+		if !ok {
+			return errIncomplete
+		}
+		return nil
+	})
+	if errors.Is(err, errIncomplete) {
+		return false, nil
 	}
-	return true, nil
+	return err == nil, err
 }
 
 // putImmutable creates key with data, or checks that the object there
