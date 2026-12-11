@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 
 	"github.com/fantashley/pair-tree/internal/store"
 )
@@ -95,6 +96,11 @@ type Event struct {
 	Scoped bool     `json:"scoped,omitempty"`
 	// turn.end.
 	Reply string `json:"reply,omitempty"`
+	// turn.end: the session's background subagents the agent says still
+	// run, when it says (nil: it doesn't; empty: none does). A running
+	// background subagent the session's main agent launched that isn't
+	// among them has ended.
+	RunningSubagents *[]string `json:"running_subagents,omitempty"`
 	// turn.aborted: the agent says the turn's tools have stopped, or
 	// (Running) that they keep running. notification with Stopped: the
 	// task it names has stopped (a subagent of the session is marked
@@ -177,6 +183,12 @@ func (ev *Event) Validate() error {
 	}
 	if ev.Handback && (ev.Event != EventNotification || ev.Task == "") {
 		return fmt.Errorf("handback is for a notification that names its task")
+	}
+	if ev.RunningSubagents != nil && ev.Event != EventTurnEnd {
+		return fmt.Errorf("%s: running_subagents is for turn.end", ev.Event)
+	}
+	if ev.RunningSubagents != nil && slices.Contains(*ev.RunningSubagents, "") {
+		return fmt.Errorf("running_subagents: an empty subagent ID")
 	}
 	for _, p := range ev.Paths {
 		if p == "" || !filepath.IsAbs(p) && !filepath.IsAbs(ev.Cwd) {

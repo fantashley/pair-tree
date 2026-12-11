@@ -1646,12 +1646,20 @@ func (h *handler) launched(held *store.Locks, s *engine.Session, t *engine.Threa
 		}
 		return nil
 	}
+	// The main agent's tool (one naming no subagent) launched it.
+	top := h.ev.Subagent == ""
 	if sa != nil && sa.Background && sa.Report == "" {
+		if top && !sa.TopLevel {
+			sa.TopLevel = true
+			turn.Subagents[l.Subagent] = *sa
+			return h.eng.SaveTurnHeld(held, t.ID, turn)
+		}
 		return nil
 	}
 	if sa == nil {
 		sa = &engine.Subagent{Session: s.ID, Agent: h.agentName(), PromptID: h.ev.Turn, Lease: s.Lease.ID, Started: h.now()}
 	}
+	sa.TopLevel = sa.TopLevel || top
 	if sa.Event <= 0 {
 		sa.Event = h.launcherEvent(turn, s)
 	}
@@ -1850,26 +1858,42 @@ func (h *handler) subagentStop(held *store.Locks, s *engine.Session, t *engine.T
 // recoverSubagent couldn't find again if it resumed after being
 // forgotten. Such subagents are finitely many: every prompt now records
 // its ID. An agent whose subagents have turns of their own can't be
-// recovered anyway, so its subagents aren't kept. The thread's events
-// are read once, if needed.
-func (h *handler) unrecoverable(thread string) func(string, engine.Subagent) (bool, error) {
+// recovered anyway, so its subagents aren't kept. What it finds is saved
+// on the subagent's record (engine.Subagent.Legacy), so the thread's
+// events are read at most once per subagent, and only when one has no
+// answer saved.
+func (h *handler) unrecoverable(thread string) func(string, *engine.Subagent) (bool, error) {
 	var prompts map[int64]string
-	return func(_ string, sa engine.Subagent) (bool, error) {
+	return func(_ string, sa *engine.Subagent) (bool, error) {
 		if h.ad.SubagentOwnTurns || sa.Agent != h.agentName() || sa.Event <= 0 || sa.PromptID == "" {
 			return false, nil
 		}
+		if sa.LegacyChecked == sa.Event {
+			return sa.Legacy, nil
+		}
 		if prompts == nil {
-			evs, err := h.eng.Events(thread)
-			if err != nil {
+			var err error
+			if prompts, err = readPromptIDs(h.eng, thread); err != nil {
 				return false, err
 			}
-			prompts = map[int64]string{}
-			for _, ev := range evs {
-				prompts[ev.Seq] = ev.PromptID
-			}
 		}
-		return prompts[sa.Event] != sa.PromptID, nil
+		sa.LegacyChecked, sa.Legacy = sa.Event, prompts[sa.Event] != sa.PromptID
+		return sa.Legacy, nil
 	}
+}
+
+// readPromptIDs reads the prompt ID each event of the thread records,
+// by sequence. A variable, so tests can count the reads.
+var readPromptIDs = func(eng *engine.Engine, thread string) (map[int64]string, error) {
+	evs, err := eng.Events(thread)
+	if err != nil {
+		return nil, err
+	}
+	prompts := map[int64]string{}
+	for _, ev := range evs {
+		prompts[ev.Seq] = ev.PromptID
+	}
+	return prompts, nil
 }
 
 // recoverSubagent records again, in turn, the subagent of the event's
@@ -2098,6 +2122,9 @@ func (h *handler) stop(held *store.Locks, s *engine.Session, t *engine.Thread) e
 			return err
 		}
 	}
+	if err := h.endedSubagents(held, s, t.ID); err != nil {
+		return err
+	}
 	if err := h.pruneSubagents(held, t.ID, s.ID); err != nil {
 		return err
 	}
@@ -2132,6 +2159,58 @@ func (h *handler) stop(held *store.Locks, s *engine.Session, t *engine.Thread) e
 	}
 	turn.Open = nil
 	return h.eng.SaveTurnHeld(held, t.ID, turn)
+}
+
+// endedSubagents marks stopped, at the end of the session's open turn
+// whose agent lists the background subagents still running
+// (Event.RunningSubagents), the running background subagents of the
+// session, under its lease, that its main agent launched (TopLevel) and
+// that the list leaves out: they have ended, though no hook said so. One
+// with a window open is left running (its tool's end decides). As at a
+// notification's stop, a report recorded before is an earlier run's. A
+// subagent wrongly marked so runs again at its next tool. One the list
+// names is the main agent's (the list holds only its tasks): it is
+// marked TopLevel, as one recorded again after being forgotten
+// (recoverSubagent) can't otherwise tell.
+func (h *handler) endedSubagents(held *store.Locks, s *engine.Session, thread string) error {
+	if h.ev.RunningSubagents == nil {
+		return nil
+	}
+	turn, err := h.eng.Turn(thread)
+	if err != nil {
+		return err
+	}
+	open := map[string]bool{}
+	for _, w := range turn.Windows {
+		if w.Subagent != "" && w.Session == s.ID && w.Agent == s.Agent {
+			open[w.Subagent] = true
+		}
+	}
+	listed := map[string]bool{}
+	for _, id := range *h.ev.RunningSubagents {
+		listed[id] = true
+	}
+	changed := false
+	now := h.now()
+	for id := range turn.Subagents {
+		sa := turn.Subagent(id, s)
+		if sa != nil && listed[id] && !sa.TopLevel {
+			sa.TopLevel = true
+			turn.Subagents[id] = *sa
+			changed = true
+		}
+		if sa == nil || !sa.Running() || !sa.Background || !sa.TopLevel || listed[id] || open[id] {
+			continue
+		}
+		sa.Stopped = &now
+		sa.ReportBatch, sa.ReportSum = "", ""
+		turn.Subagents[id] = *sa
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return h.eng.SaveTurnHeld(held, thread, turn)
 }
 
 // runOn marks the session's tool windows still open, at a turn's end

@@ -74,7 +74,7 @@ history follows its code: pushed after a code push, pulled after a fetch,
 when turned on per project and machine (`remote auto`, #92, done; off by
 default). The rest are
 follow-up issues: other backends #84, remote gc and
-delete propagation #79, streaming pulls #80,
+delete propagation #79, streaming pulls #80, pulling a selection #99,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
 the default `$PAIRTREE_HOME`** while trying remotes: use temporary
 PairDBs (`PAIRTREE_HOME=$(mktemp -d)`).
@@ -675,8 +675,8 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   subagent stopped. `Subagent.Seen` (its tools' starts and ends);
   `Turn.ExpireSubagents(now)` → `ExpiredSubagents{Idle, Forgot}`
   (`SubagentIdleLimit` 2h without a sign of life of its prompt's group:
-  treated as stopped; past the latest `MaxStoppedSubagents` (64) stops:
-  forgotten), run by the hooks' `pruneSubagents` at every prompt and
+  treated as stopped; past the latest `MaxStoppedSubagents` (64)
+  stops, unless younger than `StopGrace` (10m): forgotten), run by the hooks' `pruneSubagents` at every prompt and
   turn end, with an `idleText` system message appended before the turn
   is saved. `taskStopped` and the idle stop clear an earlier run's
   `ReportBatch`; a hand-back (`Handback{AgentID, Report}`, its report
@@ -687,7 +687,19 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   records a forgotten subagent again at its tool's start or end from
   the prompt its hook names; `ExpireSubagents`' `keep` callback (the
   hooks' `unrecoverable`) keeps the subagents whose launching message
-  predates `prompt_id`.
+  predates `prompt_id`; it may update the record it is given
+  (`ExpiredSubagents.Updated`): the hooks save what they looked up
+  there (`Subagent.Legacy`, `LegacyChecked` = the event looked up), so
+  the thread's events (`readPromptIDs`, a var tests count) are read at
+  most once per subagent (#97).
+  End signal (#98): the contract's `turn.end` takes `running_subagents`
+  (`*[]string`; nil: the agent doesn't say), filled from Claude Code's
+  `Stop` `background_tasks` (`runningSubagents`, `BackgroundTask`: a
+  shape it doesn't know gives nil); `endedSubagents` (in `stop`, for a
+  matching turn's end) marks stopped the running background subagents
+  of the session under its lease with `Subagent.TopLevel` (set by
+  `launched` when the launching tool's end names no subagent, or by a
+  list naming it) that the list leaves out and that have no window open (`background_tasks_test.go`).
   `status` lists running subagents and the last hour's stops, and
   counts the rest. `Session.LabelNext` (`label_next`): set at
   a session's first binding (`bind`, `bindShared`), consumed by its

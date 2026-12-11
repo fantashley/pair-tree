@@ -416,8 +416,39 @@ func TestExpireSubagents(t *testing.T) {
 	extra := sub("x", 400*time.Hour)
 	extra.Stopped = at(300 * time.Hour)
 	tu.Subagents["extra"] = extra
-	x, err = tu.ExpireSubagents(now, func(id string, _ Subagent) (bool, error) { return strings.HasPrefix(id, "very"), nil })
+	x, err = tu.ExpireSubagents(now, func(id string, _ *Subagent) (bool, error) { return strings.HasPrefix(id, "very"), nil })
 	if err != nil || fmt.Sprint(x.Forgot) != "[extra]" || len(tu.Subagents) != 2*MaxStoppedSubagents+6 {
 		t.Errorf("with keep: forgot %v (%v)", x.Forgot, err)
+	}
+	// What keep writes on a record is kept, and listed as updated, even
+	// when nothing is forgotten.
+	x, err = tu.ExpireSubagents(now, func(id string, sa *Subagent) (bool, error) {
+		if id == "very00" {
+			sa.LegacyChecked, sa.Legacy = sa.Event, true
+		}
+		return strings.HasPrefix(id, "very"), nil
+	})
+	if err != nil || len(x.Forgot) != 0 || fmt.Sprint(x.Updated) != "[very00]" || !x.Changed() {
+		t.Errorf("updating keep: %+v (%v)", x, err)
+	}
+	if sa := tu.Subagents["very00"]; !sa.Legacy || sa.LegacyChecked != 3 {
+		t.Errorf("very00's record: %+v", sa)
+	}
+
+	// Stops younger than StopGrace are kept, however many.
+	fresh := &Turn{Subagents: map[string]Subagent{}}
+	for i := range MaxStoppedSubagents + 2 {
+		sa := sub(fmt.Sprintf("n%d", i), time.Hour)
+		sa.Stopped = at(StopGrace - time.Duration(i+1)*time.Second)
+		fresh.Subagents[fmt.Sprintf("new%02d", i)] = sa
+	}
+	if x, err := fresh.ExpireSubagents(now, nil); err != nil || x.Changed() {
+		t.Errorf("recent stops: %+v (%v)", x, err)
+	}
+	// The oldest two go.
+	x, err = fresh.ExpireSubagents(now.Add(StopGrace), nil)
+	want = "[new00 new01]"
+	if err != nil || fmt.Sprint(x.Forgot) != want {
+		t.Errorf("past the grace: forgot %v, want %s (%v)", x.Forgot, want, err)
 	}
 }

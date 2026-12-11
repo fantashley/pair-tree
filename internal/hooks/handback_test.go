@@ -212,9 +212,7 @@ func TestHandbackAfterResume(t *testing.T) {
 // MaxStoppedSubagents) and resumed later is recorded again from the
 // prompt its hooks name, and credited to the turn that launched it.
 func TestEvictedSubagentResumes(t *testing.T) {
-	old := engine.MaxStoppedSubagents
-	engine.MaxStoppedSubagents = 1
-	t.Cleanup(func() { engine.MaxStoppedSubagents = old })
+	keepStops(t, 1, 0)
 	e := newEnv(t)
 	e.start("s1")
 	thread := e.owner()
@@ -334,9 +332,7 @@ func TestIdleSubagents(t *testing.T) {
 // ID (recorded before Event.PromptID existed) isn't forgotten past
 // MaxStoppedSubagents: it couldn't be found again if it resumed.
 func TestLegacySubagentKept(t *testing.T) {
-	old := engine.MaxStoppedSubagents
-	engine.MaxStoppedSubagents = 1
-	t.Cleanup(func() { engine.MaxStoppedSubagents = old })
+	keepStops(t, 1, 0)
 	e := newEnv(t)
 	e.start("s1")
 	thread := e.owner()
@@ -372,4 +368,83 @@ func TestLegacySubagentKept(t *testing.T) {
 	if ev := lastEvent(t, e, "r.txt"); ev != launched || launched == 0 {
 		t.Errorf("r.txt credited to %d, want sub1's launching turn %d", ev, launched)
 	}
+}
+
+// Whether a stopped subagent's launching message records its prompt's
+// ID is looked up once and saved on its record: past
+// MaxStoppedSubagents, prompts and turns' ends that evict nothing new
+// read the thread's events no more (#97).
+func TestLegacySubagentLookedUpOnce(t *testing.T) {
+	keepStops(t, 1, 0)
+	reads := 0
+	oldRead := readPromptIDs
+	readPromptIDs = func(eng *engine.Engine, thread string) (map[int64]string, error) {
+		reads++
+		return oldRead(eng, thread)
+	}
+	t.Cleanup(func() { readPromptIDs = oldRead })
+	e := newEnv(t)
+	e.start("s1")
+	thread := e.owner()
+	e.launch("s1", "p1", "sub1")
+	tu := e.turn(thread)
+	sa := tu.Subagents["sub1"]
+	sa.PromptID = "legacy"
+	tu.Subagents["sub1"] = sa
+	err := e.eng.Store().WithLocks(context.Background(), func() ([]store.LockKey, error) { return e.eng.ThreadLocks(thread) },
+		func(held *store.Locks) error { return e.eng.SaveTurnHeld(held, thread, tu) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.subStop("s1", "sub1", "ONE")
+	e.launch("s1", "p2", "sub2")
+	e.subStop("s1", "sub2", "TWO")
+	// sub3's prompt finds two stops: both looked up, in one read.
+	e.launch("s1", "p3", "sub3")
+	if reads != 1 {
+		t.Errorf("%d reads of the events for sub1 and sub2, want 1", reads)
+	}
+	tu = e.turn(thread)
+	if sa := tu.Subagents["sub1"]; !sa.Legacy || sa.LegacyChecked != sa.Event {
+		t.Errorf("sub1: %+v", sa)
+	}
+	if sa := tu.Subagents["sub2"]; sa.Legacy || sa.LegacyChecked != sa.Event || sa.Event <= 0 {
+		t.Errorf("sub2: %+v", sa)
+	}
+	// sub3's stop: the next prompt looks it up alone, and forgets sub2.
+	e.subStop("s1", "sub3", "THREE")
+	reads = 0
+	e.prompt("s1", "unrelated")
+	if reads != 1 {
+		t.Errorf("%d reads of the events for sub3, want 1", reads)
+	}
+	tu = e.turn(thread)
+	if _, ok := tu.Subagents["sub2"]; ok {
+		t.Errorf("sub2 kept: %+v", tu.Subagents)
+	}
+	if sa := tu.Subagents["sub3"]; sa.Legacy || sa.LegacyChecked != sa.Event {
+		t.Errorf("sub3: %+v", sa)
+	}
+	// Still more stops than are kept (sub1, sub3), but every answer is
+	// saved.
+	reads = 0
+	e.stop("s1", "done")
+	for range 3 {
+		e.prompt("s1", "again")
+		e.stop("s1", "done")
+	}
+	if reads != 0 {
+		t.Errorf("%d reads of the events with every answer saved, want 0", reads)
+	}
+	if _, ok := e.turn(thread).Subagents["sub1"]; !ok {
+		t.Errorf("sub1 forgotten")
+	}
+}
+
+// keepStops sets, for the test, how many stops a thread keeps and how
+// long a stop is kept whatever their number.
+func keepStops(t *testing.T, n int, grace time.Duration) {
+	oldMax, oldGrace := engine.MaxStoppedSubagents, engine.StopGrace
+	engine.MaxStoppedSubagents, engine.StopGrace = n, grace
+	t.Cleanup(func() { engine.MaxStoppedSubagents, engine.StopGrace = oldMax, oldGrace })
 }

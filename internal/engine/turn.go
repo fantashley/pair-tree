@@ -150,6 +150,20 @@ type Subagent struct {
 	// launches it may come from name different turns): its edits and
 	// report are credited to no turn.
 	NoTurn bool `json:"no_turn,omitempty"`
+	// TopLevel says the session's main agent launched it (its launching
+	// tool's end said so, naming no subagent): the agent's list of the
+	// session's background tasks covers it (see Event.RunningSubagents
+	// in internal/hooks).
+	TopLevel bool `json:"top_level,omitempty"`
+	// LegacyChecked is the launching event (Event) whose message was
+	// looked up, the first time ExpireSubagents asked whether to keep
+	// the subagent, and Legacy what was found: that message doesn't
+	// record PromptID (recorded before messages kept prompt IDs), so the
+	// subagent couldn't be found again if it were forgotten. Saved so
+	// the thread's events are read once per subagent, not at every
+	// prompt and turn's end.
+	LegacyChecked int64 `json:"legacy_checked,omitempty"`
+	Legacy        bool  `json:"legacy,omitempty"`
 }
 
 // Running reports whether the subagent hasn't stopped since it started.
@@ -162,10 +176,14 @@ func (sa *Subagent) Running() bool { return sa.Stopped == nil }
 // any hook saying so. MaxStoppedSubagents is how many stopped subagents
 // a thread keeps (the latest stops), so one resumed later is still
 // credited to the turn that launched it while turn.json stays bounded.
-// Variables for tests.
+// A stop younger than StopGrace is never forgotten, even past those:
+// its stop hook, with the report, may still be on its way (a stop can
+// be seen first in another sign, such as the agent's list of the tasks
+// still running). Variables for tests.
 var (
 	SubagentIdleLimit   = 2 * time.Hour
 	MaxStoppedSubagents = 64
+	StopGrace           = 10 * time.Minute
 )
 
 // subagentGroup is the key of the subagents launched from the same
@@ -183,25 +201,31 @@ func subagentGroup(id string, sa Subagent) string {
 }
 
 // ExpiredSubagents are what ExpireSubagents changed: the subagents it
-// treated as stopped (no sign of life since Idle's times), and those it
-// forgot.
+// treated as stopped (no sign of life since Idle's times), those it
+// forgot, and those whose record its keep updated.
 type ExpiredSubagents struct {
-	Idle   map[string]time.Time
-	Forgot []string
+	Idle    map[string]time.Time
+	Forgot  []string
+	Updated []string
 }
 
 // Changed reports whether anything changed.
-func (x ExpiredSubagents) Changed() bool { return len(x.Idle) > 0 || len(x.Forgot) > 0 }
+func (x ExpiredSubagents) Changed() bool {
+	return len(x.Idle) > 0 || len(x.Forgot) > 0 || len(x.Updated) > 0
+}
 
 // ExpireSubagents treats as stopped, at now, the running subagents with
 // no sign of life for SubagentIdleLimit, and forgets the stopped ones
-// past the latest MaxStoppedSubagents stops, but those holding a report
-// for their launching tool's result and those keep (if not nil, asked
+// past the latest MaxStoppedSubagents stops, but those younger than
+// StopGrace, those holding a report for their launching tool's result
+// and those keep (if not nil, asked
 // only when there are too many) says to keep: those whose launching
-// turn couldn't be found again if they resumed. A subagent with a window
-// open counts as alive, whatever the window's age: its capture decides.
-// The caller saves t.
-func (t *Turn) ExpireSubagents(now time.Time, keep func(id string, sa Subagent) (bool, error)) (ExpiredSubagents, error) {
+// turn couldn't be found again if they resumed. keep may update the
+// record it is given (what it looked up, so it needn't again): the
+// change is kept, and listed in Updated. A subagent with a window open
+// counts as alive, whatever the window's age: its capture decides. The
+// caller saves t.
+func (t *Turn) ExpireSubagents(now time.Time, keep func(id string, sa *Subagent) (bool, error)) (ExpiredSubagents, error) {
 	var x ExpiredSubagents
 	if len(t.Subagents) == 0 {
 		return x, nil
@@ -258,7 +282,13 @@ func (t *Turn) ExpireSubagents(now time.Time, keep func(id string, sa Subagent) 
 	if len(stopped) > MaxStoppedSubagents && keep != nil {
 		kept := stopped[:0]
 		for _, id := range stopped {
-			k, err := keep(id, t.Subagents[id])
+			sa := t.Subagents[id]
+			before := sa
+			k, err := keep(id, &sa)
+			if sa != before {
+				t.Subagents[id] = sa
+				x.Updated = append(x.Updated, id)
+			}
 			if err != nil {
 				return x, err
 			}
@@ -268,6 +298,7 @@ func (t *Turn) ExpireSubagents(now time.Time, keep func(id string, sa Subagent) 
 		}
 		stopped = kept
 	}
+	slices.Sort(x.Updated)
 	if len(stopped) <= MaxStoppedSubagents {
 		return x, nil
 	}
@@ -279,6 +310,9 @@ func (t *Turn) ExpireSubagents(now time.Time, keep func(id string, sa Subagent) 
 		return strings.Compare(a, b)
 	})
 	for _, id := range stopped[MaxStoppedSubagents:] {
+		if now.Sub(*t.Subagents[id].Stopped) < StopGrace {
+			continue
+		}
 		delete(t.Subagents, id)
 		x.Forgot = append(x.Forgot, id)
 	}

@@ -169,6 +169,14 @@
           "type": "string",
           "description": "turn.end: the agent's reply."
         },
+        "running_subagents": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "turn.end: the session's background subagents the agent says still run (absent: it doesn't say; empty: none). A running background subagent the session's main agent launched that isn't listed has ended, and is marked stopped."
+        },
         "stopped": {
           "type": "boolean",
           "description": "turn.aborted: the agent says the turn's tools have stopped. notification: the task it names has stopped (a subagent of the session is marked stopped)."

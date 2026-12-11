@@ -599,7 +599,7 @@ func TestSchema(t *testing.T) {
 			t.Errorf("schema lacks %s", n)
 		}
 	}
-	for _, f := range []string{"v", "agent", "session", "cwd", "pid", "turn", "subagent", "model", "call", "outcome", "actor", "launched"} {
+	for _, f := range []string{"v", "agent", "session", "cwd", "pid", "turn", "subagent", "model", "call", "outcome", "actor", "launched", "running_subagents"} {
 		if _, ok := doc.Defs.Event.Properties[f]; !ok {
 			t.Errorf("schema lacks %s", f)
 		}
@@ -872,4 +872,27 @@ func TestEventPullPending(t *testing.T) {
 	}
 	os.Remove(e.eng.Store().PullPendingPath())
 	e.mustEvent(map[string]any{"event": EventToolStart, "session": "s1", "call": "c2", "tool": "edit"})
+}
+
+// TestValidateRunningSubagents: running_subagents is turn.end's, and
+// names subagents.
+func TestValidateRunningSubagents(t *testing.T) {
+	ids := func(s ...string) *[]string { return &s }
+	for _, c := range []struct {
+		event string
+		ids   *[]string
+		ok    bool
+	}{
+		{EventTurnEnd, nil, true},
+		{EventTurnEnd, ids(), true},
+		{EventTurnEnd, ids("a1", "a2"), true},
+		{EventTurnEnd, ids("a1", ""), false},
+		{EventTurnAborted, ids(), false},
+		{EventSubagentEnd, ids("a1"), false},
+	} {
+		ev := Event{V: ContractVersion, Event: c.event, Agent: "pi", Session: "s1", Cwd: "/x", RunningSubagents: c.ids}
+		if err := ev.Validate(); (err == nil) != c.ok {
+			t.Errorf("%s %v: %v", c.event, c.ids, err)
+		}
+	}
 }

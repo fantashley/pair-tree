@@ -67,6 +67,10 @@ type Input struct {
 	Source string `json:"source"`
 	// Stop: Claude's final reply, if Claude Code sends it.
 	LastAssistantMessage *string `json:"last_assistant_message"`
+	// Stop, SubagentStop: the session's background tasks still running
+	// (BackgroundTask), if Claude Code sends them; kept raw, so a shape
+	// Pairtree doesn't know is ignored rather than failing the hook.
+	BackgroundTasks json.RawMessage `json:"background_tasks"`
 	// SessionEnd.
 	Reason string `json:"reason"`
 	// Set when the hook runs inside a subagent, and for SubagentStart
@@ -90,6 +94,43 @@ type AgentLaunch struct {
 	Status  string `json:"status"`
 	AgentID string `json:"agentId"`
 	IsAsync bool   `json:"isAsync"`
+}
+
+// BackgroundTask is one entry of Stop's background_tasks: a background
+// task of the session (a subagent, a shell command) still running. As
+// Claude Code 2.1.337 sends it: {id, type ("subagent", "shell"), status
+// ("running"), description, and agent_type or command}; a subagent's id
+// is its agent_id. It lists the main agent's tasks, not those a
+// subagent launched.
+type BackgroundTask struct {
+	ID   *string `json:"id"`
+	Type string  `json:"type"`
+}
+
+// runningSubagents reads Stop's background_tasks: the IDs of the tasks
+// it lists that may be subagents (every task's but those of another
+// type, whatever their status: a task listed isn't known to have
+// ended), or nil when the field is missing or not as expected (not a
+// list, an entry without an ID), so that nothing is concluded from it.
+func runningSubagents(raw json.RawMessage) *[]string {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var tasks []BackgroundTask
+	if json.Unmarshal(raw, &tasks) != nil {
+		return nil
+	}
+	ids := []string{}
+	for _, t := range tasks {
+		if t.ID == nil || *t.ID == "" {
+			return nil
+		}
+		if t.Type != "" && t.Type != "subagent" {
+			continue
+		}
+		ids = append(ids, *t.ID)
+	}
+	return &ids
 }
 
 // Output is the JSON a hook prints on stdout, when it has something to
@@ -224,6 +265,7 @@ func ClaudeCodeEvent(in *Input) *Event {
 			ev.Reply = *in.LastAssistantMessage
 		}
 		ev.text = transcriptFallback(ev.Reply, in.TranscriptPath, "reading the reply from the transcript")
+		ev.RunningSubagents = runningSubagents(in.BackgroundTasks)
 	case SessionEnd:
 		ev.Event, ev.Reason = EventSessionEnd, in.Reason
 	default:
