@@ -28,6 +28,10 @@ type RemoteObjectStatus struct {
 	// differently on both sides.
 	Diverged  []string `json:"diverged,omitempty"`
 	Conflicts []string `json:"conflicts,omitempty"`
+	// LeftOut says why pushes to the remote leave the object out (or,
+	// for a project, its alias log): it needs history the remote
+	// deleted (docs/DESIGN.md, "Left out of a push").
+	LeftOut string `json:"left_out,omitempty"`
 }
 
 // RemoteStatusResult compares PairDB with a remote.
@@ -131,6 +135,10 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 			return allHere(db, view, t), nil
 		}
 	}
+	left, err := e.leftOutOf(db, view, scope)
+	if err != nil {
+		return nil, err
+	}
 	for _, k := range slices.Sorted(mapsKeys(keys)) {
 		if scope != nil {
 			v, err := scope.check(k)
@@ -199,6 +207,13 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 				o.State = RemoteBehind
 			default:
 				o.State = RemoteInSync
+			}
+		}
+		if left != nil && !view.isDeleted(k) {
+			if why, ok := left.objs[k]; ok {
+				o.LeftOut = why
+			} else if kind, id, _ := parseObjectKey(k); kind == objProject && left.aliases[id] != "" {
+				o.LeftOut = left.aliases[id]
 			}
 		}
 		res.Objects = append(res.Objects, o)

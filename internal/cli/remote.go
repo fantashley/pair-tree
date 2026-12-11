@@ -427,6 +427,9 @@ the remote.`,
 			for _, k := range res.DeletedRemote {
 				fmt.Fprintf(a.stdout, "left out, deleted on the remote: %s\n", k)
 			}
+			for _, l := range res.LeftOut {
+				fmt.Fprintf(a.stdout, "left out, needs history deleted on the remote: %s: needs %s\n", l.Key, l.Why)
+			}
 			return nil
 		},
 	}
@@ -688,7 +691,7 @@ remote and writes nothing.`,
 				fmt.Fprintf(a.stdout, "all %d %s in sync\n", len(res.Objects), plural(len(res.Objects), "object", "objects"))
 			}
 			for _, o := range res.Objects {
-				if o.State == engine.RemoteInSync && !verbose {
+				if o.State == engine.RemoteInSync && o.LeftOut == "" && !verbose {
 					continue
 				}
 				line := fmt.Sprintf("%-14s %s", o.State, o.Key)
@@ -697,6 +700,12 @@ remote and writes nothing.`,
 				}
 				if len(o.Conflicts) > 0 {
 					line += " (fields: " + strings.Join(o.Conflicts, ", ") + ")"
+				}
+				switch {
+				case o.LeftOut != "" && strings.HasPrefix(o.Key, "p/"):
+					line += " (its alias log is left out of pushes: needs " + o.LeftOut + ")"
+				case o.LeftOut != "":
+					line += " (left out of pushes: needs " + o.LeftOut + ")"
 				}
 				fmt.Fprintln(a.stdout, line)
 			}
@@ -760,7 +769,7 @@ func (a *app) printDuplicates(ds []engine.ProjectDuplicate) {
 // IDs.
 func (a *app) printWithheld(ws []engine.PushInclusion) {
 	for _, w := range ws {
-		fmt.Fprintf(a.stdout, "withheld, out of the remote's projects: %s (%s)\n", w.Key, w.Why)
+		fmt.Fprintf(a.stdout, "withheld, kept as an ID: %s (%s)\n", w.Key, w.Why)
 	}
 }
 

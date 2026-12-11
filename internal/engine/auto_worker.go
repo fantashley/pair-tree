@@ -684,7 +684,7 @@ func (e *Engine) autoTransfer(ctx context.Context, project, dir string) error {
 	if err := e.atStep("auto-claim"); err != nil {
 		return err
 	}
-	out, gen, held, terr := e.runTransfer(ctx, &m, &req, dir)
+	out, gen, held, left, terr := e.runTransfer(ctx, &m, &req, dir)
 	if isStopped(terr) {
 		return terr
 	}
@@ -699,7 +699,7 @@ func (e *Engine) autoTransfer(ctx context.Context, project, dir string) error {
 			if r != nil {
 				r.Claimed = nil
 			}
-			st.setLast(dir, outcomeOf(out, gen, held, terr, now))
+			st.setLast(dir, outcomeOf(out, gen, held, left, terr, now))
 			return true, nil
 		}
 		r.Claimed = nil
@@ -725,7 +725,7 @@ func (e *Engine) autoTransfer(ctx context.Context, project, dir string) error {
 		default:
 			st.setRequest(dir, nil)
 		}
-		st.setLast(dir, outcomeOf(out, gen, held, terr, now))
+		st.setLast(dir, outcomeOf(out, gen, held, left, terr, now))
 		return true, nil
 	})
 }
@@ -768,8 +768,8 @@ func backoff(attempts int) time.Duration {
 	return min(d, autoMaxBackoff)
 }
 
-func outcomeOf(out string, gen int64, held time.Duration, err error, now time.Time) *AutoOutcome {
-	o := &AutoOutcome{Time: now, Outcome: out, Gen: gen, Held: held}
+func outcomeOf(out string, gen int64, held time.Duration, left []string, err error, now time.Time) *AutoOutcome {
+	o := &AutoOutcome{Time: now, Outcome: out, Gen: gen, Held: held, LeftOut: left}
 	if err != nil {
 		o.Message = err.Error()
 		if r := remedy(err); r != "" {
@@ -815,8 +815,9 @@ func retryable(err error) bool {
 
 // runTransfer runs one transfer: a pull, or a push (after which a
 // refusal because the remote is ahead is followed, with the pull switch
-// on, by one pull and one more push). It returns the outcome.
-func (e *Engine) runTransfer(ctx context.Context, m *AutoMapping, req *AutoRequest, dir string) (string, int64, time.Duration, error) {
+// on, by one pull and one more push). It returns the outcome, and what a
+// push left out for needing history the remote deleted.
+func (e *Engine) runTransfer(ctx context.Context, m *AutoMapping, req *AutoRequest, dir string) (string, int64, time.Duration, []string, error) {
 	consent := func(dir string) *AutoConsent {
 		return &AutoConsent{Project: m.Project, Mapping: req.Mapping, GuardWait: autoGuardWait, Check: func() error {
 			cur, err := e.AutoMappingOf(m.Project)
@@ -858,9 +859,9 @@ func (e *Engine) runTransfer(ctx context.Context, m *AutoMapping, req *AutoReque
 			held = res.Held
 		}
 		if err != nil {
-			return classifyOutcome(err), 0, held, err
+			return classifyOutcome(err), 0, held, nil, err
 		}
-		return AutoOK, res.Gen, held, nil
+		return AutoOK, res.Gen, held, nil, nil
 	}
 	push := func() (*PushResult, error) {
 		return e.RemotePush(ctx, m.Remote, PushOptions{Select: PushSelection{Projects: []string{m.Project}}, Auto: consent(DirPush)})
@@ -879,9 +880,9 @@ func (e *Engine) runTransfer(ctx context.Context, m *AutoMapping, req *AutoReque
 		if perr != nil {
 			if errors.Is(perr, ErrAutoStale) {
 				// The pull switch went off: the push's refusal stands.
-				return AutoFailed, 0, held, err
+				return AutoFailed, 0, held, nil, err
 			}
-			return classifyOutcome(perr), 0, held, perr
+			return classifyOutcome(perr), 0, held, nil, perr
 		}
 		res, err = push()
 	}
@@ -889,9 +890,13 @@ func (e *Engine) runTransfer(ctx context.Context, m *AutoMapping, req *AutoReque
 		held += res.Held
 	}
 	if err != nil {
-		return classifyOutcome(err), 0, held, err
+		return classifyOutcome(err), 0, held, nil, err
 	}
-	return AutoOK, res.Gen, held, nil
+	var left []string
+	for _, l := range res.LeftOut {
+		left = append(left, l.Key)
+	}
+	return AutoOK, res.Gen, held, left, nil
 }
 
 // classifyOutcome tells a skip (busy: a later try may pass) from a

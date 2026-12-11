@@ -84,9 +84,12 @@ NAME --file|--adc`, #102, done), and a clone finds its project by its
 URL's canonical form, so spellings of one repository are one project
 on every machine (`project endpoint`, `adopt --project`, #104, done),
 and threads and worktrees are deleted from a remote and its unreachable
-objects collected (`remote delete`, `remote gc`, #79, done; applying a
-remote delete to other machines' copies #107, history kept objects
-refer to #108, compacting the generations and automatic gc #109). **Never run `remote delete` or `remote gc`
+objects collected (`remote delete`, `remote gc`, #79, done), and whole
+and automatic pushes leave out local history that needs what a remote
+deleted, listing it, instead of refusing (#108, done; applying a
+remote delete to other machines' copies #107, remote tombstones for
+history kept objects refer to #110, compacting the generations and
+automatic gc #109). **Never run `remote delete` or `remote gc`
 against the lead's real remotes.** The rest are
 follow-up issues: other backends #84,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
@@ -2148,6 +2151,29 @@ Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
   stale by a delete and gc, every step interrupted, gc concurrent with
   two machines' pushes and pulls on a folder and the GCS fake, a lost
   delete answer on GCS, format-2 view rules), `TestRemoteDeleteGCCLI`.
+* Left out of a push (#108), `internal/engine/remote_leftout.go`;
+  DESIGN.md, "Left out of a push": `e.leftOutOf(db, view, scope)` →
+  `*leftOut{objs (key → chain), aliases (project → reason), withheld,
+  diverged}` (nil when the remote deleted nothing): a `selector` with
+  `edges` set records every reference (`record`, `depEdge`; deleted
+  targets only when they don't `stayID`) instead of following it, over
+  every local object, its `newBatches` being everything past the common
+  prefix (a diverged suffix too); then a breadth-first fixed point from
+  the deleted objects (`leftOutEdge`: coverage first; handovers stay
+  IDs; credits and spans withheld unless `divergedOn`, then the
+  referrer joins, a span leaving out its project's alias log).
+  `publication.left`/`omitted`, `isLeft`, `aliasLeft`, `leftOutList`;
+  `selectPush` drops left-out project and list roots (listed), refuses
+  named ones (`RemoteRefusal.DeletedRemote`, "selected; it needs …");
+  `selector.referLeft`; `checkDeletedRefs` is gone. `checkNotBehind`
+  skips left-out objects (a left-out alias log is compared by fields
+  only; the ownership index's threads too). `PushResult.LeftOut`,
+  `RemoteObjectStatus.LeftOut`, `AutoOutcome.LeftOut` (`runTransfer`
+  returns it). Tests: `remote_leftout_test.go` (forks, a merge's
+  cascade with a covered fork and a withheld credit, a diverged credit,
+  alias spans (another machine's alias append too), another machine's
+  ownership change in a left-out thread, a restricted remote, an
+  automatic push).
 
 ## How to work
 

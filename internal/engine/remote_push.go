@@ -55,6 +55,10 @@ type PushResult struct {
 	// the remote: never published again (docs/DESIGN.md, "Deleting on a
 	// remote").
 	DeletedRemote []string `json:"deleted_remote,omitempty"`
+	// LeftOut are objects here (and projects' alias logs) the push left
+	// out because they need history the remote deleted, each with the
+	// chain of references to it (docs/DESIGN.md, "Left out of a push").
+	LeftOut []PushInclusion `json:"left_out,omitempty"`
 	// Held is how long the push held the blob guard exclusive.
 	Held time.Duration `json:"held_ns,omitempty"`
 }
@@ -182,7 +186,7 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 	if err != nil {
 		return nil, err
 	}
-	res.Included, res.Withheld = pub.inclusions(), pub.withheldList()
+	res.Included, res.Withheld, res.LeftOut = pub.inclusions(), pub.withheldList(), pub.leftOutList()
 	for _, k := range slices.Sorted(mapsKeys(pub.skip)) {
 		if db.has(k) {
 			res.DeletedRemote = append(res.DeletedRemote, k)

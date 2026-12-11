@@ -54,6 +54,11 @@ type publication struct {
 	// skip are the objects deleted on the remote, never published
 	// again.
 	skip map[string]bool
+	// left is what the push leaves out because it needs history the
+	// remote deleted, and omitted the left-out roots and alias logs a
+	// selection dropped (docs/DESIGN.md, "Left out of a push").
+	left    *leftOut
+	omitted map[string]string
 }
 
 // pubWhy is what brought an object into a publication: from the object
@@ -62,24 +67,58 @@ type pubWhy struct {
 	from, ref string
 }
 
-func (p *publication) has(k string) bool { return !p.skip[k] && (p.all || p.objs[k]) }
+func (p *publication) has(k string) bool {
+	return !p.skip[k] && !p.isLeft(k) && (p.all || p.objs[k])
+}
+
+// isLeft reports whether k is left out for needing deleted history.
+func (p *publication) isLeft(k string) bool {
+	if p.left == nil {
+		return false
+	}
+	_, ok := p.left.objs[k]
+	return ok
+}
+
+// aliasLeft reports whether project id's alias-log append is left out
+// for a span naming history the remote deleted.
+func (p *publication) aliasLeft(id string) bool {
+	return p.left != nil && p.left.aliases[id] != ""
+}
 
 // publishesLog reports whether the log lk is published.
 func (p *publication) publishesLog(lk string) bool {
-	if p.skip[objectOfLog(lk)] {
+	if p.skip[objectOfLog(lk)] || p.isLeft(objectOfLog(lk)) {
 		return false
-	}
-	if p.all {
-		return true
 	}
 	kind, id, err := parseLogKey(lk)
 	if err != nil {
 		return false
 	}
+	if kind == objProject && p.aliasLeft(id) {
+		return false
+	}
+	if p.all {
+		return true
+	}
 	if kind == objProject {
 		return p.aliases[id]
 	}
 	return p.objs[lk]
+}
+
+// leftOutList lists what the push leaves out for needing deleted
+// history: everything left out for --all, else the roots and alias logs
+// the selection dropped.
+func (p *publication) leftOutList() []PushInclusion {
+	if p.all {
+		return p.left.list()
+	}
+	var out []PushInclusion
+	for _, k := range slices.Sorted(mapsKeys(p.omitted)) {
+		out = append(out, PushInclusion{Key: k, Why: p.omitted[k]})
+	}
+	return out
 }
 
 // chain describes how k was reached: "k ← ref ← …".
@@ -160,9 +199,11 @@ type selector struct {
 	changes map[string][]string
 	crossed map[string]bool // worktrees already refused as another project's
 	scope   *remoteScope    // a restricted remote's, else nil
-	// onlyDeleted checks a whole push's references to objects deleted
-	// on the remote, and nothing else.
-	onlyDeleted bool
+	// left is what the push leaves out for needing deleted history.
+	left *leftOut
+	// edges, when set, collects every reference, target first, in place
+	// of following it (leftOutOf).
+	edges map[string][]depEdge
 }
 
 // ProjectOfFolder returns the project of the repository around dir: its
@@ -193,10 +234,30 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 		// What the remote deleted isn't its list's any more.
 		sel.Threads = slices.DeleteFunc(sel.Threads, func(t string) bool { return view.isDeleted(threadKey(t)) })
 		sel.Worktrees = slices.DeleteFunc(sel.Worktrees, func(w string) bool { return view.isDeleted(worktreeKey(w)) })
-		if sel.everything() {
-			return emptyPublication(scope), nil // nothing of the list here
-		}
 		listed = &sel
+	}
+	left, err := e.leftOutOf(db, view, scope)
+	if err != nil {
+		return nil, err
+	}
+	omitted := map[string]string{}
+	if listed != nil && left != nil {
+		// The list's thread roots are implicit: what needs deleted
+		// history is left out, not refused.
+		drop := func(k string) bool {
+			why, ok := left.objs[k]
+			if ok {
+				omitted[k] = why
+			}
+			return ok
+		}
+		sel.Threads = slices.DeleteFunc(sel.Threads, func(t string) bool { return drop(threadKey(t)) })
+		sel.Worktrees = slices.DeleteFunc(sel.Worktrees, func(w string) bool { return drop(worktreeKey(w)) })
+	}
+	if listed != nil && sel.everything() {
+		p := emptyPublication(scope) // nothing of the list here
+		p.left, p.omitted = left, omitted
+		return p, nil
 	}
 	for _, t := range sel.Threads {
 		if view.isDeleted(threadKey(t)) {
@@ -208,6 +269,18 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 			return nil, fmt.Errorf("worktree %s is %w: it can't be pushed there again", w, ErrDeletedOnRemote)
 		}
 	}
+	if left != nil && listed == nil {
+		// Named outright: refuse, with the chain to what was deleted.
+		named := &RemoteRefusal{Op: "push"}
+		for _, k := range slices.Concat(keysOf(sel.Threads, threadKey), keysOf(sel.Worktrees, worktreeKey)) {
+			if why, ok := left.objs[k]; ok {
+				named.DeletedRemote = append(named.DeletedRemote, fmt.Sprintf("%s (selected; it needs %s)", k, why))
+			}
+		}
+		if !named.empty() {
+			return nil, named
+		}
+	}
 	var skip map[string]bool
 	if len(view.Deleted) > 0 {
 		skip = map[string]bool{}
@@ -216,16 +289,14 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 		}
 	}
 	if sel.everything() {
-		pub := &publication{all: true, skip: skip}
-		if skip != nil {
-			if err := e.checkDeletedRefs(db, view, pub); err != nil {
-				return nil, err
-			}
+		pub := &publication{all: true, skip: skip, left: left, withheld: map[string]string{}}
+		if left != nil {
+			pub.withheld = left.withheld
 		}
 		return pub, nil
 	}
 	s := &selector{
-		e: e, db: db, view: view, scope: scope,
+		e: e, db: db, view: view, scope: scope, left: left,
 		pub:     emptyPublication(scope, skip),
 		ref:     &RemoteRefusal{Op: "push"},
 		allowed: map[string]bool{},
@@ -234,6 +305,7 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 		binds:   map[string]map[string]int64{},
 		crossed: map[string]bool{},
 	}
+	s.pub.left, s.pub.omitted = left, omitted
 	if err := s.indexChanges(); err != nil {
 		return nil, err
 	}
@@ -242,6 +314,12 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 	root := func(k string) {
 		if view.isDeleted(k) {
 			return // never published again
+		}
+		if left != nil {
+			if why, ok := left.objs[k]; ok {
+				omitted[k] = why // left out, listed (named roots refused above)
+				return
+			}
 		}
 		if !s.pub.objs[k] {
 			s.pub.objs[k] = true
@@ -257,7 +335,11 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 			return nil, fmt.Errorf("%w: project %s", ErrNotFound, p)
 		}
 		root(projectKey(p))
-		s.pub.aliases[p] = true
+		if left != nil && left.aliases[p] != "" {
+			omitted[aliasesKey(p)] = left.aliases[p]
+		} else {
+			s.pub.aliases[p] = true
+		}
 		s.allowed[p] = true
 		mine := map[string]bool{}
 		for _, id := range slices.Sorted(mapsKeys(db.worktrees)) {
@@ -353,51 +435,13 @@ func emptyPublication(scope *remoteScope, skip ...map[string]bool) *publication 
 	return p
 }
 
-// checkDeletedRefs refuses a whole push (pub) whose new parts refer to
-// an object deleted on the remote in a way that can't stay an ID.
-func (e *Engine) checkDeletedRefs(db *localDB, view *remoteView, pub *publication) error {
-	s := &selector{
-		e: e, db: db, view: view, onlyDeleted: true,
-		pub:     emptyPublication(nil, pub.skip),
-		ref:     &RemoteRefusal{Op: "push"},
-		allowed: map[string]bool{},
-		reach:   map[string]int64{},
-		reverts: map[string]*threadReverts{},
-		binds:   map[string]map[string]int64{},
-		crossed: map[string]bool{},
+// keysOf maps IDs to their object keys.
+func keysOf(ids []string, key func(string) string) []string {
+	out := make([]string, len(ids))
+	for i, id := range ids {
+		out[i] = key(id)
 	}
-	if err := s.indexChanges(); err != nil {
-		return err
-	}
-	var keys []string
-	for id := range db.projects {
-		keys = append(keys, projectKey(id))
-		s.pub.aliases[id] = true
-	}
-	for id := range db.threads {
-		keys = append(keys, threadKey(id))
-	}
-	for id := range db.worktrees {
-		keys = append(keys, worktreeKey(id))
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		if !view.isDeleted(k) {
-			s.pub.objs[k] = true
-		}
-	}
-	for _, k := range keys {
-		if !s.pub.objs[k] {
-			continue
-		}
-		if err := s.follow(k); err != nil {
-			return err
-		}
-	}
-	if !s.ref.empty() {
-		return s.ref
-	}
-	return nil
+	return out
 }
 
 // scopeRoots checks a selection's roots against a restricted remote's
@@ -550,6 +594,10 @@ func (s *selector) covered(k string, pos int64) (bool, error) {
 // refer follows a reference from object from to k at pos, described by
 // desc.
 func (s *selector) refer(from, k string, pos int64, kind refKind, desc string) error {
+	if s.edges != nil {
+		s.record(from, k, pos, kind, desc)
+		return nil
+	}
 	if s.pub.objs[k] {
 		return nil
 	}
@@ -564,8 +612,10 @@ func (s *selector) refer(from, k string, pos int64, kind refKind, desc string) e
 		}
 		return nil
 	}
-	if s.onlyDeleted {
-		return nil
+	if s.left != nil {
+		if why, ok := s.left.objs[k]; ok {
+			return s.referLeft(from, k, pos, kind, desc, why)
+		}
 	}
 	if !s.db.has(k) {
 		if kind == refReplay {
@@ -611,6 +661,12 @@ func (s *selector) refer(from, k string, pos int64, kind refKind, desc string) e
 // none here; the push refuses it.
 func (s *selector) newBatches(lk string) []localBatch {
 	rem, local := s.view.Logs[lk], s.db.logs[lk]
+	if s.edges != nil {
+		// Discovering what needs deleted history: everything past the
+		// common prefix, a diverged log's local suffix included
+		// (docs/DESIGN.md, "Left out of a push").
+		return local[commonPrefix(local, rem):]
+	}
 	if !batchPrefix(rem, local) {
 		return nil
 	}

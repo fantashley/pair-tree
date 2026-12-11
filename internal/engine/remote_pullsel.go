@@ -1097,7 +1097,9 @@ func (e *Engine) checkNotBehind(db *localDB, nv *remoteView, rec *receipt, idx *
 	out := map[string]bool{}
 	if sel.everything() {
 		for k := range nv.Docs {
-			if db.behind(nv, rec, k, true) {
+			// A left-out alias log is compared by its fields only.
+			kind, id, _ := parseObjectKey(k)
+			if !pub.isLeft(k) && db.behind(nv, rec, k, kind != objProject || !pub.aliasLeft(id)) {
 				out[k] = true
 			}
 		}
@@ -1113,13 +1115,18 @@ func (e *Engine) checkNotBehind(db *localDB, nv *remoteView, rec *receipt, idx *
 			return err
 		}
 		for _, k := range rs.keys {
+			if pub.isLeft(k) {
+				continue // left out: nothing of it is published
+			}
 			kind, id, _ := parseObjectKey(k)
-			if db.behind(nv, rec, k, kind != objProject || rs.aliases[id]) {
+			if db.behind(nv, rec, k, kind != objProject || rs.aliases[id] && !pub.aliasLeft(id)) {
 				out[k] = true
 			}
 			if kind == objWorktree && idx != nil {
 				for _, t := range idx.unpulled(id, db, nv, rec) {
-					out[threadKey(t)] = true
+					if !pub.isLeft(threadKey(t)) {
+						out[threadKey(t)] = true
+					}
 				}
 			}
 		}

@@ -378,6 +378,21 @@ func TestRemoteDeleteGCCLI(t *testing.T) {
 	if !strings.Contains(out, "left out, deleted on the remote: t/"+thread) {
 		t.Fatalf("push:\n%s", out)
 	}
+	// A fork of the deleted thread is left out, not refused, unless named.
+	out, _ = mustRun(t, "thread", "fork", thread)
+	fork := strings.Fields(out)[0]
+	if !strings.HasPrefix(fork, "thread_") {
+		t.Fatalf("fork:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "push", "--all")
+	if !strings.Contains(out, "left out, needs history deleted on the remote: t/"+fork+": needs t/"+thread) {
+		t.Fatalf("push with a fork:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "status")
+	if !strings.Contains(out, "t/"+fork+" (left out of pushes: needs t/"+thread) {
+		t.Fatalf("status with a fork:\n%s", out)
+	}
+	mustFail(t, "deleted on the remote", "remote", "push", "--thread", fork)
 	out, _ = mustRun(t, "remote", "gc", "--dry-run")
 	if !strings.Contains(out, "would retire") || !strings.Contains(out, "would remove 0 blobs") {
 		t.Fatalf("gc dry run:\n%s", out)

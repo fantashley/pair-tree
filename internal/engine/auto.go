@@ -143,6 +143,10 @@ type AutoOutcome struct {
 	Message string    `json:"message,omitempty"`
 	// Held is how long it held the blob guard exclusive.
 	Held time.Duration `json:"held_ns,omitempty"`
+	// LeftOut are the objects (and alias logs) an ok push left out
+	// because they need history the remote deleted (docs/DESIGN.md,
+	// "Left out of a push").
+	LeftOut []string `json:"left_out,omitempty"`
 	// Reported says a warning told the person.
 	Reported bool `json:"reported,omitempty"`
 }

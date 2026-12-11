@@ -700,14 +700,20 @@ func TestRemotePushDeletedTies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, sel := range []PushSelection{{}, {Threads: []string{f.Thread.ID}}} {
-		_, err := a.e.RemotePush(ctx, "shared", PushOptions{Select: sel})
-		var ref *RemoteRefusal
-		if !errors.As(err, &ref) || !slices.ContainsFunc(ref.DeletedRemote, func(s string) bool {
-			return strings.HasPrefix(s, worktreeKey(d.wt1)+" (a share of ")
-		}) {
-			t.Fatalf("push %+v: %v", sel, err)
-		}
+	// A whole push leaves it out (docs/DESIGN.md, "Left out of a push");
+	// naming it refuses.
+	pr := a.push(t)
+	if !slices.ContainsFunc(pr.LeftOut, func(l PushInclusion) bool {
+		return l.Key == threadKey(f.Thread.ID) && strings.HasPrefix(l.Why, threadKey(d.t1)+" (the parent of ")
+	}) {
+		t.Fatalf("left out: %+v", pr.LeftOut)
+	}
+	_, err = a.e.RemotePush(ctx, "shared", PushOptions{Select: PushSelection{Threads: []string{f.Thread.ID}}})
+	var ref *RemoteRefusal
+	if !errors.As(err, &ref) || !slices.ContainsFunc(ref.DeletedRemote, func(s string) bool {
+		return strings.HasPrefix(s, threadKey(f.Thread.ID)+" (selected; it needs "+threadKey(d.t1)+" (the parent of ")
+	}) {
+		t.Fatalf("push of the fork: %v", err)
 	}
 	// The rest still goes.
 	a.work(t, d.t2, d.co2, "more.txt", "more\n")

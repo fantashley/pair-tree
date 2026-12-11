@@ -232,6 +232,9 @@ func writeAutoStatus(b *strings.Builder, st *engine.AutoStatus) {
 		if o.Message != "" {
 			fmt.Fprintf(b, ": %s", o.Message)
 		}
+		if len(o.LeftOut) > 0 {
+			fmt.Fprintf(b, "; left out, needing history deleted on the remote: %s", strings.Join(o.LeftOut, ", "))
+		}
 		fmt.Fprintln(b)
 	}
 	for _, g := range st.Gaps {
