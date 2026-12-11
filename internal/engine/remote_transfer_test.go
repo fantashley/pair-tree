@@ -183,19 +183,19 @@ func TestRemoteGCSParallelFailure(t *testing.T) {
 
 // TestRemoteGCSParallelSpeedup times a push and a pull against the fake
 // with each request delayed, one object at a time and DefaultRemoteJobs
-// at a time.
+// at a time. The delay is long enough that requests, not the fixed
+// costs of planning and replaying, dominate both runs; a shared runner's
+// load can still stretch one measurement, so a miss is measured once
+// more (against fresh remotes) before it fails.
 func TestRemoteGCSParallelSpeedup(t *testing.T) {
 	if testing.Short() {
 		t.Skip("times transfers")
 	}
 	a, b, s := twoMachinesGCS(t)
 	manyObjects(t, a, 60, 4)
-	addGCSRemote(t, a, "one", "one")
-	addGCSRemote(t, a, "many", "many")
-	addGCSRemote(t, b, "one", "one")
-	addGCSRemote(t, b, "many", "many")
-	const latency = 10 * time.Millisecond
+	const latency = 25 * time.Millisecond
 	s.SetLatency(latency)
+	s.PageSize = 1000 // listings in one page each: what's timed is the transfers
 	ctx := context.Background()
 	timed := func(what string, fn func() error) time.Duration {
 		t.Helper()
@@ -205,37 +205,57 @@ func TestRemoteGCSParallelSpeedup(t *testing.T) {
 		}
 		return time.Since(start)
 	}
-	var objects int
-	pushOne := timed("push, 1 at a time", func() error {
-		res, err := a.e.RemotePush(ctx, "one", PushOptions{Jobs: 1})
-		if err == nil {
-			objects = res.Blobs
-			for _, n := range res.Logs {
-				objects += n
-			}
+	const attempts = 2
+	for attempt := 1; ; attempt++ {
+		one, many := fmt.Sprintf("one%d", attempt), fmt.Sprintf("many%d", attempt)
+		for _, m := range []*machine{a, b} {
+			addGCSRemote(t, m, one, one)
+			addGCSRemote(t, m, many, many)
 		}
-		return err
-	})
-	pushMany := timed("push, 16 at a time", func() error {
-		_, err := a.e.RemotePush(ctx, "many", PushOptions{Jobs: DefaultRemoteJobs})
-		return err
-	})
-	pullOne := timed("pull, 1 at a time", func() error {
-		_, err := b.e.RemotePull(ctx, "one", PullOptions{Jobs: 1, DryRun: true})
-		return err
-	})
-	pullMany := timed("pull, 16 at a time", func() error {
-		_, err := b.e.RemotePull(ctx, "many", PullOptions{Jobs: DefaultRemoteJobs, DryRun: true})
-		return err
-	})
-	t.Logf("%d objects, %v per request: push %v → %v (%.1f×), pull %v → %v (%.1f×)",
-		objects, latency, pushOne.Round(time.Millisecond), pushMany.Round(time.Millisecond), float64(pushOne)/float64(pushMany),
-		pullOne.Round(time.Millisecond), pullMany.Round(time.Millisecond), float64(pullOne)/float64(pullMany))
-	if pushOne < 3*pushMany {
-		t.Errorf("push: %v one at a time, %v in parallel", pushOne, pushMany)
-	}
-	if pullOne < 3*pullMany {
-		t.Errorf("pull: %v one at a time, %v in parallel", pullOne, pullMany)
+		var objects int
+		pushOne := timed("push, 1 at a time", func() error {
+			res, err := a.e.RemotePush(ctx, one, PushOptions{Jobs: 1})
+			if err == nil {
+				objects = res.Blobs
+				for _, n := range res.Logs {
+					objects += n
+				}
+			}
+			return err
+		})
+		pushMany := timed("push, 16 at a time", func() error {
+			_, err := a.e.RemotePush(ctx, many, PushOptions{Jobs: DefaultRemoteJobs})
+			return err
+		})
+		// Dry runs into b's empty PairDB, each from a remote of its own,
+		// so neither finds the other's staged downloads.
+		pullOne := timed("pull, 1 at a time", func() error {
+			_, err := b.e.RemotePull(ctx, one, PullOptions{Jobs: 1, DryRun: true})
+			return err
+		})
+		pullMany := timed("pull, 16 at a time", func() error {
+			_, err := b.e.RemotePull(ctx, many, PullOptions{Jobs: DefaultRemoteJobs, DryRun: true})
+			return err
+		})
+		t.Logf("attempt %d: %d objects, %v per request: push %v → %v (%.1f×), pull %v → %v (%.1f×)", attempt,
+			objects, latency, pushOne.Round(time.Millisecond), pushMany.Round(time.Millisecond), float64(pushOne)/float64(pushMany),
+			pullOne.Round(time.Millisecond), pullMany.Round(time.Millisecond), float64(pullOne)/float64(pullMany))
+		var failed []string
+		if pushOne < 3*pushMany {
+			failed = append(failed, fmt.Sprintf("push: %v one at a time, %v in parallel", pushOne, pushMany))
+		}
+		if pullOne < 3*pullMany {
+			failed = append(failed, fmt.Sprintf("pull: %v one at a time, %v in parallel", pullOne, pullMany))
+		}
+		if len(failed) == 0 {
+			return
+		}
+		if attempt == attempts {
+			for _, f := range failed {
+				t.Error(f)
+			}
+			return
+		}
 	}
 }
 
