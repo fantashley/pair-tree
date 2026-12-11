@@ -13,6 +13,7 @@ const (
 	RemoteBoth        = "ahead, behind" // both, without diverging: pull, then push
 	RemoteDiverged    = "diverged"
 	RemoteDeletedHere = "deleted here"
+	RemoteLocalOnly   = "local only" // the remote has never held it: push (or keep it private)
 )
 
 // RemoteObjectStatus is one thread, worktree or project compared with a
@@ -101,7 +102,7 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 		var ahead, behind bool
 		switch {
 		case !onRemote:
-			ahead = true
+			o.State = RemoteLocalOnly
 		case !local:
 			if _, agreed := rec.Agreed[k]; agreed {
 				o.State = RemoteDeletedHere

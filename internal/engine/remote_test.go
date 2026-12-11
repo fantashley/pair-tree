@@ -174,7 +174,7 @@ func TestRemoteRoundTrip(t *testing.T) {
 	wt, thread, coA := a.start(t)
 	a.work(t, thread, coA, "src/feature.go", "package main\n\nfunc feature() {}\n")
 
-	wantStates(t, a, map[string]string{worktreeKey(wt): RemoteAhead, threadKey(thread): RemoteAhead})
+	wantStates(t, a, map[string]string{worktreeKey(wt): RemoteLocalOnly, threadKey(thread): RemoteLocalOnly})
 	res := a.push(t)
 	if res.Gen != 1 || res.Blobs == 0 {
 		t.Fatalf("push: %+v", res)

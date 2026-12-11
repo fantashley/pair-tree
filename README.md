@@ -692,6 +692,27 @@ the folder or `worktree create` once (so the project has a folder here),
 then `pair-tree worktree mount WT DIR`. A pulled edit reaches an existing
 checkout at its next sync.
 
+**Pushing part of your history.** `--all` publishes every thread and
+worktree. To publish only what a project, thread or worktree needs, so
+unrelated (private) threads stay on this machine, select it instead:
+
+```console
+$ pair-tree remote push --project            # the project of the current folder
+$ pair-tree remote push --project=proj_3k8d2m1x9q0p
+$ pair-tree remote push --thread thread_4h7d2k9m1x0q --worktree wt_5p2n8r3c6v1b
+$ pair-tree remote push --project --dry-run  # what it would publish, and why
+```
+
+A project brings its worktrees, its commit aliases, and the threads that
+own or owned its worktrees (each new conversation of a worktree is its own
+thread). A thread brings the worktrees it owns. Either brings what that
+history refers to: owners, fork origins, merge sources, the threads
+credited with its edits, the worktrees its events record. A push that would
+reach another project's worktree that way refuses, naming the references
+that led there: add that project to the selection (`--project=ID`) to
+publish it. `remote status` shows objects never pushed as `local only`.
+Pull still brings in everything the remote holds.
+
 What stays local: checkouts, sessions and their leases, open turns and
 tool windows, locks and caches, and anything mid-change. Push refuses
 while a revert, delete or rename is unfinished, and while the remote has
@@ -706,7 +727,7 @@ own history. `pair-tree remote pull --fork` keeps both lines: the remote's
 keeps the IDs, and this machine's becomes forks (new threads and
 worktrees, forked where the lines part). Your checkouts and sessions
 follow the forks, so you go on working in the same folders; push
-publishes the forks, and `worktree merge` brings the lines together:
+(`--all`, a project, or the forks by name) publishes the forks, and `worktree merge` brings the lines together:
 
 ```console
 $ pair-tree remote pull --fork

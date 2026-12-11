@@ -762,6 +762,15 @@ func TestRemoteSplitRestoresCut(t *testing.T) {
 	if hasPath(t, b.e, wt, "b.txt") || !hasPath(t, b.e, wf, "b.txt") {
 		t.Fatal("the split didn't cut the worktree")
 	}
+	// The fork's origin, cut back here, isn't the other remote's history
+	// of it: a selection reaching it refuses, as --all does.
+	for _, sel := range []PushSelection{{Worktrees: []string{wf}}, {All: true}} {
+		_, err := b.e.RemotePush(ctx, "other", PushOptions{DryRun: true, Select: sel})
+		var ref *RemoteRefusal
+		if !errors.As(err, &ref) || !slices.Contains(ref.Diverged, worktreeKey(wt)) {
+			t.Fatalf("push %+v of the fork to the other remote: %v", sel, err)
+		}
+	}
 	// The other remote has b's edit under the original IDs: the
 	// worktree here is a strict prefix of its log there, and the thread
 	// here extends the other remote's.

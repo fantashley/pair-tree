@@ -20,6 +20,9 @@ import (
 type PushOptions struct {
 	// DryRun computes what would be published and uploads nothing.
 	DryRun bool
+	// Select chooses what to publish; its zero value publishes
+	// everything.
+	Select PushSelection
 }
 
 // PushResult is what a push published (or, with DryRun, would).
@@ -35,6 +38,9 @@ type PushResult struct {
 	// Blobs counts the blobs uploaded; Present those the remote had.
 	Blobs   int `json:"blobs"`
 	Present int `json:"present"`
+	// Included lists a selection's objects and what brought each in
+	// (none for --all).
+	Included []PushInclusion `json:"included,omitempty"`
 }
 
 // pushPlan is what a push publishes.
@@ -50,8 +56,9 @@ func (p *pushPlan) empty() bool {
 	return len(p.logs) == 0 && len(p.docs) == 0 && len(p.starts) == 0
 }
 
-// RemotePush publishes every thread, worktree and project to the remote
-// named name: see docs/DESIGN.md, "Push".
+// RemotePush publishes every thread, worktree and project, or a
+// selection, to the remote named name: see docs/DESIGN.md, "Push" and
+// "Push selections".
 func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) (*PushResult, error) {
 	_, r, unlock, err := e.remoteSession(ctx, name)
 	if err != nil {
@@ -85,8 +92,12 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 		return nil, err
 	}
 	db, err := e.readLocal()
+	var pub *publication
 	if err == nil {
-		err = e.checkPushable(db)
+		pub, err = e.selectPush(db, view, opts.Select)
+	}
+	if err == nil {
+		err = e.checkPushable(db, pub)
 	}
 	if rerr := ex.Release(); err == nil {
 		err = rerr
@@ -94,9 +105,10 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 	if err != nil {
 		return nil, err
 	}
+	res.Included = pub.inclusions()
 
 	// 3. Compare.
-	plan, err := e.planPush(db, view, rec)
+	plan, err := e.planPush(db, view, rec, pub)
 	if err != nil {
 		return nil, err
 	}
@@ -426,10 +438,14 @@ func putImmutable(ctx context.Context, r remote.Remote, key string, data []byte)
 	return nil
 }
 
-// checkPushable refuses a snapshot with an operation left half done.
-func (e *Engine) checkPushable(db *localDB) error {
+// checkPushable refuses a snapshot whose publication has an operation
+// left half done.
+func (e *Engine) checkPushable(db *localDB, pub *publication) error {
 	ref := &RemoteRefusal{Op: "push"}
 	for _, id := range slices.Sorted(mapsKeys(db.threads)) {
+		if !pub.has(threadKey(id)) {
+			continue
+		}
 		for _, f := range []string{RevertFile, DeleteFile, RenameFile} {
 			p, err := e.threadPath(id, f)
 			if err != nil {
@@ -441,6 +457,9 @@ func (e *Engine) checkPushable(db *localDB) error {
 		}
 	}
 	for _, id := range slices.Sorted(mapsKeys(db.worktrees)) {
+		if !pub.has(worktreeKey(id)) {
+			continue
+		}
 		w := db.worktrees[id]
 		if w.PendingEvent != nil || w.Handover != nil {
 			ref.Busy = append(ref.Busy, id+" (a pending owner event)")
@@ -472,10 +491,25 @@ func (db *localDB) localDocFor(k string, rem doc) (doc, error) {
 	return d, nil
 }
 
-func (e *Engine) planPush(db *localDB, view *remoteView, rec *receipt) (*pushPlan, error) {
+func (e *Engine) planPush(db *localDB, view *remoteView, rec *receipt, pub *publication) (*pushPlan, error) {
 	plan := &pushPlan{logs: map[string]genLog{}, records: map[string][]localBatch{}, docs: map[string]doc{}, starts: map[string][]byte{}, blobs: map[string]bool{}}
 	ref := &RemoteRefusal{Op: "push"}
-	for _, k := range slices.Sorted(mapsKeys(db.logs)) {
+	// Every log of a published object, including one empty here that the
+	// remote holds batches of (a split cut it back): it must extend the
+	// remote's.
+	logKeys := map[string]bool{}
+	for k := range db.logs {
+		logKeys[k] = true
+	}
+	for k := range view.Logs {
+		if db.has(objectOfLog(k)) {
+			logKeys[k] = true
+		}
+	}
+	for _, k := range slices.Sorted(mapsKeys(logKeys)) {
+		if !pub.publishesLog(k) {
+			continue
+		}
 		local, rem := db.logs[k], view.Logs[k]
 		if !batchPrefix(rem, local) {
 			ref.Diverged = append(ref.Diverged, k)
@@ -511,6 +545,9 @@ func (e *Engine) planPush(db *localDB, view *remoteView, rec *receipt) (*pushPla
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
+		if !pub.has(k) {
+			continue
+		}
 		rem, onRemote := view.Docs[k]
 		d, err := db.localDocFor(k, rem)
 		if err != nil {
@@ -523,7 +560,7 @@ func (e *Engine) planPush(db *localDB, view *remoteView, rec *receipt) (*pushPla
 		plan.docs[k] = d
 	}
 	for _, id := range slices.Sorted(mapsKeys(db.worktrees)) {
-		if _, ok := view.Starts[id]; ok {
+		if !pub.has(worktreeKey(id)) {
 			continue
 		}
 		p, err := e.worktreePath(id, StartFile)
@@ -533,6 +570,13 @@ func (e *Engine) planPush(db *localDB, view *remoteView, rec *receipt) (*pushPla
 		data, err := os.ReadFile(p)
 		if err != nil {
 			return nil, err
+		}
+		if s, ok := view.Starts[id]; ok {
+			if s != sha(data) {
+				// Not the remote's history of it.
+				ref.Diverged = append(ref.Diverged, worktreeKey(id)+" (its start)")
+			}
+			continue
 		}
 		var st Start
 		if err := json.Unmarshal(data, &st); err != nil {

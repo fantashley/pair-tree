@@ -3,6 +3,7 @@ package cli
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 
@@ -133,22 +134,67 @@ func optName(args []string) string {
 
 func (a *app) remotePushCommand() *cobra.Command {
 	var opts engine.PushOptions
-	var all bool
+	var projects []string
 	cmd := &cobra.Command{
-		Use:   "push [NAME] --all [--dry-run]",
+		Use:   "push [NAME] (--all | --project[=REF] | --thread T | --worktree W)... [--dry-run]",
 		Short: "Publish local history to a remote",
-		Long: `Publish every thread, worktree and project, with the file contents their
-history names, to the remote NAME (the only remote if there is one).
---all is required: later versions will push a selection.
+		Long: `Publish history, with the file contents it names, to the remote NAME
+(the only remote if there is one).
+
+--all publishes every thread, worktree and project. Otherwise a selection
+publishes what it names, closed over what that history refers to, so
+threads it doesn't need stay on this machine:
+
+  --project[=REF]  a project: its worktrees, its commit aliases and the
+                   threads that own or owned its worktrees. REF is a
+                   project ID or a folder in a clone of it; a bare
+                   --project is the project of the current folder
+                   (write --project=ID, with the equals sign)
+  --thread T       a thread and the worktrees it owns or shares
+  --worktree W     a worktree
+
+They can be repeated and combined. What the selection refers to comes
+along: owners, fork origins, merge sources, threads credited with its
+edits, worktrees whose heads its events record. A worktree of another
+project refuses the push, naming the references that reached it: add
+that project to the selection to publish it. --dry-run lists every object
+and what brought it in.
 
 Push refuses while the remote has history this machine hasn't pulled
 (run pair-tree remote pull first), and while a revert, delete or rename
-is unfinished or a worktree has a pending owner change. An interrupted
-push is finished by running it again.`,
-		Args: cobra.MaximumNArgs(1),
+in what it publishes is unfinished or a worktree has a pending owner
+change. An interrupted push is finished by running it again.`,
+		Args: cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if !all {
-				return errors.New("push needs --all (selections are a later addition)")
+			sel := &opts.Select
+			bare := slices.Contains(projects, ".")
+			misplaced := func(arg string) bool {
+				_, err := a.eng.Remote(arg)
+				return strings.HasPrefix(arg, "proj_") && err != nil
+			}
+			if len(args) > 1 || len(args) == 1 && bare && misplaced(args[0]) {
+				if bare {
+					return fmt.Errorf("a project ID goes after an equals sign: --project=%s", args[len(args)-1])
+				}
+				return fmt.Errorf("push takes at most one remote name, got %d arguments", len(args))
+			}
+			sel.Threads = slices.Compact(slices.Sorted(slices.Values(sel.Threads)))
+			sel.Worktrees = slices.Compact(slices.Sorted(slices.Values(sel.Worktrees)))
+			chosen := len(projects)+len(sel.Threads)+len(sel.Worktrees) > 0
+			switch {
+			case sel.All && chosen:
+				return errors.New("--all publishes everything: give it alone, or a selection without it")
+			case !sel.All && !chosen:
+				return errors.New("push needs --all, or a selection: --project, --thread or --worktree")
+			}
+			for _, ref := range projects {
+				id, err := a.projectRef(cmd, ref)
+				if err != nil {
+					return err
+				}
+				if !slices.Contains(sel.Projects, id) {
+					sel.Projects = append(sel.Projects, id)
+				}
 			}
 			name, err := a.eng.RemoteName(optName(args))
 			if err != nil {
@@ -171,12 +217,38 @@ push is finished by running it again.`,
 					countBatches(res.Logs), len(res.Docs), plural(len(res.Docs), "object's fields", "objects' fields"), name, res.Gen,
 					res.Blobs, plural(res.Blobs, "blob", "blobs"), res.Present)
 			}
+			if res.DryRun {
+				for _, in := range res.Included {
+					fmt.Fprintf(a.stdout, "  %s: %s\n", in.Key, in.Why)
+				}
+			}
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&all, "all", false, "publish every thread, worktree and project")
+	cmd.Flags().BoolVar(&opts.Select.All, "all", false, "publish every thread, worktree and project")
+	cmd.Flags().StringArrayVar(&projects, "project", nil, "publish a project's history (`REF`: an ID or a folder; bare: the current folder's)")
+	cmd.Flags().Lookup("project").NoOptDefVal = "."
+	cmd.Flags().StringArrayVar(&opts.Select.Threads, "thread", nil, "publish a thread and the worktrees it owns or shares")
+	cmd.Flags().StringArrayVar(&opts.Select.Worktrees, "worktree", nil, "publish a worktree")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "report what would be published, uploading nothing")
 	return cmd
+}
+
+// projectRef resolves --project's value: a project ID, or a folder in a
+// clone of the project.
+func (a *app) projectRef(cmd *cobra.Command, ref string) (string, error) {
+	if strings.HasPrefix(ref, "proj_") && !strings.ContainsAny(ref, `/\`) {
+		return ref, nil
+	}
+	dir, err := filepath.Abs(ref)
+	if err != nil {
+		return "", err
+	}
+	id, err := a.eng.ProjectOfFolder(cmd.Context(), dir)
+	if err != nil {
+		return "", fmt.Errorf("--project %s: %w", ref, err)
+	}
+	return id, nil
 }
 
 func countBatches(logs map[string]int) string {
@@ -291,7 +363,8 @@ func (a *app) remoteStatusCommand() *cobra.Command {
 		Short: "Compare PairDB with a remote",
 		Long: `Compare every thread, worktree and project with the remote NAME (the
 only remote if there is one): in sync, ahead (push), behind (pull),
-diverged, or deleted here. It reads the remote and writes nothing.`,
+local only (never pushed), diverged, or deleted here. It reads the
+remote and writes nothing.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name, err := a.eng.RemoteName(optName(args))
@@ -349,10 +422,13 @@ func (a *app) remoteError(err error) error {
 	for _, g := range []struct {
 		what  string
 		items []string
-	}{{"diverged", ref.Diverged}, {"conflicting field", ref.Conflicts}, {"busy", ref.Busy}, {"missing", ref.Missing}, {"damaged", ref.Damaged}} {
+	}{{"diverged", ref.Diverged}, {"conflicting field", ref.Conflicts}, {"busy", ref.Busy}, {"missing", ref.Missing}, {"damaged", ref.Damaged}, {"another project's worktree", ref.Crossing}} {
 		for _, it := range slices.Compact(slices.Sorted(slices.Values(g.items))) {
 			a.diag("  %s: %s", g.what, it)
 		}
+	}
+	if len(ref.Crossing) > 0 {
+		a.diag("add that project (--project=ID) or worktree (--worktree W) to the selection to publish it")
 	}
 	if ref.Op == "pull" && len(ref.Diverged) > 0 {
 		a.diag("pair-tree remote pull --fork keeps both lines: this machine's becomes forks")

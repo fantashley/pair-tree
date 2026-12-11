@@ -68,7 +68,9 @@ and built against a folder backend (`pair-tree remote`); divergence is
 split into forks and conflicting fields settled (#78, done), and
 diverged commit-alias logs combined (#86, done); a Google
 Cloud Storage backend is built (`remote add NAME gs://BUCKET[/PREFIX]`,
-#84). The rest are follow-up issues: other backends #84, push selections #85, remote gc and
+#84), and push selects a project, thread or worktree (`remote push
+--project[=REF]|--thread T|--worktree W`, #85, done). The rest are
+follow-up issues: other backends #84, remote gc and
 delete propagation #79, streaming pulls #80,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
 the default `$PAIRTREE_HOME`** while trying remotes: use temporary
@@ -1466,7 +1468,7 @@ DESIGN.md, "Remotes":
   (`receipt{Gen, Digest, Agreed}`: per-object, per-field values both
   sides agreed on, the base of `merge3`). `store.LockRemote(name)`
   (before the guard) serializes add/remove/push/pull of one remote.
-* Push (`RemotePush`, `--all` only): refuses `ErrRemoteAhead` while the
+* Push (`RemotePush`; `--all`, or a selection: Push selections below): refuses `ErrRemoteAhead` while the
   remote has generations past the receipt; snapshots under
   `store.LockExclusive` (`checkPushable`: no unfinished revert, delete,
   rename, pending owner event, reservation), uploads blobs, starts,
@@ -1629,6 +1631,35 @@ DESIGN.md, "GCS backend":
   `remotetest.Run` against a real bucket only with
   `PAIRTREE_TEST_GCS_BUCKET=BUCKET[/PREFIX]` (README, "Google Cloud
   Storage remotes"); never point it at a bucket holding real PairDB data.
+
+Push selections (#85), `internal/engine/remote_select.go`; CLI `remote
+push --project[=REF] --thread T --worktree W` (repeatable, a union;
+`--all` alone); DESIGN.md, "Push selections":
+
+* `PushOptions.Select` (`PushSelection{All, Projects, Threads,
+  Worktrees}`; nothing chosen is everything), `PushResult.Included`
+  (`[]PushInclusion{Key, Why}`), `RemoteRefusal.Crossing` (another
+  project's worktree a reference would add, with its chain).
+  `e.ProjectOfFolder(ctx, dir)` resolves `--project` (bare is `.`).
+* `e.selectPush(db, view, sel)` → `*publication{all, objs, aliases,
+  why}` (`has`, `publishesLog`, `chain`, `inclusions`), computed under
+  push's exclusive guard; `checkPushable` and `planPush` take it, so
+  busy and divergence checks cover only the publication. A `selector`
+  follows each object's new parts (`followWorktree`, `followThread`,
+  `followProject`) with `refer(from, k, pos, kind, desc)`: `refReplay`
+  (gone here is `Missing`), `refOwnership` (always), `refCredit` /
+  `refHead` (only when not `covered`: the remote holds the object with
+  its log a prefix of this one's, start digest included, reaching
+  `pos`; `remoteReach`). Ownership ties both ways through
+  `indexChanges` (`ownershipChange`: attach/detach with a head, revert
+  `detached`, past the common prefix); revert edits name their revert
+  event (`revertEvent`); alias spans their binding commit record
+  (`binding`).
+* `RemoteLocalOnly` ("local only"): status for an object the remote
+  never held. `split.mapEvent` maps handover `from`/`to`.
+* Tests: `remote_select_test.go` (`pushSel`, `wantIncluded`,
+  `otherProject`), each push step interrupted under a selection, the
+  GCS fake; `internal/cli/remote_test.go` (`TestRemotePushSelectionCLI`).
 
 ## How to work
 

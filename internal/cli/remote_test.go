@@ -38,7 +38,7 @@ func TestRemoteCLI(t *testing.T) {
 	mustRun(t, "remote", "add", "--kind", "folder", "shared", shared)
 	mustFail(t, "--all", "remote", "push")
 	out, _ = mustRun(t, "remote", "status")
-	if !strings.Contains(out, "ahead") || !strings.Contains(out, "t/"+thread) {
+	if !strings.Contains(out, "local only") || !strings.Contains(out, "t/"+thread) {
 		t.Fatalf("status before push:\n%s", out)
 	}
 	out, _ = mustRun(t, "remote", "push", "--all", "--dry-run")
@@ -105,4 +105,48 @@ func TestRemoteCLI(t *testing.T) {
 
 	mustRun(t, "remote", "remove", "shared")
 	mustFail(t, "no such remote", "remote", "pull", "shared")
+}
+
+// TestRemotePushSelectionCLI pushes a project from inside its checkout
+// and a thread by ID, and refuses the ambiguous and contradictory forms.
+func TestRemotePushSelectionCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	r.Git("remote", "add", "origin", "https://example.com/team/proj.git")
+	shared := filepath.Join(t.TempDir(), "shared")
+	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "a"))
+	out, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt := strings.TrimSpace(out)
+	out, _ = mustRun(t, "thread", "create", "--title", "in the project", "--worktree", wt)
+	thread := strings.TrimSpace(out)
+	out, _ = mustRun(t, "thread", "create", "--title", "private")
+	private := strings.TrimSpace(out)
+	dir := filepath.Join(t.TempDir(), "co")
+	mustRun(t, "worktree", "mount", wt, dir)
+	mustRun(t, "remote", "add", "shared", shared)
+
+	mustFail(t, "--project=proj_x", "remote", "push", "--project", "proj_x")
+	mustFail(t, "--project=proj_x", "remote", "push", "shared", "--project", "proj_x")
+	mustFail(t, "give it alone", "remote", "push", "--all", "--thread", thread)
+	mustFail(t, "a selection", "remote", "push", "--dry-run")
+	mustFail(t, "not found", "remote", "push", "--thread", "thread_nosuchthread0")
+
+	t.Chdir(dir)
+	out, _ = mustRun(t, "remote", "push", "--project", "--dry-run")
+	if !strings.HasPrefix(out, "would publish") || !strings.Contains(out, "t/"+thread+": selected") || strings.Contains(out, private) {
+		t.Fatalf("dry run:\n%s", out)
+	}
+	out, _ = mustRun(t, "--json", "remote", "push", "--project")
+	var res engine.PushResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil || res.Gen != 1 || len(res.Included) == 0 {
+		t.Fatalf("push --project: %s (%v)", out, err)
+	}
+	out, _ = mustRun(t, "remote", "status")
+	if !strings.Contains(out, "local only") || !strings.Contains(out, "t/"+private) {
+		t.Fatalf("status:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "push", "--thread", private)
+	if !strings.Contains(out, "as generation 2") {
+		t.Fatalf("push --thread: %s", out)
+	}
 }

@@ -1,0 +1,654 @@
+package engine
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+
+	"github.com/fantashley/pair-tree/internal/gitx"
+)
+
+// PushSelection chooses what a push publishes: everything (All), or the
+// union of the projects, threads and worktrees named, closed over what
+// they refer to (docs/DESIGN.md, "Push selections"). A selection naming
+// nothing publishes everything, as All does.
+type PushSelection struct {
+	All       bool     `json:"all,omitempty"`
+	Projects  []string `json:"projects,omitempty"`
+	Threads   []string `json:"threads,omitempty"`
+	Worktrees []string `json:"worktrees,omitempty"`
+}
+
+func (s PushSelection) everything() bool {
+	return s.All || len(s.Projects)+len(s.Threads)+len(s.Worktrees) == 0
+}
+
+// PushInclusion is an object a selection publishes, and what brought it
+// in: "selected" for a root, else the reference.
+type PushInclusion struct {
+	Key string `json:"key"`
+	Why string `json:"why"`
+}
+
+// publication is what a push publishes: every object (all), or those in
+// objs, with the alias logs of the projects in aliases.
+type publication struct {
+	all     bool
+	objs    map[string]bool
+	aliases map[string]bool
+	why     map[string]pubWhy
+}
+
+// pubWhy is what brought an object into a publication: from the object
+// whose reference ref names it, or nothing for a root.
+type pubWhy struct {
+	from, ref string
+}
+
+func (p *publication) has(k string) bool { return p.all || p.objs[k] }
+
+// publishesLog reports whether the log lk is published.
+func (p *publication) publishesLog(lk string) bool {
+	if p.all {
+		return true
+	}
+	kind, id, err := parseLogKey(lk)
+	if err != nil {
+		return false
+	}
+	if kind == objProject {
+		return p.aliases[id]
+	}
+	return p.objs[lk]
+}
+
+// chain describes how k was reached: "k ← ref ← …".
+func (p *publication) chain(k string) string {
+	parts := []string{k}
+	for seen := map[string]bool{}; !seen[k]; {
+		seen[k] = true
+		w, ok := p.why[k]
+		if !ok || w.from == "" {
+			break
+		}
+		parts = append(parts, w.ref)
+		k = w.from
+	}
+	return strings.Join(parts, " ← ")
+}
+
+// inclusions lists the selection's objects and what brought each in.
+func (p *publication) inclusions() []PushInclusion {
+	if p.all {
+		return nil
+	}
+	out := []PushInclusion{}
+	for _, k := range slices.Sorted(mapsKeys(p.objs)) {
+		w := p.why[k]
+		why := "selected"
+		if w.from != "" {
+			why = w.ref
+		}
+		if kind, id, _ := parseObjectKey(k); kind == objProject && !p.aliases[id] {
+			why += " (document only)"
+		}
+		out = append(out, PushInclusion{Key: k, Why: why})
+	}
+	return out
+}
+
+// Kinds of reference (docs/DESIGN.md, "Push selections", References).
+type refKind int
+
+const (
+	refReplay    refKind = iota // pull needs it: gone here is damage
+	refOwnership                // always published with what refers to it
+	refCredit                   // a thread at an event
+	refHead                     // a worktree at a sequence
+)
+
+// selector computes a publication from a snapshot of PairDB and the
+// remote's view.
+type selector struct {
+	e       *Engine
+	db      *localDB
+	view    *remoteView
+	pub     *publication
+	ref     *RemoteRefusal
+	allowed map[string]bool // projects a reference may add worktrees of
+	queue   []string
+	reach   map[string]int64            // log → the highest seq the remote holds; -1 when it diverged
+	events  map[string][]Event          // thread → its events
+	binds   map[string]map[string]int64 // worktree → commit\x00path\x00seq → the commit record's seq
+	// changes maps a worktree to the threads with ownership changes
+	// naming it that the remote doesn't hold.
+	changes map[string][]string
+	crossed map[string]bool // worktrees already refused as another project's
+}
+
+// ProjectOfFolder returns the project of the repository around dir: its
+// checkout's worktree's, else the one its identity names.
+func (e *Engine) ProjectOfFolder(ctx context.Context, dir string) (string, error) {
+	top, err := gitx.TopLevel(ctx, dir)
+	if err != nil {
+		return "", err
+	}
+	repo, err := gitx.Open(ctx, top)
+	if err != nil {
+		return "", err
+	}
+	id, _, _, err := e.projectOfRepo(ctx, top, repo)
+	return id, err
+}
+
+// selectPush computes what sel publishes, as of the snapshot db.
+func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection) (*publication, error) {
+	if sel.everything() {
+		return &publication{all: true}, nil
+	}
+	s := &selector{
+		e: e, db: db, view: view,
+		pub:     &publication{objs: map[string]bool{}, aliases: map[string]bool{}, why: map[string]pubWhy{}},
+		ref:     &RemoteRefusal{Op: "push"},
+		allowed: map[string]bool{},
+		reach:   map[string]int64{},
+		events:  map[string][]Event{},
+		binds:   map[string]map[string]int64{},
+		crossed: map[string]bool{},
+	}
+	if err := s.indexChanges(); err != nil {
+		return nil, err
+	}
+	// The roots.
+	var roots []string
+	root := func(k string) {
+		if !s.pub.objs[k] {
+			s.pub.objs[k] = true
+			roots = append(roots, k)
+		}
+	}
+	rootWorktree := func(id string) {
+		root(worktreeKey(id))
+		s.allowed[db.worktrees[id].Project] = true
+	}
+	for _, p := range sel.Projects {
+		if db.projects[p] == nil {
+			return nil, fmt.Errorf("%w: project %s", ErrNotFound, p)
+		}
+		root(projectKey(p))
+		s.pub.aliases[p] = true
+		s.allowed[p] = true
+		mine := map[string]bool{}
+		for _, id := range slices.Sorted(mapsKeys(db.worktrees)) {
+			if w := db.worktrees[id]; w.Project == p && !w.Tombstone {
+				mine[id] = true
+				rootWorktree(id)
+				if w.Owner != "" && db.threads[w.Owner] != nil {
+					root(threadKey(w.Owner))
+				}
+			}
+		}
+		// Threads whose events recorded one of them as owned: the
+		// worktrees' earlier conversations.
+		for _, t := range slices.Sorted(mapsKeys(db.threads)) {
+			evs, err := s.threadEvents(t)
+			if err != nil {
+				return nil, err
+			}
+		events:
+			for _, ev := range evs {
+				if ownershipChange(ev) && mine[ev.Worktree] {
+					root(threadKey(t))
+					break
+				}
+				for w := range ev.Heads {
+					if mine[w] {
+						root(threadKey(t))
+						break events
+					}
+				}
+			}
+		}
+	}
+	for _, t := range sel.Threads {
+		th := db.threads[t]
+		if th == nil {
+			return nil, fmt.Errorf("%w: thread %s", ErrNotFound, t)
+		}
+		root(threadKey(t))
+		for _, id := range slices.Sorted(mapsKeys(db.worktrees)) {
+			if db.worktrees[id].Owner == t {
+				rootWorktree(id)
+			}
+		}
+		for _, id := range th.Shares {
+			if db.worktrees[id] != nil {
+				rootWorktree(id)
+			}
+		}
+	}
+	for _, id := range sel.Worktrees {
+		if db.worktrees[id] == nil {
+			return nil, fmt.Errorf("%w: worktree %s", ErrNotFound, id)
+		}
+		rootWorktree(id)
+	}
+	slices.Sort(roots)
+	s.queue = roots
+	for len(s.queue) > 0 {
+		k := s.queue[0]
+		s.queue = s.queue[1:]
+		if err := s.follow(k); err != nil {
+			return nil, err
+		}
+	}
+	if !s.ref.empty() {
+		return nil, s.ref
+	}
+	return s.pub, nil
+}
+
+// remoteReach returns the highest record sequence of the log lk the
+// remote holds, or -1 when the remote's log isn't a prefix of this
+// machine's (push then refuses it as diverged).
+func (s *selector) remoteReach(lk string) (int64, error) {
+	if r, ok := s.reach[lk]; ok {
+		return r, nil
+	}
+	rem, local := s.view.Logs[lk], s.db.logs[lk]
+	var r int64 = -1
+	same := batchPrefix(rem, local)
+	if kind, id, _ := parseLogKey(lk); same && kind == objWorktree {
+		// The same history starts from the same state.
+		p, err := s.e.worktreePath(id, StartFile)
+		if err != nil {
+			return 0, err
+		}
+		data, err := os.ReadFile(p)
+		if err != nil {
+			return 0, err
+		}
+		same = s.view.Starts[id] == sha(data)
+	}
+	if same {
+		r = 0
+		for _, b := range local[:len(rem)] {
+			for _, raw := range b.Records {
+				var rec struct {
+					Seq int64 `json:"seq"`
+				}
+				if err := json.Unmarshal(raw, &rec); err != nil {
+					return 0, fmt.Errorf("%s: %w", lk, err)
+				}
+				r = max(r, rec.Seq)
+			}
+		}
+	}
+	s.reach[lk] = r
+	return r, nil
+}
+
+// covered reports whether the remote holds k (and, for pos > 0, its
+// records up to pos), or the publication includes it.
+func (s *selector) covered(k string, pos int64) (bool, error) {
+	if s.pub.objs[k] {
+		return true, nil
+	}
+	if _, ok := s.view.Docs[k]; !ok {
+		return false, nil
+	}
+	if kind, _, _ := parseObjectKey(k); kind == objProject {
+		return true, nil // only its document is named
+	}
+	r, err := s.remoteReach(k)
+	return r >= 0 && r >= pos, err
+}
+
+// refer follows a reference from object from to k at pos, described by
+// desc.
+func (s *selector) refer(from, k string, pos int64, kind refKind, desc string) error {
+	if s.pub.objs[k] {
+		return nil
+	}
+	if !s.db.has(k) {
+		if kind == refReplay {
+			s.ref.Missing = append(s.ref.Missing, fmt.Sprintf("%s (%s, gone here)", k, desc))
+		}
+		return nil // it stays an ID
+	}
+	if kind != refOwnership {
+		ok, err := s.covered(k, pos)
+		if err != nil || ok {
+			return err
+		}
+	}
+	okind, id, _ := parseObjectKey(k)
+	if okind == objWorktree {
+		if p := s.db.worktrees[id].Project; !s.allowed[p] {
+			if !s.crossed[k] {
+				s.crossed[k] = true
+				s.ref.Crossing = append(s.ref.Crossing, fmt.Sprintf("%s (project %s) ← %s ← %s", k, p, desc, s.pub.chain(from)))
+			}
+			return nil
+		}
+	}
+	s.pub.objs[k] = true
+	s.pub.why[k] = pubWhy{from: from, ref: desc}
+	s.queue = append(s.queue, k)
+	return nil
+}
+
+// newBatches returns the batches of lk past the remote's end: what a
+// push publishes of it. A log that doesn't extend the remote's gives
+// none here; the push refuses it.
+func (s *selector) newBatches(lk string) []localBatch {
+	rem, local := s.view.Logs[lk], s.db.logs[lk]
+	if !batchPrefix(rem, local) {
+		return nil
+	}
+	return local[len(rem):]
+}
+
+func (s *selector) threadEvents(t string) ([]Event, error) {
+	if evs, ok := s.events[t]; ok {
+		return evs, nil
+	}
+	var evs []Event
+	for _, b := range s.db.logs[threadKey(t)] {
+		for _, raw := range b.Records {
+			var ev Event
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				return nil, fmt.Errorf("%s: %w", threadKey(t), err)
+			}
+			evs = append(evs, ev)
+		}
+	}
+	s.events[t] = evs
+	return evs, nil
+}
+
+// docChanged reports whether the push publishes k's document.
+func (s *selector) docChanged(k string) (doc, doc, bool, error) {
+	rem, onRemote := s.view.Docs[k]
+	d, err := s.db.localDocFor(k, rem)
+	if err != nil {
+		return nil, nil, false, err
+	}
+	return d, rem, !onRemote || !docEqual(d, rem), nil
+}
+
+func docString(d doc, f string) string {
+	var v string
+	if raw, ok := d[f]; ok && !isNull(raw) {
+		_ = json.Unmarshal(raw, &v)
+	}
+	return v
+}
+
+// follow checks what the parts of k the push publishes refer to.
+func (s *selector) follow(k string) error {
+	kind, id, err := parseObjectKey(k)
+	if err != nil {
+		return err
+	}
+	switch kind {
+	case objWorktree:
+		return s.followWorktree(k, id)
+	case objThread:
+		return s.followThread(k, id)
+	}
+	return s.followProject(k, id)
+}
+
+func (s *selector) followWorktree(k, id string) error {
+	w := s.db.worktrees[id]
+	for _, t := range s.changes[id] {
+		if err := s.refer(k, threadKey(t), 0, refOwnership, "an ownership change of "+k); err != nil {
+			return err
+		}
+	}
+	d, rem, changed, err := s.docChanged(k)
+	if err != nil {
+		return err
+	}
+	if changed {
+		if w.Project != "" {
+			if err := s.refer(k, projectKey(w.Project), 0, refReplay, "the project of "+k); err != nil {
+				return err
+			}
+		}
+		if fo := w.ForkOrigin; fo != nil {
+			if err := s.refer(k, worktreeKey(fo.Worktree), fo.Seq, refReplay, "the fork origin of "+k); err != nil {
+				return err
+			}
+		}
+		if owner, was := docString(d, "owner"), docString(rem, "owner"); owner != was {
+			for _, t := range []string{owner, was} {
+				if t != "" {
+					if err := s.refer(k, threadKey(t), 0, refOwnership, "an owner of "+k); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	for _, b := range s.newBatches(k) {
+		for _, raw := range b.Records {
+			var r struct {
+				Seq    int64      `json:"seq"`
+				Thread string     `json:"thread"`
+				Event  *int64     `json:"event"`
+				Src    *StateRef  `json:"src"`
+				Base   *MergeBase `json:"base"`
+				Origin string     `json:"origin"`
+				Undo   []int64    `json:"undo"`
+			}
+			if err := json.Unmarshal(raw, &r); err != nil {
+				return fmt.Errorf("%s: %w", k, err)
+			}
+			if r.Src != nil && r.Src.Worktree != id {
+				if err := s.refer(k, worktreeKey(r.Src.Worktree), r.Src.Seq, refReplay, fmt.Sprintf("a source in %s seq %d", k, r.Seq)); err != nil {
+					return err
+				}
+			}
+			if r.Base != nil && r.Base.State != nil && r.Base.State.Worktree != id {
+				if err := s.refer(k, worktreeKey(r.Base.State.Worktree), r.Base.State.Seq, refReplay, fmt.Sprintf("a merge base in %s seq %d", k, r.Seq)); err != nil {
+					return err
+				}
+			}
+			if r.Thread != "" {
+				var ev int64
+				if r.Event != nil {
+					ev = *r.Event
+				}
+				desc := fmt.Sprintf("a credit in %s seq %d", k, r.Seq)
+				if r.Origin == OriginRevert && len(r.Undo) == 0 {
+					// Restored files travel with the revert that
+					// restored them.
+					at, err := s.revertEvent(r.Thread, id, r.Seq)
+					if err != nil {
+						return err
+					}
+					ev, desc = max(ev, at), fmt.Sprintf("a revert in %s seq %d", k, r.Seq)
+				}
+				if err := s.refer(k, threadKey(r.Thread), ev, refCredit, desc); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *selector) followThread(k, id string) error {
+	t := s.db.threads[id]
+	if _, _, changed, err := s.docChanged(k); err != nil {
+		return err
+	} else if changed && t.Parent != nil {
+		if err := s.refer(k, threadKey(t.Parent.Thread), t.Parent.Event, refCredit, "the parent of "+k); err != nil {
+			return err
+		}
+	}
+	for _, b := range s.newBatches(k) {
+		for _, raw := range b.Records {
+			var ev Event
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				return fmt.Errorf("%s: %w", k, err)
+			}
+			at := fmt.Sprintf("%s event %d", k, ev.Seq)
+			for _, w := range slices.Sorted(mapsKeys(ev.Heads)) {
+				if err := s.refer(k, worktreeKey(w), ev.Heads[w], refHead, "the heads of "+at); err != nil {
+					return err
+				}
+			}
+			if ev.Worktree != "" && ev.Head != nil {
+				if err := s.refer(k, worktreeKey(ev.Worktree), *ev.Head, refHead, "the head of "+at); err != nil {
+					return err
+				}
+			}
+			for _, w := range ownedBy(ev) {
+				if err := s.refer(k, worktreeKey(w), 0, refOwnership, "an ownership change in "+at); err != nil {
+					return err
+				}
+			}
+			for _, o := range []string{ev.From, ev.To} {
+				// A copy without a head is no ownership change: its
+				// handover's other thread stays an ID.
+				if o != "" && ownershipChange(ev) {
+					if err := s.refer(k, threadKey(o), 0, refOwnership, "a handover in "+at); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *selector) followProject(k, id string) error {
+	if !s.pub.aliases[id] {
+		return nil
+	}
+	for _, b := range s.newBatches(aliasesKey(id)) {
+		for _, raw := range b.Records {
+			var a CommitAlias
+			if err := json.Unmarshal(raw, &a); err != nil {
+				return fmt.Errorf("%s: %w", aliasesKey(id), err)
+			}
+			for _, path := range slices.Sorted(mapsKeys(a.Paths)) {
+				for _, sp := range a.Paths[path] {
+					if sp.Worktree == "" {
+						continue
+					}
+					pos, err := s.binding(sp, path)
+					if err != nil {
+						return err
+					}
+					if err := s.refer(k, worktreeKey(sp.Worktree), pos, refHead, fmt.Sprintf("an alias of %s in %s", a.To, aliasesKey(id))); err != nil {
+						return err
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// binding returns the sequence of the commit record that binds an alias
+// span (the same commit, path and edit sequence), else the span's own
+// sequence.
+func (s *selector) binding(sp AliasSpan, path string) (int64, error) {
+	if sp.Path != "" {
+		path = sp.Path
+	}
+	m, ok := s.binds[sp.Worktree]
+	if !ok {
+		m = map[string]int64{}
+		for _, b := range s.db.logs[worktreeKey(sp.Worktree)] {
+			for _, raw := range b.Records {
+				var r CommitRecord
+				if err := json.Unmarshal(raw, &r); err != nil {
+					return 0, fmt.Errorf("%s: %w", worktreeKey(sp.Worktree), err)
+				}
+				if r.Kind != KindCommit {
+					continue
+				}
+				for p, seq := range r.Paths {
+					key := r.Commit + "\x00" + p + "\x00" + fmt.Sprint(seq)
+					if _, seen := m[key]; !seen {
+						m[key] = r.Seq
+					}
+				}
+			}
+		}
+		s.binds[sp.Worktree] = m
+	}
+	if seq, ok := m[sp.Commit+"\x00"+path+"\x00"+fmt.Sprint(sp.Seq)]; ok {
+		return seq, nil
+	}
+	return sp.Seq, nil
+}
+
+// ownershipChange reports whether ev attaches or detaches a worktree: a
+// copy without a head (thread fork's of its parent's) doesn't.
+func ownershipChange(ev Event) bool {
+	return (ev.Kind == EventAttach || ev.Kind == EventDetach) && ev.Worktree != "" && ev.Head != nil
+}
+
+// ownedBy returns the worktrees whose ownership ev changes.
+func ownedBy(ev Event) []string {
+	if ownershipChange(ev) {
+		return []string{ev.Worktree}
+	}
+	if ev.Kind == EventRevert {
+		return slices.DeleteFunc(slices.Clone(ev.Detached), func(w string) bool { return w == "" })
+	}
+	return nil
+}
+
+// indexChanges finds the ownership changes the remote doesn't hold: in
+// every thread's events past its common prefix with the remote's.
+func (s *selector) indexChanges() error {
+	s.changes = map[string][]string{}
+	for _, t := range slices.Sorted(mapsKeys(s.db.threads)) {
+		k := threadKey(t)
+		local := s.db.logs[k]
+		for _, b := range local[commonPrefix(local, s.view.Logs[k]):] {
+			for _, raw := range b.Records {
+				var ev Event
+				if err := json.Unmarshal(raw, &ev); err != nil {
+					return fmt.Errorf("%s: %w", k, err)
+				}
+				for _, w := range ownedBy(ev) {
+					if !slices.Contains(s.changes[w], t) {
+						s.changes[w] = append(s.changes[w], t)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// revertEvent returns the event of thread t that recorded the revert
+// whose edit in worktree w is at seq: its first revert event whose heads
+// give w at seq or later, else its last event.
+func (s *selector) revertEvent(t, w string, seq int64) (int64, error) {
+	evs, err := s.threadEvents(t)
+	if err != nil {
+		return 0, err
+	}
+	var last int64
+	for _, ev := range evs {
+		if ev.Kind == EventRevert {
+			if h, ok := ev.Heads[w]; ok && h >= seq {
+				return ev.Seq, nil
+			}
+		}
+		last = max(last, ev.Seq)
+	}
+	return last, nil
+}

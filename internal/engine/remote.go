@@ -82,10 +82,14 @@ type RemoteRefusal struct {
 	Busy      []string `json:"busy,omitempty"`
 	Missing   []string `json:"missing,omitempty"`
 	Damaged   []string `json:"damaged,omitempty"`
+	// Crossing are worktrees of projects a push selection didn't name
+	// that its references would publish, each with the chain that
+	// reached it.
+	Crossing []string `json:"crossing,omitempty"`
 }
 
 func (r *RemoteRefusal) empty() bool {
-	return len(r.Diverged)+len(r.Conflicts)+len(r.Busy)+len(r.Missing)+len(r.Damaged) == 0
+	return len(r.Diverged)+len(r.Conflicts)+len(r.Busy)+len(r.Missing)+len(r.Damaged)+len(r.Crossing) == 0
 }
 
 func (r *RemoteRefusal) Error() string {
@@ -100,6 +104,7 @@ func (r *RemoteRefusal) Error() string {
 	add("busy", r.Busy)
 	add("missing", r.Missing)
 	add("damaged", r.Damaged)
+	add("other projects' worktrees", r.Crossing)
 	return fmt.Sprintf("remote %s %s; %s", r.Op, ErrRemoteRefused, strings.Join(parts, "; "))
 }
 

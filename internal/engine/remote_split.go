@@ -434,6 +434,13 @@ func (sp *split) mapEvent(ev Event, copy bool) Event {
 	c.Detached = list(ev.Detached, !copy)
 	c.Left = list(ev.Left, !copy)
 	c.Guests = list(ev.Guests, true)
+	// A handover's other thread.
+	if ev.From != "" {
+		c.From = sp.mapThread(ev.From)
+	}
+	if ev.To != "" {
+		c.To = sp.mapThread(ev.To)
+	}
 	return c
 }
 
