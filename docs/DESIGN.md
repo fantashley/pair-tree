@@ -3421,8 +3421,10 @@ conflict until one side is changed to match. The receipt also records the
 ### Push
 
 `pair-tree remote push [NAME] --all` publishes every thread, worktree and
-project (later slices add finer selections, which need closure over the
-operations that changed what they select).
+project; `--project`, `--thread` and `--worktree` publish a selection
+instead, closed over what it refers to ([Push
+selections](#push-selections)). The steps are the same; a selection limits
+steps 2 and 3 to the objects it publishes.
 
 1. **Read the remote**: the generations after the receipt's, checking each
    one's `prev` against the previous one's bytes (a mismatch means the
@@ -3441,7 +3443,9 @@ operations that changed what they select).
    or a reservation: finish those first. Then it releases the guard and
    takes it shared, so gc can't delete the blobs it reads; a delete and a
    gc may have run between the two holds, so a blob it can't read refuses
-   push, writing nothing, and says to run it again.
+   push, writing nothing, and says to run it again. With a selection, the
+   publication is computed from this snapshot, and only its objects are
+   checked: a thread with an unfinished revert elsewhere doesn't stop it.
 3. **Compare** each log with the remote's: the same batch IDs with the same
    digests in the same order up to the remote's end, else push refuses (the
    remote can't be ahead after step 1; a log that doesn't extend the
@@ -3471,6 +3475,147 @@ number, the receipt records it as this machine's own, its fields agreed,
 before anything is compared. So a field changed here after the interruption is a local
 change, not one the remote made. If another machine took the number, the
 intent is dropped. Objects already uploaded are not sent again.
+
+### Push selections
+
+A selection publishes part of PairDB, so threads it doesn't need stay on
+this machine:
+
+```
+pair-tree remote push [NAME] --project[=REF]   a project: REF is its ID, or a folder in a
+                                               clone of it; a bare --project is the
+                                               project of the folder push runs in
+pair-tree remote push [NAME] --thread T
+pair-tree remote push [NAME] --worktree W
+```
+
+The three can be repeated and combined: the publication is the union of
+what each selects. `--all` stands alone. A bare `--project` takes no
+value from the next word, so `--project proj_…` is refused with a hint to
+write `--project=proj_…`.
+
+**Roots.** What each selects before references are followed:
+
+* **A project**: its document and its alias log, every worktree of the
+  project that isn't tombstoned here, and every thread that owns one of
+  those worktrees or whose events ever recorded one as owned (a `heads`
+  key, an attach or a detach with a `head`). A worktree's earlier
+  conversations, which handed it over ([New
+  conversations](#new-conversations)), are its history. A thread that
+  only shares one (a shared fork) isn't a root, nor is a fork whose
+  copied events name one without a `head` (`thread fork` copies those
+  without a claim on the worktree); either comes in only through a
+  reference, below.
+* **A thread**: itself, the worktrees it owns, and those in its `shares`.
+* **A worktree**: itself.
+
+**Whole objects.** Every object in the publication is published as
+`--all` would publish it: its document when its portable fields differ
+from the remote's, its start object when the remote lacks it, and every
+complete batch of its log past the remote's end, never a part of them. A
+project that comes in by reference publishes its document only: its alias
+log goes with a project root or `--all`.
+
+**References.** The publication is closed over what its new parts (the
+documents, start objects and batches it publishes) refer to. A reference
+is **covered** when the publication includes the object it names, or the
+remote holds the same history of it: the remote has the object, its log
+there is a prefix of this machine's (the same batch IDs and digests, and
+for a worktree the same start digest), and, for a reference to a position
+(a worktree's sequence, a thread's event number), that prefix's records
+reach it. A target whose remote log isn't such a prefix (it diverged,
+or a split against another remote cut it here) never covers anything: it
+joins the publication, and push then refuses it as diverged (step 3). An
+uncovered reference adds the object it names to the publication, whose own
+new parts are then checked in turn, until nothing more joins:
+
+* **Replay**, what pull needs to accept and replay a worktree: its
+  `project` and `fork_origin`, and its records' `src` and merge `base`
+  state.
+* **Ownership**, so that no machine sees an owner without the events that
+  set it, or those events without the owner. An **ownership change** is an
+  attach or detach event with a `head` (handovers included), or a revert
+  event's `detached` entry; it ties its thread and the worktree it names.
+  Ownership changes not yet on the remote (in a thread's events past its
+  common prefix with the remote's, or all of them for a thread the remote
+  lacks) tie both ways, whether or not the remote holds either object: a
+  worktree in the publication brings every thread with such a change
+  naming it (so a local `A → B → C`, or `A → B → A`, brings `B` too), and
+  a thread brings every worktree its own such changes name, and a
+  handover's other thread (`from`, `to`). A worktree whose published
+  `owner` differs from the remote's also brings both owners.
+* **Credits**: an edit's or merge record's `thread` at its `event` (the
+  thread itself when it names none), guest edits included; a thread's
+  `parent` at its event.
+* **Reverts**: an edit a revert wrote (`origin: revert` without `undo`)
+  in worktree `W` at sequence `s` names its thread at the revert event
+  that recorded it: the thread's first `revert` event whose `heads` give
+  `W` at `s` or later (else, as when the revert isn't recorded yet, the
+  thread's last event). So restored files never travel without the
+  revert event and the `epoch` that hide the reverted turn.
+* **Numbered heads**: an event's `heads`, and its `worktree` at `head`,
+  since a revert restores them.
+* **Commit aliases**, when the alias log is published: a span's worktree,
+  up to the commit record that binds it (the same commit, path and
+  sequence), which may come after the edit it names.
+
+What stays an ID: a revert's `left` and `guests` lists, an event's
+`worktree` without a `head` (a fork's copies of its parent's attaches and
+detaches; they are no ownership change either), a thread's `shares`, and
+a reference to an
+object that is gone here (a credit to a thread `thread delete` removed):
+on another machine they may name nothing, as a deleted thread's credits
+read here. A replay reference to an object that is gone here is damage,
+and push refuses.
+
+**Projects stay apart.** A worktree a reference would add whose project
+is neither a selected project nor the project of a root worktree refuses
+the push before anything is uploaded, naming the chain of references that
+reached it (`w/wt_q ← heads of t/thread_s event 12 ← credit in w/wt_p seq
+40`): a session of one project that edited another as a guest is credited
+there, and its own events name its project's worktrees. Add that project
+or worktree to the selection to publish it. Threads belong to no project,
+and credits bring them freely. `--all` publishes everything and needs no
+such check.
+
+**What published history promises.** Every reference in published
+history is covered on the remote, except those that stay IDs. This
+replaces "a push publishes every log at once" in
+[Divergence](#divergence): a split meets references only into objects the
+remote holds, at positions it holds, so a published record still never
+refers to a local-only part.
+
+**Checks.** Steps 2 and 3 of push concern only the objects in the
+publication: an unfinished operation or a diverged log elsewhere doesn't
+stop a selection. Push still refuses while the remote has generations
+this machine hasn't pulled, whatever it selects: the receipt's generation
+means "pulled to", and publishing on top of one not pulled would need a
+pulled position per object.
+
+**On the remote** nothing marks a partial push: a generation names only
+what changed, so one from a selection names fewer logs and documents, and
+every machine reads it as any other. `--all` and selections interleave
+freely, and an interrupted push's intent is finished as it was saved,
+whatever the next push selects. The receipt is unchanged: an object's
+agreed fields are recorded when it is exchanged, and a push updates them
+only for the objects of its publication. `remote status` tells **local
+only** (the remote has never held the object: a private thread, or one not
+pushed yet) from **ahead** (on the remote, with changes here to push),
+from **behind** and from **deleted here** (the receipt agreed on it, and it
+is gone here).
+
+**Pull** stays whole: it brings in everything the remote holds. A remote
+written by selections holds closed history, so pull's checks pass, and a
+reference that stayed an ID may name nothing here. Pulling a selection is
+left to a later slice.
+
+**After a split** (`pull --fork`) the forks are new objects. A project
+selection includes them, since they keep their project; a thread or
+worktree selection names them, as pull lists them.
+
+`--dry-run` and `--json` list the objects a selection publishes, each with
+what brought it in (a root, or the reference and where it was), and any
+refusal.
 
 ### Pull
 
@@ -3597,8 +3742,8 @@ survive, and can be brought together with `worktree merge`.
   weren't on the remote. Everything local that worked on that line follows
   it (checkouts, sessions; below), so work here goes on in the same
   folders, now recorded in the fork.
-* The next `push --all` publishes the forks as new objects; the originals
-  now match the remote, so nothing diverges. Another machine pulling gets
+* The next `push --all` (or a project selection) publishes the forks as
+  new objects; the originals now match the remote, so nothing diverges. Another machine pulling gets
   them as forks too. To bring the lines together:
   `pair-tree worktree merge W --into W'` (the remote's work into this
   machine's line), and the other way round on any machine.
@@ -3641,8 +3786,9 @@ An object's **local-only part** is its batches past the common prefix (or
 past the remote's end, for a log that is ahead), and, for an object the
 remote doesn't have, all of it and its document. A member's local-only
 part is its states past its prefix (a worktree) or its events past its
-prefix (a thread). Published records can't refer to a local-only part (a
-push publishes every log at once), so only local-only parts are read.
+prefix (a thread). Published records can't refer to a local-only part
+(every reference in published history is covered on the remote: [Push
+selections](#push-selections)), so only local-only parts are read.
 
 A member the remote has splits as above. One whose log doesn't diverge
 (it joined by a rule) splits at its local end, or at the remote's end if
@@ -3687,7 +3833,7 @@ numbers.
 or is rewritten:
 
 * a member thread `T` becomes `T'` (an edit's or merge record's `thread`,
-  a `parent`, an `owner`);
+  a `parent`, an `owner`, a handover event's `from` or `to`);
 * a state of a member worktree, `W` at `s` (an edit's `src`, a merge
   record's `src` and `base`, a `fork_origin`), becomes `W'` at `s − P` when
   `s > P`, and stays `W` at `s` otherwise: the prefix is the same history
@@ -4043,13 +4189,17 @@ pair-tree remote add [--kind folder|gcs] NAME DIR|gs://BUCKET[/PREFIX]
 pair-tree remote list
 pair-tree remote remove NAME       forgets the remote here; the remote keeps
                                    everything
-pair-tree remote push [NAME] --all [--dry-run]
+pair-tree remote push [NAME] --all | (--project[=REF] | --thread T | --worktree W)...
+                       [--dry-run]       a selection publishes what it names,
+                                         closed over its references (Push
+                                         selections)
 pair-tree remote pull [NAME] [--fork] [--ours SPEC]... [--theirs SPEC]...
                        [--dry-run]       --fork splits diverged logs
                                          (Divergence); --ours/--theirs settle
                                          conflicting fields
 pair-tree remote status [NAME]     per thread, worktree and project: in sync,
-                                   ahead (to push), behind (to pull) or
+                                   ahead (to push), behind (to pull), local
+                                   only (never pushed), deleted here or
                                    diverged; reads the remote, writes nothing
 ```
 
@@ -4061,8 +4211,8 @@ machine-readable output. Push and pull exit 1 on a refusal.
 What this slice leaves room for: other backends behind the same interface
 (an artifact repository, a Git host); resumable uploads for large objects
 and ranged reads that resume a failed download, for GCS;
-pushing a selection (a thread, a worktree, a project) closed over the
-operations that changed it; sharing threads with other people (a remote per
+pulling a selection (a project's history only, for pushing and pulling
+it with the project's code); sharing threads with other people (a remote per
 audience, so a generation chain never names what its readers can't read,
 with the backend's own access control); claims that stop two people writing
 one worktree before they diverge; settling diverged project alias logs;
@@ -4445,7 +4595,8 @@ pair-tree gc [--dry-run] [--grace DUR] [--wait DUR] [--json]
 pair-tree remote add NAME DIR           a folder remote (see Remotes)
 pair-tree remote list
 pair-tree remote remove NAME
-pair-tree remote push [NAME] --all [--dry-run]
+pair-tree remote push [NAME] --all | (--project[=REF] | --thread T | --worktree W)...
+                       [--dry-run]       a selection: see Push selections
 pair-tree remote pull [NAME] [--fork] [--ours SPEC]... [--theirs SPEC]...
                        [--dry-run]       --fork splits diverged logs
                                          (Divergence); --ours/--theirs settle
