@@ -39,7 +39,10 @@ made absolute against the project folder first, and resolved through any
 symlinks if it exists, so the same spelling in two folders doesn't join two
 projects. The project's ID is
 derived from that identity, so every `worktree create` from a clone of the
-same `origin`, or from the same folder, finds the same project.
+same `origin`, or from the same folder, finds the same project; a URL is
+compared by its canonical form, so other spellings of it find it too
+([One repository, many
+spellings](#one-repository-many-spellings)).
 `project.json` keeps the folder and remotes of the latest completed create.
 
 A linked Git worktree (or jj workspace) counts as its repository's
@@ -76,6 +79,136 @@ predates the rule, the dog-fooding one, is identified by an scp-style
 address). Managed checkouts don't read remotes from `project.json`: they
 take every URL and push URL from the project folder's own Git config, so a
 credential configured there keeps working in the checkout.
+
+#### One repository, many spellings
+
+The same repository is often cloned under different spellings of its
+URL: `git@github.com:o/r`, `git@github.com:o/r.git`,
+`https://github.com/o/r`, `ssh://git@github.com/o/r`, or through an SSH
+host alias (`github-personal:o/r`, on a machine with two GitHub
+accounts). These are one project: a URL is compared by its **canonical
+form** (`gitx.CanonicalRemote`), never by its spelling, and a project's
+ID never changes once recorded.
+
+**The canonical form** is a URL, or nothing:
+
+* **Known forges**, where every transport names the same repository and
+  the SSH login is always `git`: `github.com` (and GitHub's SSH endpoint
+  `ssh.github.com` on port 443), `gitlab.com`, `bitbucket.org` and
+  `codeberg.org`. An `ssh://`, `git+ssh://`, `ssh+git://`, scp-style
+  (`git@host:path`), `git://`, `http://` or `https://` spelling, with the
+  SSH user `git` or none and no port (or the default port of `git://`,
+  `http://` or `https://`), becomes `https://HOST/PATH`: the host
+  lowercased, a leading `/`, trailing `/`s and one final `.git` dropped,
+  the path's case kept. A forge's name is taken to mean the forge: a
+  machine whose SSH configuration sends it elsewhere (a `Host
+  github.com` block with another `HostName` or `Port`) says so with an
+  endpoint (below). An SSH URL that writes a port, `:22` included, is
+  treated as any other host's (the configuration may give the portless
+  form another port, so the two aren't known to be the same), except
+  SSH to `ssh.github.com` on port 443 (and only that), which is GitHub:
+  `ssh://git@ssh.github.com:443/o/r.git` becomes
+  `https://github.com/o/r`. A port `--ssh` resolved (below) is the one
+  SSH uses, so there 22 on a forge is the forge.
+* **Other hosts** keep everything that can tell two repositories apart:
+  the transport, the SSH login, the port, and the path as written, `.git`
+  and trailing `/` included (a server can hold both `/srv/repo` and
+  `/srv/repo.git`). Only the host is lowercased, the default port of
+  `git://`, `http://` and `https://` dropped (an SSH port is kept as
+  written, `:22` included: without one, the configuration may choose
+  another), `git+ssh` and `ssh+git` written `ssh`, an HTTP URL's
+  userinfo dropped (as PairDB always does), and an absolute scp-style
+  path written as its `ssh://` URL (`me@host:/srv/r` is
+  `ssh://me@host/srv/r`).
+* **Nothing** for a local path, a `file:` URL, a remote helper
+  (`foo::…`), a URL with a query or fragment, or a relative scp-style
+  path on a host other than a forge (`me@host:r` is relative to a home
+  folder, which another login doesn't share): such a project is
+  identified as before.
+
+**SSH host aliases** are resolved only when asked, once per clone, never
+during a lookup, pull or status: OpenSSH's configuration can run
+commands (`Match exec`), and some machines have no `ssh` or use another
+command for Git. `pair-tree project endpoint [DIR] --ssh` runs
+`ssh -G` (bounded to 5 seconds, with the URL's user and port, so it
+evaluates what `git fetch` would) on the clone's identity URL (Git's
+effective fetch URL, `insteadOf` applied, as `git remote get-url` gives
+it), takes the effective `hostname`, `port` and `user`, and stores the
+canonical form of the URL they make, its port written out. It refuses,
+leaving any endpoint as it was, when that URL isn't SSH, when Git
+wouldn't run plain `ssh` for the clone (`GIT_SSH_COMMAND`, `GIT_SSH` or
+the clone's `core.sshCommand` set: another configuration file could give
+another destination), when `ssh -G` fails or is slow, and when the
+result has no canonical form (a relative scp-style path that resolves to
+a host other than a forge: written as an `ssh://` URL, it would name
+another folder); each refusal says to use `--url`. `--url URL` stores a
+URL's canonical form given by hand (no `ssh` needed); `--remove` forgets
+it; with no flag it prints the clone's identity, its canonical form, any
+endpoint and the project the folder finds. The endpoint is
+kept on this machine only, in `endpoints/<folder-key>.json`
+(`{path, origin, url}`, the folder being the project folder of the
+clone, `ProjectRoot`), and applies while the clone's identity URL is
+still the `origin` it was made for: a changed origin makes it stale
+(ignored, and `project endpoint` says so). Two machines whose aliases
+lead to different endpoints get different canonical forms, as they
+should.
+
+**New projects** are identified by their canonical form: identity kind
+`remote`, identity the canonical URL (the endpoint's, if one applies),
+ID `ProjectID("remote", URL)` as always, so two machines on this version
+derive the same ID whatever their spellings, an older version that
+clones the canonical spelling finds the same project, and pull's check
+that a project's identity gives its ID still holds. A canonical URL
+always names a network location, so it is published. A project whose
+URL has no canonical form is identified as before.
+
+**Existing projects** keep their identity, ID and what they published.
+A folder that isn't a checkout finds its project (create, adopt and its
+recovery, `--project DIR` and `--only-project DIR`, blame by folder,
+`remote auto`) among the local projects, read from
+`projects/*/project.json`:
+
+1. the one whose identity is the folder's own spelling (today's
+   project, so every existing clone keeps its project), or whose ID it
+   gives (a pulled project without an identity), unless an endpoint
+   applies: an endpoint says what the spelling stands for on this
+   machine, so the spelling itself, which another machine's
+   configuration may have pointed elsewhere, is then no candidate, for
+   finding a project or for any check below;
+2. else the one identified by the canonical URL (or whose ID it gives);
+3. else the only `remote` project whose stored identity has the same
+   canonical form (computed from the stored text, never through SSH);
+4. else, if several do, none: the create or adopt is refused with
+   `ErrProjectAmbiguous`, naming them, and `--project REF` (on `adopt`
+   and `worktree create`) chooses one; an agent's hook reports the
+   refusal and leaves the folder unadopted;
+5. else a new project, as above.
+
+`--project REF` accepts only one of these candidates (the folder's
+spelling, the canonical URL's project, or an equal canonical form). An
+adopt records the project it was given in its intent (`project`), so a
+retry of an interrupted adopt keeps that choice: a retry without
+`--project` uses it, and one with another `--project` is refused,
+naming it. An intent an older version wrote has none and resumes as
+before, its worktree, once published, checked as below. A
+create takes the lock of the project it picked and of the canonical
+URL's project ID, then looks again, and starts over if the pick changed,
+so two creates of one repository under different spellings agree.
+Wherever a folder is checked against a worktree's own project (mount
+`--existing-checkout`, an adopt's recovery, a managed mount's source
+folders, workspace removal's project folder), any candidate counts, the
+legacy path fallback for linked worktrees included.
+
+**Duplicates.** Two projects of one repository can still exist: a
+machine that recorded the repository under the old rule, or whose
+alias wasn't resolved, and another machine's project pulled from a
+remote. Pull never merges them: objects keep their IDs, and restricted
+remotes' lists, selections and automatic mappings name exact IDs. Pull
+reports a project it brings in whose canonical form equals a local
+project's with another ID, and `remote status` reports the remote's
+projects that do, naming both, so the person picks one with `--project`
+(and, to publish the other's history too, allows both IDs). Moving one
+project's history under the other's ID is left to later work.
 
 `worktree create` records a commit (`HEAD` by default) from Git's objects,
 or with `--from-working-copy` the folder as it is on disk. Either way the
@@ -3947,7 +4080,9 @@ What else pull leaves alone:
   made, merging with what is on disk.
 * **Project folders.** A project new to this machine has no `root`, so its
   worktrees can't be mounted yet: `pair-tree adopt` or `worktree create` in
-  a clone of the project (same identity, so the same project ID) records the
+  a clone of the project (found by its identity's canonical form, whatever
+  the clone's spelling: [One repository, many
+  spellings](#one-repository-many-spellings)) records the
   folder, then `worktree mount W` works. A project identified by a folder
   path has another ID on each machine, so its pulled worktrees can't be
   mounted in this slice.
@@ -5598,11 +5733,22 @@ machine-readable output; commands that stream print JSON Lines. IDs look like
 `thread_7k2m9q4x1c0p` and `wt_3f8h2n5r0b6d`.
 
 ```
-pair-tree adopt [DIR] [--check]          adopt DIR (default .), a repository's top
+pair-tree adopt [DIR] [--check] [--project REF]
+                                        adopt DIR (default .), a repository's top
                                         level, as a checkout of a worktree recorded
                                         from its working copy; a checkout already
                                         is a no-op; --check only says (exit 0: a
-                                        checkout, 3: not), writing nothing
+                                        checkout, 3: not), writing nothing;
+                                        --project picks among projects of the
+                                        same repository (One repository, many
+                                        spellings)
+pair-tree project endpoint [DIR] [--ssh | --url URL | --remove]
+                                        the canonical URL a clone's origin
+                                        stands for: --ssh resolves its SSH host
+                                        alias with ssh -G, --url gives it by
+                                        hand; kept on this machine only; with
+                                        no flag, prints the clone's identity
+                                        and canonical form
 pair-tree workspace add [NAME] [--dir DIR] [--revision REV] [--git] [--fork]
                                         another working copy of the repository
                                         (jj workspace or Git worktree) beside
@@ -5614,7 +5760,7 @@ pair-tree workspace add [NAME] [--dir DIR] [--revision REV] [--git] [--fork]
 pair-tree workspace remove NAME|DIR [--force]
                                         remove a workspace's folder and its
                                         registration, keeping its history
-pair-tree worktree create [REPO] [REV] [--from-working-copy]
+pair-tree worktree create [REPO] [REV] [--from-working-copy] [--project REF]
                                         record a worktree from REV (default HEAD);
                                         --from-working-copy records the folder as it
                                         is (uncommitted and untracked, non-ignored
