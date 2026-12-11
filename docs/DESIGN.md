@@ -5268,10 +5268,11 @@ library would bring in about a hundred.
   exists. The reader is first spooled to a private temporary file (`0600`,
   in the user's temporary folder, removed afterwards), so memory stays
   small, a reader that fails part way sends nothing, and a retry can send
-  the same bytes again. The upload is one `uploadType=multipart` request
-  whose metadata carries the bytes' `crc32c` and `md5Hash` (GCS refuses a
-  body that doesn't match) and a random per-call ID in custom metadata
-  (`pairtree-put`).
+  the same bytes again. An object of up to 8 MiB is one
+  `uploadType=multipart` request whose metadata carries the bytes'
+  `crc32c` and `md5Hash` (GCS refuses a body that doesn't match) and a
+  random per-call ID in custom metadata (`pairtree-put`); a larger one
+  goes through a resumable session (below).
 * **Lost answers**: an attempt whose outcome is unknown (a transport
   error, the attempt's timeout, a `5xx` after the body was sent) is
   retried. A `412` on the first attempt is created false. A `412` after an
@@ -5283,6 +5284,74 @@ library would bring in about a hundred.
   upload (a principal allowed to create but not delete may get one for a
   name that exists) reads the metadata the same way: an object there is
   handled as a `412`, else the `403` is returned.
+* **Resumable uploads**: an object over the threshold (`GCSOptions.
+  Resumable.Threshold`, 8 MiB) is sent through a resumable session, in
+  chunks of `Resumable.Chunk` (8 MiB; `OpenGCS` refuses a chunk size that
+  isn't a positive multiple of 256 KiB, as GCS requires of every chunk
+  but the last). Each chunk is a section of the spooled file, sent
+  without being read into memory, so a call holds one copy buffer
+  whatever the object's size.
+  * **Start**: `POST …/o?uploadType=resumable&ifGenerationMatch=0` with
+    the same metadata as a multipart upload (`crc32c`, `md5Hash`,
+    `pairtree-put`) and `X-Upload-Content-Length`; its `Location` is the
+    session's URI. A `Location` whose scheme and host aren't the
+    endpoint's is refused, and no request of the backend follows a
+    redirect (its client returns a `3xx` as the answer, and every `3xx`
+    but a session's `308` is an error), so the token is never sent
+    elsewhere. The session URI is a credential for the upload: no error
+    carries it. A transport error's URL is dropped, and the text of any
+    error from a session request (a cause's, or the server's message)
+    has the session URI and its `upload_id` replaced with `<session>`.
+    The start's answers are a multipart upload's (`412`, `403`,
+    retries); a start
+    whose answer was lost is simply made again (no bytes were sent, and
+    an abandoned session expires on its own).
+  * **Chunks**: `PUT` to the session with `Content-Range: bytes
+    X-Y/SIZE`, from the offset GCS last confirmed; the last chunk also
+    carries `X-Goog-Hash: crc32c=…,md5=…` of the whole object, which GCS
+    checks at finalization along with the metadata's. Its timeout is an
+    attempt's for the chunk's size. A `308` confirms the bytes persisted:
+    its `Range: bytes=0-N` makes N+1 the next offset, none means 0. GCS
+    may persist fewer bytes than sent, so the next chunk starts there,
+    but a `Range` that isn't `bytes=0-N`, that goes back below an offset
+    already confirmed, or that passes the bytes sent is an error. A
+    `308` that confirms no new byte (from a chunk or a status query) is
+    a failure: it costs an attempt and waits its backoff like any other,
+    so a server that keeps acknowledging nothing ends the call. A chunk's
+    `308` confirming every byte leaves nothing to send: the call goes on
+    to the status query below. A `200` or `201` is the finalized object:
+    created true, once its resource's `pairtree-put` is checked to be
+    this call's. A success answer whose body can't be read whole or
+    decoded (cut off, or a transport error) is an unknown outcome like a
+    lost answer: the session is asked, and a status query's success body
+    that is cut off is asked again, within the call's budget.
+  * **Lost answers**: after a chunk whose outcome is unknown (a transport
+    error, its timeout, or a retryable status: `408`, `429`, `500`,
+    `502`, `503`, `504`, the set every call retries), the call waits its
+    backoff and asks the session where it is: a `PUT` with no body and
+    `Content-Range: bytes */SIZE`. Only this call's session can answer
+    it. `308` resumes from its offset (the rules above; a `308` covering
+    every byte means the end isn't settled yet, and it asks again);
+    `200` or `201` is created true (the put ID checked); `412` goes to
+    `ownObject`, as a `412` after an unknown attempt does today; `403`
+    gets the `403` check above. `404` or `410` (the session is gone)
+    settles by the object: created true if its `pairtree-put` is this
+    call's ID, and otherwise (another ID, or no object) an error, so a
+    push keeps its intent: a call whose final chunk may have committed
+    can't tell its object apart from a later one by anything else. A
+    session gone before any chunk could have finalized it is an error
+    too; no second session is started. Any other status from a chunk or
+    a status query (a `400` for a checksum GCS refused) is returned as it
+    is, and a status query that fails transiently is retried like any
+    attempt. A `412` on a chunk (GCS evaluates the precondition again
+    when it finalizes) goes to `ownObject`, a `403` to the `403` check.
+  * **Progress**: one retrier per call, but whenever the confirmed
+    offset passes where it stood at the previous failure, the attempt
+    count and the backoff start over; the 2 minutes of waiting are per
+    call. So an upload that keeps advancing over a flaky link carries
+    on, and one stuck at an offset gives up after 8 attempts. A session
+    left unfinished (the call failed or its context ended) isn't
+    cancelled: GCS expires it.
 * **Retries**: transport errors (except a token request refused with a
   `4xx`), the attempt's timeout, and `408`, `429`, `500`, `502`, `503`,
   `504` are retried with exponential backoff and full jitter: 250 ms
@@ -5300,10 +5369,35 @@ library would bring in about a hundred.
   keeps up to 64 idle connections to the endpoint for reuse. Anything else (`400`, `401`, `403`, `404` where it isn't
   an answer) is returned at once.
 * **Get** is `alt=media` (`404` is `ErrNotFound`), retried until the
-  response starts; a failure in the middle of the body is returned (pull
-  checks every object's digest, and is rerun). The body's CRC32C is
-  checked against `x-goog-hash` at its end; an answer without a CRC32C
-  is refused, since nothing else checks the bytes of `format.json`.
+  response starts. The body's CRC32C is checked against `x-goog-hash` at
+  its end; an answer without a CRC32C is refused, since nothing else
+  checks the bytes of `format.json`. A body that fails part way (a
+  transport error, the idle timeout, or an end short of its length) is
+  resumed rather than returned, while the caller's context lasts: the
+  first answer's `X-Goog-Generation`, length and CRC32C are kept, the
+  bytes already handed to the caller (those returned with the error
+  included) are N, and after the retrier's wait the call asks for the
+  rest with `Range: bytes=N-` and `ifGenerationMatch` of that
+  generation (`Accept-Encoding: identity` as always). Only a `206`
+  whose `Content-Range` is `bytes N-(T-1)/T`, T the first answer's
+  length, and whose generation is the same, continues the body (at N=0,
+  a pinned full `200` of the same generation and length); one CRC32C
+  runs over every byte the caller gets and is checked at the end, so a
+  resumed object is checked whole. `404` is the key's `ErrNotFound`
+  (deleted meanwhile); a `412`, another generation, a malformed or
+  mismatched range, a `200` at N>0 and a CRC32C mismatch end the read
+  with an error; retryable statuses and transport errors are retried. A
+  first answer without a generation isn't resumed (its failure is
+  returned), nor is one without a length (neither `Content-Length` nor
+  `X-Goog-Stored-Content-Length`). A failure once all T bytes have
+  arrived (the last bytes came with the error) sends no request: the
+  read settles by the CRC32C, ending as a whole body would. A resumed
+  body must deliver exactly the T-N bytes it advertises: its
+  `Content-Length`, when given, must be T-N, a body that ends short is
+  another failure (resumed again), and a byte past T is an error.
+  Progress resets the retries as for uploads, counting at least 256 KiB
+  more delivered since the previous failure, so a body cut again and
+  again after a few bytes still gives up.
   **Exists** reads metadata (`404` is false; `a` with an object `a/b`
   below it isn't an object). **Delete** is `DELETE` on the object,
   retried as a read is (a `404`, also after an attempt whose answer was
@@ -5439,6 +5533,28 @@ library would bring in about a hundred.
   `remotetest.Run` against a real bucket only when
   `PAIRTREE_TEST_GCS_BUCKET=BUCKET[/PREFIX]` is set, under a fresh random
   prefix per run, deleting its objects afterwards when the principal may.
+  The fake also keeps resumable sessions (its own ops for a session's
+  start, a chunk and a status query, so a fault names which; a chunk
+  must start at the persisted offset and be a multiple of 256 KiB unless
+  it ends the object; the precondition, CRC32C and MD5 are checked again
+  when it finalizes, atomically with storing the object; a status query
+  of a finished session answers with its outcome; sessions can be
+  expired; a success answer can be cut off after its headers) and
+  serves ranged media reads (`Range: bytes=N-`,
+  `ifGenerationMatch`, `X-Goog-Generation`, the whole object's hashes).
+  Its faults apply to them: a status, a drop after the request was
+  applied (a lost final answer), a hang, a competing writer, a chunk
+  persisted only in part before the connection closes, and a ranged body
+  cut short, slowed or corrupted. The suite runs with the default
+  threshold (its 8 MiB + 13 byte object is two chunks) and with 256 KiB
+  chunks. Against a real bucket, the live test also uploads through a
+  session with 256 KiB chunks, through a test-only transport that
+  swallows the answer of a middle chunk and of the final one (so GCS
+  itself confirms the offset and the finished upload through the status
+  query), cuts a download's body part way (so GCS serves the pinned
+  `206`), and writes a competing object between a session's first chunk
+  and its end (so GCS evaluates the precondition at finalization: created
+  false, the other object intact).
 
 ### Deleting on a remote
 
