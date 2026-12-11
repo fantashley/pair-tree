@@ -3423,17 +3423,54 @@ lost the race, or stopped) are harmless: nothing reads them.
 
 ### The receipt
 
-Each machine keeps, per remote, a **receipt**: the generation it has pulled
-to (number and digest) and, for every object it has exchanged, each
+Each machine keeps, per remote, a **receipt**: two generations (number
+and digest each), the one it has **pulled to** (`gen`: everything the
+remote held then is here, or was deleted here) and the one it has **read
+to** (`read`, the same when absent; `remotes/<name>/view.json` caches the
+remote's state there), and, for every object it has exchanged, each
 portable field's **agreed value**, the one both sides last held. The
 remote's generations say what the remote holds, not what this machine
-accepted, so the receipt is saved (whole replacement) after every push and
-pull, last. Portable fields merge three ways against it: a field changed on
-one side only takes that side's value; changed on both to different values,
-it is a conflict. Losing the receipt costs no history: pull then starts
-from generation 1, logs compare as usual, and a field that differs is a
+accepted, so the receipt is saved (whole replacement) after every push and pull, last. Portable
+fields merge three ways against it: a field changed on one side only takes
+that side's value; changed on both to different values, it is a conflict.
+Losing the receipt costs no history: the view is read again from
+generation 1, logs compare as usual, and a field that differs is a
 conflict until one side is changed to match. The receipt also records the
 `op` of the pull that saved it (see Divergence).
+
+Having read a generation is not having pulled everything in it: a [pulled
+selection](#pull-selections) brings in part of it, and push reads
+generations it doesn't pull. So the receipt stores no position per object.
+How far each object is pulled is derived from what this machine holds:
+the remote's state at the generation read to, PairDB's logs and documents,
+and the agreed values. An object is **behind** the remote when
+
+* its remote log isn't a prefix of the local one: the remote has batches
+  this machine lacks (or the two diverged, which is
+  [Divergence](#divergence));
+* its remote portable fields differ from the agreed ones, or no agreed
+  value is recorded for it (after a receipt was lost, or for an object
+  both sides made with the same ID, as a project): pulling it records
+  one, whether or not the fields differ;
+* or the remote has it and this machine never had it: no local object and
+  no agreed value. An object with an agreed value that is gone here was
+  deleted here, and stays skipped (Pull, Local deletes).
+
+Everything a generation changed and a pull left out stays behind by these
+rules, so a later pull of it, or a whole pull, still brings it in, after a
+lost cache or an interrupted pull too. Only a whole pull moves `gen` (to
+the generation it read), and a push moves it to its own generation when
+it was at the one before; a selected pull, and a push on top of
+generations not pulled, move only `read`. So `gen` keeps its meaning for
+an older version of Pairtree opening the same PairDB: it reads the
+generations after `gen` again and pulls what they changed, finding done
+what is done (it drops `read` when it saves the receipt, which costs this
+version only a longer read). An interrupted push is the exception: an
+older version settles an intent only when it is the generation after
+`gen`, and drops any other, forgetting which published fields were this
+machine's. So before an older version opens the PairDB, finish every
+remote's interrupted push and pull with this one (`pair-tree remote
+push` or `pull` on each remote settles both).
 
 ### Push
 
@@ -3448,10 +3485,8 @@ steps 2 and 3 to the objects it publishes.
    remote's history changed, and push refuses). The receipt's own
    generation must still be there with the same bytes, cache or not (push,
    pull and status check it), so a folder replaced by another remote isn't
-   taken for this one. If there is any, push
-   refuses: "the remote has generations this machine hasn't pulled: run
-   `pair-tree remote pull` first". So everything on the remote is already
-   in the local PairDB, or was deleted here.
+   taken for this one. With a selection, push also brings the [ownership
+   index](#pull-selections) up to the last generation.
 2. **Snapshot**, holding the blob guard exclusive (gc's lock: no lock set
    is held anywhere, so no operation is half done): every published
    thread, worktree and project document and every complete batch of every
@@ -3463,12 +3498,22 @@ steps 2 and 3 to the objects it publishes.
    push, writing nothing, and says to run it again. With a selection, the
    publication is computed from this snapshot, and only its objects are
    checked: a thread with an unfinished revert elsewhere doesn't stop it.
-3. **Compare** each log with the remote's: the same batch IDs with the same
-   digests in the same order up to the remote's end, else push refuses (the
-   remote can't be ahead after step 1; a log that doesn't extend the
-   remote's is damage). The batches after the remote's end are the ones to
-   publish. A document whose portable fields differ from the remote's is
-   published whole.
+3. **Compare**. Push refuses, naming them, while anything it must not
+   publish over is [behind](#the-receipt) the remote: "the remote has
+   history this machine hasn't pulled: run `pair-tree remote pull`
+   first". For `--all` that is any object (every thread, worktree and
+   project the remote has, deleted-here ones aside); for a selection, any
+   object of the publication, and any root the same selection would have
+   in a pull ([Pull selections](#pull-selections): a selected project's
+   worktrees the remote has, their owners and historical owners). What
+   the remote changed elsewhere, another project's history, doesn't stop
+   it. Then each published log must extend the remote's: the same batch
+   IDs with the same digests in the same order up to the remote's end
+   (else it diverged, and push refuses). The batches after the remote's
+   end are the ones to publish. A document whose portable fields differ
+   from the remote's is published whole. Push then saves the receipt's
+   `read` at the generation it read (agreed values unchanged), so the
+   generation it creates is the next after the receipt's `read`.
 4. **Upload** the blobs the new batches and start objects name (skipping
    those the remote has), then the start objects and the batch objects.
    Each of the two phases runs `--jobs` transfers at a time (16 by
@@ -3481,10 +3526,12 @@ steps 2 and 3 to the objects it publishes.
 5. **Save the intent**, `remotes/<name>/push-pending.json`: the exact
    bytes of the generation it is about to create.
 6. **Create** the next generation. If another machine created it first,
-   push removes the intent and refuses as in step 1: pull, then push
-   again.
-7. **Save the receipt**: the new generation, and each published field's
-   value as agreed; then remove the intent.
+   push removes the intent and refuses: run it again (it reads the new
+   generation, and refuses as in step 3 if it concerns what it
+   publishes).
+7. **Save the receipt**: the new generation as `read` (and as `gen` if
+   `gen` was the one before it), and each published field's value as
+   agreed; then remove the intent.
 
 An interrupted push changed nothing locally but the intent. The next push
 or pull of that remote settles the intent first (after fsyncing its
@@ -3544,12 +3591,15 @@ log goes with a project root or `--all`.
 documents, start objects and batches it publishes) refer to. A reference
 is **covered** when the publication includes the object it names, or the
 remote holds the same history of it: the remote has the object, its log
-there is a prefix of this machine's (the same batch IDs and digests, and
-for a worktree the same start digest), and, for a reference to a position
-(a worktree's sequence, a thread's event number), that prefix's records
-reach it. A target whose remote log isn't such a prefix (it diverged,
-or a split against another remote cut it here) never covers anything: it
-joins the publication, and push then refuses it as diverged (step 3). An
+there is a prefix of this machine's or extends it (the same batch IDs and
+digests as far as both go, and for a worktree the same start digest),
+and, for a reference to a position (a worktree's sequence, a thread's
+event number), the records the two logs share reach it. A remote log that
+extends this machine's is a target behind here (another machine added to
+it): the history the reference names is on the remote all the same, and
+the target doesn't join. A target whose two logs diverged (or a split
+against another remote cut it here) never covers anything: it joins the
+publication, and push then refuses it as diverged (step 3). An
 uncovered reference adds the object it names to the publication, whose own
 new parts are then checked in turn, until nothing more joins:
 
@@ -3611,10 +3661,10 @@ refers to a local-only part.
 
 **Checks.** Steps 2 and 3 of push concern only the objects in the
 publication: an unfinished operation or a diverged log elsewhere doesn't
-stop a selection. Push still refuses while the remote has generations
-this machine hasn't pulled, whatever it selects: the receipt's generation
-means "pulled to", and publishing on top of one not pulled would need a
-pulled position per object.
+stop a selection. Nor does history the remote has and this machine
+hasn't pulled, unless it is the publication's or the selection's roots'
+(step 3): a remote shared by several projects takes one project's push
+whatever the others pushed since.
 
 **On the remote** nothing marks a partial push: a generation names only
 what changed, so one from a selection names fewer logs and documents, and
@@ -3628,10 +3678,10 @@ pushed yet) from **ahead** (on the remote, with changes here to push),
 from **behind** and from **deleted here** (the receipt agreed on it, and it
 is gone here).
 
-**Pull** stays whole: it brings in everything the remote holds. A remote
-written by selections holds closed history, so pull's checks pass, and a
-reference that stayed an ID may name nothing here. Pulling a selection is
-left to a later slice.
+**Pull** brings in everything the remote holds, or a selection of it
+([Pull selections](#pull-selections)). A remote written by selections
+holds closed history, so pull's checks pass, and a reference that stayed
+an ID may name nothing here.
 
 **After a split** (`pull --fork`) the forks are new objects. A project
 selection includes them, since they keep their project; a thread or
@@ -3643,18 +3693,20 @@ refusal.
 
 ### Pull
 
-`pair-tree remote pull [NAME]` brings in every generation after the
-receipt's, as one transaction:
+`pair-tree remote pull [NAME]` reads the generations after the
+receipt's and brings in every object that is [behind](#the-receipt) the
+remote at the last of them (or, with a selection, those [Pull
+selections](#pull-selections) choose), as one transaction:
 
 1. **Download**, holding no PairDB lock: the new generations (checking
-   their `prev`), then the batch objects, start objects and blobs they name
-   that PairDB lacks, verifying each digest and blob hash, `--jobs` at a
-   time (16 by default); the first that fails cancels the others and
-   stops the pull, writing nothing. This slice keeps them in memory.
+   their `prev`), then the batch objects, start objects and blobs the
+   objects it brings in name that PairDB lacks, verifying each digest and
+   blob hash, `--jobs` at a time (16 by default); the first that fails
+   cancels the others and stops the pull, writing nothing. This slice keeps them in memory.
 2. **Plan**, holding the blob guard **exclusive**: no lock set, hook, sync,
    watch iteration or gc runs meanwhile, and commands that read blobs wait.
-   * **Logs.** For each log the generations touch, the local log must be a
-     prefix of the remote's (same batch IDs and digests): the remote's
+   * **Logs.** For each log of an object it brings in, the local log must
+     be a prefix of the remote's (same batch IDs and digests): the remote's
      batches after it are appended. A local log that is longer but agrees
      up to the remote's end has batches to push, and is left. Anything else
      is a divergence; a project's alias log that diverged is combined
@@ -3721,7 +3773,11 @@ journal names another remote once the locks are held, it lets them go and
 starts again). A journal whose receipt is already saved (its generation
 and digest, or a later one) was applied whole, and a crash undid its
 removal: it is removed (after fsyncing the receipt's folder), not
-applied again over later writes. Otherwise
+applied again over later writes; recovery compares the journal with the
+receipt's `read`. (Push and a pull with nothing to bring in also move
+`read` forward, but never while that remote's journal exists: they take
+the guard, or look for the journal, holding the remote's lock, which a
+pull writing one holds too.) Otherwise
 it fsyncs the journal's folder first, then, for each log, the local
 batches from the planned starting position must be a prefix of the
 planned ones (same IDs and digests), which it completes; anything else
@@ -3959,7 +4015,7 @@ old line no longer matches it, and `pull --fork` there splits again (plain
 pull says it diverged, not "up to date"). Such a pull doesn't move the
 generation, so each journal carries a random `op`, and the receipt records
 the `op` of the pull that saved it: recovery takes a journal as applied
-when the receipt's generation is later, or the same with the same digest
+when the receipt's `read` generation is later, or the same with the same digest
 and the same `op` (a journal without `op`, from an older version, compares
 as before). With several remotes, the same local line may so end up both
 in a fork from one and in the other's original: merge them, and keep
@@ -4022,6 +4078,130 @@ the object a member of the split, so each line keeps its value with its
 events. Members of a split have no conflicts: they take the remote's
 fields, and their forks this machine's.
 
+### Pull selections
+
+A pull can bring in part of the remote, so a remote that holds several
+projects' history serves each machine what it works on, and the rest
+stays on the remote until it is wanted:
+
+```
+pair-tree remote pull [NAME] --project[=REF]   a project: REF is its ID (one this machine
+                                               or the remote has), or a folder in a clone
+                                               of it; a bare --project is the project of
+                                               the folder pull runs in
+pair-tree remote pull [NAME] --thread T
+pair-tree remote pull [NAME] --worktree W
+```
+
+As for push, they repeat and combine (the union of what each selects),
+`--project proj_…` is refused with a hint to write `--project=proj_…`,
+and `--all` stands alone; no selection pulls everything. `--fork`,
+`--ours`, `--theirs`, `--dry-run` and `--jobs` work as for a whole pull;
+`--dry-run` and `--json` list the objects the pull brings in, each with
+what brought it in, as push lists its publication.
+
+**The receipt** ([The receipt](#the-receipt)): a selected pull reads
+every generation, moves the receipt's `read` to the last one (not `gen`),
+and records agreed values only for the objects it brought in. What it
+left out stays behind, and a later pull of it, or a whole pull, brings it
+in. `remote status` compares every object as always: those left out show
+as behind.
+
+**The ownership index.** A project's history includes the conversations
+that owned its worktrees, and the remote may hold some this machine has
+never seen. To find them without reading every thread on every pull, each
+machine keeps, per remote, `remotes/<name>/owners.json`: for each thread
+log on the remote, the batches it has indexed (IDs and digests) and, per
+batch, the worktrees whose ownership its events change (an attach or a
+detach with a `head`, handovers included, and a revert's `detached`).
+It is a cache, like
+`view.json`: a thread whose indexed batches are no longer a prefix of the
+remote's log is indexed again, and a missing or damaged file is rebuilt.
+Indexing reads a batch from the local log when the local log has it, and
+downloads it otherwise; batches downloaded only to index them are never
+written to PairDB. Only selections (pulled or pushed) use it.
+
+**Roots.** What each selects before references are followed:
+
+* **A project**: its document and its alias log, every worktree of the
+  project (by the remote's document, else the local one) that isn't
+  tombstoned here, each one's owner on either side, and every thread
+  whose events, on either side, change the ownership of one of them (the
+  index and the local logs): the worktrees' earlier conversations. A project
+  neither side has is an error; one only this machine has is up to date.
+* **A thread**: itself, the worktrees either side says it owns, and those
+  in its `shares` on either side.
+* **A worktree**: itself.
+
+**Whole objects.** Every object brought in is brought in as a whole pull
+would bring it: every remote batch past the local log, its start object
+when it is new here, its fields merged three ways, never a part of them.
+A project that comes in by reference brings its document only: its alias
+log comes with a project root or a whole pull.
+
+**References.** The pull set is closed over what its new parts (the
+remote's batches past the common prefix with the local log, and its
+documents) refer to, with push's kinds of reference ([Push
+selections](#push-selections)) read in the other direction: replay
+(`project`, `fork_origin`, records' `src` and merge `base`), ownership
+(a worktree's owner on either side when it changes; a pulled thread's
+ownership changes, both ways; a handover's other thread), credits (an
+edit's or merge record's thread at its event, a thread's `parent`),
+reverts, numbered heads and alias spans. A reference is **covered** when
+the pull set includes its target, or this machine already holds the
+target's history as the remote has it up to the position named: the same
+start, and a common prefix of the two logs whose records reach it.
+Ownership takes no position and isn't covered that way: the remote's
+ownership changes travel with the worktrees they name, whatever else is
+up to date. Every worktree in the pull set brings every thread whose
+remote events past its common prefix with the local log change that
+worktree's ownership (found in the index), even when the worktree's own
+log and owner are up to date here (a manual detach, attach elsewhere,
+detach and attach back leaves both so). An ownership reference to a
+target that is up to date, a worktree no such thread names, has nothing
+to bring and adds nothing. Two kinds are read without the target's
+records, since working out their position would need them: a revert's edit names its
+thread, and an alias span its worktree, at the remote's end of that log.
+An uncovered reference adds its target, whose new parts are then
+followed in turn, until nothing more joins. A target this machine
+deleted stays an ID, except a replay reference, which imports it whole as
+any pull does (Pull, Local deletes); the IDs push leaves as IDs stay IDs.
+
+**Projects stay apart.** A worktree a reference would add whose project
+is neither a selected project nor the project of a root worktree refuses
+the pull, writing nothing, and names the chain of references that
+reached it, as push does (`w/wt_q ← heads of t/thread_s event 12 ←
+credit in w/wt_p seq 40`): add that project, or the worktree, to the selection. Threads belong to no
+project and come freely.
+
+**Divergence, conflicts and busy objects** are the pull set's only:
+another project's diverged log or conflicting field doesn't stop a
+selected pull, and is left for the pull that brings it in. With `--fork`,
+the [split set](#divergence) is seeded only by the pull set's diverged
+logs and `owner` or `epoch` conflicts; its rules then run over everything
+here, as for a whole pull. A member, follower or rewritten object outside
+the pull set joins it when it is a thread or a worktree of an allowed
+project; a required write to another project's worktree or alias log (a
+fork, a follower, a rewrite) refuses the pull as crossing, never
+dropped. Whatever joins is then treated as if selected: its references
+are followed, and its own divergence or `owner`/`epoch` conflict seeds
+the split, which is planned again, until nothing more joins (a worktree
+of an allowed project rewritten in place because its local merge read a
+member's local-only state, and which diverged too, becomes a member).
+Settling, the busy checks and the
+replay checks run on the whole transaction, as planned again under the
+exclusive guard. The journal holds the plan as for any pull, so an
+interrupted selected pull is finished the same way, whatever pull comes
+next.
+
+**Push after a selected pull** is checked per object (Push, step 3): a
+selected push refuses while its publication, or its selection's roots
+as a pull would take them, are behind, naming each such object; history
+elsewhere doesn't stop it. Pulling the same selection, together with the
+threads and worktrees the refusal names (a publication object can be
+outside the selection's pull roots, as a guest's thread one of its
+edits credits), settles it.
+
 ### Automatic push and pull
 
 A project can have its history pushed when its code is pushed, and pulled
@@ -4054,8 +4234,9 @@ each off unless given; setting a mapping replaces the project's previous
 one whole, and `--off` removes it. Each mapping written gets a new random **mapping
 ID**, and records the PairDB remote's kind and location as they were
 then; `remote auto` takes that remote's lock (and the previous mapping's
-remote's), so it waits for a transfer in flight there. `--pull-all` allows an automatic pull
-to bring in other projects' history (below). The command says what the
+remote's), so it waits for a transfer in flight there. `--pull-all`
+makes an automatic pull a whole one, bringing in other projects' history
+too (below). The command says what the
 push switch publishes: the project's whole recorded history,
 conversations and uncommitted edits included. A mapping whose PairDB
 remote is missing (removed, or never added on this machine), or whose
@@ -4191,20 +4372,23 @@ below), then repeats until there is nothing to do:
      consent was withdrawn, stops it with `failed` and the remedy
      (`pair-tree remote push` or `remote pull`, which settle it), and it
      publishes nothing.
-   * Pull: `remote pull NAME` with the project as its **scope**: a pull
-     whose plan would write anything of another project (a log it
-     appends to, cuts or imports, a start object, a document, an alias
-     log; whether from new generations, a repair of a log that is a
-     prefix of the remote's with no new generation, or an import of
-     something a pulled record needs) is skipped, naming them (threads
-     belong to no project and come freely, as in push selections). The
-     scope is checked on the whole journal of the plan made before the
-     exclusive hold and again on the one made under it.
-     `--pull-all` lifts it, for a remote that holds everything. Pulling
-     a selection of the remote is a later slice.
-   * Push: `remote push NAME --project=ID`. A refusal because the remote
-     has generations this machine hasn't pulled is followed, when the pull
-     switch is on, by one pull (same scope and checks) and one more push.
+   * Pull: `remote pull NAME --project=ID`, a [pulled
+     selection](#pull-selections): it brings in the project's history and
+     what that refers to, and leaves other projects' history on the
+     remote, so a remote shared by several projects serves each. A
+     reference crossing into another project fails, naming the chain.
+     With `--pull-all` it is `remote pull NAME`, everything, for a remote
+     that holds what this machine wants whole.
+   * Push: `remote push NAME --project=ID`. A refusal because the
+     project's history on the remote is behind here (Push, step 3) is
+     followed, when the pull switch is on, by one pull (the project, as
+     above, plus the threads and worktrees the refusal names; a whole
+     pull with `--pull-all`) and one more push. Other projects' pushes
+     don't make it refuse. The objects the refusal names widen what the
+     pull selects, not its projects: only the mapping's project is
+     allowed, so a named object that is another project's worktree, or
+     whose references reach one (a guest's thread that owns a worktree
+     elsewhere), fails as crossing, with the remedy of a manual pull.
    * Both take the blob guard exclusive with a bound of a second: if they
      can't, they are skipped as busy rather than queue behind hooks and
      syncs. Pull's own checks stay: it refuses an affected thread with an
@@ -4233,11 +4417,12 @@ below), then repeats until there is nothing to do:
   `retry_after` starts the worker, so a hook at the end of a tool or turn
   retries it.
 * `failed` needing a person (diverged logs, conflicting fields, a
-  reference crossing into another project, out of scope, damage, a
-  remote whose history changed, the remote ahead with the pull switch
+  reference crossing into another project, damage, a remote whose
+  history changed, the project behind on the remote with the pull switch
   off, the remote gone): the request is dropped with the remedy (`remote
-  pull --fork`, `--ours`/`--theirs`, `remote push --project=ID` for the
-  crossing project, `remote pull`). The next push or fetch asks again.
+  pull --fork`, `--ours`/`--theirs`, `remote push --project=ID` or
+  `remote pull --project=ID` for the crossing project, `remote pull`).
+  The next push or fetch asks again.
 
 A failure is never an exit code. Each new `failed` (or a `skipped` still
 pending after an hour) is reported once as a warning by the next
@@ -4323,9 +4508,12 @@ $PAIRTREE_HOME/remotes/
   <name>/remote.json      its kind and where it is: "folder" and its
                           folder (path), or "gcs" with bucket and
                           prefix; never credentials
-  <name>/receipt.json     the generation pulled to, and the agreed fields
+  <name>/receipt.json     the generations pulled and read to, and the
+                          agreed fields
   <name>/view.json        the remote's state at that generation (a cache,
                           rebuilt from the generations when missing)
+  <name>/owners.json      the ownership index of the remote's threads (a
+                          cache, rebuilt when missing; Pull selections)
   <name>/push-pending.json  an interrupted push's generation (Push)
   pull-pending.json       an unfinished pull's journal
 $PAIRTREE_HOME/projects/<id>/auto.json        a project's automatic push
@@ -4528,10 +4716,13 @@ pair-tree remote push [NAME] --all | (--project[=REF] | --thread T | --worktree 
                        [--dry-run]       a selection publishes what it names,
                                          closed over its references (Push
                                          selections)
-pair-tree remote pull [NAME] [--fork] [--ours SPEC]... [--theirs SPEC]...
-                       [--dry-run]       --fork splits diverged logs
-                                         (Divergence); --ours/--theirs settle
-                                         conflicting fields
+pair-tree remote pull [NAME] [--all | (--project[=REF] | --thread T | --worktree W)...]
+                       [--fork] [--ours SPEC]... [--theirs SPEC]...
+                       [--dry-run]       a selection brings in what it names,
+                                         closed over its references (Pull
+                                         selections); --fork splits diverged
+                                         logs (Divergence); --ours/--theirs
+                                         settle conflicting fields
 pair-tree remote auto [NAME] [--project[=REF]] [--git-remote R]... [--push] [--pull] [--pull-all]
                        | --off     a project's automatic push and pull
                                    (Automatic push and pull); with no
@@ -4936,10 +5127,9 @@ pair-tree remote list
 pair-tree remote remove NAME
 pair-tree remote push [NAME] --all | (--project[=REF] | --thread T | --worktree W)...
                        [--dry-run]       a selection: see Push selections
-pair-tree remote pull [NAME] [--fork] [--ours SPEC]... [--theirs SPEC]...
-                       [--dry-run]       --fork splits diverged logs
-                                         (Divergence); --ours/--theirs settle
-                                         conflicting fields
+pair-tree remote pull [NAME] [--all | (--project[=REF] | --thread T | --worktree W)...]
+                       [--fork] [--ours SPEC]... [--theirs SPEC]...
+                       [--dry-run]       a selection: see Pull selections
 pair-tree remote auto [NAME] [--project[=REF]] [--git-remote R]... [--push] [--pull] [--pull-all] | --off
                                         push and pull a project's history when
                                         its code is pushed and fetched (see
