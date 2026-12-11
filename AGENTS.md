@@ -161,9 +161,14 @@ to set it up.
    checkout's worktree over to a new thread titled by that prompt; a
    resumed or compacted session continues its own thread (so does a
    new ID whose agent says it continues one, `continues` in the hook
-   contract: no integrated agent does), and one whose
-   thread lost the checkout meanwhile isn't recorded (it says how to
-   fork). One live session at a time. In a fresh clone, or a Git or jj
+   contract: no integrated agent does). One whose thread lost the
+   checkout meanwhile to new conversations is returning: its first
+   prompt hands the checkout back to its thread (taking over the lease
+   of an idle session of the same process, as `/resume` in a Claude Code
+   window does; blocked, the prompt unrecorded, while another process's
+   session records there); one whose thread lost it otherwise (detached
+   or attached by hand, a revert) isn't recorded (it says how to fork).
+   One live session at a time. In a fresh clone, or a Git or jj
    worktree of this repository, the first session adopts the folder
    (recording a new worktree from its working copy), replacing stage 1's
    setup steps there. `pair-tree status` shows the bound session and its
@@ -1479,6 +1484,42 @@ DESIGN.md, "New conversations":
   continuation changes nothing and an interrupted one is finished at
   the next binding. Tests:
   `continues_test.go`, `testdata/event/continues.jsonl`.
+* Returns (#93), `internal/hooks/return.go`; engine `handover.go`;
+  DESIGN.md, "New conversations" (returning, the return): a resumed
+  session whose checkout's worktree left its thread only by handovers
+  (`e.LeftByHandovers(w, thread)`: the walk back through paired
+  attach/detach events, per-thread points, `maxReturnSteps` 64; a
+  manual attach or detach or a revert's `detached` breaks it) and that
+  starts in that checkout is returning: `Session.Return` (`Return{
+  Worktree, PID, Start}`, the process it was resumed in), unbound, no
+  lease, `Shared` while the owner's live session records there
+  (`returnShared`, refreshed at every hook, so strict mode denies its
+  tools). `returnable` / `markReturning` run from `resume` (SessionStart)
+  and `holdLease` (Antigravity: its first hook after its lease ended).
+  Its hooks take the owner's locks too (`returnLocks`); `returning` (in
+  `withSessionOnce`) records nothing but its first user prompt from that
+  process (`returnPrompting`), which runs `returnCheckout`, after
+  finishing the worktree's other pending owner change
+  (`Worktree.PendingOwnerLocks`, in `returnLocks` with the worktree's
+  own; `e.FinishOwnerEventHeld(held, w)`): blocked
+  (`ErrHandoverBlocked`, retried, warned) while its thread is unsettled
+  or the worktree reserved; displaced if the walk no longer holds; else
+  a preflight (live sessions of both threads: `canTakeOver`, same
+  process, the adapter's takeover rules: no running subagent, and with
+  `ReplacesAny` alone idle, `sessionBusy`; else `ErrHandoverBlocked`) and `HandOverHeld(…, HandoverOptions{Back, Lease,
+  Takeover})`: both threads' windows and sessions checked, the
+  returning thread's other checkouts synced, `HandoverPrompt.Heads` over
+  every worktree it owns (no capture starts before both threads are
+  free of running tools and unfinished captures); `Handover.Back`/`Lease`/`Takeover`
+  (`SessionRef`). `finishHandover` runs `takeOverHeld` (step
+  `handover-leases`) first, keeps the existing thread.json, gives the
+  session the recorded lease (clearing `Return`, `Unbound`, `Shared`),
+  and replaces a stale open turn. A SessionEnd from the return's
+  process ends the return (finishing a committed one first, then
+  ending the session as any); a shared fork's claim binding the session
+  clears it. `CheckoutStatus.Returning` (the checkout's worktree, not
+  revoked), shown by `status`. Tests: `return_test.go` (each step interrupted, finished by
+  a SessionStart or a sync).
 
 PairDB remotes, first slice of #11 (a folder backend only),
 `internal/remote` (+ `remotetest`), `internal/engine/remote.go`,

@@ -180,12 +180,30 @@ func TestEventContinuesRules(t *testing.T) {
 		if e.owner() == thread {
 			t.Fatal("no handover")
 		}
+		rehandle(e)
 		res := start(e, "s3", "s1")
-		if !strings.Contains(res.Warning, "isn't recorded") || !strings.Contains(res.Warning, thread) {
+		if !strings.Contains(res.Warning, "isn't recorded") || !strings.Contains(res.Warning, thread) || !strings.Contains(res.Warning, "by hand") {
 			t.Fatalf("a displaced predecessor's continuation: %+v", res)
 		}
-		if s := e.contractSession("s3"); s.Thread != thread || s.Lease != nil || s.Unbound == "" {
+		if s := e.contractSession("s3"); s.Thread != thread || s.Lease != nil || s.Unbound == "" || s.Return != nil {
 			t.Fatalf("s3: %+v", s)
+		}
+	})
+	t.Run("returning", func(t *testing.T) {
+		e, thread := prompted(t)
+		e.mustEvent(map[string]any{"event": EventSessionStart, "session": "s2", "source": "new"})
+		e.mustEvent(map[string]any{"event": EventPrompt, "session": "s2", "text": "another"})
+		e.mustEvent(map[string]any{"event": EventSessionEnd, "session": "s2"})
+		res := start(e, "s3", "s1")
+		if !strings.Contains(res.Warning, "hands the checkout back to thread "+thread) {
+			t.Fatalf("a displaced predecessor's continuation: %+v", res)
+		}
+		if s := e.contractSession("s3"); s.Thread != thread || s.Return == nil || s.Lease != nil {
+			t.Fatalf("s3: %+v", s)
+		}
+		e.event(map[string]any{"event": EventPrompt, "session": "s3", "text": "back"})
+		if e.owner() != thread || e.contractSession("s3").Lease == nil {
+			t.Fatalf("owner %s", e.owner())
 		}
 	})
 }

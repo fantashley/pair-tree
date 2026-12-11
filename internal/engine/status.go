@@ -91,6 +91,10 @@ type CheckoutStatus struct {
 	// Shared are the sessions not recorded because one of Sessions
 	// holds the thread (see Session.Shared).
 	Shared []Session `json:"shared,omitempty"`
+	// Returning are the sessions of other threads whose first prompt
+	// hands this checkout's worktree back to their thread (see
+	// Session.Return), whose process still runs.
+	Returning []Session `json:"returning,omitempty"`
 	// Released are sessions whose stale leases status released.
 	Released []string `json:"released,omitempty"`
 	// Guests are the guest windows on the checkout (see docs/DESIGN.md,
@@ -519,6 +523,22 @@ func (e *Engine) threadStatus(ctx context.Context, thread string, st *CheckoutSt
 	all, err := e.Sessions()
 	if err != nil {
 		return err
+	}
+	for _, s := range all {
+		if s.Return == nil || s.Thread == thread || s.Return.Worktree != st.Worktree {
+			continue
+		}
+		if w, err := e.Worktree(s.Return.Worktree); err != nil || w.Owner != thread {
+			continue
+		}
+		if rt, err := e.Thread(s.Thread); err != nil || Revoked(&s, rt) {
+			continue
+		}
+		if live, err := e.leaseLive(&Lease{PID: s.Return.PID, Start: s.Return.Start, Seen: s.Updated}); err != nil {
+			return err
+		} else if live {
+			st.Returning = append(st.Returning, s)
+		}
 	}
 	for _, s := range all {
 		if s.Shared == nil || s.Shared.Thread != thread {

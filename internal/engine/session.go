@@ -71,6 +71,11 @@ type Session struct {
 	// first prompt hands the checkout's worktree over to that thread.
 	// See docs/DESIGN.md, "New conversations".
 	Handover string `json:"handover,omitempty"`
+	// Return is set while the session is returning: bound before, its
+	// thread lost the worktree of its checkout only by handovers, and its
+	// first prompt hands it back. It is unbound meanwhile, holding no
+	// lease. See docs/DESIGN.md, "New conversations".
+	Return *Return `json:"return,omitempty"`
 	// Continues is the session this one continues under a new ID, when
 	// its start said so (session.start's continues). See docs/DESIGN.md,
 	// "New conversations".
@@ -82,6 +87,15 @@ type Session struct {
 	// session bound before labels existed has neither, so a later prompt
 	// (perhaps a hand-back's) never labels it.
 	LabelNext bool `json:"label_next,omitempty"`
+}
+
+// Return is what a returning session's first prompt hands back: the
+// worktree, and the process the session was resumed in (none if it
+// couldn't be found), from which alone that prompt counts.
+type Return struct {
+	Worktree string `json:"worktree"`
+	PID      int    `json:"pid,omitempty"`
+	Start    string `json:"start,omitempty"`
 }
 
 // GuestJoin is a checkout a session joined, under the lease Lease.

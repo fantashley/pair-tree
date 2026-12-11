@@ -43,7 +43,7 @@ func (e *env) codexHook(fields map[string]any) (string, string) {
 	var out, errb bytes.Buffer
 	agent := e.agent
 	if code := RunCodex(context.Background(), e.eng, bytes.NewReader(data), &out, &errb, Options{
-		FindAgent: func() *proc.Process { return agent },
+		FindAgent: func() *proc.Process { return agent }, LockWait: e.lockWait,
 	}); code != 0 {
 		e.t.Fatalf("hook %v exited %d", fields, code)
 	}

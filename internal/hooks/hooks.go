@@ -146,6 +146,11 @@ type handler struct {
 	reverting string // its thread
 	// Set by withSession when the session records.
 	recording bool
+	// returnPrompt says the event is a returning session's prompt, which
+	// runs its return.
+	returnPrompt bool
+	// noReturn says why a displaced session can't return.
+	noReturn string
 	// The agent's process, once looked up.
 	agent     *proc.Process
 	agentDone bool
@@ -259,6 +264,10 @@ func (h *handler) dispatch() error {
 		if errors.Is(err, engine.ErrHandoverBlocked) {
 			msg := fmt.Sprintf("Pairtree: this prompt wasn't recorded: it starts a new conversation, whose thread takes this checkout over, and %v. "+
 				"The next prompt tries again.", err)
+			if h.returnPrompt {
+				msg = fmt.Sprintf("Pairtree: this prompt wasn't recorded: it hands this checkout back to this session's thread, and %v. "+
+					"The next prompt tries again.", err)
+			}
 			h.warn("%s", msg)
 			h.res.Warning = msg
 			return nil
@@ -385,6 +394,15 @@ func (h *handler) withThreadLocks(thread string, fn func(*store.Locks) error) er
 			// worktree over to this thread.
 			keys = append(keys, store.ThreadLock(s.Handover))
 		}
+		if s != nil && s.Return != nil && s.Thread == thread {
+			// A returning session's first prompt hands the worktree
+			// back from the thread that owns it.
+			more, err := h.returnLocks(s)
+			if err != nil {
+				return nil, err
+			}
+			keys = append(keys, more...)
+		}
 		guests, err := h.guestKeys(thread)
 		if err != nil {
 			return nil, err
@@ -467,13 +485,31 @@ func (h *handler) withSessionOnce(fn func(held *store.Locks, s *engine.Session, 
 			return nil
 		}
 		if r, err := h.eng.Reverting(thread); err != nil || r {
+			if r && h.returnPrompting(s) {
+				// The return waits for it, as for anything else that
+				// blocks it.
+				h.returnPrompt = true
+				return fmt.Errorf("%w: thread %s is being reverted", engine.ErrHandoverBlocked, thread)
+			}
 			if r {
 				h.reverting = thread
 			}
 			return err
 		}
 		if err := h.eng.CheckThreadSettled(thread); err != nil {
+			if h.returnPrompting(s) {
+				h.returnPrompt = true
+				return fmt.Errorf("%w: %w", engine.ErrHandoverBlocked, err)
+			}
 			return nil
+		}
+		if s.Return != nil {
+			// Returning: nothing is recorded but its first prompt,
+			// which hands the checkout back first.
+			done, err := h.returning(held, s, t)
+			if err != nil || done {
+				return err
+			}
 		}
 		ok, err := h.holdLease(held, s, t)
 		if err != nil || !ok {
@@ -623,6 +659,22 @@ func (h *handler) holdLease(held *store.Locks, s *engine.Session, t *engine.Thre
 		return false, err
 	}
 	if !owned {
+		// An agent that runs no SessionStart on resume: its first hook
+		// judges the return.
+		r, _, err := h.returnable(s, t.ID)
+		if err != nil {
+			return false, err
+		}
+		if r != nil {
+			if err := h.markReturning(s, t.ID, r); err != nil {
+				return false, err
+			}
+			if h.ev.Event == EventPrompt {
+				// Again with the owner's locks: its prompt returns.
+				return false, errSessionMoved
+			}
+			return false, nil
+		}
 		h.unbind(s, fmt.Sprintf("its checkout %s no longer belongs to thread %s", s.Checkout, t.ID))
 		return false, h.eng.SaveSession(s)
 	}
@@ -1094,6 +1146,13 @@ func (h *handler) toolStart() error {
 	if reason := h.targetsReverting(); reason != "" {
 		h.deny(reason)
 		return nil
+	}
+	if s != nil && s.Return != nil {
+		// A returning session's mark follows whoever records its
+		// checkout now (saved under the locks, below).
+		if s.Shared, err = h.returnShared(s); err != nil {
+			return err
+		}
 	}
 	if s != nil && (s.Thread == "" || s.Unbound != "") {
 		// Strict mode: a session refused for sharing a thread runs no
@@ -2392,6 +2451,46 @@ func (h *handler) abortedRunning(held *store.Locks, s *engine.Session, t *engine
 // nothing.
 func (h *handler) sessionEnd() error {
 	s, err := h.session()
+	if err == nil && s != nil && s.Thread != "" && s.Return != nil && h.returnProcess(s.Return) {
+		// A returning session ended without its prompt: it returns no
+		// longer (a later SessionStart judges it afresh), though its
+		// process (a daemon) may live on.
+		thread := s.Thread
+		end := func(held *store.Locks) error {
+			s, err := h.session()
+			if err != nil || s == nil || s.Thread != thread || s.Return == nil || !h.returnProcess(s.Return) {
+				return err
+			}
+			// A return committed (its prompt stopped after): finished
+			// first, so the session ends with the lease it took.
+			if w, err := h.eng.Worktree(s.Return.Worktree); err == nil {
+				ok, err := h.eng.FinishOwnerEventHeld(held, w)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					return errSessionMoved
+				}
+			} else if !errors.Is(err, engine.ErrNotFound) {
+				return err
+			}
+			if s, err = h.session(); err != nil || s == nil || s.Return == nil {
+				return err
+			}
+			s.Return, s.Shared = nil, nil
+			s.Unbound = fmt.Sprintf("its checkout %s no longer belongs to thread %s", s.Checkout, thread)
+			return h.eng.SaveSession(s)
+		}
+		err := errSessionMoved
+		for attempt := 0; attempt < 3 && errors.Is(err, errSessionMoved); attempt++ {
+			err = h.withThreadLocks(thread, end)
+		}
+		if err != nil {
+			return err
+		}
+		// A return that went through ends as any session does.
+		s, err = h.session()
+	}
 	if err == nil && s != nil && s.Lease == nil && s.Shared != nil && h.sharedHere(s.Shared) {
 		// A refused session ended: it no longer shares the checkout,
 		// though its process (a daemon) may live on.
@@ -2410,6 +2509,11 @@ func (h *handler) sessionEnd() error {
 	}
 	thread := s.Thread
 	return h.withThreadLocks(thread, func(held *store.Locks) error {
+		// A committed handover or return is finished first, so it
+		// doesn't open a turn for the session after it ended.
+		if err := h.eng.FinishOwnerEventsHeld(held, thread); err != nil {
+			return err
+		}
 		s, err := h.session()
 		if err != nil || s == nil || s.Thread != thread || s.Lease == nil || !h.ownsLease(s.Lease) {
 			return err

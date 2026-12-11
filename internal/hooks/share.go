@@ -161,6 +161,7 @@ func (h *handler) bindSharedTo(w *engine.Worktree, ref *engine.CheckoutRef, cwd 
 		}
 		s.Thread, s.Epoch, s.Checkout, s.Bound = thread, t.Epoch, ref.ID, h.now()
 		s.Lease, s.Unbound = h.eng.NewLease(p), ""
+		s.Return, s.Shared = nil, nil // bound to the fork: it returns no longer
 		if err := h.eng.SaveSession(s); err != nil {
 			return err
 		}

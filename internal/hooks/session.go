@@ -249,6 +249,9 @@ func (h *handler) displaced(thread string) error {
 		if w, _ := h.checkoutAround(); w != nil && w.Owner != "" {
 			where += fmt.Sprintf(" (thread %s, another conversation, does)", w.Owner)
 		}
+		if h.noReturn != "" {
+			where += ", and it can't be handed back: " + h.noReturn
+		}
 		if n := h.lastOwnedEvent(thread); n > 0 {
 			advice = fmt.Sprintf("To go on recorded, run `pair-tree thread fork %s --at %d` and `pair-tree worktree mount` with the fork's worktree, "+
 				"then start a new session in that folder: it gets the conversation as context.", thread, n)
@@ -329,18 +332,6 @@ func (h *handler) resume(thread string) (done bool, err error) {
 		if err != nil {
 			return err
 		}
-		if !owned {
-			// The worktree was detached or handed over while the
-			// session was away: it stays unbound (displaced), unless it
-			// never recorded a prompt (pending): then it is a new
-			// conversation still, bound afresh where it starts now.
-			done = false
-			s.Lease, s.Unbound = nil, fmt.Sprintf("its checkout %s no longer belongs to thread %s", s.Checkout, thread)
-			if s.Handover != "" {
-				s.Thread, s.Epoch, s.Handover = "", 0, ""
-			}
-			return h.eng.SaveSession(s)
-		}
 		if h.ev.Model != "" {
 			s.Model = h.ev.Model
 		}
@@ -350,6 +341,31 @@ func (h *handler) resume(thread string) (done bool, err error) {
 		if dir := h.startCwd(); dir != "" {
 			s.Dir = dir // where this SessionStart runs, bound or refused
 		}
+		if !owned {
+			// The worktree was detached or handed over while the
+			// session was away. It is returning if the worktree left
+			// the thread only by handovers: its first prompt hands it
+			// back. Otherwise it stays unbound (displaced), unless it
+			// never recorded a prompt (pending): then it is a new
+			// conversation still, bound afresh where it starts now.
+			r, why, err := h.returnable(s, thread)
+			if err != nil {
+				return err
+			}
+			if r != nil {
+				return h.markReturning(s, thread, r)
+			}
+			done = false
+			h.noReturn = why
+			s.Lease, s.Unbound, s.Return, s.Shared = nil, fmt.Sprintf("its checkout %s no longer belongs to thread %s", s.Checkout, thread), nil, nil
+			if s.Handover != "" {
+				s.Thread, s.Epoch, s.Handover = "", 0, ""
+			}
+			return h.eng.SaveSession(s)
+		}
+		// Its checkout is its thread's (again: another session of it
+		// may have returned it).
+		s.Return = nil
 		state, err := h.eng.LeaseState(s, t)
 		if err != nil {
 			return err

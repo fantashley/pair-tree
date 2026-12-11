@@ -427,6 +427,9 @@ func writeThreadStatus(b *strings.Builder, st *engine.CheckoutStatus) {
 	for _, s := range st.Shared {
 		fmt.Fprintf(b, "session %s (%s): not recorded, as session %s (%s) holds the thread\n", s.ID, s.Agent, s.Shared.With, s.Shared.Agent)
 	}
+	for _, s := range st.Returning {
+		fmt.Fprintf(b, "session %s (%s): returning: its first prompt hands this checkout back to its thread %s\n", s.ID, s.Agent, s.Thread)
+	}
 	if live {
 		fmt.Fprintf(b, "a second agent session here wouldn't be recorded: `pair-tree workspace add` makes it a recorded folder of its own\n")
 	}

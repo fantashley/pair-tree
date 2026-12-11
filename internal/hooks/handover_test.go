@@ -191,9 +191,25 @@ func TestNewConversationStartup(t *testing.T) {
 	}
 }
 
+// rehandle detaches the worktree from its owner and attaches it again
+// by hand: it no longer left an earlier thread only by handovers, so
+// that thread's sessions can't return.
+func rehandle(e *env) {
+	e.t.Helper()
+	owner := e.owner()
+	ctx := context.Background()
+	if _, _, err := e.eng.Detach(ctx, e.wt, owner); err != nil {
+		e.t.Fatal(err)
+	}
+	if _, _, err := e.eng.Attach(ctx, e.wt, owner); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
 // TestDisplacedResume: a session resumed after another conversation
-// took its checkout over stays unbound, saying how to go on recorded;
-// it never records in the new conversation's thread.
+// took its checkout over, which then changed hands by hand, stays
+// unbound, saying how to go on recorded; it never records in the new
+// conversation's thread.
 func TestDisplacedResume(t *testing.T) {
 	e := newEnv(t)
 	e.start("s1")
@@ -208,11 +224,13 @@ func TestDisplacedResume(t *testing.T) {
 	nw := e.owner()
 	e.stop("s2", "done too")
 	e.hook(map[string]any{"hook_event_name": SessionEnd, "session_id": "s2", "reason": "other"})
+	rehandle(e)
 
 	p1 := proc1
 	e.agent = &p1
 	out, _ := e.hook(map[string]any{"hook_event_name": SessionStart, "session_id": "s1", "source": "resume"})
-	if out == nil || !strings.Contains(out.SystemMessage, "no longer owns this checkout") || !strings.Contains(out.SystemMessage, nw) {
+	if out == nil || !strings.Contains(out.SystemMessage, "no longer owns this checkout") || !strings.Contains(out.SystemMessage, nw) ||
+		!strings.Contains(out.SystemMessage, "by hand") {
 		t.Fatalf("resume: %+v", out)
 	}
 	if s := e.session("s1"); s.Thread != old || s.Lease != nil || s.Unbound == "" {
@@ -382,6 +400,7 @@ func TestDisplacedAdvice(t *testing.T) {
 	e.start("s2")
 	e.prompt("s2", "second")
 	e.hook(map[string]any{"hook_event_name": SessionEnd, "session_id": "s2", "reason": "other"})
+	rehandle(e)
 	out, _ := e.hook(map[string]any{"hook_event_name": SessionStart, "session_id": "s1", "source": "resume"})
 	evs := e.events(old)
 	at := evs[len(evs)-1].Seq - 1
