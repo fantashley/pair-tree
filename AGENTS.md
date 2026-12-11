@@ -76,7 +76,8 @@ only) after a fetch,
 when turned on per project and machine (`remote auto`, #92, done; off by
 default), and a pull streams its downloads through a staging folder
 (#80, done), and push, pull and status read local history's records on
-demand (#101, done). The rest are
+demand (#101, done), and a remote can be limited to chosen projects
+(`remote add --only-project`, `remote projects`, #103, done). The rest are
 follow-up issues: other backends #84, remote gc and
 delete propagation #79,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
@@ -1952,6 +1953,53 @@ On-demand local history (#101), `internal/engine/remote.go`; DESIGN.md,
   with 48 MiB of local events; an append after the snapshot; a batch
   replaced, cut or removed before upload; a log cut while the ownership
   index reads it), `TestLogReadRange`.
+
+Restricted remotes (#103), `internal/engine/remote_scope.go`; CLI
+`remote add --only-project REF`, `remote projects NAME
+[--only-project REF]... [--unrestricted] [--discard-intent]`;
+DESIGN.md, "Restricted remotes":
+
+* `RemoteConfig.Projects` (`projects`, sorted, never empty; unset is
+  unrestricted and changes nothing anywhere); `RemoteAdd(ctx, name,
+  target, only...)`, `checkProjectList`. `e.RemoteProjects(ctx, name,
+  RemoteProjectsOptions{Projects, Unrestricted, DiscardIntent})` →
+  `RemoteProjectsResult{Projects, Intent, Gen, AutoOff}` under the
+  remote's lock: refuses a pull journal naming it (`ErrPullPendingHere`)
+  and a live push intent (`ErrPushIntentHere`) unless `DiscardIntent`
+  (finished if its generation is on the remote, else removed); removes
+  dropped projects' auto mappings first (`autoOffExcept`), then writes
+  the list. Steps `remote-projects-intent`, `remote-projects-auto`.
+* `remoteScope` (`newScope(c, db, nv)`, nil when unrestricted):
+  `check(k)` → `scopeVerdict{in, why, complete}`; a thread's
+  (`thread`, `threadIn`, `tie`) are the projects of every worktree
+  `tiedTo` its events (any `worktree`, `heads`, `detached`, `left`),
+  owned by it (either side's docs) or shared, and its parent must be in
+  scope too (cycles and unknowns fail closed). `more` adds remote
+  events not here (pull: `eachRemoteTie` over staged batches, asking
+  `need`; push and status: `allHere`, push `strict`, so an incomplete
+  verdict is out, naming `lackingFrom`). A pull defers what it can't
+  place yet (`publication.deferred`: roots, references, forks) to the
+  round after its downloads, and checks named objects the remote
+  doesn't have too. `selection(remoteToo)` is `--all` (listed projects plus
+  optional thread roots, `optional`).
+* Selections: `selectPush(…, scope)`, `selectPull(…, opts, extra)`
+  (`PullOptions.scoped`/`optional`, set by `RemotePull`, which also
+  caps `Allow` at the list); `scopeRoots`, `scopeRefer` (before
+  coverage; a `refCredit` to an out-of-scope thread is withheld,
+  `publication.withheld`, if the other side holds no other history of
+  it, else refused), `scopeCheck` (every object once closed);
+  `refTie` (push: a published thread's shares and every worktree its
+  whole log names; pull: new events), `refParent`, `refRevert` (were
+  `refCredit`). `RemoteRefusal.OutOfScope`; `PushResult.Withheld`,
+  `PullResult.Withheld`; pull's `scopedForks` (whole pull: the remote's
+  forks of what it brings in); `checkAllowed(…, scope)` checks docs and
+  thread logs too, forks as what they fork.
+* Auto: `configureLocked` refuses a project off the list
+  (`ErrNotAllowed`), `AutoUsable` says why (`scopeNote`), and
+  `autoSession` makes it `ErrAutoStale`. `RemoteStatusResult.Projects`
+  / `LeftOut`.
+* Tests: `remote_scope_test.go` (`newScopeScene`: projects P and Q, a
+  guest edit of Q's thread in P; `guestEdit`), `TestRemoteProjectsCLI`.
 
 ## How to work
 

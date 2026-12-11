@@ -87,16 +87,20 @@ type RemoteRefusal struct {
 	// its references would publish (push) or bring in (pull), each with
 	// the chain that reached it.
 	Crossing []string `json:"crossing,omitempty"`
+	// OutOfScope are objects a restricted remote's list doesn't allow
+	// that the push or pull would need, each with why and the chain that
+	// reached it (docs/DESIGN.md, "Restricted remotes").
+	OutOfScope []string `json:"out_of_scope,omitempty"`
 }
 
 func (r *RemoteRefusal) empty() bool {
-	return len(r.Diverged)+len(r.Conflicts)+len(r.Busy)+len(r.Missing)+len(r.Damaged)+len(r.Crossing) == 0
+	return len(r.Diverged)+len(r.Conflicts)+len(r.Busy)+len(r.Missing)+len(r.Damaged)+len(r.Crossing)+len(r.OutOfScope) == 0
 }
 
 // onlyBusy reports whether the refusal is for busy objects alone, which
 // a later try may not meet.
 func (r *RemoteRefusal) onlyBusy() bool {
-	return len(r.Busy) > 0 && len(r.Diverged)+len(r.Conflicts)+len(r.Missing)+len(r.Damaged)+len(r.Crossing) == 0
+	return len(r.Busy) > 0 && len(r.Diverged)+len(r.Conflicts)+len(r.Missing)+len(r.Damaged)+len(r.Crossing)+len(r.OutOfScope) == 0
 }
 
 func (r *RemoteRefusal) Error() string {
@@ -112,6 +116,7 @@ func (r *RemoteRefusal) Error() string {
 	add("missing", r.Missing)
 	add("damaged", r.Damaged)
 	add("other projects' worktrees", r.Crossing)
+	add("outside the remote's projects", r.OutOfScope)
 	return fmt.Sprintf("remote %s %s; %s", r.Op, ErrRemoteRefused, strings.Join(parts, "; "))
 }
 
@@ -127,6 +132,10 @@ type RemoteConfig struct {
 	// come from Application Default Credentials when it is opened.
 	Bucket string `json:"bucket,omitempty"`
 	Prefix string `json:"prefix,omitempty"`
+	// Projects, if set, are the only projects whose history the remote
+	// takes and gives (docs/DESIGN.md, "Restricted remotes"); never
+	// empty. Unset, it is unrestricted.
+	Projects []string `json:"projects,omitempty"`
 }
 
 // Location returns where the remote is: its folder, or its gs:// URL.
@@ -659,7 +668,14 @@ var ErrRemoteOccupied = errors.New("holds objects but isn't a PairDB remote")
 // or a prefix with no objects under it, becomes a remote (its format is
 // written); one that is a remote already is used as it is; anything else
 // is refused.
-func (e *Engine) RemoteAdd(ctx context.Context, name, target string) (*RemoteConfig, error) {
+//
+// With only, the remote is limited to those projects (docs/DESIGN.md,
+// "Restricted remotes").
+func (e *Engine) RemoteAdd(ctx context.Context, name, target string, only ...string) (*RemoteConfig, error) {
+	projects, err := checkProjectList(only)
+	if err != nil {
+		return nil, err
+	}
 	unlock, err := e.s.LockRemote(ctx, name)
 	if err != nil {
 		return nil, err
@@ -684,6 +700,7 @@ func (e *Engine) RemoteAdd(ctx context.Context, name, target string) (*RemoteCon
 	} else if c, err = e.addFolder(ctx, name, target); err != nil {
 		return nil, err
 	}
+	c.Projects = projects
 	p, err := e.remoteFile(name, remoteConfigFile)
 	if err != nil {
 		return nil, err
@@ -813,6 +830,10 @@ func (e *Engine) autoSession(ctx context.Context, name string, a *AutoConsent) (
 		if err := a.Check(); err != nil {
 			unlock()
 			return nil, nil, nil, err
+		}
+		if note := scopeNote(c, a.Project); note != "" {
+			unlock()
+			return nil, nil, nil, fmt.Errorf("%w: %s", ErrAutoStale, note)
 		}
 	}
 	r, err := e.openRemote(ctx, c)

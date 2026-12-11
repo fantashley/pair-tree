@@ -41,6 +41,16 @@ type publication struct {
 	objs    map[string]bool
 	aliases map[string]bool
 	why     map[string]pubWhy
+	// withheld are the out-of-scope threads a restricted remote's
+	// credits leave as IDs, and the reference that named each.
+	withheld map[string]string
+	// scope is the restricted remote's, if any, and sel what its list
+	// made of an empty selection.
+	scope *remoteScope
+	sel   *PushSelection
+	// deferred counts the references and roots a pull left for a later
+	// round, their scope waiting on events still to download.
+	deferred int
 }
 
 // pubWhy is what brought an object into a publication: from the object
@@ -101,6 +111,16 @@ func (p *publication) inclusions() []PushInclusion {
 	return out
 }
 
+// withheldList lists the threads a restricted remote's credits left as
+// IDs.
+func (p *publication) withheldList() []PushInclusion {
+	var out []PushInclusion
+	for _, k := range slices.Sorted(mapsKeys(p.withheld)) {
+		out = append(out, PushInclusion{Key: k, Why: p.withheld[k]})
+	}
+	return out
+}
+
 // Kinds of reference (docs/DESIGN.md, "Push selections", References).
 type refKind int
 
@@ -109,6 +129,9 @@ const (
 	refOwnership                // always published with what refers to it
 	refCredit                   // a thread at an event
 	refHead                     // a worktree at a sequence
+	refTie                      // a restricted remote's: a worktree tied to a thread
+	refParent                   // a thread's parent at its event
+	refRevert                   // a revert's edit names its thread at its revert event
 )
 
 // selector computes a publication from a snapshot of PairDB and the
@@ -128,6 +151,7 @@ type selector struct {
 	// naming it that the remote doesn't hold.
 	changes map[string][]string
 	crossed map[string]bool // worktrees already refused as another project's
+	scope   *remoteScope    // a restricted remote's, else nil
 }
 
 // ProjectOfFolder returns the project of the repository around dir: its
@@ -145,14 +169,27 @@ func (e *Engine) ProjectOfFolder(ctx context.Context, dir string) (string, error
 	return id, err
 }
 
-// selectPush computes what sel publishes, as of the snapshot db.
-func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection) (*publication, error) {
+// selectPush computes what sel publishes, as of the snapshot db. On a
+// restricted remote (scope set) everything is what its list allows, and
+// every reference is checked against it.
+func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, scope *remoteScope) (*publication, error) {
+	var listed *PushSelection
+	if scope != nil && sel.everything() {
+		var err error
+		if sel, err = scope.selection(false); err != nil {
+			return nil, err
+		}
+		if sel.everything() {
+			return emptyPublication(scope), nil // nothing of the list here
+		}
+		listed = &sel
+	}
 	if sel.everything() {
 		return &publication{all: true}, nil
 	}
 	s := &selector{
-		e: e, db: db, view: view,
-		pub:     &publication{objs: map[string]bool{}, aliases: map[string]bool{}, why: map[string]pubWhy{}},
+		e: e, db: db, view: view, scope: scope,
+		pub:     emptyPublication(scope),
 		ref:     &RemoteRefusal{Op: "push"},
 		allowed: map[string]bool{},
 		reach:   map[string]int64{},
@@ -241,6 +278,12 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection) (*
 		rootWorktree(id)
 	}
 	slices.Sort(roots)
+	if scope != nil {
+		var err error
+		if roots, err = scopeRoots(scope, s.pub, roots, s.ref); err != nil {
+			return nil, err
+		}
+	}
 	s.queue = roots
 	for len(s.queue) > 0 {
 		k := s.queue[0]
@@ -249,10 +292,118 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection) (*
 			return nil, err
 		}
 	}
+	if scope != nil && s.ref.empty() {
+		if err := scopeCheck(scope, s.pub, s.ref, false); err != nil {
+			return nil, err
+		}
+	}
 	if !s.ref.empty() {
 		return nil, s.ref
 	}
+	s.pub.sel = listed
 	return s.pub, nil
+}
+
+// emptyPublication returns a selection's publication before its roots.
+func emptyPublication(scope *remoteScope) *publication {
+	return &publication{objs: map[string]bool{}, aliases: map[string]bool{}, why: map[string]pubWhy{}, withheld: map[string]string{}, scope: scope}
+}
+
+// scopeRoots checks a selection's roots against a restricted remote's
+// list: an optional one out of scope is dropped, any other refuses. One
+// whose verdict is provisional (pull: events not downloaded yet) is
+// left for a later round.
+func scopeRoots(scope *remoteScope, pub *publication, roots []string, ref *RemoteRefusal) ([]string, error) {
+	kept := roots[:0]
+	for _, k := range roots {
+		v, err := scope.check(k)
+		if err != nil {
+			return nil, err
+		}
+		if !v.complete {
+			pub.deferred++
+			delete(pub.objs, k)
+			continue
+		}
+		if v.in {
+			kept = append(kept, k)
+			continue
+		}
+		delete(pub.objs, k)
+		if kind, id, _ := parseObjectKey(k); kind == objThread && scope.optional[id] {
+			continue
+		}
+		ref.OutOfScope = append(ref.OutOfScope, fmt.Sprintf("%s (%s) ← selected", k, v.why))
+	}
+	return kept, nil
+}
+
+// scopeCheck checks every object of a publication against a restricted
+// remote's list once its closure is complete. With provisional, an
+// object whose verdict isn't complete passes (pull asks for more first);
+// otherwise it fails closed.
+func scopeCheck(scope *remoteScope, pub *publication, ref *RemoteRefusal, provisional bool) error {
+	for _, k := range slices.Sorted(mapsKeys(pub.objs)) {
+		v, err := scope.check(k)
+		if err != nil {
+			return err
+		}
+		if !v.in && (v.complete || !provisional) {
+			why := v.why
+			if why == "" {
+				why = "its scope isn't known yet"
+			}
+			ref.OutOfScope = append(ref.OutOfScope, fmt.Sprintf("%s (%s) ← %s", k, why, pub.chain(k)))
+		}
+	}
+	for _, p := range slices.Sorted(mapsKeys(pub.aliases)) {
+		if !scope.projects[p] {
+			ref.OutOfScope = append(ref.OutOfScope, fmt.Sprintf("%s (remote %s takes only %s)", aliasesKey(p), scope.remote, strings.Join(scope.list, ", ")))
+		}
+	}
+	return nil
+}
+
+// scopeRefer checks a reference to k against a restricted remote's list:
+// it returns false when the reference is settled (withheld, or refused
+// into ref) and mustn't be followed. same says whether the other side
+// holds no other history of k than this one up to the position named.
+func scopeRefer(scope *remoteScope, pub *publication, ref *RemoteRefusal, crossed map[string]bool, from, k string, kind refKind, desc string, same func() (bool, error)) (bool, error) {
+	v, err := scope.check(k)
+	if err != nil {
+		return false, err
+	}
+	if !v.complete {
+		// Pull: its scope waits on events still to download; follow it
+		// once they are here, not before (what it would bring could
+		// refuse a pull its scope settles otherwise).
+		pub.deferred++
+		return false, nil
+	}
+	if v.in {
+		return true, nil
+	}
+	if okind, _, _ := parseObjectKey(k); okind == objThread && kind == refCredit {
+		// A credit to an out-of-scope thread stays an ID, unless the
+		// other side holds it with another history: there the ID and
+		// event would name another conversation's turn.
+		ok, err := same()
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			if _, ok := pub.withheld[k]; !ok {
+				pub.withheld[k] = desc + " ← " + pub.chain(from)
+			}
+			return false, nil
+		}
+		v.why += "; the other side holds it with another history, so the credit can't stay an ID"
+	}
+	if !crossed[k] {
+		crossed[k] = true
+		ref.OutOfScope = append(ref.OutOfScope, fmt.Sprintf("%s (%s) ← %s ← %s", k, v.why, desc, pub.chain(from)))
+	}
+	return false, nil
 }
 
 // remoteReach returns the highest record sequence of the log lk the
@@ -316,6 +467,17 @@ func (s *selector) refer(from, k string, pos int64, kind refKind, desc string) e
 			s.ref.Missing = append(s.ref.Missing, fmt.Sprintf("%s (%s, gone here)", k, desc))
 		}
 		return nil // it stays an ID
+	}
+	if s.scope != nil {
+		same := func() (bool, error) {
+			if _, onRemote := s.view.Docs[k]; !onRemote {
+				return true, nil
+			}
+			return s.covered(k, pos)
+		}
+		if ok, err := scopeRefer(s.scope, s.pub, s.ref, s.crossed, from, k, kind, desc, same); err != nil || !ok {
+			return err
+		}
 	}
 	if kind != refOwnership {
 		ok, err := s.covered(k, pos)
@@ -473,7 +635,7 @@ func (s *selector) followWorktree(k, id string) error {
 			if r.Event != nil {
 				ev = *r.Event
 			}
-			desc := fmt.Sprintf("a credit in %s seq %d", k, r.Seq)
+			desc, kind := fmt.Sprintf("a credit in %s seq %d", k, r.Seq), refCredit
 			if r.Origin == OriginRevert && len(r.Undo) == 0 {
 				// Restored files travel with the revert that
 				// restored them.
@@ -481,9 +643,9 @@ func (s *selector) followWorktree(k, id string) error {
 				if err != nil {
 					return err
 				}
-				ev, desc = max(ev, at), fmt.Sprintf("a revert in %s seq %d", k, r.Seq)
+				ev, desc, kind = max(ev, at), fmt.Sprintf("a revert in %s seq %d", k, r.Seq), refRevert
 			}
-			if err := s.refer(k, threadKey(r.Thread), ev, refCredit, desc); err != nil {
+			if err := s.refer(k, threadKey(r.Thread), ev, kind, desc); err != nil {
 				return err
 			}
 		}
@@ -493,10 +655,37 @@ func (s *selector) followWorktree(k, id string) error {
 
 func (s *selector) followThread(k, id string) error {
 	t := s.db.threads[id]
-	if _, _, changed, err := s.docChanged(k); err != nil {
+	_, _, changed, err := s.docChanged(k)
+	if err != nil {
 		return err
-	} else if changed && t.Parent != nil {
-		if err := s.refer(k, threadKey(t.Parent.Thread), t.Parent.Event, refCredit, "the parent of "+k); err != nil {
+	}
+	if (changed || s.scope != nil) && t.Parent != nil {
+		if err := s.refer(k, threadKey(t.Parent.Thread), t.Parent.Event, refParent, "the parent of "+k); err != nil {
+			return err
+		}
+	}
+	if s.scope != nil {
+		// What places the thread on a restricted remote goes with it,
+		// so the other side can tell its scope: its shares, and every
+		// worktree its whole log names.
+		for _, w := range t.Shares {
+			if err := s.refer(k, worktreeKey(w), 0, refTie, "a share of "+k); err != nil {
+				return err
+			}
+		}
+		err := eachRecord(s.db.logs[k], func(raw json.RawMessage) error {
+			var ev Event
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				return fmt.Errorf("%s: %w", k, err)
+			}
+			for _, w := range tiedTo(ev) {
+				if err := s.refer(k, worktreeKey(w), 0, refTie, fmt.Sprintf("a worktree %s event %d names", k, ev.Seq)); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
 			return err
 		}
 	}

@@ -30,15 +30,16 @@ the same thread or worktree between a push and a pull diverge: pull
 refuses, naming what diverged, and both histories stay as they were.
 See docs/DESIGN.md, "Remotes".`,
 	}
-	cmd.AddCommand(a.remoteAddCommand(), a.remoteListCommand(), a.remoteRemoveCommand(),
+	cmd.AddCommand(a.remoteAddCommand(), a.remoteListCommand(), a.remoteRemoveCommand(), a.remoteProjectsCommand(),
 		a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand(), a.remoteAutoCommand(), a.remoteAutoRunCommand())
 	return cmd
 }
 
 func (a *app) remoteAddCommand() *cobra.Command {
 	var kind string
+	var only []string
 	cmd := &cobra.Command{
-		Use:   "add NAME DIR|gs://BUCKET[/PREFIX]",
+		Use:   "add NAME DIR|gs://BUCKET[/PREFIX] [--only-project REF]...",
 		Short: "Add a folder or Google Cloud Storage remote",
 		Long: `Add a remote named NAME.
 
@@ -54,7 +55,13 @@ application-default login, GOOGLE_APPLICATION_CREDENTIALS, or the
 metadata server) and are never stored in PairDB; the principal needs to
 create, read and list objects in the bucket.
 
-The kind follows from the target; --kind, if given, must agree.`,
+The kind follows from the target; --kind, if given, must agree.
+
+--only-project REF (repeatable; a project ID or a folder in a clone of
+it) limits the remote to those projects: no push sends, and no pull
+takes, another project's history, nor a thread tied to another project.
+The list is kept on this machine only; change it with pair-tree remote
+projects.`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if got := engine.RemoteKindOf(args[1]); kind != "" && kind != got {
@@ -67,7 +74,11 @@ The kind follows from the target; --kind, if given, must agree.`,
 					return fmt.Errorf("unknown --kind %q (folder or gcs)", kind)
 				}
 			}
-			c, err := a.eng.RemoteAdd(cmd.Context(), args[0], args[1])
+			projects, err := a.projectRefs(cmd, only)
+			if err != nil {
+				return err
+			}
+			c, err := a.eng.RemoteAdd(cmd.Context(), args[0], args[1], projects...)
 			if err != nil {
 				return err
 			}
@@ -75,10 +86,110 @@ The kind follows from the target; --kind, if given, must agree.`,
 				return a.printJSON(c)
 			}
 			fmt.Fprintf(a.stdout, "added remote %s at %s\n", c.Name, c.Location())
+			if len(c.Projects) > 0 {
+				fmt.Fprintf(a.stdout, "limited to %s\n", strings.Join(c.Projects, ", "))
+			}
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&kind, "kind", "", "the kind of remote: folder or gcs")
+	cmd.Flags().StringArrayVar(&only, "only-project", nil, "limit the remote to a project (`REF`: an ID or a folder); repeatable")
+	return cmd
+}
+
+// projectRefs resolves a list of --only-project values.
+func (a *app) projectRefs(cmd *cobra.Command, refs []string) ([]string, error) {
+	var out []string
+	for _, ref := range refs {
+		id, err := a.projectRef(cmd, ref)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func (a *app) remoteProjectsCommand() *cobra.Command {
+	var only []string
+	var opts engine.RemoteProjectsOptions
+	cmd := &cobra.Command{
+		Use:   "projects NAME [--only-project REF]... [--unrestricted] [--discard-intent]",
+		Short: "Show or change the projects a remote is limited to",
+		Long: `With no flag, print the projects the remote NAME is limited to.
+
+--only-project REF (repeatable; a project ID or a folder in a clone of
+it) replaces the list; --unrestricted removes it, so the remote takes
+every project's history again. A restricted remote's push and pull carry
+only the listed projects' worktrees and commit aliases, and the threads
+tied to them alone (see docs/DESIGN.md, "Restricted remotes").
+
+The change waits for a push or pull of the remote in flight, and refuses
+while an interrupted pull from it is unfinished (run pair-tree remote
+pull). An interrupted push, planned under the old list, refuses it too,
+unless --discard-intent: then the push is recorded if its generation is
+on the remote already, else dropped, publishing nothing (what it had
+uploaded stays on the remote, unused).
+
+Narrowing the list deletes nothing, here or on the remote; it turns off
+the automatic push and pull of the projects it drops (pair-tree remote
+auto sets one up again).`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			name := args[0]
+			if len(only) == 0 && !opts.Unrestricted {
+				if opts.DiscardIntent {
+					return errors.New("--discard-intent goes with a change: --only-project or --unrestricted")
+				}
+				c, err := a.eng.Remote(name)
+				if err != nil {
+					return err
+				}
+				if a.json {
+					return a.printJSON(map[string]any{"remote": name, "projects": c.Projects})
+				}
+				if len(c.Projects) == 0 {
+					fmt.Fprintf(a.stdout, "remote %s is unrestricted\n", name)
+				}
+				for _, p := range c.Projects {
+					fmt.Fprintln(a.stdout, p)
+				}
+				return nil
+			}
+			if len(only) > 0 && opts.Unrestricted {
+				return errors.New("--only-project and --unrestricted don't go together")
+			}
+			var err error
+			if opts.Projects, err = a.projectRefs(cmd, only); err != nil {
+				return err
+			}
+			res, err := a.eng.RemoteProjects(cmd.Context(), name, opts)
+			if err != nil {
+				return err
+			}
+			if a.json {
+				return a.printJSON(res)
+			}
+			switch res.Intent {
+			case "published":
+				fmt.Fprintf(a.stdout, "the interrupted push was on the remote already: recorded as generation %d\n", res.Gen)
+			case "discarded":
+				fmt.Fprintln(a.stdout, "discarded the interrupted push, publishing nothing")
+			}
+			for _, p := range res.AutoOff {
+				fmt.Fprintf(a.stdout, "turned off automatic push and pull of %s\n", p)
+			}
+			if len(res.Projects) == 0 {
+				fmt.Fprintf(a.stdout, "remote %s is unrestricted\n", name)
+			} else {
+				fmt.Fprintf(a.stdout, "remote %s is limited to %s\n", name, strings.Join(res.Projects, ", "))
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringArrayVar(&only, "only-project", nil, "a project the remote is limited to (`REF`: an ID or a folder); repeatable")
+	cmd.Flags().BoolVar(&opts.Unrestricted, "unrestricted", false, "remove the list: every project's history")
+	cmd.Flags().BoolVar(&opts.DiscardIntent, "discard-intent", false, "settle an interrupted push first, dropping it unless already published")
 	return cmd
 }
 
@@ -99,7 +210,11 @@ func (a *app) remoteListCommand() *cobra.Command {
 				return a.printJSON(all)
 			}
 			for _, c := range all {
-				fmt.Fprintf(a.stdout, "%s\t%s\t%s\n", c.Name, c.Kind, c.Location())
+				line := fmt.Sprintf("%s\t%s\t%s", c.Name, c.Kind, c.Location())
+				if len(c.Projects) > 0 {
+					line += "\tprojects: " + strings.Join(c.Projects, ", ")
+				}
+				fmt.Fprintln(a.stdout, line)
 			}
 			return nil
 		},
@@ -202,6 +317,7 @@ the remote.`,
 					fmt.Fprintf(a.stdout, "  %s: %s\n", in.Key, in.Why)
 				}
 			}
+			a.printWithheld(res.Withheld)
 			return nil
 		},
 	}
@@ -357,6 +473,7 @@ Objects are downloaded --jobs at a time (16 by default).`,
 			}
 			if res.UpToDate {
 				fmt.Fprintf(a.stdout, "%s has nothing new (generation %d)\n", name, res.Gen)
+				a.printWithheld(res.Withheld)
 				return nil
 			}
 			defer func() {
@@ -365,6 +482,7 @@ Objects are downloaded --jobs at a time (16 by default).`,
 						fmt.Fprintf(a.stdout, "  %s: %s\n", in.Key, in.Why)
 					}
 				}
+				a.printWithheld(res.Withheld)
 			}()
 			verb := "pulled"
 			if res.DryRun {
@@ -445,6 +563,9 @@ remote and writes nothing.`,
 			if res.Pending != "" {
 				fmt.Fprintf(a.stdout, "an interrupted pull from %s: run pair-tree remote pull\n", res.Pending)
 			}
+			if len(res.Projects) > 0 {
+				fmt.Fprintf(a.stdout, "limited to %s; %d %s left out\n", strings.Join(res.Projects, ", "), res.LeftOut, plural(res.LeftOut, "object", "objects"))
+			}
 			if res.Staged > 0 {
 				fmt.Fprintf(a.stdout, "staged: %d %s (%s) an unfinished pull downloaded; the next pull uses them\n", res.Staged, plural(res.Staged, "object", "objects"), sizeString(res.StagedBytes))
 			}
@@ -488,7 +609,7 @@ func (a *app) remoteError(err error) error {
 	for _, g := range []struct {
 		what  string
 		items []string
-	}{{"diverged", ref.Diverged}, {"conflicting field", ref.Conflicts}, {"busy", ref.Busy}, {"missing", ref.Missing}, {"damaged", ref.Damaged}, {"another project's worktree", ref.Crossing}} {
+	}{{"diverged", ref.Diverged}, {"conflicting field", ref.Conflicts}, {"busy", ref.Busy}, {"missing", ref.Missing}, {"damaged", ref.Damaged}, {"another project's worktree", ref.Crossing}, {"out of the remote's projects", ref.OutOfScope}} {
 		for _, it := range slices.Compact(slices.Sorted(slices.Values(g.items))) {
 			a.diag("  %s: %s", g.what, it)
 		}
@@ -500,6 +621,9 @@ func (a *app) remoteError(err error) error {
 		}
 		a.diag("add that project (--project=ID) or worktree (--worktree W) to the selection to %s", verb)
 	}
+	if len(ref.OutOfScope) > 0 {
+		a.diag("the remote is limited to its projects (pair-tree remote projects NAME): leave these out of the selection, or change the list")
+	}
 	if ref.Op == "pull" && len(ref.Diverged) > 0 {
 		a.diag("pair-tree remote pull --fork keeps both lines: this machine's becomes forks")
 	}
@@ -507,4 +631,12 @@ func (a *app) remoteError(err error) error {
 		a.diag("settle fields with --ours SPEC or --theirs SPEC (an owner or epoch with --fork)")
 	}
 	return quietError{err}
+}
+
+// printWithheld lists the threads a restricted remote's credits left as
+// IDs.
+func (a *app) printWithheld(ws []engine.PushInclusion) {
+	for _, w := range ws {
+		fmt.Fprintf(a.stdout, "withheld, out of the remote's projects: %s (%s)\n", w.Key, w.Why)
+	}
 }

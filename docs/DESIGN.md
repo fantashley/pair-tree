@@ -4543,6 +4543,15 @@ ever, is out of scope. Guest edits tie nothing: a work thread whose
 session edited the dotfiles as a guest stays a work thread; its guest
 edits live in the dotfiles worktree's log, crediting it.
 
+Push's scope check reads no remote events: a thread whose remote log
+has events this machine doesn't (or one forked from such a thread) is
+treated as out of scope, failing closed. Selecting it, or any
+reference to it but a credit, refuses with advice to pull first; a
+credit to it stays an ID when the remote holds the thread covering
+the credited event, as for any out-of-scope thread. Pull downloads
+what it needs to place a thread before it follows anything that thread
+would bring.
+
 This scopes recorded objects by where they came from: it can't tell
 that a person pasted work material into an in-scope conversation.
 
@@ -4604,8 +4613,11 @@ blob.
 
 A restricted pull is always a selected pull ([Pull
 selections](#pull-selections)): the list acts as the automatic pull's
-`Allow` does, as a ceiling (an automatic pull's own `Allow`, its
-mapping's project unless `--pull-all`, stays, within the list), the receipt's `read` moves and its `gen` doesn't, and other
+`Allow` does, as a ceiling on what a selection's roots allow
+(`--project=P` on a remote listing P and Q still crosses into Q as it
+would elsewhere; an automatic pull's own `Allow`, its mapping's project
+unless `--pull-all`, stays, within the list); a whole pull allows the
+list. The receipt's `read` moves and its `gen` doesn't, and other
 projects' history on the remote is left there, neither brought in nor
 refused. To tell a remote thread's scope, pull reads its batches past
 the common prefix with the local log into the staging folder, as

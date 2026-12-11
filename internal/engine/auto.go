@@ -246,7 +246,7 @@ func (e *Engine) AutoUsable(m *AutoMapping) string {
 	if c.Kind != m.RemoteKind || c.Location() != m.RemoteLocation {
 		return fmt.Sprintf("remote %s is now %s, not %s, which the mapping was set up for: run pair-tree remote auto again", m.Remote, c.Location(), m.RemoteLocation)
 	}
-	return ""
+	return scopeNote(c, m.Project)
 }
 
 // AutoOptions are AutoConfigure's options.
@@ -347,6 +347,17 @@ func (e *Engine) configureLocked(ctx context.Context, project string, old, m *Au
 	}
 	if (cur == nil) != (old == nil) || cur != nil && cur.ID != old.ID {
 		return false, nil
+	}
+	if m != nil {
+		// A restricted remote takes a mapping only for a project on its
+		// list, checked under its lock.
+		c, err := e.Remote(m.Remote)
+		if err != nil {
+			return false, err
+		}
+		if note := scopeNote(c, project); note != "" {
+			return false, fmt.Errorf("%w: %s", ErrNotAllowed, note)
+		}
 	}
 	p, err := e.autoPath(project, autoMappingFile)
 	if err != nil {

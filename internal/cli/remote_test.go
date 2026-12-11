@@ -191,3 +191,78 @@ func TestRemotePullSelectionCLI(t *testing.T) {
 		t.Fatalf("status after a whole pull:\n%s", out)
 	}
 }
+
+// TestRemoteProjectsCLI limits a remote to one project: push --all sends
+// only that project's history, naming another refuses, and the list can
+// be printed, changed and removed.
+func TestRemoteProjectsCLI(t *testing.T) {
+	gittest.Setup(t)
+	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "home"))
+	rp, rq := repo(t), repo(t)
+	rp.Git("remote", "add", "origin", "https://example.com/me/dotfiles.git")
+	rq.Git("remote", "add", "origin", "https://example.com/work/service.git")
+	out, _ := mustRun(t, "worktree", "create", rp.Dir)
+	wp := strings.TrimSpace(out)
+	mustRun(t, "thread", "create", "--title", "dotfiles", "--worktree", wp)
+	out, _ = mustRun(t, "worktree", "create", rq.Dir)
+	wq := strings.TrimSpace(out)
+	out, _ = mustRun(t, "thread", "create", "--title", "service", "--worktree", wq)
+	tq := strings.TrimSpace(out)
+	out, _ = mustRun(t, "--json", "worktree", "list")
+	var wts []struct {
+		ID      string `json:"id"`
+		Project string `json:"project"`
+	}
+	if err := json.Unmarshal([]byte(out), &wts); err != nil {
+		t.Fatalf("worktree list %s: %v", out, err)
+	}
+	var q string
+	for _, w := range wts {
+		if w.ID == wq {
+			q = w.Project
+		}
+	}
+	if q == "" {
+		t.Fatalf("no project for %s in %s", wq, out)
+	}
+
+	personal := filepath.Join(t.TempDir(), "personal")
+	out, _ = mustRun(t, "remote", "add", "personal", personal, "--only-project", rp.Dir)
+	if !strings.Contains(out, "limited to proj_") {
+		t.Fatalf("add: %s", out)
+	}
+	out, _ = mustRun(t, "remote", "list")
+	if !strings.Contains(out, "projects: proj_") {
+		t.Fatalf("list: %s", out)
+	}
+	mustFail(t, "out of the remote's projects", "remote", "push", "personal", "--project="+q)
+	mustFail(t, "out of the remote's projects", "remote", "push", "personal", "--thread", tq)
+	out, _ = mustRun(t, "remote", "push", "personal", "--all", "--dry-run")
+	if strings.Contains(out, wq) || strings.Contains(out, tq) || !strings.Contains(out, wp) {
+		t.Fatalf("dry run:\n%s", out)
+	}
+	mustRun(t, "remote", "push", "personal", "--all")
+	out, _ = mustRun(t, "remote", "status", "personal")
+	if !strings.Contains(out, "limited to") || !strings.Contains(out, "3 objects left out") {
+		t.Fatalf("status:\n%s", out)
+	}
+
+	out, _ = mustRun(t, "remote", "projects", "personal")
+	if strings.Count(out, "proj_") != 1 {
+		t.Fatalf("projects: %s", out)
+	}
+	mustFail(t, "don't go together", "remote", "projects", "personal", "--only-project", rp.Dir, "--unrestricted")
+	mustFail(t, "goes with a change", "remote", "projects", "personal", "--discard-intent")
+	out, _ = mustRun(t, "remote", "projects", "personal", "--only-project", rp.Dir, "--only-project="+q)
+	if !strings.Contains(out, "limited to") || strings.Count(out, "proj_") != 2 {
+		t.Fatalf("change: %s", out)
+	}
+	out, _ = mustRun(t, "remote", "projects", "personal", "--unrestricted")
+	if !strings.Contains(out, "is unrestricted") {
+		t.Fatalf("unrestricted: %s", out)
+	}
+	out, _ = mustRun(t, "remote", "list")
+	if strings.Contains(out, "projects:") {
+		t.Fatalf("list after: %s", out)
+	}
+}

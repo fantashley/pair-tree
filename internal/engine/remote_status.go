@@ -41,9 +41,15 @@ type RemoteStatusResult struct {
 	// Staged and StagedBytes are what the remote's staging folder holds:
 	// objects an unfinished pull downloaded, which the next pull uses
 	// (docs/DESIGN.md, "Staging").
-	Staged      int                  `json:"staged,omitempty"`
-	StagedBytes int64                `json:"staged_bytes,omitempty"`
-	Objects     []RemoteObjectStatus `json:"objects"`
+	Staged      int   `json:"staged,omitempty"`
+	StagedBytes int64 `json:"staged_bytes,omitempty"`
+	// Projects are the remote's list, if it is restricted; LeftOut
+	// counts the objects status left out as out of its scope, or whose
+	// scope it couldn't tell without downloading (docs/DESIGN.md,
+	// "Restricted remotes").
+	Projects []string             `json:"projects,omitempty"`
+	LeftOut  int                  `json:"left_out,omitempty"`
+	Objects  []RemoteObjectStatus `json:"objects"`
 }
 
 // Counts returns how many objects are in each state other than in sync.
@@ -106,7 +112,26 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 	for k := range view.Docs {
 		keys[k] = true
 	}
+	scope := newScope(c, db, view)
+	if scope != nil {
+		res.Projects = c.Projects
+		scope.more = func(t string, _ func(string)) (bool, error) {
+			// Only a thread whose remote events are all here can be
+			// told without downloading.
+			return allHere(db, view, t), nil
+		}
+	}
 	for _, k := range slices.Sorted(mapsKeys(keys)) {
+		if scope != nil {
+			v, err := scope.check(k)
+			if err != nil {
+				return nil, err
+			}
+			if !v.in || !v.complete {
+				res.LeftOut++
+				continue
+			}
+		}
 		o := RemoteObjectStatus{Key: k}
 		rem, onRemote := view.Docs[k]
 		local := db.has(k)

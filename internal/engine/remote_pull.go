@@ -38,6 +38,11 @@ type PullOptions struct {
 	// worktrees or alias logs of, instead of those its roots allow: an
 	// automatic pull's (its mapping's project), whatever else it selects.
 	Allow []string
+	// scoped is the restricted remote's configuration, and optional the
+	// roots its list adds only if in scope (docs/DESIGN.md, "Restricted
+	// remotes"); RemotePull sets them.
+	scoped   *RemoteConfig
+	optional map[string]bool
 }
 
 // PullResult is what a pull brought in (or, with DryRun, would).
@@ -67,6 +72,9 @@ type PullResult struct {
 	// project's diverged alias log: this machine's last record for each
 	// now decides (docs/DESIGN.md, "Diverged commit aliases").
 	Aliases []AliasOverlap `json:"aliases,omitempty"`
+	// Withheld are the threads a restricted remote's credits left as
+	// IDs, being out of its scope, and the reference that named each.
+	Withheld []PushInclusion `json:"withheld,omitempty"`
 	// Included lists a selection's objects and what brought each in
 	// (none for a whole pull).
 	Included []PushInclusion `json:"included,omitempty"`
@@ -222,6 +230,7 @@ type pullPlan struct {
 	settled  []string
 	aliases  []AliasOverlap
 	included []PushInclusion
+	withheld []PushInclusion
 }
 
 // nothing reports whether the plan writes nothing: no log, document,
@@ -292,7 +301,7 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 		}
 		res.Recovered = recovered
 	}
-	_, r, unlock, err := e.autoSession(ctx, name, opts.Auto)
+	c, r, unlock, err := e.autoSession(ctx, name, opts.Auto)
 	if err != nil {
 		return nil, err
 	}
@@ -325,6 +334,46 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 		return nil, err
 	}
 	res.Gen = nv.Gen
+	if len(c.Projects) > 0 {
+		// A restricted remote's pull is always a selection, of what its
+		// list allows.
+		// The list caps what the pull allows: an automatic pull's own
+		// Allow within it, a selection's roots' projects within it
+		// (selectPull), a whole pull the list.
+		opts.scoped = c
+		if opts.Allow != nil {
+			allow := []string{}
+			for _, p := range opts.Allow {
+				if slices.Contains(c.Projects, p) {
+					allow = append(allow, p)
+				}
+			}
+			opts.Allow = allow
+		} else if opts.Select.everything() {
+			opts.Allow = c.Projects
+		}
+		if opts.Select.everything() {
+			db, err := e.readLocal()
+			if err != nil {
+				return nil, err
+			}
+			sc := newScope(c, db, nv)
+			if opts.Select, err = sc.selection(true); err != nil {
+				return nil, err
+			}
+			if opts.Select.everything() {
+				// Nothing of the list on either side.
+				res.UpToDate = true
+				if !opts.DryRun {
+					if err := e.upToDate(name, rec, nv, false); err != nil {
+						return nil, err
+					}
+				}
+				return res, nil
+			}
+			opts.optional = sc.optional
+		}
+	}
 	whole := opts.Select.everything()
 	// What the new generations touch: objects deleted here among them
 	// are listed as skipped.
@@ -408,7 +457,7 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 			}
 			if need.empty() {
 				if !whole && plan.nothing(rec) {
-					res.UpToDate, res.Included = true, plan.included
+					res.UpToDate, res.Included, res.Withheld = true, plan.included, plan.withheld
 					if !opts.DryRun {
 						if err := e.upToDate(name, rec, nv, false); err != nil {
 							return nil, err
@@ -467,7 +516,7 @@ func (e *Engine) pullHeld(ctx context.Context, ex *store.Locks, name string, nv 
 	if !need.empty() {
 		return false, nil
 	}
-	res.Included = plan.included
+	res.Included, res.Withheld = plan.included, plan.withheld
 	plan.journal.Auto = opts.Auto != nil
 	res.Appended, res.Imported, res.Docs, res.Skipped, res.Blobs = plan.appended, plan.imported, plan.docs, plan.skipped, len(plan.blobs)
 	res.Settled, res.Aliases = plan.settled, plan.aliases
@@ -861,7 +910,7 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 			return nil, nil, fmt.Errorf("pulling from %s: the selection kept growing", name)
 		}
 		if !whole {
-			if pub, allowed, err = e.selectPull(orig, nv, rec, idx, dl, need, opts.Select, opts.Allow, extra); err != nil {
+			if pub, allowed, err = e.selectPull(orig, nv, rec, idx, dl, need, opts, extra); err != nil {
 				return nil, nil, err
 			}
 			if !need.empty() {
@@ -934,7 +983,7 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 		db, plan.split = sp.db, sp
 	}
 	if pub != nil {
-		plan.included = pub.inclusions()
+		plan.included, plan.withheld = pub.inclusions(), pub.withheldList()
 		touched = map[string]bool{}
 		for k := range pub.objs {
 			touched[k] = true
@@ -1347,7 +1396,7 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 		return nil, nil, ref
 	}
 	if pub != nil {
-		if err := checkAllowed(j, orig, nv, allowed); err != nil {
+		if err := checkAllowed(j, orig, nv, allowed, pub.scope); err != nil {
 			return nil, nil, err
 		}
 	}

@@ -45,6 +45,9 @@ type PushResult struct {
 	// Blobs counts the blobs uploaded; Present those the remote had.
 	Blobs   int `json:"blobs"`
 	Present int `json:"present"`
+	// Withheld are the threads a restricted remote's credits left as
+	// IDs, being out of its scope, and the reference that named each.
+	Withheld []PushInclusion `json:"withheld,omitempty"`
 	// Included lists a selection's objects and what brought each in
 	// (none for --all).
 	Included []PushInclusion `json:"included,omitempty"`
@@ -79,7 +82,7 @@ func (e *Engine) RemotePush(ctx context.Context, name string, opts PushOptions) 
 }
 
 func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) (*PushResult, error) {
-	_, r, unlock, err := e.autoSession(ctx, name, opts.Auto)
+	c, r, unlock, err := e.autoSession(ctx, name, opts.Auto)
 	if err != nil {
 		return nil, err
 	}
@@ -88,6 +91,9 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 	if err != nil {
 		return nil, err
 	}
+	// A restricted remote's push is always a selection (docs/DESIGN.md,
+	// "Restricted remotes").
+	selected := !opts.Select.everything() || len(c.Projects) > 0
 	if a := opts.Auto; a != nil {
 		// An automatic push settles only its own project's automatic
 		// intent, under the same mapping.
@@ -114,7 +120,7 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 	}
 	res := &PushResult{Remote: name, Gen: view.Gen, DryRun: opts.DryRun}
 	var idx *ownerIndex
-	if !opts.Select.everything() {
+	if selected {
 		// Batches downloaded to index go to the remote's staging
 		// folder, where a later pull finds them.
 		st, err := e.openStage(name)
@@ -135,7 +141,16 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 	db, err := e.readLocal()
 	var pub *publication
 	if err == nil {
-		pub, err = e.selectPush(db, view, opts.Select)
+		scope := newScope(c, db, view)
+		if scope != nil {
+			// Push downloads no events: a thread the remote has events
+			// of that aren't here can't be placed, and fails closed.
+			scope.strict = true
+			scope.more = func(t string, _ func(string)) (bool, error) {
+				return allHere(db, view, t), nil
+			}
+		}
+		pub, err = e.selectPush(db, view, opts.Select, scope)
 	}
 	if err == nil {
 		err = e.checkPushable(db, pub)
@@ -147,10 +162,17 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 	if err != nil {
 		return nil, err
 	}
-	res.Included = pub.inclusions()
+	res.Included, res.Withheld = pub.inclusions(), pub.withheldList()
 
 	// 3. Compare: nothing it publishes over may be behind.
-	if err := e.checkNotBehind(db, view, rec, idx, opts.Select, pub); err != nil {
+	sel := opts.Select
+	if pub.sel != nil {
+		sel = *pub.sel
+	}
+	if !pub.all && len(pub.objs) == 0 {
+		// Nothing to publish (a restricted remote whose projects this
+		// machine doesn't have): nothing to compare.
+	} else if err := e.checkNotBehind(db, view, rec, idx, sel, pub); err != nil {
 		return nil, err
 	}
 	plan, err := e.planPush(db, view, rec, pub)

@@ -458,6 +458,7 @@ type pullSelector struct {
 	queue   []string
 	reach   map[string]int64
 	starts  map[string]bool
+	crossed map[string]bool // objects already refused as out of scope
 }
 
 // selectPull computes the pull set of sel, with extra objects joining
@@ -465,10 +466,56 @@ type pullSelector struct {
 // set (objs), the projects whose alias logs come (aliases) and why each
 // came. If need isn't empty afterwards the set isn't complete: download
 // it and select again.
-func (e *Engine) selectPull(db *localDB, nv *remoteView, rec *receipt, idx *ownerIndex, dl *pullStage, need *pullNeed, sel PushSelection, allow []string, extra map[string]string) (*publication, map[string]bool, error) {
+func (e *Engine) selectPull(db *localDB, nv *remoteView, rec *receipt, idx *ownerIndex, dl *pullStage, need *pullNeed, opts PullOptions, extra map[string]string) (*publication, map[string]bool, error) {
+	sel, allow := opts.Select, opts.Allow
 	rs, err := selectRoots(db, nv, idx, sel)
 	if err != nil {
 		return nil, nil, err
+	}
+	pub := emptyPublication(nil)
+	if opts.scoped != nil {
+		// A restricted remote's roots, and what a split adds, must be in
+		// scope; a thread's scope reads its remote events, staged.
+		sc := newScope(opts.scoped, db, nv)
+		sc.optional = opts.optional
+		sc.more = func(t string, add func(string)) (bool, error) {
+			return eachRemoteTie(db, nv, dl, need, t, add)
+		}
+		pub.scope = sc
+		ref := &RemoteRefusal{Op: "pull"}
+		// What the selection names explicitly must be in scope, on the
+		// remote or not (the roots keep only what the remote has).
+		var named []string
+		for _, p := range sel.Projects {
+			named = append(named, projectKey(p))
+		}
+		for _, t := range sel.Threads {
+			if !sc.optional[t] {
+				named = append(named, threadKey(t))
+			}
+		}
+		for _, w := range sel.Worktrees {
+			named = append(named, worktreeKey(w))
+		}
+		named = slices.DeleteFunc(slices.Compact(slices.Sorted(slices.Values(named))), func(k string) bool {
+			return slices.Contains(rs.keys, k)
+		})
+		if _, err := scopeRoots(sc, pub, named, ref); err != nil {
+			return nil, nil, err
+		}
+		if rs.keys, err = scopeRoots(sc, pub, rs.keys, ref); err != nil {
+			return nil, nil, err
+		}
+		var joins []string
+		for _, k := range slices.Sorted(mapsKeys(extra)) {
+			joins = append(joins, k)
+		}
+		if _, err := scopeRoots(sc, pub, joins, ref); err != nil {
+			return nil, nil, err
+		}
+		if !ref.empty() {
+			return nil, nil, ref
+		}
 	}
 	if allow != nil {
 		// Only these projects, whatever the roots are: a root of another
@@ -492,13 +539,23 @@ func (e *Engine) selectPull(db *localDB, nv *remoteView, rec *receipt, idx *owne
 			return nil, nil, &RemoteRefusal{Op: "pull", Crossing: crossing}
 		}
 	}
+	if pub.scope != nil {
+		// The remote's list caps what the selection allows.
+		for p := range rs.allowed {
+			if !pub.scope.projects[p] {
+				delete(rs.allowed, p)
+			}
+		}
+	}
+	pub.aliases = rs.aliases
 	s := &pullSelector{
 		e: e, db: db, nv: nv, rec: rec, idx: idx, dl: dl, need: need,
-		pub:     &publication{objs: map[string]bool{}, aliases: rs.aliases, why: map[string]pubWhy{}},
+		pub:     pub,
 		ref:     &RemoteRefusal{Op: "pull"},
 		allowed: rs.allowed,
 		reach:   map[string]int64{},
 		starts:  map[string]bool{},
+		crossed: map[string]bool{},
 	}
 	for _, k := range rs.keys {
 		s.pub.objs[k] = true
@@ -515,10 +572,34 @@ func (e *Engine) selectPull(db *localDB, nv *remoteView, rec *receipt, idx *owne
 		s.pub.why[k] = pubWhy{from: k, ref: extra[k]}
 		s.queue = append(s.queue, k)
 	}
-	for len(s.queue) > 0 {
-		k := s.queue[0]
-		s.queue = s.queue[1:]
-		if err := s.follow(k); err != nil {
+	for {
+		for len(s.queue) > 0 {
+			k := s.queue[0]
+			s.queue = s.queue[1:]
+			if err := s.follow(k); err != nil {
+				return nil, nil, err
+			}
+		}
+		if opts.optional == nil {
+			break
+		}
+		// A restricted remote's whole pull: the forks of the threads it
+		// brings in come too, if in scope.
+		forks, err := s.scopedForks()
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(forks) == 0 {
+			break
+		}
+	}
+	if pub.scope != nil && s.ref.empty() && need.empty() {
+		if pub.deferred > 0 {
+			// Every deferral asks for downloads; none left means a
+			// verdict that can't settle: fail closed.
+			return nil, nil, fmt.Errorf("pulling: the scope of %d objects couldn't be told", pub.deferred)
+		}
+		if err := scopeCheck(pub.scope, pub, s.ref, false); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -526,6 +607,41 @@ func (e *Engine) selectPull(db *localDB, nv *remoteView, rec *receipt, idx *owne
 		return nil, nil, s.ref
 	}
 	return s.pub, s.allowed, nil
+}
+
+// eachRemoteTie adds the worktrees the remote's events of thread t past
+// the common prefix with the local log tie it to, reading staged batches
+// and asking for the rest in need; it returns false while some aren't
+// staged.
+func eachRemoteTie(db *localDB, nv *remoteView, dl *pullStage, need *pullNeed, t string, add func(string)) (bool, error) {
+	k := threadKey(t)
+	rem := nv.Logs[k]
+	c := 0
+	if db.has(k) {
+		c = commonPrefix(db.logs[k], rem)
+	}
+	complete := true
+	for _, b := range rem[c:] {
+		recs, have, err := dl.batch(b.ID, b.SHA)
+		if err != nil {
+			return false, err
+		}
+		if !have {
+			need.batches[batchKey(k, b.ID)] = b.SHA
+			complete = false
+			continue
+		}
+		for _, raw := range recs {
+			var ev Event
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				return false, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
+			}
+			for _, w := range tiedTo(ev) {
+				add(w)
+			}
+		}
+	}
+	return complete, nil
 }
 
 // eachNew calls fn with each of the remote's records of log lk past its
@@ -660,7 +776,23 @@ func (s *pullSelector) refer(from, k string, pos int64, kind refKind, desc strin
 		if _, agreed := s.rec.Agreed[k]; agreed && kind != refReplay {
 			return nil // deleted here: it stays an ID
 		}
-	} else {
+	}
+	if s.pub.scope != nil {
+		same := func() (bool, error) {
+			if !s.db.has(k) {
+				return true, nil // not here, or deleted here: it stays an ID
+			}
+			if pos == atRemoteEnd {
+				return s.atEnd(k)
+			}
+			r, err := s.localReach(k)
+			return r >= pos, err
+		}
+		if ok, err := scopeRefer(s.pub.scope, s.pub, s.ref, s.crossed, from, k, kind, desc, same); err != nil || !ok {
+			return err
+		}
+	}
+	if s.db.has(k) {
 		var covered bool
 		switch {
 		case kind == refOwnership:
@@ -775,13 +907,13 @@ func (s *pullSelector) followWorktree(k, id string) error {
 			if r.Event != nil {
 				ev = *r.Event
 			}
-			desc := fmt.Sprintf("a credit in %s seq %d", k, r.Seq)
+			desc, kind := fmt.Sprintf("a credit in %s seq %d", k, r.Seq), refCredit
 			if r.Origin == OriginRevert && len(r.Undo) == 0 {
 				// Restored files travel with the revert that restored
 				// them, which only the thread's events can place.
-				ev, desc = atRemoteEnd, fmt.Sprintf("a revert in %s seq %d", k, r.Seq)
+				ev, desc, kind = atRemoteEnd, fmt.Sprintf("a revert in %s seq %d", k, r.Seq), refRevert
 			}
-			if err := s.refer(k, threadKey(r.Thread), ev, refCredit, desc); err != nil {
+			if err := s.refer(k, threadKey(r.Thread), ev, kind, desc); err != nil {
 				return err
 			}
 		}
@@ -799,8 +931,16 @@ func (s *pullSelector) followThread(k, id string) error {
 			return fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
 		}
 		if t.Parent != nil {
-			if err := s.refer(k, threadKey(t.Parent.Thread), t.Parent.Event, refCredit, "the parent of "+k); err != nil {
+			if err := s.refer(k, threadKey(t.Parent.Thread), t.Parent.Event, refParent, "the parent of "+k); err != nil {
 				return err
+			}
+		}
+		if s.pub.scope != nil {
+			// What places the thread on a restricted remote comes with it.
+			for _, w := range t.Shares {
+				if err := s.refer(k, worktreeKey(w), 0, refTie, "a share of "+k); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -818,6 +958,13 @@ func (s *pullSelector) followThread(k, id string) error {
 		if ev.Worktree != "" && ev.Head != nil {
 			if err := s.refer(k, worktreeKey(ev.Worktree), *ev.Head, refHead, "the head of "+at); err != nil {
 				return err
+			}
+		}
+		if s.pub.scope != nil {
+			for _, w := range tiedTo(ev) {
+				if err := s.refer(k, worktreeKey(w), 0, refTie, "a worktree "+at+" names"); err != nil {
+					return err
+				}
 			}
 		}
 		for _, w := range ownedBy(ev) {
@@ -868,13 +1015,34 @@ func (s *pullSelector) followProject(k, id string) error {
 // checkAllowed refuses a selected pull's journal that writes a worktree
 // or alias log of a project the selection doesn't allow: what a split
 // requires there (a fork, a follower, a rewrite) is never dropped.
-func checkAllowed(j *pullJournal, db *localDB, nv *remoteView, allowed map[string]bool) error {
+func checkAllowed(j *pullJournal, db *localDB, nv *remoteView, allowed map[string]bool, scope *remoteScope) error {
 	out := map[string]bool{}
+	// A fork is checked as the object it forks.
+	forkOf := map[string]string{}
+	for _, f := range j.Forks {
+		forkOf[f.Key] = f.From
+	}
+	var serr error
 	check := func(k string) {
+		if from, ok := forkOf[k]; ok {
+			k = from
+		}
 		kind, id, err := parseObjectKey(k)
 		if err != nil {
 			out[k] = true
 			return
+		}
+		if scope != nil {
+			// A restricted remote's: every object written, threads
+			// included, must be in scope, its verdict complete.
+			v, err := scope.check(k)
+			if err != nil {
+				serr = err
+				return
+			}
+			if !v.in || !v.complete {
+				out[k] = true
+			}
 		}
 		switch kind {
 		case objProject:
@@ -900,12 +1068,24 @@ func checkAllowed(j *pullJournal, db *localDB, nv *remoteView, allowed map[strin
 	for _, f := range j.Forks {
 		check(f.From)
 	}
+	if scope != nil {
+		for _, d := range j.Docs {
+			check(d.Key)
+		}
+	}
+	if serr != nil {
+		return serr
+	}
 	if len(out) == 0 {
 		return nil
 	}
 	ref := &RemoteRefusal{Op: "pull"}
 	for _, k := range slices.Sorted(mapsKeys(out)) {
-		ref.Crossing = append(ref.Crossing, k+" (a write the pull requires)")
+		if scope != nil {
+			ref.OutOfScope = append(ref.OutOfScope, k+" (a write the pull requires)")
+		} else {
+			ref.Crossing = append(ref.Crossing, k+" (a write the pull requires)")
+		}
 	}
 	return ref
 }
@@ -948,4 +1128,39 @@ func (e *Engine) checkNotBehind(db *localDB, nv *remoteView, rec *receipt, idx *
 		return nil
 	}
 	return &RemoteBehindError{Keys: slices.Sorted(mapsKeys(out))}
+}
+
+// scopedForks adds to the pull set the remote's threads forked from a
+// thread in it, unless out of scope, and returns them.
+func (s *pullSelector) scopedForks() ([]string, error) {
+	var added []string
+	for _, k := range slices.Sorted(mapsKeys(s.nv.Docs)) {
+		kind, _, err := parseObjectKey(k)
+		if err != nil || kind != objThread || s.pub.objs[k] {
+			continue
+		}
+		var t Thread
+		if err := applyPortable(&t, s.nv.Docs[k], threadFields); err != nil {
+			return nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
+		}
+		if t.Parent == nil || !s.pub.objs[threadKey(t.Parent.Thread)] {
+			continue
+		}
+		v, err := s.pub.scope.check(k)
+		if err != nil {
+			return nil, err
+		}
+		if !v.complete {
+			s.pub.deferred++ // its events are asked for: next round
+			continue
+		}
+		if !v.in {
+			continue
+		}
+		s.pub.objs[k] = true
+		s.pub.why[k] = pubWhy{from: threadKey(t.Parent.Thread), ref: "a fork of " + threadKey(t.Parent.Thread)}
+		s.queue = append(s.queue, k)
+		added = append(added, k)
+	}
+	return added, nil
 }
