@@ -335,7 +335,7 @@ func (e *Engine) finishHandover(held *store.Locks, w *Worktree) error {
 			return err
 		}
 		msg := Event{Kind: EventMessage, Role: RoleUser, Author: h.Prompt.Author, Text: h.Prompt.Text,
-			Heads: Heads{w.ID: head}, Time: h.Prompt.Time, Batch: h.Prompt.Batch, Model: h.Prompt.Model}
+			Heads: Heads{w.ID: head}, Time: h.Prompt.Time, Batch: h.Prompt.Batch, Model: h.Prompt.Model, PromptID: h.Prompt.PromptID}
 		if err := e.appendOnce(held, h.To, false, &msg); err != nil {
 			return err
 		}
@@ -368,6 +368,7 @@ func (e *Engine) finishHandover(held *store.Locks, w *Worktree) error {
 		if s.Label == "" {
 			s.Label = titleFrom(h.Prompt.Text)
 		}
+		s.LabelNext = false
 		if err := e.SaveSession(s); err != nil {
 			return err
 		}

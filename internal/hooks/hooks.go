@@ -22,7 +22,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -745,6 +747,9 @@ func (h *handler) closeReplaced(held *store.Locks, thread, session string) error
 // that doesn't open a turn is only appended.
 func (h *handler) prompt(held *store.Locks, s *engine.Session, t *engine.Thread) error {
 	note := h.ev.Event == EventNotification
+	if err := h.fixLabel(s); err != nil {
+		return err
+	}
 	if note && !h.ev.OpensTurn {
 		return h.notification(held, s, t)
 	}
@@ -755,13 +760,13 @@ func (h *handler) prompt(held *store.Locks, s *engine.Session, t *engine.Thread)
 		return err
 	}
 	if strings.TrimSpace(h.ev.Text) == "" {
-		return nil
+		return h.taskStopped(held, s, t.ID)
 	}
 	busy, err := h.syncWhileBusy(held, s, t.ID)
 	if err != nil {
 		return err
 	}
-	msg := engine.MessageOptions{Role: engine.RoleUser, Text: h.ev.Text, Sync: !busy}
+	msg := engine.MessageOptions{Role: engine.RoleUser, Text: h.ev.Text, Sync: !busy, PromptID: h.ev.Turn}
 	if note {
 		// The agent wrote it, not the person: a system message, still
 		// syncing first as the person, since no turn was open.
@@ -777,13 +782,23 @@ func (h *handler) prompt(held *store.Locks, s *engine.Session, t *engine.Thread)
 	for _, f := range ap.Failed {
 		h.warn("%s", f)
 	}
+	// Once its text is decided (a report recorded since its last stop
+	// makes it a short note).
+	if err := h.taskStopped(held, s, t.ID); err != nil {
+		return err
+	}
 	if !note {
 		if err := h.eng.TitleFromPromptHeld(held, t.ID, h.ev.Text); err != nil {
 			return err
 		}
-		if s.Label == "" {
-			// The session's own conversation, for `session list`.
-			s.Label = engine.TitleFrom(h.ev.Text)
+		if s.LabelNext {
+			// The session's own conversation, for `session list`: its
+			// first prompt. A session bound before labels existed has
+			// none, and shows its thread's title.
+			if s.Label == "" {
+				s.Label = engine.TitleFrom(h.ev.Text)
+			}
+			s.LabelNext = false
 			if err := h.eng.SaveSession(s); err != nil {
 				return err
 			}
@@ -802,14 +817,56 @@ func (h *handler) prompt(held *store.Locks, s *engine.Session, t *engine.Thread)
 // system message by the agent, with no sync.
 func (h *handler) notification(held *store.Locks, s *engine.Session, t *engine.Thread) error {
 	if strings.TrimSpace(h.ev.Text) == "" {
-		return nil
+		return h.taskStopped(held, s, t.ID)
 	}
 	text, err := h.notificationText(t.ID, s)
 	if err != nil {
 		return err
 	}
-	_, err = h.eng.AppendMessageHeld(h.ctx, held, t.ID, engine.MessageOptions{Role: engine.RoleSystem, Author: h.agentName(), Text: text})
-	return err
+	if _, err = h.eng.AppendMessageHeld(h.ctx, held, t.ID, engine.MessageOptions{Role: engine.RoleSystem, Author: h.agentName(), Text: text}); err != nil {
+		return err
+	}
+	return h.taskStopped(held, s, t.ID)
+}
+
+// taskStopped marks the subagent a notification says has stopped (a
+// hand-back, or a task notification about it) stopped, if the thread
+// records it running: an agent can end a subagent without a
+// subagent.end.
+func (h *handler) taskStopped(held *store.Locks, s *engine.Session, thread string) error {
+	if !h.ev.Stopped || h.ev.Task == "" {
+		return nil
+	}
+	turn, err := h.eng.Turn(thread)
+	if err != nil {
+		return err
+	}
+	sa := turn.Subagent(h.ev.Task, s)
+	if sa == nil || !sa.Running() {
+		return nil
+	}
+	now := h.now()
+	sa.Stopped = &now
+	// A report recorded before it ran again is an earlier run's: not
+	// this stop's (a later hand-back is recorded in full).
+	sa.ReportBatch, sa.ReportSum = "", ""
+	turn.Subagents[h.ev.Task] = *sa
+	return h.eng.SaveTurnHeld(held, thread, turn)
+}
+
+// generatedLabel matches a session label an earlier Pairtree took from
+// a hand-back's or a task notification's first line.
+var generatedLabel = regexp.MustCompile(`^(<agent-message from="[^"]*">|<task-notification>)$`)
+
+// fixLabel clears a session label an earlier Pairtree took from a
+// hand-back or a task notification, so `session list` shows the
+// thread's title instead.
+func (h *handler) fixLabel(s *engine.Session) error {
+	if !generatedLabel.MatchString(s.Label) {
+		return nil
+	}
+	s.Label = ""
+	return h.eng.SaveSession(s)
 }
 
 // notificationText is what a notification is recorded as: its text, or,
@@ -834,6 +891,13 @@ func (h *handler) notificationText(thread string, s *engine.Session) (string, er
 		ev := evs[i]
 		if ev.Batch != sa.ReportBatch || ev.Subagent != task {
 			continue
+		}
+		if h.ev.Handback {
+			if strings.TrimSpace(ev.Text) != strings.TrimSpace(h.ev.Report) {
+				// Not the report recorded: in full.
+				return h.ev.Text, nil
+			}
+			return fmt.Sprintf("Hand-back from subagent %s. Its report is event %d.", task, ev.Seq), nil
 		}
 		text := "Task notification for task " + task
 		if h.ev.Status != "" {
@@ -1052,9 +1116,16 @@ func (h *handler) toolStart() error {
 		if turn.Windows == nil {
 			turn.Windows = map[string]engine.Window{}
 		}
-		if sa := turn.Subagent(h.ev.Subagent, s); sa != nil && !sa.Running() {
-			// Its stop was blocked: it runs again.
-			sa.Stopped = nil
+		if _, err := h.recoverSubagent(turn, s, t.ID); err != nil {
+			return err
+		}
+		if sa := turn.Subagent(h.ev.Subagent, s); sa != nil {
+			if !sa.Running() {
+				// Its stop was blocked, or it was resumed: it runs again.
+				sa.Stopped = nil
+			}
+			now := h.now()
+			sa.Seen = &now
 			turn.Subagents[h.ev.Subagent] = *sa
 		}
 		w := engine.Window{
@@ -1280,6 +1351,13 @@ func (h *handler) toolEnd(held *store.Locks, s *engine.Session, t *engine.Thread
 	turn, err := h.eng.Turn(t.ID)
 	if err != nil {
 		return err
+	}
+	if found, err := h.recoverSubagent(turn, s, t.ID); err != nil {
+		return err
+	} else if found {
+		if err := h.eng.SaveTurnHeld(held, t.ID, turn); err != nil {
+			return err
+		}
 	}
 	models, agentOpen := agentWindows(turn)
 	var opts engine.SyncOptions
@@ -1607,6 +1685,8 @@ func (h *handler) subagentStart(held *store.Locks, s *engine.Session, t *engine.
 		// A new run: an earlier run's report is no longer its latest,
 		// and the same text reported again is a new report.
 		sa.Stopped, sa.Report, sa.ReportBatch, sa.ReportSum = nil, "", "", ""
+		now := h.now()
+		sa.Seen = &now
 		if sa.Event <= 0 && !sa.NoTurn {
 			sa.Event = h.launcherEvent(turn, s)
 			h.startedLaunch(turn, s, sa)
@@ -1714,6 +1794,67 @@ func (h *handler) subagentStop(held *store.Locks, s *engine.Session, t *engine.T
 	return h.eng.SaveTurnHeld(held, t.ID, turn)
 }
 
+// unrecoverable returns the test ExpireSubagents keeps subagents by:
+// one launched by a message that doesn't record its prompt's ID (a
+// message recorded before Event.PromptID existed), which
+// recoverSubagent couldn't find again if it resumed after being
+// forgotten. Such subagents are finitely many: every prompt now records
+// its ID. An agent whose subagents have turns of their own can't be
+// recovered anyway, so its subagents aren't kept. The thread's events
+// are read once, if needed.
+func (h *handler) unrecoverable(thread string) func(string, engine.Subagent) (bool, error) {
+	var prompts map[int64]string
+	return func(_ string, sa engine.Subagent) (bool, error) {
+		if h.ad.SubagentOwnTurns || sa.Agent != h.agentName() || sa.Event <= 0 || sa.PromptID == "" {
+			return false, nil
+		}
+		if prompts == nil {
+			evs, err := h.eng.Events(thread)
+			if err != nil {
+				return false, err
+			}
+			prompts = map[int64]string{}
+			for _, ev := range evs {
+				prompts[ev.Seq] = ev.PromptID
+			}
+		}
+		return prompts[sa.Event] != sa.PromptID, nil
+	}
+}
+
+// recoverSubagent records again, in turn, the subagent of the event's
+// tool that the thread no longer records (it was forgotten among older
+// stops: see engine.MaxStoppedSubagents) when its hook names the prompt
+// that launched it, a turn already closed: as a background subagent
+// launched by that prompt's turn (the message that names it,
+// Event.PromptID), so it is credited to that turn again. It reports
+// whether it did; the caller saves turn.
+func (h *handler) recoverSubagent(turn *engine.Turn, s *engine.Session, thread string) (bool, error) {
+	id := h.ev.Subagent
+	if id == "" || h.ev.Turn == "" || h.ad.SubagentOwnTurns || store.CheckID(id) != nil || turn.Subagent(id, s) != nil {
+		// (An agent whose subagents have turns of their own names no
+		// launching prompt.)
+		return false, nil
+	}
+	if _, other := turn.Subagents[id]; other {
+		return false, nil // another session's or lease's
+	}
+	if o := turn.Open; o != nil && o.Session == s.ID && o.Agent == s.Agent && o.PromptID == h.ev.Turn {
+		return false, nil // the open turn's own
+	}
+	ev, err := h.eng.PromptEvent(thread, h.ev.Turn)
+	if err != nil || ev <= 0 {
+		return false, err
+	}
+	now := h.now()
+	if turn.Subagents == nil {
+		turn.Subagents = map[string]engine.Subagent{}
+	}
+	turn.Subagents[id] = engine.Subagent{Session: s.ID, Agent: h.agentName(), Type: h.ev.Type, PromptID: h.ev.Turn,
+		Event: ev, Background: true, Lease: s.Lease.ID, Started: now, Seen: &now, Model: h.ev.Model}
+	return true, nil
+}
+
 // launches reports whether the window is a tool that can launch
 // subagents.
 func (h *handler) launches(w engine.Window) bool {
@@ -1752,10 +1893,42 @@ func (h *handler) pruneSubagents(held *store.Locks, thread, session string) erro
 			pruned = true
 		}
 	}
-	if !pruned {
+	// Subagents silent past the limit are treated as stopped (an agent
+	// can end one without any hook saying so), and those long stopped
+	// are forgotten.
+	before := maps.Clone(turn.Subagents)
+	x, err := turn.ExpireSubagents(h.now(), h.unrecoverable(thread))
+	if err != nil {
+		return err
+	}
+	if !pruned && !x.Changed() {
 		return nil
 	}
+	if len(x.Idle) > 0 {
+		// The note first: if the turn's save fails, the next pass finds
+		// them again, and the same note isn't appended twice.
+		if _, err := h.eng.AppendSystemHeld(held, thread, idleText(before, x.Idle)); err != nil {
+			return err
+		}
+	}
 	return h.eng.SaveTurnHeld(held, thread, turn)
+}
+
+// idleText is the system message about subagents treated as stopped
+// for want of a sign of life.
+func idleText(subagents map[string]engine.Subagent, idle map[string]time.Time) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Treated as stopped, since no hook reported on them for %s (an agent can end a subagent without saying so):",
+		engine.SubagentIdleLimit)
+	for _, id := range slices.Sorted(maps.Keys(idle)) {
+		sa := subagents[id]
+		fmt.Fprintf(&b, "\n- %s (session %s", id, sa.Session)
+		if sa.Event > 0 {
+			fmt.Fprintf(&b, ", launched in turn #%d", sa.Event)
+		}
+		fmt.Fprintf(&b, "), last seen %s", idle[id].UTC().Format(time.RFC3339))
+	}
+	return b.String()
 }
 
 // closeWindow closes the tool's window. A skipped tool.end calls it
@@ -1768,8 +1941,18 @@ func (h *handler) closeWindow(held *store.Locks, s *engine.Session, t *engine.Th
 	if err != nil {
 		return err
 	}
+	seen := false
+	if sa := turn.Subagent(h.ev.Subagent, s); sa != nil {
+		// A sign of life (see engine.SubagentIdleLimit).
+		now := h.now()
+		sa.Seen, seen = &now, true
+		turn.Subagents[h.ev.Subagent] = *sa
+	}
 	w, ok := turn.Windows[h.ev.Call]
 	if !ok {
+		if seen {
+			return h.eng.SaveTurnHeld(held, t.ID, turn)
+		}
 		return nil
 	}
 	delete(turn.Windows, h.ev.Call)

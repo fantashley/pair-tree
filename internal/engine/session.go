@@ -73,6 +73,11 @@ type Session struct {
 	Handover string `json:"handover,omitempty"`
 	// Label is the first line of the session's first recorded prompt.
 	Label string `json:"label,omitempty"`
+	// LabelNext says the session's next recorded prompt (not a
+	// notification) labels it: set when it binds for the first time. A
+	// session bound before labels existed has neither, so a later prompt
+	// (perhaps a hand-back's) never labels it.
+	LabelNext bool `json:"label_next,omitempty"`
 }
 
 // GuestJoin is a checkout a session joined, under the lease Lease.

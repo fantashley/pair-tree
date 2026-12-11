@@ -657,6 +657,40 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   `background-command.jsonl` are hook inputs recorded from Claude Code
   2.1.337 (folders as `@CWD@`), replayed by `subagent_test.go` and
   `notification_test.go`.
+* Subagent ends (#95, #96): Claude Code 2.1.341 sends no `SubagentStart`
+  or `SubagentStop` for a background subagent that ends by handing its
+  report back; the report arrives as a prompt, one `<agent-message
+  from="ID">` block. `ParseHandback(prompt)` → the ID (whole prompt one
+  block, column-zero lines only Claude Code's, the `[Subagent hand-back]`
+  frame among them); `ClaudeCodeEvent` makes it a `notification` with
+  the contract's new `handback` and `stopped` (task notifications get
+  `stopped` too). The core (`prompt`, `notification`) records it as a
+  task notification (a short note, `Hand-back from subagent …`, if
+  `SubagentStop` recorded its report), then `taskStopped` marks the
+  subagent stopped. `Subagent.Seen` (its tools' starts and ends);
+  `Turn.ExpireSubagents(now)` → `ExpiredSubagents{Idle, Forgot}`
+  (`SubagentIdleLimit` 2h without a sign of life of its prompt's group:
+  treated as stopped; past the latest `MaxStoppedSubagents` (64) stops:
+  forgotten), run by the hooks' `pruneSubagents` at every prompt and
+  turn end, with an `idleText` system message appended before the turn
+  is saved. `taskStopped` and the idle stop clear an earlier run's
+  `ReportBatch`; a hand-back (`Handback{AgentID, Report}`, its report
+  in the event's `report`) is a short note only if the recorded report
+  is its own. `Event.PromptID` (`prompt_id`, `MessageOptions.PromptID`,
+  set on prompts, turn-opening notifications and a handover's prompt);
+  `e.PromptEvent(thread, promptID)`; the hooks' `recoverSubagent`
+  records a forgotten subagent again at its tool's start or end from
+  the prompt its hook names; `ExpireSubagents`' `keep` callback (the
+  hooks' `unrecoverable`) keeps the subagents whose launching message
+  predates `prompt_id`.
+  `status` lists running subagents and the last hour's stops, and
+  counts the rest. `Session.LabelNext` (`label_next`): set at
+  a session's first binding (`bind`, `bindShared`), consumed by its
+  first prompt (or the handover); `fixLabel` drops a label taken from a
+  hand-back or a notification (`generatedLabel`).
+  `testdata/handback-handwritten.jsonl` is hand-written (an isolated
+  `claude -p` couldn't log in to record one), its prompts' text from the
+  lead's recorded session; `handback_test.go` replays it.
 * `gitx.TopLevel(ctx, dir)`. CLI: `hook claude-code` (opens the store
   itself so it never fails), `session list [--all] [--here]|release`
   (`internal/cli/listing.go`: `shortIDs`, `homePath`, `cut`, `printable`; ended

@@ -641,6 +641,8 @@ func (h *handler) bind() error {
 		// conversations"). A session bound before never gets here.
 		s.Handover = ""
 		if s.Thread == "" {
+			// Its first prompt labels it.
+			s.LabelNext = s.Label == ""
 			waiting, err := h.eng.WaitingForConversation(thread)
 			if err != nil {
 				return err

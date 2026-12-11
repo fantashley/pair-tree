@@ -103,6 +103,10 @@
           "type": "boolean",
           "description": "notification: handled as a prompt that doesn't title the thread."
         },
+        "handback": {
+          "type": "boolean",
+          "description": "notification: the text is the final report of the subagent task names, handed back to its session; the subagent has stopped."
+        },
         "call": {
           "type": "string",
           "description": "tool.start, tool.end: the tool call's ID, unique in the session."
@@ -167,7 +171,7 @@
         },
         "stopped": {
           "type": "boolean",
-          "description": "turn.aborted: the agent says the turn's tools have stopped."
+          "description": "turn.aborted: the agent says the turn's tools have stopped. notification: the task it names has stopped (a subagent of the session is marked stopped)."
         },
         "running": {
           "type": "boolean",
@@ -187,7 +191,7 @@
         },
         "report": {
           "type": "string",
-          "description": "subagent.end: its final report."
+          "description": "subagent.end: its final report. notification with handback: the report, without the agent's framing."
         }
       },
       "allOf": [

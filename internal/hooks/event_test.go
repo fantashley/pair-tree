@@ -518,7 +518,7 @@ func TestRecordPayloads(t *testing.T) {
 // of the recorded Claude Code payloads into contract events against
 // testdata/golden (go test -update rewrites them).
 func TestClaudeCodeTranslation(t *testing.T) {
-	for _, name := range []string{"background-command", "subagent-background", "subagent-nested"} {
+	for _, name := range []string{"background-command", "subagent-background", "subagent-nested", "handback-handwritten"} {
 		t.Run(name, func(t *testing.T) {
 			var b bytes.Buffer
 			// An absolute folder, so tools' paths resolve as they would.

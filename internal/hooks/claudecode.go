@@ -188,6 +188,11 @@ func ClaudeCodeEvent(in *Input) *Event {
 		if n := ParseTaskNotification(in.Prompt); n != nil {
 			ev.Event, ev.OpensTurn = EventNotification, true
 			ev.Task, ev.Status, ev.Summary = n.TaskID, n.Status, n.Summary
+			// Claude Code notifies about a subagent each time it stops.
+			ev.Stopped = true
+		} else if hb := ParseHandback(in.Prompt); hb != nil {
+			ev.Event, ev.OpensTurn = EventNotification, true
+			ev.Task, ev.Handback, ev.Stopped, ev.Report = hb.AgentID, true, true, hb.Report
 		}
 	case PreToolUse:
 		ev.Event, ev.Call, ev.Tool, ev.LaunchesSubagents = EventToolStart, in.ToolUseID, in.ToolName, AgentTools[in.ToolName]
@@ -324,6 +329,63 @@ func ParseTaskNotification(prompt string) *TaskNotification {
 	}
 	return &TaskNotification{TaskID: fields["task-id"], ToolUseID: fields["tool-use-id"],
 		Status: fields["status"], Summary: fields["summary"]}
+}
+
+// handbackOpen is how a subagent hand-back's first line starts, and
+// handbackFrame how the line that frames its report does.
+const (
+	handbackOpen  = `<agent-message from="`
+	handbackClose = "</agent-message>"
+	handbackFrame = "[Subagent hand-back]"
+)
+
+// Handback is a subagent's hand-back of its final report: the subagent
+// and the report (its lines unindented).
+type Handback struct {
+	AgentID string
+	Report  string
+}
+
+// ParseHandback returns the hand-back the prompt is, or nil: a prompt Claude Code submits by itself when a background subagent
+// hands its final report back to the session. Like a task notification,
+// the hook's input doesn't mark it. It matches conservatively: the whole
+// prompt, but for surrounding white space, must be one
+// <agent-message from="ID"> block, its lines at column zero none but
+// its tags, Claude Code's notes and its frame line (Claude Code indents
+// every line of the report), the frame among them.
+func ParseHandback(prompt string) *Handback {
+	p := strings.TrimSpace(prompt)
+	first, rest, ok := strings.Cut(p, "\n")
+	if !ok || !strings.HasPrefix(first, handbackOpen) || !strings.HasSuffix(first, `">`) ||
+		!strings.HasSuffix(rest, "\n"+handbackClose) {
+		return nil
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(first, handbackOpen), `">`)
+	if store.CheckID(id) != nil {
+		return nil
+	}
+	framed := false
+	var report []string
+	for _, line := range strings.Split(strings.TrimSuffix(rest, handbackClose), "\n") {
+		switch {
+		case strings.HasPrefix(line, handbackFrame):
+			framed, report = true, nil
+			continue
+		case framed && line != "" && !strings.HasPrefix(line, " "):
+			// A line at column zero after the frame: not the report
+			// (another block, or text after it).
+			return nil
+		case strings.HasPrefix(line, "<agent-message") || line == handbackClose:
+			return nil
+		}
+		if framed {
+			report = append(report, strings.TrimPrefix(line, "  "))
+		}
+	}
+	if !framed {
+		return nil
+	}
+	return &Handback{AgentID: id, Report: strings.TrimSpace(strings.Join(report, "\n"))}
 }
 
 // claudeCodeWriters are the tools that write only the file their input

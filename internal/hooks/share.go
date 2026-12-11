@@ -155,6 +155,10 @@ func (h *handler) bindSharedTo(w *engine.Worktree, ref *engine.CheckoutRef, cwd 
 		if h.ev.Transcript != "" {
 			s.Transcript = h.ev.Transcript
 		}
+		if s.Thread == "" {
+			// Its first prompt labels it.
+			s.LabelNext = s.Label == ""
+		}
 		s.Thread, s.Epoch, s.Checkout, s.Bound = thread, t.Epoch, ref.ID, h.now()
 		s.Lease, s.Unbound = h.eng.NewLease(p), ""
 		if err := h.eng.SaveSession(s); err != nil {

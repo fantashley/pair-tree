@@ -107,10 +107,11 @@ type OpenTurn struct {
 // turn: its tool windows' syncs credit their edits to Event, the turn's
 // prompt event, even after that turn has ended, and its windows stay
 // open when a turn of its session ends. A stop is only an attempt
-// (another hook can keep it running), so a background one stays recorded,
-// Stopped, until its session's lease ends, and is ignored (then pruned)
-// once its session no longer holds, live, the lease it was recorded
-// under. See docs/DESIGN.md, "Subagents".
+// (another hook can keep it running, or the agent resume it), so a
+// background one stays recorded, Stopped (among the latest
+// MaxStoppedSubagents: see ExpireSubagents), and is ignored (then
+// pruned) once its session no longer holds, live, the lease it was
+// recorded under. See docs/DESIGN.md, "Subagents".
 type Subagent struct {
 	Session string `json:"session"`
 	Agent   string `json:"agent"`
@@ -127,8 +128,13 @@ type Subagent struct {
 	Background bool      `json:"background,omitempty"`
 	Lease      string    `json:"lease,omitempty"`
 	Started    time.Time `json:"started"`
-	// Stopped is when it last stopped, if it did.
+	// Stopped is when it last stopped, if it did: its stop hook, or,
+	// for an agent whose subagents may end without one, the other signs
+	// of its end the hooks see (docs/DESIGN.md, "Subagents"), or a
+	// silence past SubagentIdleLimit.
 	Stopped *time.Time `json:"stopped,omitempty"`
+	// Seen is when one of its tools last started or ended, if any did.
+	Seen *time.Time `json:"seen,omitempty"`
 	// Report is the final report of a stop seen before the launching
 	// tool said whether it runs in the background: recorded then, if it
 	// does.
@@ -148,6 +154,137 @@ type Subagent struct {
 
 // Running reports whether the subagent hasn't stopped since it started.
 func (sa *Subagent) Running() bool { return sa.Stopped == nil }
+
+// SubagentIdleLimit is how long a running subagent may go without a sign
+// of life (its start, one of its tools starting or ending, an open
+// window of its, or the same of a subagent launched from the same
+// prompt) before it is treated as stopped: an agent can end one without
+// any hook saying so. MaxStoppedSubagents is how many stopped subagents
+// a thread keeps (the latest stops), so one resumed later is still
+// credited to the turn that launched it while turn.json stays bounded.
+// Variables for tests.
+var (
+	SubagentIdleLimit   = 2 * time.Hour
+	MaxStoppedSubagents = 64
+)
+
+// subagentGroup is the key of the subagents launched from the same
+// prompt of a session as sa (by its prompt ID, else its turn), whose
+// signs of life count for each other: one may be waiting for another.
+func subagentGroup(id string, sa Subagent) string {
+	key := sa.Session + "\x00" + sa.Agent + "\x00" + sa.Lease + "\x00"
+	switch {
+	case sa.PromptID != "":
+		return key + "p" + sa.PromptID
+	case sa.Event > 0:
+		return key + fmt.Sprintf("e%d", sa.Event)
+	}
+	return key + "i" + id
+}
+
+// ExpiredSubagents are what ExpireSubagents changed: the subagents it
+// treated as stopped (no sign of life since Idle's times), and those it
+// forgot.
+type ExpiredSubagents struct {
+	Idle   map[string]time.Time
+	Forgot []string
+}
+
+// Changed reports whether anything changed.
+func (x ExpiredSubagents) Changed() bool { return len(x.Idle) > 0 || len(x.Forgot) > 0 }
+
+// ExpireSubagents treats as stopped, at now, the running subagents with
+// no sign of life for SubagentIdleLimit, and forgets the stopped ones
+// past the latest MaxStoppedSubagents stops, but those holding a report
+// for their launching tool's result and those keep (if not nil, asked
+// only when there are too many) says to keep: those whose launching
+// turn couldn't be found again if they resumed. A subagent with a window
+// open counts as alive, whatever the window's age: its capture decides.
+// The caller saves t.
+func (t *Turn) ExpireSubagents(now time.Time, keep func(id string, sa Subagent) (bool, error)) (ExpiredSubagents, error) {
+	var x ExpiredSubagents
+	if len(t.Subagents) == 0 {
+		return x, nil
+	}
+	last := map[string]time.Time{}
+	alive := map[string]bool{}
+	note := func(key string, at time.Time) {
+		if at.After(last[key]) {
+			last[key] = at
+		}
+	}
+	for id, sa := range t.Subagents {
+		key := subagentGroup(id, sa)
+		note(key, sa.Started)
+		if sa.Seen != nil {
+			note(key, *sa.Seen)
+		}
+		if sa.Stopped != nil {
+			note(key, *sa.Stopped)
+		}
+	}
+	for _, w := range t.Windows {
+		sa, ok := t.Subagents[w.Subagent]
+		if w.Subagent == "" || !ok || sa.Session != w.Session || sa.Agent != w.Agent {
+			continue
+		}
+		alive[subagentGroup(w.Subagent, sa)] = true
+	}
+	var stopped []string
+	for id, sa := range t.Subagents {
+		key := subagentGroup(id, sa)
+		switch {
+		case alive[key]:
+			continue
+		case sa.Running():
+			seen := last[key]
+			if now.Sub(seen) < SubagentIdleLimit {
+				continue
+			}
+			if x.Idle == nil {
+				x.Idle = map[string]time.Time{}
+			}
+			x.Idle[id] = seen
+			at := now
+			// A report recorded before its last sign of life is an
+			// earlier run's, not this stop's.
+			sa.Stopped, sa.ReportBatch, sa.ReportSum = &at, "", ""
+			t.Subagents[id] = sa
+		}
+		if sa.Report == "" {
+			stopped = append(stopped, id)
+		}
+	}
+	if len(stopped) > MaxStoppedSubagents && keep != nil {
+		kept := stopped[:0]
+		for _, id := range stopped {
+			k, err := keep(id, t.Subagents[id])
+			if err != nil {
+				return x, err
+			}
+			if !k {
+				kept = append(kept, id)
+			}
+		}
+		stopped = kept
+	}
+	if len(stopped) <= MaxStoppedSubagents {
+		return x, nil
+	}
+	// The latest stops are kept (ties by ID, so it is deterministic).
+	slices.SortFunc(stopped, func(a, b string) int {
+		if c := t.Subagents[b].Stopped.Compare(*t.Subagents[a].Stopped); c != 0 {
+			return c
+		}
+		return strings.Compare(a, b)
+	})
+	for _, id := range stopped[MaxStoppedSubagents:] {
+		delete(t.Subagents, id)
+		x.Forgot = append(x.Forgot, id)
+	}
+	slices.Sort(x.Forgot)
+	return x, nil
+}
 
 // Subagent returns the running subagent id of session s, if the turn
 // records it under s's current lease; else nil.

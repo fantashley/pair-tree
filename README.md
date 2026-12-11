@@ -263,7 +263,8 @@ session in a thread as it happens:
   (the prompt) it ran in, including a background subagent's, even after
   its turn has ended;
 * Claude's replies, and a background subagent's final report, as `agent`
-  messages; a background task's notification as a `system` message.
+  messages; a background task's notification, or a subagent's hand-back
+  of its report, as a `system` message.
 
 To enable it, install `pair-tree` (above), then from a clone:
 

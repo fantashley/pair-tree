@@ -484,6 +484,9 @@ revert exact: the files at any point in the conversation are known.
   names the subagent (`subagent`) and the prompt event of the turn that
   launched it (`turn`, left out when that turn can't be told): see
   [Subagents](#subagents).
+* A message that opens a turn (a prompt, a notification that opens one)
+  keeps the agent's ID for that prompt (`prompt_id`, Claude Code's),
+  when it gives one: a subagent's later hooks name it.
 * Each event is its own batch, except that a message whose syncs failed
   shares its batch with the `system` message that says so. Events are numbered 1, 2, 3… (`seq`) in log
   order; `EVENT` and `--messages A-B` use these numbers. A writer holds the
@@ -1024,7 +1027,7 @@ subagent a turn launched in `turn.json` (`subagents`, keyed by the
 subagent's id: the session, the agent, the subagent's type, `prompt_id`,
 the prompt event `event` of the turn that launched it, `background`,
 the lease id it was recorded under, its start time, `stopped`, when it
-last stopped, and the batch id and SHA-256 of its latest report):
+last stopped, `seen`, when a tool of its last started or ended, and the batch id and SHA-256 of its latest report):
 
 * It is recorded when it starts, credited to the session's open turn if
   the agent says the subagent was launched from that turn's prompt, else
@@ -1052,7 +1055,8 @@ last stopped, and the batch id and SHA-256 of its latest report):
 * When it stops, a `background` subagent's final report is recorded as
   an `agent` message with `subagent` (its id) and `turn` (the prompt
   event of the turn that launched it). A stop is only an attempt
-  (another hook can make it go on), so it stays recorded, `stopped`:
+  (another hook can make it go on), so it stays recorded, `stopped`, for
+  a while (below):
   its later tools are still credited to its turn, and a later stop
   records its new report (the same report again records nothing); a
   tool of it, or its start, marks it running again. The report's batch
@@ -1066,6 +1070,34 @@ last stopped, and the batch id and SHA-256 of its latest report):
   While a tool that launches subagents is open (a background subagent's),
   no foreground record of its session is forgotten, so such a report
   waits across the session's prompts and replies.
+* An agent can end a subagent without a stop hook (Claude Code 2.1.341
+  doesn't send `SubagentStop`, or `SubagentStart`, for a background
+  subagent that ends by handing its report back): a `notification` with
+  `stopped` that names it (Claude Code's task notifications and
+  hand-backs) marks it stopped too, after its message is recorded.
+* A running subagent with no sign of life for two hours
+  (`SubagentIdleLimit`: its start, a tool of its starting or ending,
+  `seen`, a window of its still open, or any of these for a subagent
+  launched from the same prompt, which it may be waiting for) is
+  treated as stopped at its thread's next prompt or turn's end, with a
+  `system` message naming it, its turn and when it was last seen; a
+  start or a tool of it later makes it run again. A thread keeps the
+  latest 64 stops (`MaxStoppedSubagents`; one holding a report waiting
+  for its launching tool's result is always kept), so a subagent the
+  agent resumes long after it stopped is still credited to the turn
+  that launched it, and `turn.json` stays bounded in a session that
+  lasts for days. One forgotten past those is recorded again when a
+  tool of it names the prompt that launched it (`turn`) and a message
+  of the thread records that prompt's ID (a message that opens a turn
+  keeps the agent's ID for its prompt, `prompt_id`): as a background
+  subagent of that message's turn. A subagent whose launching message records no
+  `prompt_id` (recorded before messages kept it) couldn't be found again
+  so: it isn't forgotten (such subagents are finitely many). An agent
+  whose subagents have turns of their own (Codex) names no launching
+  prompt, so its forgotten subagents aren't recovered. A stop that isn't its stop hook's
+  (a notification, the idle limit) forgets the report an earlier stop
+  recorded, which belongs to an earlier run. `pair-tree status` lists the running subagents and
+  those stopped in the last hour, and counts the others.
 * It counts only while its session holds, live, the lease it was recorded
   under: a session that ended, was released, revoked by a revert, or
   resumed in another process has no subagents running (they ran in its
@@ -1896,8 +1928,13 @@ edits.
   as before. A claim still binds an unbound session to a
   shared fork.
 * **What it shows.** A session records its **label**, the first line of
-  its first recorded prompt (shortened as a title is), kept by a
-  continuation of the same session ID.
+  its first recorded prompt (shortened as a title is; a notification or
+  a hand-back is no prompt), kept by a continuation of the same session
+  ID. Only a session's first binding marks its next prompt as the one
+  that labels it (`label_next`): a session bound before labels existed
+  keeps none, so a later prompt never labels it, and a label an earlier
+  Pairtree took from a hand-back's or a task notification's first line
+  is dropped at the session's next prompt.
   `session list` shows it as the session's title, else "(new
   conversation)" while the session is pending, else its thread's title;
   `--json` keeps the thread's ID and title too. `thread show` says
@@ -4531,7 +4568,7 @@ Every event is one JSON object with these fields:
 | `session.start` | `source`: `startup`, `resume`, `clear`, `compact`, `new`, `fork` or `reload`; optional `transcript` (the agent's transcript file, kept in the session record) | Bind the session (Claude Code's `SessionStart`); a session never bound before is a new conversation, pending a thread of its own (see [New conversations](#new-conversations)). The result's `context` (the transcript after a revert, or that the session is revoked) is for the agent's next model call: an integration that can only add context to a prompt keeps it until then (pi returns it from `before_agent_start`). |
 | `session.end` | `reason` | Release the lease, close the session's turn, forget its subagents. |
 | `prompt` | `text` | Sync as the person, append a `user` message, open a turn (`UserPromptSubmit`). A pending session's first one runs its handover first, and is recorded in the new thread. |
-| `notification` | `text`; optional `task`, `status`, `summary`; `opens_turn` | A message the agent generated (a background task finished): a `system` message by the agent. With `opens_turn` it is handled as a prompt that doesn't title the thread (Claude Code's task notifications); without, it is appended with no sync and no turn. When `task` names a background subagent of the session whose report is already recorded, the core records a short note naming the task, `status`, `summary` and the report's event instead of `text`, deciding under the thread's locks so a concurrent `subagent.end` can't record the report twice. |
+| `notification` | `text`; optional `task`, `status`, `summary`; `opens_turn`; `stopped`; `handback` | A message the agent generated (a background task finished): a `system` message by the agent. With `stopped`, the task has stopped: a subagent of the session it names is marked stopped once the message is recorded (see [Subagents](#subagents)). `handback` says `text` is the final report of the subagent `task` names, handed back to its session. With `opens_turn` it is handled as a prompt that doesn't title the thread (Claude Code's task notifications); without, it is appended with no sync and no turn. When `task` names a background subagent of the session whose report is already recorded, the core records a short note naming the task, `status`, `summary` and the report's event instead of `text` (for a `handback`, which carries its `report` unframed, one naming the subagent and the report's event, and only if the recorded report is that one), deciding under the thread's locks so a concurrent `subagent.end` can't record the report twice. |
 | `tool.start` | `call`, `tool`; optional `parent_call` (kept on the window, shown by `status`); `actor`: `agent` (default) or `human`; `launches_subagents`; `paths` (files the tool writes, absolute or relative to `cwd`) and `scoped` (the tool writes nothing but `paths`) | Deny the tool to a revoked session, while a thread is being reverted, or in strict mode to a session refused for sharing a thread (see [Results](#results)); else open a window for `call`, recording its actor, model and whether it launches subagents, syncing as the person first if no other window is open (`PreToolUse`), and a guest window on each other checkout it targets (see [Guest checkouts](#guest-checkouts)). |
 | `tool.end` | `call`, `tool`, `outcome`: `completed`, `failed`, `skipped` or `unknown`; `actor`, `paths` and `scoped` as for `tool.start`; optional `launched` `{subagent, background}`, `running` | `completed` and `failed` sync as the agent, whether or not `call`'s window is still open (its `tool.start` may have found the locks busy, or the window been abandoned meanwhile), then close the window if it is; a failed tool can still have written files (`PostToolUse`, `PostToolUseFailure`). With `running` (the tool returned, but what it started runs on, as a subagent the integration can't follow), the window isn't closed but kept as a **background** window (see `turn.end`). `skipped` (the tool never ran) closes the window without a sync (`PermissionDenied`); `unknown` leaves it to be abandoned. `launched` says which subagent a tool launched and whether in the background, when the agent says so at the tool's end: `background: true` marks it running in the background (recording it if `subagent.start` didn't); `background: false` means it ran in the foreground and has finished, its report being the tool's result, so it is forgotten. |
 | `turn.end` | optional `reply`, `running` | Close windows still open as abandoned (but running background subagents' and background windows), sync, append the reply as an `agent` message, close the turn (`Stop`). The adapter resolves the reply (a transcript fallback) before the core sees it. With `running` (the agent says tools of the turn run on in the background past its end, as a command it backgrounded), the session's open windows become background windows first. A background window outlives its turn and the next prompt: what changes while it is open is the agent's, as for any open window. Any sync as the agent while one is open credits the turn every open agent window shares (a background window's is the turn it opened in, a running subagent's its launching turn, any other's the open turn), else no turn: a batch tools of different turns may have written belongs to none. It closes at its `tool.end`, at its limit, when its session's lease ends (both captured as abandoned windows, first), or at the session's next `turn.end` without `running`, which syncs as the agent first: the agent says nothing runs any more. A `turn.end` that names a turn settles only the background windows opened in that turn, even a late one (naming a turn already closed); one naming none settles all the session's. |
@@ -4783,7 +4820,9 @@ integration contract](#agent-integrations). Each hook below is one
 contract event: `SessionStart` → `session.start` (`transcript` =
 `transcript_path`); `UserPromptSubmit` → `prompt`, or, for a task
 notification the adapter recognizes by its text, `notification` with
-`opens_turn` and the parsed `task`, `status` and `summary`; `PreToolUse`
+`opens_turn`, `stopped` and the parsed `task`, `status` and `summary`,
+and for a subagent hand-back, also recognized by its text,
+`notification` with `opens_turn`, `stopped`, `handback` and `task`; `PreToolUse`
 → `tool.start` (`launches_subagents` for the `Agent` and `Task` tools;
 `scoped` with `paths` = `tool_input.file_path` or `notebook_path` for
 `Write`, `Edit`, `MultiEdit` and `NotebookEdit`, and with none for
@@ -4801,7 +4840,7 @@ whole run, so hooks, `sync`, `watch` and revert never interleave.
 | Hook | Effect |
 |---|---|
 | `SessionStart` | In a checkout, bind the session to the checkout's owner thread, creating one if the worktree is detached; a new conversation is pending a thread of its own unless that thread is waiting for one (see [New conversations](#new-conversations)), and a session bound before whose thread lost the checkout stays unbound. A revoked session is never rebound. If another session holds a live lease on the thread, warn and leave this one unbound, naming `pair-tree workspace add` for a folder of its own (and, with `"shared_checkout": "deny"`, deny its tools). See [Session leases](#session-leases) for resume, `/clear` and `/compact`. In a plain project folder, do nothing unless `.pairtree/settings.json` sets `"adopt": true`. After a revert, add the transcript as context; so for the first session bound to a fork (see [Forking a thread](#forking-a-thread)); never for a pending session. In or below the folder of an unfinished `workspace add --fork`, wait for it first. |
-| `UserPromptSubmit` | A pending session's first prompt hands the checkout's worktree over to its new thread first, and is recorded there (see [New conversations](#new-conversations)). Close an abandoned tool window (changes become `unknown`), forget subagents whose session's lease ended, sync every checkout of the thread's worktrees as the person (as the agent while a running subagent's window is open), append the prompt as a `user` message with heads taken after that sync, then open a turn, recording the hook's `prompt_id`. A turn still open from this session was interrupted; it is closed first. A thread without a title takes the prompt's first line. A task notification (see below) is recorded as a `system` message instead, and still opens the turn. |
+| `UserPromptSubmit` | A pending session's first prompt hands the checkout's worktree over to its new thread first, and is recorded there (see [New conversations](#new-conversations)). Close an abandoned tool window (changes become `unknown`), forget subagents whose session's lease ended, sync every checkout of the thread's worktrees as the person (as the agent while a running subagent's window is open), append the prompt as a `user` message with heads taken after that sync, then open a turn, recording the hook's `prompt_id`. A turn still open from this session was interrupted; it is closed first. A thread without a title takes the prompt's first line. A task notification or a subagent hand-back (see below) is recorded as a `system` message instead, still opens the turn, and marks the subagent it names stopped. A session's first prompt since its first binding labels it. Subagents silent past the idle limit are treated as stopped, and long-stopped ones forgotten (see [Subagents](#subagents)). |
 | `PreToolUse` (matcher `*`) | A revoked session, a thread being reverted (the session's, or the thread of the checkout the hook's `cwd` is in), or, in strict mode, a session refused for sharing a thread (or run by a process its live lease doesn't name): deny the tool. Otherwise, unless the session is pending a handover (it records nothing), open a window for this `tool_use_id`, syncing as the person first if no other window is open. |
 | `PostToolUse`, `PostToolUseFailure` (matcher `*`) | Sync as the agent and close this `tool_use_id`'s window (nothing for a session pending a handover). A failed tool can still have written files. A running subagent's tool (the hook's `agent_id`) credits its edits to the turn that launched it. The `Agent` tool's `PostToolUse` whose `tool_response` has `status: "async_launched"` marks the subagent it names (`agentId`) as running in the background, recording it if `SubagentStart` didn't. |
 | `SubagentStart` | Record the subagent (`agent_id`, `agent_type`) as running, credited to the turn of the hook's `prompt_id` (see [Subagents](#subagents)). |
@@ -4825,7 +4864,28 @@ the task ran). When the task is a background subagent whose report
 the task, its status, its summary and the report's event; otherwise it
 is the notification's text. It doesn't title the thread. It still opens
 a turn, so the edits the agent makes in response, and its reply, are
-credited to it.
+credited to it. Claude Code sends one each time a subagent stops (also
+when it stops waiting for background work of its own), so it marks the
+subagent it names stopped.
+
+When a background subagent ends by handing its report back (Claude
+Code 2.1.341's `SubagentHandback` tool), Claude Code submits that report
+to the session as a prompt of its own too: an `<agent-message
+from="AGENT_ID">` block whose report, indented, follows Claude Code's
+frame line (`[Subagent hand-back] …`). No `SubagentStop` reaches the
+hooks for such a subagent (nor `SubagentStart`: the `Agent` tool's
+result records it), and its `SubagentHandback` tool runs no
+`PostToolUse`. The hook recognizes a hand-back by its text,
+conservatively: the whole prompt, but for surrounding white space, is
+one block, its first line the opening tag with a valid ID, its last the
+closing tag, and every line at column zero between them Claude Code's
+own (notes, then the frame line, after which only indented report lines
+follow). It is recorded as a task notification is: a `system` message
+by `claude-code`, the full text (a short note naming the subagent and
+the report's event when `SubagentStop` already recorded its report),
+after the same sync as the person, opening a turn, titling nothing and
+labelling no session; and it marks the subagent stopped. A task
+notification usually follows it.
 
 A hook never blocks the session, with one exception: `PreToolUse` denies
 tools to a revoked session, while the thread is being reverted, or in

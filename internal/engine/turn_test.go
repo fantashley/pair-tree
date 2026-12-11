@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -345,5 +346,78 @@ func TestCaptureCreditsBackgroundTurns(t *testing.T) {
 				t.Fatalf("found.txt credited to %v, want %d", ed.Event, tc.want)
 			}
 		})
+	}
+}
+
+// ExpireSubagents treats silent subagents as stopped, but not one with a
+// window open or whose group (the same prompt) shows a sign of life, and
+// keeps the latest MaxStoppedSubagents stops (and any holding a report
+// for its launching tool's result).
+func TestExpireSubagents(t *testing.T) {
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	at := func(d time.Duration) *time.Time { x := now.Add(-d); return &x }
+	sub := func(prompt string, started time.Duration) Subagent {
+		return Subagent{Session: "s1", Agent: "claude-code", Lease: "l1", PromptID: prompt, Event: 3, Background: true, Started: *at(started)}
+	}
+	silent := sub("p1", 3*time.Hour)
+	windowed := sub("p2", 3*time.Hour)
+	grouped := sub("p3", 3*time.Hour)
+	sibling := sub("p3", 3*time.Hour)
+	sibling.Seen = at(time.Minute)
+	recent := sub("p4", 3*time.Hour)
+	recent.Seen = at(SubagentIdleLimit - time.Minute)
+	held := sub("p7", 50*time.Hour)
+	held.Stopped, held.Report = at(50*time.Hour), "REPORT"
+	tu := &Turn{
+		Subagents: map[string]Subagent{"silent": silent, "windowed": windowed, "grouped": grouped, "sibling": sibling,
+			"recent": recent, "held": held},
+		Windows: map[string]Window{"toolu_1": {Session: "s1", Agent: "claude-code", Subagent: "windowed", Opened: *at(3 * time.Hour)}},
+	}
+	// More stops than are kept: the oldest go.
+	for i := range MaxStoppedSubagents + 1 {
+		sa := sub(fmt.Sprintf("q%d", i), 48*time.Hour)
+		sa.Stopped = at(time.Duration(i+2) * time.Hour)
+		tu.Subagents[fmt.Sprintf("old%02d", i)] = sa
+	}
+	x, err := tu.ExpireSubagents(now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(x.Idle) != 1 || !x.Idle["silent"].Equal(silent.Started) {
+		t.Errorf("idle %v", x.Idle)
+	}
+	// silent's stop (now) is the latest: old63 and old64 go.
+	want := fmt.Sprintf("[old%02d old%02d]", MaxStoppedSubagents-1, MaxStoppedSubagents)
+	if fmt.Sprint(x.Forgot) != want {
+		t.Errorf("forgot %v, want %s", x.Forgot, want)
+	}
+	if sa := tu.Subagents["silent"]; sa.Running() || !sa.Stopped.Equal(now) {
+		t.Errorf("silent: %+v", sa)
+	}
+	for _, id := range []string{"windowed", "grouped", "sibling", "recent"} {
+		if sa := tu.Subagents[id]; !sa.Running() {
+			t.Errorf("%s stopped: %+v", id, sa)
+		}
+	}
+	for _, id := range []string{"held", "old00"} {
+		if _, ok := tu.Subagents[id]; !ok {
+			t.Errorf("%s forgotten", id)
+		}
+	}
+	if x, _ := tu.ExpireSubagents(now, nil); x.Changed() {
+		t.Errorf("a second pass changed %+v", x)
+	}
+	// What keep says to keep isn't forgotten.
+	for i := range MaxStoppedSubagents + 1 {
+		sa := sub(fmt.Sprintf("r%d", i), 48*time.Hour)
+		sa.Stopped = at(time.Duration(i+100) * time.Hour)
+		tu.Subagents[fmt.Sprintf("very%02d", i)] = sa
+	}
+	extra := sub("x", 400*time.Hour)
+	extra.Stopped = at(300 * time.Hour)
+	tu.Subagents["extra"] = extra
+	x, err = tu.ExpireSubagents(now, func(id string, _ Subagent) (bool, error) { return strings.HasPrefix(id, "very"), nil })
+	if err != nil || fmt.Sprint(x.Forgot) != "[extra]" || len(tu.Subagents) != 2*MaxStoppedSubagents+6 {
+		t.Errorf("with keep: forgot %v (%v)", x.Forgot, err)
 	}
 }

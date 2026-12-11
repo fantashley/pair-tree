@@ -113,6 +113,10 @@ type Event struct {
 	// of a handover (docs/DESIGN.md, "New conversations").
 	From string `json:"from,omitempty"`
 	To   string `json:"to,omitempty"`
+	// PromptID is the agent's ID for the prompt a message opened a turn
+	// on (Claude Code's prompt_id), when it gave one: a subagent's later
+	// hooks name it, which finds the turn that launched it.
+	PromptID string `json:"prompt_id,omitempty"`
 }
 
 func (e *Engine) threadPath(id, name string) (string, error) {
@@ -867,6 +871,9 @@ type MessageOptions struct {
 	Batch string
 	// Model is the model behind an agent's message (Event.Model).
 	Model string
+	// PromptID is the agent's ID for the prompt the message opens a
+	// turn on (Event.PromptID).
+	PromptID string
 }
 
 // Appended is the result of AppendMessage.
@@ -988,7 +995,7 @@ func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, threa
 		return nil, errors.New("only an agent message is a subagent's report, naming the subagent and, if it can be told, the turn that launched it")
 	}
 	res.Event = Event{Kind: EventMessage, Role: opts.Role, Author: author, Text: opts.Text, Heads: heads,
-		Subagent: opts.Subagent, Turn: opts.Turn, Batch: opts.Batch, Model: opts.Model}
+		Subagent: opts.Subagent, Turn: opts.Turn, Batch: opts.Batch, Model: opts.Model, PromptID: opts.PromptID}
 	evs := []*Event{&res.Event}
 	if len(res.Failed) > 0 {
 		// In the message's batch, so the warning can't be lost.
@@ -1057,4 +1064,23 @@ func (e *Engine) TitleFromPromptHeld(held *store.Locks, thread, prompt string) e
 	}
 	t.Title = title
 	return e.saveThread(t)
+}
+
+// PromptEvent returns the event of the thread's message that opened a
+// turn on the agent's prompt promptID, or 0 if none names it (messages
+// recorded before Event.PromptID existed name none).
+func (e *Engine) PromptEvent(thread, promptID string) (int64, error) {
+	if promptID == "" {
+		return 0, nil
+	}
+	evs, err := e.Events(thread)
+	if err != nil {
+		return 0, err
+	}
+	for i := len(evs) - 1; i >= 0; i-- {
+		if evs[i].Kind == EventMessage && evs[i].PromptID == promptID {
+			return evs[i].Seq, nil
+		}
+	}
+	return 0, nil
 }

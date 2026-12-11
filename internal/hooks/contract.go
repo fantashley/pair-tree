@@ -71,11 +71,14 @@ type Event struct {
 	// prompt, notification.
 	Text string `json:"text,omitempty"`
 	// notification: the background task it is about, its status and
-	// summary, and whether it opens a turn like a prompt.
+	// summary, and whether it opens a turn like a prompt. Handback says
+	// the text is the final report of the subagent Task names, handed
+	// back to its session; Stopped (below) that the task has stopped.
 	Task      string `json:"task,omitempty"`
 	Status    string `json:"status,omitempty"`
 	Summary   string `json:"summary,omitempty"`
 	OpensTurn bool   `json:"opens_turn,omitempty"`
+	Handback  bool   `json:"handback,omitempty"`
 	// tool.start, tool.end.
 	Call              string    `json:"call,omitempty"`
 	Tool              string    `json:"tool,omitempty"`
@@ -93,13 +96,16 @@ type Event struct {
 	// turn.end.
 	Reply string `json:"reply,omitempty"`
 	// turn.aborted: the agent says the turn's tools have stopped, or
-	// (Running) that they keep running. turn.end with Running: the agent
+	// (Running) that they keep running. notification with Stopped: the
+	// task it names has stopped (a subagent of the session is marked
+	// stopped). turn.end with Running: the agent
 	// says tools of the turn run on in the background past its end;
 	// tool.end with Running: what the tool started runs on after it
 	// returned.
 	Stopped bool `json:"stopped,omitempty"`
 	Running bool `json:"running,omitempty"`
-	// subagent.start, subagent.end.
+	// subagent.start, subagent.end; Report also a handback
+	// notification's report (its text without the agent's framing).
 	Type       string `json:"type,omitempty"`
 	Background bool   `json:"background,omitempty"`
 	LaunchCall string `json:"launch_call,omitempty"`
@@ -168,6 +174,9 @@ func (ev *Event) Validate() error {
 	}
 	if ev.Stopped && ev.Running {
 		return fmt.Errorf("turn.aborted: stopped and running both set")
+	}
+	if ev.Handback && (ev.Event != EventNotification || ev.Task == "") {
+		return fmt.Errorf("handback is for a notification that names its task")
 	}
 	for _, p := range ev.Paths {
 		if p == "" || !filepath.IsAbs(p) && !filepath.IsAbs(ev.Cwd) {
