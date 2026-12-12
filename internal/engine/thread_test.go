@@ -806,6 +806,46 @@ func TestSearchThreads(t *testing.T) {
 	want("wrote:big.txt#L1-20", P) // the first write
 	want("wrote:mod.txt")
 	want("wrote:big.txt is:archived")
+	// A caller's scope: the threads tied to a project or a worktree.
+	scoped := func(q, project, worktree string, ids ...string) {
+		t.Helper()
+		pq, err := ParseQuery(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pq.InProject, pq.InWorktree = project, worktree
+		ts, err := e.SearchThreadsContext(ctx, pq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, s := range ts {
+			got = append(got, s.ID)
+		}
+		slices.Sort(got)
+		slices.Sort(ids)
+		if !slices.Equal(got, ids) {
+			t.Errorf("%s in %s %s: %v, want %v", q, project, worktree, got, ids)
+		}
+	}
+	scoped("tokenizer", wa.Project, "", P)
+	scoped("tokenizer", wb.Project, "", D)
+	scoped("tokenizer", "", wa.ID, P)
+	scoped("tokenizer", wb.Project, wa.ID)
+	scoped("", "", wb.ID, D)
+	scoped("tokenizer", "proj_000000000000", "")
+	// A search stops when its caller's time is up.
+	done, cancel := context.WithCancel(ctx)
+	cancel()
+	for _, q := range []string{"tokenizer", "wrote:big.txt", "repo:x"} {
+		pq, err := ParseQuery(q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.SearchThreadsContext(done, pq); !errors.Is(err, context.Canceled) {
+			t.Errorf("%s with a cancelled context: %v", q, err)
+		}
+	}
 	if _, _, err := e.SetArchived(ctx, D, true); err != nil {
 		t.Fatal(err)
 	}

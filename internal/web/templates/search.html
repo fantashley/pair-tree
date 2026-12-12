@@ -1,0 +1,63 @@
+{{define "body"}}
+<h1>Search</h1>
+<form class="search-form" method="get" action="{{.Box.Action}}" role="search">
+  <input type="search" name="q" value="{{.Query}}" placeholder="{{.Box.Placeholder}}" aria-label="{{.Box.Placeholder}}" autocomplete="off" spellcheck="false" maxlength="500"{{if not .Asked}} autofocus{{end}}>{{range .Box.Hidden}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">{{end}}
+  <button type="submit">Search</button>
+  <label class="muted"><input type="checkbox" name="i" value="1"{{if .IgnoreCase}} checked{{end}}> ignore case in code</label>
+</form>
+<div class="search-scope">Searching <strong>{{.Scope}}</strong>{{if .Widen}} <span class="muted">· widen to</span> {{range $i, $l := .Widen}}{{if $i}} <span class="muted">or</span> {{end}}<a href="{{$l.URL}}">{{$l.Text}}</a>{{end}}{{end}}</div>
+{{if .Asked}}
+<nav class="tabs">{{range .Tabs}}<a class="tab{{if .On}} on{{end}}" href="{{.URL}}">{{.Text}}</a>{{end}}</nav>
+{{range .Sections}}
+<section class="results" id="{{.Kind}}">
+  <h2>{{.Title}} {{if not (or .Skipped .Error)}}<span class="count">{{if lt .Shown .Total}}{{.Shown}} of {{end}}{{.Total}}{{if .AtLeast}}+{{end}}</span>{{end}}</h2>
+  {{if .Skipped}}<p class="note">{{.Skipped}}</p>
+  {{else if .Error}}<p class="note">{{.Error}}</p>
+  {{else}}
+    {{if not .Total}}<p class="note">Nothing found.</p>{{end}}
+    {{range .Threads}}
+    <div class="hit">
+      <div class="hit-head"><a class="strong" href="{{.URL}}">{{.Title}}</a>{{if .Archived}} <span class="badge">archived</span>{{end}} <span class="muted">{{template "when" .Updated}}</span>{{if .Folders}} <span class="muted path">{{.Folders}}</span>{{end}}</div>
+      {{range .Hits}}
+      <a class="msg-hit{{if .Hidden}} reverted{{end}}" href="{{.URL}}">
+        <span class="hit-meta"><span class="label">{{.Label}}</span> {{template "who" .Who}}{{if .Turn}} <span class="muted">turn {{.Turn}}</span>{{end}} <span class="muted">{{template "when" .When}}</span>{{if .Hidden}} <span class="badge warn">hidden by a revert</span>{{end}}</span>
+        <span class="excerpt">{{template "segs" .Excerpt}}</span>
+      </a>
+      {{end}}
+      {{if .More}}<div class="muted small hit-more">{{.More}} more matching message{{if ne .More 1}}s{{end}} in <a href="{{.URL}}">the conversation</a></div>{{end}}
+    </div>
+    {{end}}
+    {{if .Files}}
+    <table class="list tree">
+    <tbody>
+    {{range .Files}}<tr><td class="kind">{{.Kind}}</td><td><a class="path" href="{{.URL}}">{{template "segs" .Path}}</a></td><td class="muted small">{{if .Project}}{{.Project}} · {{end}}<code>{{.Worktree}}</code>{{if .Also}} and {{.Also}} more worktree{{if ne .Also 1}}s{{end}}{{end}}</td></tr>
+    {{end}}
+    </tbody>
+    </table>
+    {{end}}
+    {{range .Code}}
+    <div class="diff code-hit">
+      <div class="diff-head"><a class="path strong" href="{{.URL}}">{{.Path}}</a> <span class="muted small">{{if .Project}}{{.Project}} · {{end}}<code>{{.Worktree}}</code></span></div>
+      <table class="code">
+      {{range .Lines}}<tr><td class="n"><a href="{{.URL}}">{{.N}}</a></td><td class="src"><a class="line" href="{{.URL}}">{{template "segs" .Text}}</a></td></tr>
+      {{end}}
+      </table>
+      {{if .More}}<p class="note small">{{.More}} more matching line{{if ne .More 1}}s{{end}} in this file.</p>{{end}}
+    </div>
+    {{end}}
+    {{range .Notes}}<p class="hint">{{.}}</p>{{end}}
+  {{end}}
+  {{if .MoreURL}}<p><a href="{{.MoreURL}}">{{if .Skipped}}Search {{.Kind}} for the query's text{{else}}Show more {{.Kind}} results{{end}}</a></p>{{end}}
+</section>
+{{end}}
+{{else}}
+<div class="hint search-help">
+<p>One query searches three things, here or in the box at the top of every page (press <kbd>/</kbd>):</p>
+<ul>
+<li><strong>Conversations</strong>: every word must be in the title or a message, ignoring case; quote a phrase. Qualifiers narrow it: <code>wrote:PATH</code> or <code>wrote:PATH#L10-L20</code> (who changed a file or its lines), <code>model:NAME</code>, <code>repo:TEXT</code>, <code>title:</code>, <code>body:</code>, <code>after:2026-01-31</code>, <code>before:</code>, <code>is:archived</code>.</li>
+<li><strong>Files</strong>: every word must be in the path, ignoring case.</li>
+<li><strong>Code</strong>: the query as it is typed, on one line of a file; each hit opens the file at that line, with the turn that wrote it.</li>
+</ul>
+</div>
+{{end}}
+{{end}}

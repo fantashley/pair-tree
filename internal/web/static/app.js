@@ -40,6 +40,19 @@
   }
   wire(document);
 
+  // "/" puts the cursor in the search box.
+  var search = document.querySelector("form[role=search] input[name=q]");
+  if (search) {
+    document.addEventListener("keydown", function (ev) {
+      var t = ev.target;
+      if (ev.key !== "/" || ev.metaKey || ev.ctrlKey || ev.altKey) { return; }
+      if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) { return; }
+      ev.preventDefault();
+      search.focus();
+      search.select();
+    });
+  }
+
   // The blame gutter: a run's turn opens in the panel.
   var panel = document.getElementById("panel");
   var body = document.getElementById("panel-body");

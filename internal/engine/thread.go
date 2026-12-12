@@ -233,12 +233,21 @@ func (e *Engine) eventsLog(id string) (*store.Log, error) {
 // Events returns every event in the thread's log, in order, hidden ones
 // included (see Visible).
 func (e *Engine) Events(id string) ([]Event, error) {
+	return e.EventsContext(context.Background(), id)
+}
+
+// EventsContext is Events for a caller with a deadline: it stops with
+// the context's error between the log's batches.
+func (e *Engine) EventsContext(ctx context.Context, id string) ([]Event, error) {
 	log, err := e.eventsLog(id)
 	if err != nil {
 		return nil, err
 	}
 	var out []Event
 	err = log.ReadBatches(func(b store.Batch) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		for _, raw := range b.Records {
 			var ev Event
 			if err := json.Unmarshal(raw, &ev); err != nil {
@@ -597,6 +606,12 @@ func (e *Engine) readThreads() ([]Thread, error) {
 
 // summaries returns the summaries of threads, most recently updated first.
 func (e *Engine) summaries(threads []Thread) ([]ThreadSummary, error) {
+	return e.summariesContext(context.Background(), threads)
+}
+
+// summariesContext is summaries, stopping with the context's error
+// between threads.
+func (e *Engine) summariesContext(ctx context.Context, threads []Thread) ([]ThreadSummary, error) {
 	wts, err := e.ListWorktrees("")
 	if err != nil {
 		return nil, err
@@ -613,6 +628,9 @@ func (e *Engine) summaries(threads []Thread) ([]ThreadSummary, error) {
 	}
 	out := make([]ThreadSummary, 0, len(threads))
 	for _, t := range threads {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		s := ThreadSummary{Thread: t, Worktrees: owned[t.ID], Folders: folders[t.ID], Updated: t.Created}
 		if s.Worktrees == nil {
 			s.Worktrees = []string{}

@@ -2707,7 +2707,8 @@ DESIGN.md, "Browsing the history":
   token, then `route`). Limits are vars: `RequestTimeout`, `GuardWait`,
   `MaxBlames`, `MaxBlameBytes`, `MaxLines`, `MaxMessage`. Handlers are
   `request` methods in `pages.go` (`projects`, `project`, `threads`,
-  `tree`, `file`, `edit`, `turn`, `turnDiff`, `thread`); pages that read
+  `tree`, `file`, `edit`, `turn`, `turnDiff`, `thread`; `search` in
+  `search.go`); pages that read
   blobs run inside `withGuard`, and `tree` and `file` wholly inside it
   (`guarded`: the link's batch check and the state's read under one
   hold); `render` buffers, and `?fragment=1`
@@ -2726,6 +2727,36 @@ DESIGN.md, "Browsing the history":
 * To look at it: build a demo PairDB under a temporary `PAIRTREE_HOME`
   (never the default) and run `pair-tree serve` there; against the
   default PairDB it only reads.
+* Search (#129), `internal/web/search.go`, `templates/search.html`;
+  DESIGN.md, "Search": `/search?q=…[&p=PROJECT|&w=WT][&kind=threads|
+  files|code][&i=1]` (`request.search` → `searchPage`, wholly inside
+  `guarded` when it reads states or blobs: files, code, `wrote:`).
+  `request.scope` (`scope{project, worktree}`, set by `project`,
+  `state` and `edit`) gives the header's box (`page.Search`,
+  `s.searchBox`) its hidden field; the search page has its own form.
+  A `searchRun` makes the sections: `threads` (`ParseQuery`,
+  `SearchThreadsContext`, then `messageHits` per thread shown: `wrote:`
+  turns through `e.EditTouches`, then the messages holding a word, each
+  with its turn's URL), `files` (words in the path, the same entry at
+  the same path listed once: `entryKey`), `code` (the query as one
+  literal string per line, exactly as sent, `GetBlobMax`, binary
+  skipped, lines past `MaxLines` not searched, results by blob hash
+  reused; stops at its limit of lines shown or at `run.out()`, the
+  five-second `run.fctx`). `worktrees()`
+  orders the heads read. Marking: `markAll`, `excerpt`, `foldIndex`
+  (segments, `{{template "segs"}}`; never `template.HTML`). Limits are
+  vars: `MaxQuery`, `SearchTime`, `MaxSearchBytes`, `SearchPreview`,
+  `SearchResults`, `MaxFileHits`, `MaxThreadHits`. The CSP's
+  `form-action` is `'self'` for this form. engine:
+  `SearchThreadsContext(ctx, q)` (`SearchThreads` wraps it; checks the
+  context between threads and log batches), `EventsContext`,
+  `StateAtContext`, `StateFilesContext`, `ThreadHistoryContext` (each
+  stops between a log's batches; the plain ones wrap them), `Query.InProject` /
+  `InWorktree` (set by callers only; `tiedWorktrees`, `inScope`),
+  `EditTouches` (exported). Tests: `internal/web/search_test.go` (each
+  kind, scopes and widening with a second project, every limit, the
+  guard held exclusive → 503, the access checks on the form's request,
+  PairDB unchanged, `TestMarking`), `TestSearchThreads`.
 
 ## How to work
 

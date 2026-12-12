@@ -7764,7 +7764,8 @@ on the server with `html/template`, and one style sheet and one small
 script are embedded in the binary. There is no build step, no JSON API
 (the commands' `--json` serves scripts), and every page works without
 JavaScript: the script only loads a page's fragment into a panel beside
-the code instead of following the link.
+the code instead of following the link, and puts the cursor in the
+search box when `/` is pressed.
 
 ```
 pair-tree serve [--addr 127.0.0.1:0] [--open]
@@ -7850,12 +7851,97 @@ Every path is below `/<token>/`.
   (`guest`), never by who owns its worktree now.
 * `/threads` lists every thread, newest first (title, folders, updated,
   archived ones marked).
+* `/search?q=QUERY` searches conversations, file names and code (see
+  [Search](#search)); every page's header has its box.
 
 Not in this version: a worktree's timeline of batches and the commits
 recorded against it, a commit's tree and files (`blame --revision`),
-diffs between arbitrary states and of a fork against its parent, thread
-search, syntax highlighting, and refreshing a page when history grows.
-There is nothing to change history with.
+diffs between arbitrary states and of a fork against its parent, search
+of states other than the heads, regular expressions, syntax
+highlighting, and refreshing a page when history grows. There is
+nothing to change history with.
+
+### Search
+
+The header of every page has a search box: a form sent with `GET` to
+`/search` (so a search is a URL like any page's, checked like any
+request: [Access](#access)). One query is searched three ways, and the
+results page shows them in that order, each kind's first few (8
+conversations, 15 files, 30 lines of code) with a link to the kind's own
+page (`kind=threads|files|code`: up to 100, 500 and 500):
+
+* **Conversations.** The query is a thread search (`ParseQuery`, as
+  `pair-tree thread search`: words and phrases in the title or a
+  message, `title:`, `body:`, `model:`, `repo:`, `after:`, `before:`,
+  `is:archived`, `wrote:PATH#La-Lb`), most recently updated first. Under
+  each thread found are up to three of the messages that hold one of
+  its words (`body:` ones too), in the conversation's order: who said
+  it, an excerpt around the first match with the matches marked, and a
+  link to the turn the message belongs to (its prompt, a reply, a
+  subagent's report: `/t/THREAD/turn/EVENT`, with the opening event's
+  batch as every turn link has); a message in no turn links to its place
+  on the thread's page. For `wrote:PATH` the turns that wrote the path
+  come first, each by its prompt's first line, and with a line range
+  only the turns with an edit that changed those lines, by the same rule
+  as the search (`EditTouches`). A message a revert hid still matches,
+  as in the command, and is marked. A query the parser refuses (an
+  unclosed quote) says so in this section only.
+* **Files.** Every word of the query, split at spaces, must be in the
+  path, ignoring case. Matches in the file's own name come first, then
+  shallower paths. Each links to the file page at the worktree's head.
+* **Code.** The query exactly as it was sent, one string with its
+  spaces (nothing is trimmed: `return ` doesn't match `returnValue`),
+  must be on one line of a file: literal, matching case unless "ignore
+  case" is ticked (`i=1`; characters are compared lowered one by one).
+  Lines are grouped by file, at most ten of a file shown (the rest
+  counted), with their indentation, each a link to the file page at
+  that line (`#L42`), where the script opens the turn that wrote it.
+  The limit counts the lines shown, so a file of many matches doesn't
+  keep the files after it out. Symbolic links and submodules aren't
+  searched, nor binary files or files over 1 MiB, nor a file's lines
+  past the 20,000 the file page shows (a hit there would link to a line
+  that isn't on the page); the section says how many files were read,
+  how many skipped and how many searched only that far.
+
+A query with a qualifier is about conversations, so the page of all
+kinds doesn't search files and code for it (it says so); the Files and
+Code pages search for its text as it is, so `wrote:` can be looked for
+in code. A query of spaces only has no word for conversations or
+files, and is searched for in code alone.
+
+**Scope.** A search starts where its page is: a tree, file or edit page
+searches that worktree (`w=WT`), a project's page its project
+(`p=PROJECT`), any other page everything. The results page says where it
+searched and links to the same search one step wider (the worktree's
+project, everything). For conversations a scope keeps the threads tied
+to the worktree, or to a worktree of the project: one the thread owns or
+ever attached (its events' `worktree` and `heads`), or has guest edits
+in (`Query.InProject`, `Query.InWorktree`, which no qualifier sets).
+Files and code are read from heads only, as the index has them when the
+request starts: the scope's worktree, else every worktree of the project
+(or of every project) that isn't a tombstone, those with a checkout on
+this machine first, then the most recently recorded. A file that is the
+same entry at the same path in several of them (a fork's, a workspace's)
+is listed once, for the first, with the number of others; the same
+contents at another path are read once.
+
+**Bounds.** A query has at most 500 bytes, as sent. Reading files stops
+five seconds after the search began: the time is checked before each
+worktree's head is read, between the batches of the log its replay
+reads (`StateFilesContext`), and between paths, and the page shows
+what was found and says it ran out of time. The request's own 30
+seconds bound the conversation search, checked between threads, between
+the batches of every log it reads (events, edits) and between the
+messages and edits of the threads it shows; past them the answer is the
+page for a request that took too long. A code search stops at its limit
+of lines shown, so its count is then a lower bound ("30+"). Nothing is indexed or kept between searches: at
+this size (a project's head is a few hundred files) reading the blobs
+again is fast, and an index would be one more thing to keep true while
+history changes underneath. A search that reads recorded states or
+blobs (files, code, `wrote:` with or without lines) runs whole under
+the blob guard, as a tree page does, after the same bounded wait (503
+when it can't have it); a search of conversations' text alone takes no
+lock.
 
 ### Turns and their edits
 
@@ -7947,7 +8033,8 @@ The server only reads, and what it reads may be changing under it:
   own blame, matched to the state's lines by a line diff against the
   commit's blob, a CRLF ending read as LF where the path's `text` and
   `eol` attributes and `core.autocrlf` make Git read it so.
-* A request has 30 seconds, and at most four blames run at once.
+* A request has 30 seconds, and at most four blames run at once; a
+  search reads files for at most five of them ([Search](#search)).
 
 ### Access
 
@@ -7967,11 +8054,15 @@ Anything that can reach the port could read the history, so:
   the address are different origins); only `GET` and `HEAD` are served (405).
 * Every response says `Content-Security-Policy: default-src 'none';
   style-src 'self'; script-src 'self'; img-src 'self'; connect-src
-  'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+  'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
   `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
   `Cache-Control: no-store` and `Cross-Origin-Resource-Policy:
   same-origin`. Pages have no inline script or style and load nothing
-  from elsewhere.
+  from elsewhere. `form-action 'self'` is for the search box, the only
+  form: it is sent with `GET` to this origin, its request passes the
+  same checks as any other (a form on another site can't know the token
+  its action needs), and since only `GET` and `HEAD` are served no form
+  can change anything.
 * Recorded text (file contents, paths, messages, titles, author names)
   is only ever written as escaped text, and no route serves a recorded
   file's bytes as they are, so a recorded HTML file can't run in the
@@ -8085,8 +8176,8 @@ pair-tree commit alias remove --to REV
 
 pair-tree serve [--addr 127.0.0.1:0] [--open]
                                         a local, read-only web UI: files with
-                                        blame, turns, threads (Browsing the
-                                        history); prints its URL
+                                        blame, turns, threads, search (Browsing
+                                        the history); prints its URL
 
 pair-tree gc [--dry-run] [--grace DUR] [--wait DUR] [--json]
                                         delete the blobs nothing references;

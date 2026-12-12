@@ -40,6 +40,12 @@ type Query struct {
 	After    time.Time
 	Before   time.Time
 	Wrote    []WroteFilter
+	// InProject and InWorktree limit the search to the threads tied to
+	// a worktree of that project, or to that worktree: one the thread
+	// owns or ever attached, or has guest edits in. No qualifier sets
+	// them: the caller does (the web UI's scoped search).
+	InProject  string
+	InWorktree string
 }
 
 // WroteFilter is a wrote:PATH#La-Lb qualifier. From and To are 1-based
@@ -210,6 +216,14 @@ func parseWrote(s string) (WroteFilter, error) {
 // SearchThreads returns the threads that match the query, most recently
 // updated first. See ParseQuery and Query.
 func (e *Engine) SearchThreads(q *Query) ([]ThreadSummary, error) {
+	return e.SearchThreadsContext(context.Background(), q)
+}
+
+// SearchThreadsContext is SearchThreads for a caller with a deadline:
+// it stops with the context's error between threads and between the
+// batches of the logs it scans, and waits for the blob guard (wrote:)
+// only as long.
+func (e *Engine) SearchThreadsContext(ctx context.Context, q *Query) ([]ThreadSummary, error) {
 	threads, err := e.readThreads()
 	if err != nil {
 		return nil, err
@@ -218,24 +232,25 @@ func (e *Engine) SearchThreads(q *Query) ([]ThreadSummary, error) {
 	if len(q.Wrote) > 0 {
 		// wrote: reads blobs: the guard keeps gc from deleting one
 		// meanwhile.
-		guard, err := e.s.Lock(context.Background())
+		guard, err := e.s.Lock(ctx)
 		if err != nil {
 			return nil, err
 		}
 		defer guard.Release()
-		if wrote, err = e.wroteBy(q.Wrote); err != nil {
+		if wrote, err = e.wroteBy(ctx, q.Wrote); err != nil {
 			return nil, err
 		}
 	}
 	var repos map[string]*Project
 	var wts map[string]*Worktree
 	var guests map[string]map[string]bool
-	if len(q.Repo) > 0 {
+	scoped := q.InProject != "" || q.InWorktree != ""
+	if len(q.Repo) > 0 || scoped {
 		all, err := e.listWorktrees("", true)
 		if err != nil {
 			return nil, err
 		}
-		if guests, err = e.guestWorktrees(all); err != nil {
+		if guests, err = e.guestWorktrees(ctx, all); err != nil {
 			return nil, err
 		}
 		wts = map[string]*Worktree{}
@@ -254,6 +269,9 @@ func (e *Engine) SearchThreads(q *Query) ([]ThreadSummary, error) {
 	}
 	var keep []Thread
 	for _, t := range threads {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if t.Archived != q.Archived {
 			continue
 		}
@@ -270,19 +288,22 @@ func (e *Engine) SearchThreads(q *Query) ([]ThreadSummary, error) {
 		if !containsAll(t.Title, q.Title) {
 			continue
 		}
-		events, err := e.Events(t.ID)
+		events, err := e.EventsContext(ctx, t.ID)
 		if err != nil {
 			return nil, err
 		}
 		if !matchText(t, events, q) || !matchTime(t, events, q) {
 			continue
 		}
-		if len(q.Repo) > 0 && !matchRepo(t, events, q.Repo, wts, repos, guests[t.ID]) {
-			continue
+		if len(q.Repo) > 0 || scoped {
+			ids := tiedWorktrees(t, events, wts, guests[t.ID])
+			if !matchRepo(ids, q.Repo, wts, repos) || !inScope(ids, q, wts) {
+				continue
+			}
 		}
 		keep = append(keep, t)
 	}
-	return e.summaries(keep)
+	return e.summariesContext(ctx, keep)
 }
 
 func containsFold(s, sub string) bool {
@@ -351,7 +372,9 @@ func matchTime(t Thread, events []Event, q *Query) bool {
 	return false
 }
 
-func matchRepo(t Thread, events []Event, subs []string, wts map[string]*Worktree, projects map[string]*Project, guests map[string]bool) bool {
+// tiedWorktrees returns the worktrees a thread owns, ever attached or
+// had at an event, or has guest edits in.
+func tiedWorktrees(t Thread, events []Event, wts map[string]*Worktree, guests map[string]bool) map[string]bool {
 	ids := maps.Clone(guests)
 	if ids == nil {
 		ids = map[string]bool{}
@@ -369,6 +392,28 @@ func matchRepo(t Thread, events []Event, subs []string, wts map[string]*Worktree
 			ids[id] = true
 		}
 	}
+	return ids
+}
+
+// inScope reports whether one of a thread's worktrees is the query's
+// worktree, or in its project.
+func inScope(ids map[string]bool, q *Query, wts map[string]*Worktree) bool {
+	if q.InProject == "" && q.InWorktree == "" {
+		return true
+	}
+	for id := range ids {
+		w := wts[id]
+		if w == nil {
+			continue
+		}
+		if (q.InWorktree == "" || id == q.InWorktree) && (q.InProject == "" || w.Project == q.InProject) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchRepo(ids map[string]bool, subs []string, wts map[string]*Worktree, projects map[string]*Project) bool {
 	for _, sub := range subs {
 		found := false
 		for id := range ids {
@@ -392,7 +437,7 @@ func matchRepo(t Thread, events []Event, subs []string, wts map[string]*Worktree
 
 // wroteBy scans every worktree's edits, tombstoned ones included, and
 // returns for each thread which of the filters its edits match.
-func (e *Engine) wroteBy(filters []WroteFilter) (map[string][]bool, error) {
+func (e *Engine) wroteBy(ctx context.Context, filters []WroteFilter) (map[string][]bool, error) {
 	all, err := e.listWorktrees("", true)
 	if err != nil {
 		return nil, err
@@ -404,6 +449,9 @@ func (e *Engine) wroteBy(filters []WroteFilter) (map[string][]bool, error) {
 			return nil, err
 		}
 		err = log.ReadBatches(func(b store.Batch) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			for _, raw := range b.Records {
 				var h struct {
 					Kind   string `json:"kind"`
@@ -428,7 +476,7 @@ func (e *Engine) wroteBy(filters []WroteFilter) (map[string][]bool, error) {
 					if err := json.Unmarshal(raw, &ed); err != nil {
 						return fmt.Errorf("worktree %s: %w", w.ID, err)
 					}
-					ok, err := e.editTouches(ed, f)
+					ok, err := e.EditTouches(ed, f)
 					if err != nil {
 						return err
 					}
@@ -449,8 +497,10 @@ func (e *Engine) wroteBy(filters []WroteFilter) (map[string][]bool, error) {
 	return out, nil
 }
 
-// editTouches reports whether ed matches f. See WroteFilter.
-func (e *Engine) editTouches(ed Edit, f WroteFilter) (bool, error) {
+// EditTouches reports whether ed, an edit at f's path, matches f. See
+// WroteFilter. It reads blobs for a line range: the caller holds the
+// blob guard.
+func (e *Engine) EditTouches(ed Edit, f WroteFilter) (bool, error) {
 	if f.From == 0 {
 		return true, nil
 	}
@@ -518,7 +568,7 @@ func splitLines(data []byte) [][]byte {
 
 // guestWorktrees scans the worktrees' edits for guest edits and returns,
 // for each thread, the worktrees it has guest edits in.
-func (e *Engine) guestWorktrees(all []Worktree) (map[string]map[string]bool, error) {
+func (e *Engine) guestWorktrees(ctx context.Context, all []Worktree) (map[string]map[string]bool, error) {
 	out := map[string]map[string]bool{}
 	for _, w := range all {
 		log, err := e.s.WorktreeLog(w.ID, EditsLog)
@@ -526,6 +576,9 @@ func (e *Engine) guestWorktrees(all []Worktree) (map[string]map[string]bool, err
 			return nil, err
 		}
 		err = log.ReadBatches(func(b store.Batch) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			for _, raw := range b.Records {
 				var h struct {
 					Kind   string `json:"kind"`

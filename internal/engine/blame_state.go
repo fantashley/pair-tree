@@ -16,7 +16,13 @@ import (
 // the paths a conflict's disk form wrote, the conflict they belong to.
 // It takes no lock and writes nothing.
 func (e *Engine) StateFiles(ref StateRef) (Manifest, map[string]DiskEntry, error) {
-	st, err := e.StateAt(ref.Worktree, ref.Seq)
+	return e.StateFilesContext(context.Background(), ref)
+}
+
+// StateFilesContext is StateFiles for a caller with a deadline: the
+// replay stops with the context's error between the log's batches.
+func (e *Engine) StateFilesContext(ctx context.Context, ref StateRef) (Manifest, map[string]DiskEntry, error) {
+	st, err := e.StateAtContext(ctx, ref.Worktree, ref.Seq)
 	if err != nil {
 		return nil, nil, err
 	}

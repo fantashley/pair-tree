@@ -467,10 +467,16 @@ func (e *Engine) head(ref string, save bool) (*State, error) {
 // start), by applying records 1 to seq of edits.jsonl to start.json. It
 // fails if the log has fewer records.
 func (e *Engine) StateAt(ref string, seq int64) (*State, error) {
+	return e.StateAtContext(context.Background(), ref, seq)
+}
+
+// StateAtContext is StateAt for a caller with a deadline: it stops with
+// the context's error between the log's batches.
+func (e *Engine) StateAtContext(ctx context.Context, ref string, seq int64) (*State, error) {
 	if seq < 0 {
 		return nil, fmt.Errorf("worktree %s has no record %d", ref, seq)
 	}
-	st, err := e.replay(ref, seq)
+	st, err := e.replayContext(ctx, ref, seq)
 	if err != nil {
 		return nil, err
 	}
@@ -493,6 +499,10 @@ var errStop = errors.New("stop")
 // replay applies the records of edits.jsonl to start.json, up to record
 // upTo (all of them if it is negative).
 func (e *Engine) replay(ref string, upTo int64) (*State, error) {
+	return e.replayContext(context.Background(), ref, upTo)
+}
+
+func (e *Engine) replayContext(ctx context.Context, ref string, upTo int64) (*State, error) {
 	startPath, err := e.worktreePath(ref, StartFile)
 	if err != nil {
 		return nil, err
@@ -516,6 +526,9 @@ func (e *Engine) replay(ref string, upTo int64) (*State, error) {
 		st.Manifest = Manifest{}
 	}
 	err = log.ReadBatches(func(b store.Batch) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		for _, raw := range b.Records {
 			if upTo >= 0 && st.Seq >= upTo {
 				return errStop

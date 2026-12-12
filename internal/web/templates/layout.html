@@ -15,6 +15,9 @@
     <a href="{{.Home}}">Projects</a>
     {{range .Crumbs}}<span class="sep">/</span>{{if .URL}}<a href="{{.URL}}">{{.Text}}</a>{{else}}<span class="here">{{.Text}}</span>{{end}}{{end}}
   </nav>
+  {{with .Search}}<form class="search" method="get" action="{{.Action}}" role="search">
+    <input type="search" name="q" placeholder="{{.Placeholder}}" aria-label="{{.Placeholder}}" autocomplete="off" spellcheck="false" maxlength="500">{{range .Hidden}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">{{end}}
+  </form>{{end}}
   <a class="all-threads" href="{{.Threads}}">Threads</a>
 </header>
 {{if .Warnings}}<ul class="warnings">{{range .Warnings}}<li>{{.}}</li>{{end}}</ul>{{end}}

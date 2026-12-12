@@ -98,3 +98,5 @@
   {{if .LatestURL}}<a href="{{.LatestURL}}">go to the latest</a>{{end}}
 </div>
 {{end}}
+
+{{define "segs"}}{{range .}}{{if .Mark}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}{{end}}

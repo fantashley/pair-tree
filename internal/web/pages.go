@@ -310,6 +310,7 @@ func (rq *request) project(id string) {
 	for _, t := range sums {
 		titles[t.ID] = threadTitle(t.Title, t.ID)
 	}
+	rq.scope = scope{project: p.ID}
 	body := projectBody{Name: p.Name(), ID: p.ID, Root: p.Root, Identity: p.Identity}
 	wts := v.Worktrees()
 	slices.Reverse(wts)
@@ -377,6 +378,7 @@ func (rq *request) state(wt, kind string) (v *engine.HistoryView, w *engine.Work
 		rq.fail(http.StatusNotFound, "Not found", "There is no worktree "+wt+" here.")
 		return nil, nil, 0, false
 	}
+	rq.scope = scope{project: w.Project, worktree: wt}
 	head, _ := v.Head(wt)
 	latest := link{Text: "The worktree as it is now", URL: s.stateURL(v, "tree", wt, head, "", "")}
 	raw := rq.q.Get("seq")
@@ -848,6 +850,7 @@ func (rq *request) edit(wt, rawSeq string) {
 		rq.fail(http.StatusNotFound, "Not found", "There is no such record.")
 		return
 	}
+	rq.scope = scope{project: w.Project, worktree: wt}
 	head, _ := v.Head(wt)
 	latest := link{Text: "The worktree as it is now", URL: s.stateURL(v, "tree", wt, head, "", "")}
 	if b := rq.q.Get("b"); b != "" && v.BatchOf(wt, seq) != b {

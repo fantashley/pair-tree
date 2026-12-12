@@ -147,11 +147,44 @@ tr.d-del td { background: var(--del-bg); }
 tr.hunk td { background: var(--hunk); color: var(--muted); }
 table.diff-lines td.n { min-width: 2.6rem; }
 
+form.search { flex: none; margin: 0; }
+form.search input, .search-form input[type=search] { font: inherit; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 0.2rem 0.6rem; }
+form.search input { width: 16rem; max-width: 30vw; }
+form.search input:focus, .search-form input[type=search]:focus { outline: 2px solid var(--link); outline-offset: -1px; }
+.search-form { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.8rem; margin: 0.4rem 0; }
+.search-form input[type=search] { flex: 1; min-width: 14rem; max-width: 50rem; padding: 0.4rem 0.7rem; font-size: 1.05rem; }
+.search-form button { font: inherit; color: var(--fg); background: var(--bg2); border: 1px solid var(--line); border-radius: 6px; padding: 0.4rem 1rem; cursor: pointer; }
+.search-scope { margin: 0.2rem 0 0.8rem; }
+.search-help { max-width: 60rem; }
+kbd { font-family: var(--mono); font-size: 0.9em; border: 1px solid var(--line); border-radius: 4px; padding: 0 0.35em; background: var(--bg2); }
+.tabs { display: flex; gap: 0.2rem; border-bottom: 1px solid var(--line); margin: 0.8rem 0 0; }
+.tab { padding: 0.35rem 0.9rem; color: var(--muted); border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.tab.on { color: var(--fg); font-weight: 600; border-bottom-color: var(--agent); }
+.tab:hover { text-decoration: none; color: var(--fg); }
+.results { max-width: 80rem; }
+.count { color: var(--muted); font-weight: 400; font-size: 0.85em; margin-left: 0.3rem; }
+mark { background: var(--sel); color: inherit; border-radius: 2px; padding: 0 1px; }
+.hit { border: 1px solid var(--line); border-radius: 6px; padding: 0.5rem 0.9rem; margin: 0.5rem 0; }
+.hit-head { display: flex; flex-wrap: wrap; gap: 0.1rem 0.8rem; align-items: baseline; }
+.hit-head .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.msg-hit { display: block; color: var(--fg); border-left: 3px solid var(--line); padding: 0.15rem 0 0.15rem 0.7rem; margin: 0.4rem 0; }
+.msg-hit:hover { text-decoration: none; background: var(--bg2); }
+.msg-hit.reverted { opacity: 0.7; }
+.hit-meta { display: block; font-size: 0.9em; }
+.hit-meta .label { text-transform: uppercase; letter-spacing: 0.04em; font-size: 0.8em; color: var(--muted); }
+.excerpt { display: block; overflow-wrap: anywhere; }
+.hit-more { padding-left: 0.85rem; }
+.code-hit .code { display: block; overflow-x: auto; }
+.code-hit a.line { color: var(--fg); display: block; }
+.code-hit a.line:hover { text-decoration: none; }
+.code-hit tr:hover td { background: var(--bg2); }
+
 @media (max-width: 1100px) {
   .split { flex-direction: column; }
   .panel { position: static; width: 100%; max-width: none; max-height: none; }
   table.blame td.g { width: 14rem; min-width: 14rem; max-width: 14rem; }
   .run-link .model { display: none; }
+  form.search input { width: 9rem; }
 }
 
 /* Widths of the share bar's segments: a style attribute would need an inline style. */

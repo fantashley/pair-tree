@@ -727,6 +727,15 @@ func TestNeverWritten(t *testing.T) {
 	if res.StatusCode != http.StatusOK || !strings.Contains(string(body), "Nothing is recorded yet") {
 		t.Errorf("an empty PairDB: %d\n%s", res.StatusCode, body)
 	}
+	res, err = http.Get(srv.URL() + "search?q=x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusNotFound || !strings.Contains(string(body), "Nothing recorded yet") {
+		t.Errorf("a search of an empty PairDB: %d\n%s", res.StatusCode, body)
+	}
 	ents, err := os.ReadDir(dir)
 	if err != nil || len(ents) != 0 {
 		t.Errorf("the server made %v in an empty folder (%v)", ents, err)

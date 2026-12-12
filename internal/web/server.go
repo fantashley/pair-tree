@@ -116,7 +116,7 @@ func (s *Server) HTTPServer() *http.Server {
 	return &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: 64 << 10}
 }
 
-const csp = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+const csp = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 
 // ServeHTTP checks a request (method, Host, Origin, token) before it
 // routes it. See docs/DESIGN.md, "Access".
@@ -181,6 +181,9 @@ type request struct {
 	r   *http.Request
 	ctx context.Context
 	q   url.Values
+	// scope is where the page's search box starts a search: the
+	// handler sets it.
+	scope scope
 }
 
 func (s *Server) route(rq *request, path string) {
@@ -191,6 +194,8 @@ func (s *Server) route(rq *request, path string) {
 		rq.projects()
 	case path == "threads":
 		rq.threads()
+	case path == "search":
+		rq.search()
 	case n == 2 && parts[0] == "static":
 		rq.static(parts[1])
 	case n == 2 && parts[0] == "p":
@@ -315,7 +320,9 @@ type page struct {
 	Threads  string
 	CSS, JS  string
 	Warnings []string
-	Body     any
+	// Search is the header's search box; the search page has its own.
+	Search *searchBox
+	Body   any
 }
 
 type link struct {
@@ -334,6 +341,9 @@ func (rq *request) render(status int, name, title string, crumbs []link, warning
 		err = s.pages[name].ExecuteTemplate(&buf, "fragment", body)
 	} else {
 		p := page{Title: title, Crumbs: crumbs, Home: s.u(""), Threads: s.u("threads"), CSS: s.u("static/app.css"), JS: s.u("static/app.js"), Warnings: warnings, Body: body}
+		if name != "search" {
+			p.Search = s.searchBox(rq.scope)
+		}
 		err = s.pages[name].ExecuteTemplate(&buf, "layout", p)
 	}
 	if err != nil {

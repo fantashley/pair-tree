@@ -702,6 +702,22 @@ worktree and a file:
   handovers.
 * File and folder pages name one recorded state (`seq` in the URL), so a
   link keeps showing what it showed while agents carry on working.
+* **The search box** at the top of every page (press `/`) searches
+  three things at once:
+  * conversations, as `pair-tree thread search` does (`retry backoff`,
+    `"exact phrase"`, `wrote:internal/web/search.go#L10-L40`,
+    `model:NAME`, `after:2026-12-01`), each matching message with a link
+    to its turn;
+  * file names (`web test` finds `internal/web/web_test.go`);
+  * code, for the query as typed on one line (`func (rq *request)`),
+    each hit a link to that line of the file, where the turn that wrote
+    it is one click away. It matches case unless you tick "ignore
+    case".
+
+  It searches where you are (the worktree of a file or folder page, a
+  project's page, else everything), and the results page links to the
+  same search one step wider. Files and code are searched as they are
+  at each worktree's latest record.
 
 The server only reads: it opens PairDB without being able to write to
 it, takes no lock an agent's hooks wait for, and makes no request to
@@ -709,7 +725,8 @@ anywhere else. It listens on 127.0.0.1 only, on a free port (`--addr
 127.0.0.1:PORT` picks one), and every page needs the random token in the
 URL, which lasts until the server stops: treat the URL as a password
 while it runs. Not there yet: a worktree's timeline and its commits,
-files as of a Git commit, search, and syntax highlighting.
+files as of a Git commit, search of older states, and syntax
+highlighting.
 
 ## Carrying history between machines: remotes
 

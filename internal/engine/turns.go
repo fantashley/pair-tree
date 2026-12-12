@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"slices"
 )
@@ -80,6 +81,12 @@ func agentSystem(ev *Event) bool {
 // with the edits the view credits to each. It takes no lock and writes
 // nothing.
 func (v *HistoryView) ThreadHistory(id string) (*ThreadHistory, error) {
+	return v.ThreadHistoryContext(context.Background(), id)
+}
+
+// ThreadHistoryContext is ThreadHistory for a caller with a deadline:
+// reading the events stops with the context's error between batches.
+func (v *HistoryView) ThreadHistoryContext(ctx context.Context, id string) (*ThreadHistory, error) {
 	if err := CheckThreadID(id); err != nil {
 		return nil, err
 	}
@@ -88,7 +95,7 @@ func (v *HistoryView) ThreadHistory(id string) (*ThreadHistory, error) {
 	switch {
 	case err == nil:
 		th.Thread = t
-		if th.Events, err = v.e.Events(id); err != nil && !errors.Is(err, ErrNotFound) {
+		if th.Events, err = v.e.EventsContext(ctx, id); err != nil && !errors.Is(err, ErrNotFound) {
 			return nil, err
 		}
 	case !errors.Is(err, ErrNotFound):
