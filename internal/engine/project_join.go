@@ -157,8 +157,17 @@ func (e *Engine) ResolveProject(id string) (string, bool, error) {
 type ProjectJoinOptions struct {
 	A, B string
 	// Clone is a folder in a clone whose endpoint connects the two.
-	Clone  string
+	Clone string
+	// Remote, if set, names a remote whose state joined A into a
+	// project that leads to B here: that is the evidence, A is the
+	// dropped project whatever the two identities say, and either
+	// project may be missing here (docs/DESIGN.md, "Publishing a
+	// join", Applying a published join here).
+	Remote string
 	DryRun bool
+	// view is a dry run's evidence for Remote: the state just read. A
+	// real join reads the remote's cached state under its locks.
+	view *remoteView
 }
 
 // JoinRemote is a restricted remote's list of projects before and after
@@ -173,8 +182,9 @@ type JoinRemote struct {
 type ProjectJoin struct {
 	Dropped  string `json:"dropped"`
 	Survivor string `json:"survivor"`
-	// Evidence is why the two are one repository: "canonical", "clone"
-	// or "redirect" (a repeated join).
+	// Evidence is why the two are one repository: "canonical", "clone",
+	// "redirect" (a repeated join) or "remote" (a join a remote
+	// published).
 	Evidence string `json:"evidence"`
 	DryRun   bool   `json:"dry_run,omitempty"`
 	// Resumed is set when an interrupted join was finished.
@@ -228,6 +238,11 @@ type joinJournal struct {
 	Lists       []JoinRemote  `json:"lists,omitempty"`
 	// Auto is the survivor's mapping to write (nil: mappings stay).
 	Auto *AutoMapping `json:"auto,omitempty"`
+	// Install, if set, is the survivor's project.json to write first:
+	// a remote's join whose survivor wasn't here.
+	Install json.RawMessage `json:"install,omitempty"`
+	// Remote is the remote whose published join this applies, if one.
+	Remote string `json:"remote,omitempty"`
 }
 
 func (j *joinJournal) result() *ProjectJoin {
@@ -511,6 +526,53 @@ func (e *Engine) joinPair(ctx context.Context, a, b, clone string, rs redirects)
 	return pa, pb, evidence, nil
 }
 
+// joinPairRemote is joinPair for a join the remote named name
+// published: dropped is joined into survivor because the remote's
+// state says so (checked against the view cache, under the join's
+// locks). A project missing here is returned as a document that isn't
+// stored: the dropped one with the identity the remote's state holds,
+// the survivor with the remote's document, which install then holds to
+// write.
+func (e *Engine) joinPairRemote(name, dropped, survivor string, rs redirects, now time.Time, view *remoteView) (d, s *Project, install json.RawMessage, err error) {
+	entry, sdoc, err := e.remoteJoinEvidence(name, dropped, survivor, rs, view)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if rs[survivor] != nil {
+		return nil, nil, nil, fmt.Errorf("project %s was joined into %s here", survivor, rs.resolve(survivor))
+	}
+	if r := rs[dropped]; r != nil && rs.resolve(dropped) != survivor {
+		return nil, nil, nil, fmt.Errorf("%w: project %s was joined into %s here, and remote %s joined it into %s", ErrJoinConflict, dropped, rs.resolve(dropped), name, entry.Into)
+	}
+	d, err = e.Project(dropped)
+	if errors.Is(err, ErrNotFound) {
+		d, err = &Project{ID: dropped, IdentityKind: entry.IdentityKind, Identity: entry.Identity}, nil
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if d.Identity == "" {
+		d.IdentityKind, d.Identity = entry.IdentityKind, entry.Identity
+	}
+	s, err = e.Project(survivor)
+	if errors.Is(err, ErrNotFound) {
+		if entry.Into != survivor || sdoc == nil {
+			return nil, nil, nil, fmt.Errorf("no project %s here", survivor)
+		}
+		if install, err = newObject(objProject, survivor, sdoc, now); err != nil {
+			return nil, nil, nil, fmt.Errorf("remote %s's project %s: %w", name, survivor, err)
+		}
+		s = &Project{}
+		if err := json.Unmarshal(install, s); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return d, s, install, nil
+}
+
 // planJoin plans the join of opts.A and opts.B under the exclusive
 // guard, refusing what must not be joined. It writes nothing.
 func (e *Engine) planJoin(ctx context.Context, opts ProjectJoinOptions) (*joinJournal, error) {
@@ -518,12 +580,24 @@ func (e *Engine) planJoin(ctx context.Context, opts ProjectJoinOptions) (*joinJo
 	if err != nil {
 		return nil, err
 	}
-	d, s, evidence, err := e.joinPair(ctx, opts.A, opts.B, opts.Clone, rs)
+	now := e.now()
+	var d, s *Project
+	var evidence string
+	var install json.RawMessage
+	if opts.Remote != "" {
+		var view *remoteView
+		if opts.DryRun {
+			view = opts.view
+		}
+		d, s, install, err = e.joinPairRemote(opts.Remote, opts.A, opts.B, rs, now, view)
+		evidence = "remote"
+	} else {
+		d, s, evidence, err = e.joinPair(ctx, opts.A, opts.B, opts.Clone, rs)
+	}
 	if err != nil {
 		return nil, err
 	}
-	now := e.now()
-	j := &joinJournal{Op: store.NewID(store.PrefixOp), Dropped: d.ID, Survivor: s.ID, Evidence: evidence, Time: now}
+	j := &joinJournal{Op: store.NewID(store.PrefixOp), Dropped: d.ID, Survivor: s.ID, Evidence: evidence, Time: now, Install: install, Remote: opts.Remote}
 	j.Redirect = Redirect{ID: d.ID, Into: s.ID, IdentityKind: d.IdentityKind, Identity: d.Identity, Time: now}
 	repeat := rs[d.ID] != nil
 	if old := rs[d.ID]; old != nil {
@@ -809,6 +883,30 @@ func (e *Engine) setProjectField(path, from, to string) error {
 // where it is left to do: the aliases, the redirect, the worktrees, the
 // records, the survivor's document and index, the remotes' lists.
 func (e *Engine) joinApply(ctx context.Context, ex *store.Locks, j *joinJournal) error {
+	// 0. The survivor's document, when a remote's join brought a
+	// survivor that wasn't here.
+	if j.Install != nil {
+		if err := e.atStep("join-install"); err != nil {
+			return err
+		}
+		dir, err := e.s.ProjectDir(j.Survivor)
+		if err != nil {
+			return err
+		}
+		p := filepath.Join(dir, ProjectFile)
+		if _, err := os.Lstat(p); errors.Is(err, fs.ErrNotExist) {
+			if err := e.s.WriteJSON(p, j.Install); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		} else if err := store.SyncDir(dir); err != nil {
+			// There already: an interrupted join wrote it, perhaps not
+			// durably yet.
+			return err
+		}
+	}
+
 	// 1. Alias batches, under the survivor's project lock.
 	if err := e.atStep("join-aliases"); err != nil {
 		return err

@@ -6638,7 +6638,9 @@ command ran), dropped if another writer took it. An automatic push
 never settles it, as it settles no intent but its own, and an
 automatic pull none at all: both are skipped until a manual command
 has. `--dry-run` reads
-as step 1 does, without settling a push, and prints the pair, the
+as steps 1 and 2 do (the dropped log's remaining batches are downloaded
+to the staging folder, to tell which the survivor's log lacks), without
+settling a push or writing to the remote, and prints the pair, the
 worktrees the remote would move (their count: it may not read them all)
 and the alias batches it would add.
 
@@ -6658,7 +6660,7 @@ counts as deleted here, and would be skipped for good): its next whole
 pull brings those in, under the survivor, with the alias batches.
 Which worktrees those are is decided when the generation is planned,
 from the state it applies to, and saved in the push intent with the
-generation's bytes (`moved`, their IDs): an intent's recovery changes
+generation's bytes (`moved`, their keys): an intent's recovery changes
 exactly those agreed values, whatever it can still read (a compaction
 may have removed the generation and the state before it, leaving only
 the checkpoint's digest to say the intent won), and changing them
@@ -6764,8 +6766,10 @@ only where the pull may write:
   worktrees and its alias log with the history of both. One project.
 
 A crash between the join here and the pull leaves a finished (or
-resumable: `project join`, or the next pull) local join and a pull to
-run again; a pull's own journal is finished before either.
+resumable: `project join`, or the next manual pull, which finishes a
+join a pull started before anything else) local join and a pull to
+run again; a pull's own journal is finished before either. Until then
+the join's journal stops every other command, as any join's does.
 
 **Other machines that joined already** find the join applied, pull the
 worktrees' `project` as a field both sides changed alike, and take the
@@ -6792,7 +6796,14 @@ unreachable payload, with its usual grace. Their retirements stay in
 the state (forgetting them at a compaction is later work).
 
 **`remote status`** lists the remote's joins with whether each is
-applied here, and this machine's redirects the remote doesn't hold.
+applied here, and this machine's redirects the remote doesn't hold,
+for projects it holds something of (the dropped project's document or
+the survivor's).
+
+Later work: applying a join in an automatic pull, and publishing
+several at once (#121); previewing the pull that follows an unapplied
+join (#122); forgetting the retirements of the dropped project's alias
+batches at a compaction (#123).
 
 ### Remote garbage collection
 

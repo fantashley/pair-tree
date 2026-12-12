@@ -58,6 +58,14 @@ type PullResult struct {
 	UpToDate  bool   `json:"up_to_date,omitempty"`
 	DryRun    bool   `json:"dry_run,omitempty"`
 	Recovered string `json:"recovered,omitempty"` // the remote of an interrupted pull it finished
+	// Joined are the remote's project joins this pull applied here
+	// before it planned (with DryRun, the first it would apply:
+	// JoinFirst is then set, and nothing else is previewed). JoinsLeft
+	// are the remote's joins not applied here that the pull left alone
+	// (it writes under neither project).
+	Joined    []*ProjectJoin `json:"joined,omitempty"`
+	JoinFirst bool           `json:"join_first,omitempty"`
+	JoinsLeft []RemoteJoin   `json:"joins_left,omitempty"`
 	// Appended counts the batches appended per log.
 	Appended map[string]int `json:"appended,omitempty"`
 	// Imported are the objects new to this machine; Docs those whose
@@ -315,7 +323,86 @@ func (e *Engine) upToDate(name string, rec *receipt, nv *remoteView, whole bool)
 // RemotePull brings in every generation of the remote named name after
 // the receipt's: see docs/DESIGN.md, "Pull". An interrupted pull from any
 // remote is finished first.
+//
+// A project join the remote's state holds, that isn't applied here and
+// that the pull would write under, is applied first, by the local join
+// with the remote as its evidence; then the pull starts over
+// (docs/DESIGN.md, "Publishing a join").
 func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) (*PullResult, error) {
+	var joined []*ProjectJoin
+	recovered := ""
+	resolveSel := func() error {
+		rs, err := e.redirects()
+		if err != nil {
+			return err
+		}
+		opts.Select.Projects = rs.resolveList(opts.Select.Projects)
+		if opts.Allow != nil {
+			opts.Allow = append([]string{}, rs.resolveList(opts.Allow)...)
+		}
+		return nil
+	}
+	if opts.Auto == nil && !opts.DryRun {
+		// A join an earlier pull started applying is finished first.
+		if j, err := e.readJoinJournal(); err != nil {
+			return nil, err
+		} else if j != nil && j.Remote != "" {
+			done, err := e.JoinProjects(ctx, ProjectJoinOptions{})
+			if err != nil {
+				return nil, fmt.Errorf("finishing the join of %s into %s that a pull from %s started: %w", j.Dropped, j.Survivor, j.Remote, err)
+			}
+			joined = append(joined, done)
+			// What the selection named may lead elsewhere now.
+			if err := resolveSel(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for range maxJoinRounds {
+		res, err := e.remotePull(ctx, name, opts)
+		if res != nil {
+			if res.Recovered == "" {
+				res.Recovered = recovered
+			}
+			res.Joined = joined
+		}
+		var jn *joinsNeeded
+		if !errors.As(err, &jn) {
+			return res, err
+		}
+		if opts.Auto != nil {
+			// An automatic pull applies no join: skipped.
+			return nil, unappliedAdvice(name, jn.joins)
+		}
+		if jn.recovered != "" {
+			recovered = jn.recovered
+		}
+		did, err := e.applyRemoteJoins(ctx, name, jn.joins, opts.DryRun, jn.view)
+		joined = append(joined, did...)
+		if err != nil {
+			return nil, err
+		}
+		if opts.DryRun {
+			// What the pull would bring in depends on the join: it is
+			// previewed once the join is applied.
+			return &PullResult{Remote: name, DryRun: true, Gen: jn.gen, Joined: joined, JoinFirst: true}, nil
+		}
+		// What the selection named now leads elsewhere.
+		if err := resolveSel(); err != nil {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("pulling from %s: its joins keep changing; try again", name)
+}
+
+// maxJoinRounds is how many times a pull starts over after applying
+// the remote's joins.
+const maxJoinRounds = 16
+
+// remotePull is RemotePull without the remote's joins: it returns a
+// *joinsNeeded, with nothing changed, when relevant ones aren't applied
+// here.
+func (e *Engine) remotePull(ctx context.Context, name string, opts PullOptions) (*PullResult, error) {
 	res := &PullResult{Remote: name, DryRun: opts.DryRun}
 	if _, err := newSettler(opts); err != nil {
 		return nil, err
@@ -373,6 +460,16 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 		if err != nil && stale < maxStale && e.movedOn(ctx, name, r, rec, err) {
 			continue
 		}
+		var jn *joinsNeeded
+		if errors.As(err, &jn) {
+			jn.recovered = res.Recovered
+		}
+		var ref *RemoteRefusal
+		if errors.As(err, &ref) && len(ref.Crossing)+len(ref.OutOfScope) > 0 {
+			for _, j := range out.JoinsLeft {
+				ref.Joins = append(ref.Joins, fmt.Sprintf("%s into %s", j.Dropped, j.Into))
+			}
+		}
 		if err != nil || !opts.ApplyDeletes {
 			return got, err
 		}
@@ -393,6 +490,52 @@ func (e *Engine) pullFrom(ctx context.Context, name string, c *RemoteConfig, r r
 	}
 	res.Gen = nv.Gen
 	res.view = nv
+	unapplied, err := e.unappliedJoins(nv)
+	if err != nil {
+		return nil, err
+	}
+	if len(unapplied) > 0 {
+		// The remote's joins this pull would write under come first.
+		db, err := e.readLocal()
+		if err != nil {
+			return nil, err
+		}
+		allow := opts.Allow
+		if allow != nil && len(c.Projects) > 0 {
+			allow = slices.DeleteFunc(slices.Clone(allow), func(p string) bool { return !slices.Contains(c.Projects, p) })
+		}
+		set, all, err := e.transferProjects(db, nv, c, opts.Select, allow, nil)
+		if err != nil {
+			return nil, err
+		}
+		if len(c.Projects) > 0 && !all {
+			// A selection's projects count within the list.
+			list := map[string]bool{}
+			for _, p := range c.Projects {
+				list[p], list[db.projectOf(p)] = true, true
+			}
+			for p := range set {
+				if !list[p] && !list[db.projectOf(p)] {
+					delete(set, p)
+				}
+			}
+		}
+		js, err := e.relevantJoins(db, nv, set, all)
+		if err != nil {
+			return nil, err
+		}
+		if len(js) > 0 {
+			if !opts.DryRun && opts.Auto == nil {
+				// What was read is saved, so the join's own check reads
+				// it from the cache.
+				if err := e.upToDate(name, rec, nv, false); err != nil {
+					return nil, err
+				}
+			}
+			return nil, &joinsNeeded{gen: nv.Gen, joins: js, view: nv}
+		}
+		res.JoinsLeft = unapplied
+	}
 	if len(c.Projects) > 0 {
 		// A restricted remote's pull is always a selection, of what its
 		// list allows.

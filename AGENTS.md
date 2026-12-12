@@ -99,10 +99,16 @@ compacted behind a checkpoint (`remote compact`, #109, done; running gc
 and compaction automatically #115, forgetting blob retirements and
 replacing the generations before a fence #116), and two projects of
 one repository are joined on one machine (`project join`, #106, done;
-it contacts no remote: publishing a join as such is #117). **Never run `remote
-delete`, `remote gc` or `remote compact` against the lead's real
-remotes** (the first compaction of a remote makes every older binary
-refuse it, and so does the first `--tombstone` delete). The rest are
+it contacts no remote), and a join is published to a remote as a
+format-5 generation that every machine's manual pull applies, so a
+fresh pull yields one project (`remote publish-join NAME DROPPED
+SURVIVOR`, #117, done; automatic application and several per run
+#121, previewing the pull after an unapplied join #122, forgetting
+the dropped alias batches' retirements #123). **Never run `remote
+delete`, `remote gc`, `remote compact` or `remote publish-join` against
+the lead's real remotes** (the first compaction of a remote makes every
+older binary refuse it, and so do the first `--tombstone` delete and
+the first published join). The rest are
 follow-up issues: other backends #84,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
 the default `$PAIRTREE_HOME`** while trying remotes: use temporary
@@ -1222,6 +1228,76 @@ Project joins (#106), `internal/engine/project_join.go`; store
   fake with a restricted list, a dropped project coming back by an
   alias and by a worktree), `TestProjectJoinCLI`,
   `TestEventJoinPending`.
+
+Published joins (#117), `internal/engine/remote_join.go`; CLI `remote
+publish-join NAME DROPPED SURVIVOR [--dry-run] [--jobs N]`
+(`internal/cli/remote.go`); DESIGN.md, "Publishing a join":
+
+* Format 5 (`RemoteFormat5`): `generation.Join` (`genJoin{From, Into,
+  IdentityKind, Identity, Aliases *logPos}`) with at most the
+  survivor's alias log extension. `remoteView.applyJoin` (before the
+  generation's logs): the dropped project's doc and alias log leave
+  the state, every worktree doc naming it (tombstones' too, on copies)
+  names the survivor, earlier joins into it are flattened;
+  `remoteView.Joined` (`map[dropped]*viewJoin{Into, IdentityKind,
+  Identity, Gen}`), `Format5` (the first join's generation),
+  `joinedSound`. `apply` refuses a later generation naming the dropped
+  project, its alias log or a worktree under it, and after `Format5`
+  wants compaction generations of format 5 (`ckptFormat`); the
+  checkpoint's state carries `format5` and `joined` (`ckptJoin`,
+  omitted when unset, so `TestCheckpointEncoding` keeps its bytes); a
+  view past it is cached only as `view-5.json` (`remoteView5File`).
+* `e.RemotePublishJoin(ctx, name, dropped, survivor,
+  RemotePublishJoinOptions{DryRun, Jobs})` → `RemoteJoinPublished{…,
+  Already, Read, Gen, Worktrees, AliasBatches, AliasSkipped}` under the
+  remote's lock (no pull journal, `finishPush` first): `publishJoin`
+  checks the redirect, `hereUnder` (nothing here under the dropped
+  ID), the remote's other unapplied joins, the list, the survivor's
+  doc and that its alias log there is this machine's batch for batch;
+  stages the dropped log's batches the redirect hasn't consumed and
+  uploads those whose identity the survivor's log lacks under new IDs
+  (`movedAlias`, `encodeBatch`); saves `read`, the push intent
+  (`pushIntent.Moved`: the worktree keys whose agreed `project`
+  moves), creates the generation (a lost number starts over,
+  `maxJoinRaces` 8), then the receipt. `advanceReceipt(rec, g, digest,
+  moved)`: a join generation moves only `read`, and the agreed
+  `project` of `moved`. Steps `remote-join-objects`, `-intent`, `-gen`,
+  `-receipt`; `finishPush` settles the intent like a push's.
+* Applying: `e.remoteJoins(view)` → `[]RemoteJoin{Dropped, Into, Gen,
+  Applied}` (applied: a redirect here, both lead to one project,
+  nothing here under the dropped ID), `unappliedJoins`,
+  `transferProjects(db, view, c, sel, allow, more)` (the projects a
+  transfer may write, raw and through redirects; all for an
+  unrestricted whole one), `relevantJoins`. `pullFrom` returns
+  `*joinsNeeded` (after saving `read` and the view, `upToDate`) when a
+  relevant join is unapplied; `RemotePull` (now a loop around
+  `remotePull`, `maxJoinRounds`) runs `applyRemoteJoins` (one join per
+  pass, chains wait, `ErrJoinConflict` when nothing is applicable),
+  resolves the selection again and pulls again; an automatic pull
+  returns `ErrJoinUnapplied` (`classifyOutcome`: skipped), a dry run
+  the join's dry run (`PullResult.JoinFirst`). It first finishes a
+  join journal a pull started (`joinJournal.Remote`).
+  `PullResult.Joined`, `JoinsLeft` (unapplied, irrelevant),
+  `RemoteRefusal.Joins` (with a crossing or out-of-scope refusal).
+  `JoinProjects` with `ProjectJoinOptions.Remote`: `joinPairRemote` →
+  `remoteJoinEvidence` (the cached view at the receipt's `read`, under
+  the join's locks; the direction is the remote's), evidence
+  `"remote"`; a project missing here is synthesized, the survivor's
+  `project.json` written from the remote's doc (`joinJournal.Install`,
+  step `join-install`). Push refuses relevant unapplied joins
+  (`unappliedAdvice`), checked for the selection and again for what it
+  publishes.
+* `mismatch` (applying a delete) compares a proof's `project` through
+  the redirects. `RemoteStatusResult.Joins` / `Unpublished`.
+* Tests: `remote_join_test.go` (`joinedScene`, `plainJoin`,
+  `publishJoin`, `writeRedirect`; folder and GCS fake: a round trip
+  with a fresh machine ending with one project, the generation moving
+  worktrees and agreed values, every publication step interrupted and
+  finished by a publication, a push, a pull, and behind a compaction,
+  every step of the join a pull applies interrupted, a lost race,
+  chains and conflicts, consent, irrelevant joins, a project that came
+  back, automatic transfers, compaction and gc, apply rules and
+  damage), `TestRemotePublishJoinCLI`.
 
 jj checkouts (#18), `internal/engine/jj.go`; `internal/jjx`:
 

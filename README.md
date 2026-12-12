@@ -764,6 +764,30 @@ and each other machine runs the same join. History another machine
 publishes under the old ID later brings that project back on a pull,
 which says so; run the join again.
 
+To make a remote say the two are one project, publish the join to it
+(after pushing the survivor):
+
+```console
+$ pair-tree remote push shared --project=proj_2d4tn0xk8wqa
+$ pair-tree remote publish-join shared proj_9f31c0aa72de proj_2d4tn0xk8wqa --dry-run
+$ pair-tree remote publish-join shared proj_9f31c0aa72de proj_2d4tn0xk8wqa
+published the join of proj_9f31c0aa72de into proj_2d4tn0xk8wqa to shared: generation 12
+moved 1 worktree of the remote's to proj_2d4tn0xk8wqa
+older versions of pair-tree no longer read shared
+```
+
+From then on the old ID is gone from the remote: every other machine's
+next `remote pull` joins the two projects the same way before it brings
+anything in (refusing where `project join` would, and saying what to
+change), a machine pulling for the first time gets one project, and
+`remote gc` removes the old project's commit alias objects. Nothing
+else publishes a join: not a push, and not automatic push and pull,
+which skip a project with a join waiting until a manual pull has
+applied it. `remote status` lists the remote's joins and the joins made
+here that it doesn't hold. The first join published to a remote makes
+older versions of pair-tree refuse it, so upgrade every machine that
+uses the remote first.
+
 **Pushing part of your history.** `--all` publishes every thread and
 worktree. To publish only what a project, thread or worktree needs, so
 unrelated (private) threads stay on this machine, select it instead:

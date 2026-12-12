@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -167,6 +168,30 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 	took := time.Now()
 	db, err := e.readLocal()
 	var pub *publication
+	// A join of the remote's that isn't applied here, under which this
+	// push would write, refuses it (docs/DESIGN.md, "Publishing a
+	// join"): checked for what the selection names, and again for what
+	// it publishes.
+	joins := func(more []string) error {
+		if len(view.Joined) == 0 {
+			return nil
+		}
+		set, all, err := e.transferProjects(db, view, c, opts.Select, nil, more)
+		if err != nil {
+			return err
+		}
+		js, err := e.relevantJoins(db, view, set, all)
+		if err != nil {
+			return err
+		}
+		if len(js) > 0 {
+			return unappliedAdvice(name, js)
+		}
+		return nil
+	}
+	if err == nil {
+		err = joins(nil)
+	}
 	if err == nil {
 		scope := newScope(c, db, view)
 		if scope != nil {
@@ -178,6 +203,9 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 			}
 		}
 		pub, err = e.selectPush(db, view, opts.Select, scope)
+	}
+	if err == nil {
+		err = joins(slices.Collect(maps.Keys(pub.objs)))
 	}
 	if err == nil {
 		err = e.checkPushable(db, pub)
@@ -374,7 +402,7 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 	}
 
 	// 6. The receipt, then the intent goes.
-	advanceReceipt(rec, g, sha(data))
+	advanceReceipt(rec, g, sha(data), nil)
 	if err := e.saveReceipt(name, rec); err != nil {
 		return nil, err
 	}
@@ -392,11 +420,29 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 // advanceReceipt records generation g, this machine's own and the next
 // after the receipt's read, in rec: its fields were this machine's, so
 // they are agreed. It is pulled to as well when everything before it was.
-func advanceReceipt(rec *receipt, g *generation, digest string) {
+//
+// A join generation moves only the generation read to (it may have put
+// under the survivor what isn't here), and of the agreed values only
+// the project of the worktrees in moved, which the intent recorded
+// when the generation was planned (docs/DESIGN.md, "Publishing a
+// join", The receipt).
+func advanceReceipt(rec *receipt, g *generation, digest string, moved []string) {
 	read, _ := rec.readTo()
-	rec.setRead(g.Gen, digest, read == rec.Gen)
+	rec.setRead(g.Gen, digest, read == rec.Gen && g.Join == nil)
 	for k, d := range g.Docs {
 		rec.Agreed[k] = d
+	}
+	if g.Join != nil {
+		into, _ := json.Marshal(g.Join.Into)
+		for _, k := range moved {
+			a, ok := rec.Agreed[k]
+			if !ok || docString(a, "project") != g.Join.From {
+				continue
+			}
+			a = maps.Clone(a)
+			a["project"] = into
+			rec.Agreed[k] = a
+		}
 	}
 }
 
@@ -408,6 +454,9 @@ type pushIntent struct {
 	// Auto names the project and mapping of the automatic push that
 	// saved it, if one did.
 	Auto *intentAuto `json:"auto,omitempty"`
+	// Moved are, for a join generation, the worktree keys whose agreed
+	// project it moves from the dropped project to the survivor.
+	Moved []string `json:"moved,omitempty"`
 }
 
 type intentAuto struct {
@@ -540,7 +589,7 @@ func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, r
 		return rec, e.removePushIntent(name)
 	}
 	next := rec.clone()
-	advanceReceipt(next, &g, sha(in.Data))
+	advanceReceipt(next, &g, sha(in.Data), in.Moved)
 	if err := e.saveReceipt(name, next); err != nil {
 		return nil, err
 	}

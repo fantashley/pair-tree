@@ -590,3 +590,98 @@ func TestRemoteTombstoneCLI(t *testing.T) {
 		t.Fatalf("second delete:\n%s", out)
 	}
 }
+
+// TestRemotePublishJoinCLI: a join is published, another machine's pull
+// applies it, and a fresh machine gets one project.
+func TestRemotePublishJoinCLI(t *testing.T) {
+	gittest.Setup(t)
+	clone := func(url string) string {
+		r := gittest.Init(t)
+		r.Write("a.txt", "a\n", 0o644)
+		r.Commit("one")
+		r.Git("remote", "add", "origin", url)
+		return r.Dir
+	}
+	shared := filepath.Join(t.TempDir(), "shared")
+	homeA, homeB, homeC := filepath.Join(t.TempDir(), "a"), filepath.Join(t.TempDir(), "b"), filepath.Join(t.TempDir(), "c")
+	t.Setenv("PAIRTREE_HOME", homeA)
+	aliased := clone("github-personal:o/r")
+	mustRun(t, "adopt", aliased)
+	canon := clone("https://github.com/o/r")
+	mustRun(t, "adopt", canon)
+	mustRun(t, "remote", "add", "shared", shared)
+	mustRun(t, "remote", "push", "--all")
+	t.Setenv("PAIRTREE_HOME", homeB)
+	mustRun(t, "remote", "add", "shared", shared)
+	mustRun(t, "remote", "pull")
+	out, _ := mustRun(t, "project", "list")
+	if strings.Count(out, "worktree") != 2 {
+		t.Fatalf("b's projects before:\n%s", out)
+	}
+
+	t.Setenv("PAIRTREE_HOME", homeA)
+	mustRun(t, "project", "endpoint", aliased, "--url", "git@github.com:o/r.git")
+	out, _ = mustRun(t, "--json", "project", "join", aliased, canon, "--clone", aliased)
+	var joined engine.ProjectJoin
+	if err := json.Unmarshal([]byte(out), &joined); err != nil || joined.Dropped == "" {
+		t.Fatalf("join: %s (%v)", out, err)
+	}
+	d, s := joined.Dropped, joined.Survivor
+	mustRun(t, "remote", "push", "--all")
+	out, _ = mustRun(t, "remote", "status")
+	if !strings.Contains(out, "joined here, not on the remote: project "+d+" into "+s) || !strings.Contains(out, "remote publish-join shared "+d+" "+s) {
+		t.Fatalf("status before:\n%s", out)
+	}
+	mustFail(t, "isn't a project ID", "remote", "publish-join", "shared", aliased, s)
+	mustFail(t, "isn't joined into", "remote", "publish-join", "shared", s, d)
+	mustFail(t, "at least 1", "remote", "publish-join", "shared", d, s, "--jobs", "0")
+	out, _ = mustRun(t, "remote", "publish-join", "shared", d, s, "--dry-run")
+	if !strings.Contains(out, "would publish the join of "+d+" into "+s) {
+		t.Fatalf("dry run:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "publish-join", "shared", d, s)
+	if !strings.Contains(out, "published the join of "+d+" into "+s+" to shared: generation 3") || !strings.Contains(out, "older versions of pair-tree no longer read shared") {
+		t.Fatalf("publish:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "publish-join", "shared", d, s)
+	if !strings.Contains(out, "already joins") {
+		t.Fatalf("publish again:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "status")
+	if !strings.Contains(out, "joined on the remote: project "+d+" into "+s+" (generation 3)\n") || strings.Contains(out, "joined here, not") {
+		t.Fatalf("status after:\n%s", out)
+	}
+
+	// b holds both: its pull joins them.
+	t.Setenv("PAIRTREE_HOME", homeB)
+	out, _ = mustRun(t, "remote", "status")
+	if !strings.Contains(out, "not applied here: pair-tree remote pull shared applies it") {
+		t.Fatalf("b's status:\n%s", out)
+	}
+	mustFail(t, "pair-tree remote pull shared", "remote", "push", "--all")
+	out, _ = mustRun(t, "remote", "pull", "--dry-run")
+	if !strings.Contains(out, "would join "+d+" into "+s+" (the remote joined them)") || !strings.Contains(out, "applies that join first") {
+		t.Fatalf("b's dry run:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "pull")
+	if !strings.Contains(out, "shared joined two projects; joined "+d+" into "+s+" (the remote joined them)") {
+		t.Fatalf("b's pull:\n%s", out)
+	}
+	out, _ = mustRun(t, "project", "list")
+	if strings.Count(out, "worktrees") != 1 || !strings.Contains(out, "2 worktrees") || !strings.Contains(out, "joined into "+s) {
+		t.Fatalf("b's projects after:\n%s", out)
+	}
+	mustRun(t, "remote", "push", "--all")
+
+	// A machine pulling for the first time gets one project.
+	t.Setenv("PAIRTREE_HOME", homeC)
+	mustRun(t, "remote", "add", "shared", shared)
+	out, _ = mustRun(t, "remote", "pull")
+	if !strings.Contains(out, "joined "+d+" into "+s) {
+		t.Fatalf("c's pull:\n%s", out)
+	}
+	out, _ = mustRun(t, "project", "list")
+	if strings.Count(out, "worktrees") != 1 || !strings.Contains(out, "2 worktrees") || !strings.Contains(out, "joined into "+s) {
+		t.Fatalf("c's projects:\n%s", out)
+	}
+}

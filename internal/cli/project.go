@@ -126,42 +126,47 @@ else is recorded. --dry-run shows what a join would do.`,
 			if a.json {
 				return a.printJSON(res)
 			}
-			var b strings.Builder
-			verb := "joined"
-			switch {
-			case res.DryRun:
-				verb = "would join"
-			case res.Resumed:
-				verb = "finished joining"
-			}
-			fmt.Fprintf(&b, "%s %s into %s (%s)\n", verb, res.Dropped, res.Survivor, joinEvidence(res.Evidence))
-			fmt.Fprintf(&b, "worktrees moved: %d\n", len(res.Worktrees))
-			if res.AliasBatches+res.AliasSkipped > 0 {
-				fmt.Fprintf(&b, "commit alias batches: %d appended, %d already there\n", res.AliasBatches, res.AliasSkipped)
-			}
-			for _, o := range res.Overlaps {
-				what := "its alias from " + res.Dropped + " holds"
-				if o.Kind == engine.KindUnalias {
-					what = "its alias is removed, as " + res.Dropped + " says"
-				}
-				fmt.Fprintf(&b, "commit %s is named by both logs: %s\n", o.To, what)
-			}
-			if res.Records > 0 {
-				fmt.Fprintf(&b, "adopt and workspace records rewritten: %d\n", res.Records)
-			}
-			for _, r := range res.Remotes {
-				fmt.Fprintf(&b, "remote %s: takes %s (was %s)\n", r.Name, strings.Join(r.After, ", "), strings.Join(r.Before, ", "))
-			}
-			if res.Auto != nil {
-				fmt.Fprintf(&b, "automatic push and pull with remote %s: set up anew for %s\n", res.Auto.Remote, res.Survivor)
-			}
-			_, err = fmt.Fprint(a.stdout, b.String())
+			_, err = fmt.Fprint(a.stdout, joinText(res))
 			return err
 		},
 	}
 	cmd.Flags().StringVar(&opts.Clone, "clone", "", "a clone whose endpoint connects the two projects (`DIR`)")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "show what the join would do")
 	return cmd
+}
+
+// joinText says what a join did (or, a dry run, would do).
+func joinText(res *engine.ProjectJoin) string {
+	var b strings.Builder
+	verb := "joined"
+	switch {
+	case res.DryRun:
+		verb = "would join"
+	case res.Resumed:
+		verb = "finished joining"
+	}
+	fmt.Fprintf(&b, "%s %s into %s (%s)\n", verb, res.Dropped, res.Survivor, joinEvidence(res.Evidence))
+	fmt.Fprintf(&b, "worktrees moved: %d\n", len(res.Worktrees))
+	if res.AliasBatches+res.AliasSkipped > 0 {
+		fmt.Fprintf(&b, "commit alias batches: %d appended, %d already there\n", res.AliasBatches, res.AliasSkipped)
+	}
+	for _, o := range res.Overlaps {
+		what := "its alias from " + res.Dropped + " holds"
+		if o.Kind == engine.KindUnalias {
+			what = "its alias is removed, as " + res.Dropped + " says"
+		}
+		fmt.Fprintf(&b, "commit %s is named by both logs: %s\n", o.To, what)
+	}
+	if res.Records > 0 {
+		fmt.Fprintf(&b, "adopt and workspace records rewritten: %d\n", res.Records)
+	}
+	for _, r := range res.Remotes {
+		fmt.Fprintf(&b, "remote %s: takes %s (was %s)\n", r.Name, strings.Join(r.After, ", "), strings.Join(r.Before, ", "))
+	}
+	if res.Auto != nil {
+		fmt.Fprintf(&b, "automatic push and pull with remote %s: set up anew for %s\n", res.Auto.Remote, res.Survivor)
+	}
+	return b.String()
 }
 
 func joinEvidence(e string) string {
@@ -172,6 +177,8 @@ func joinEvidence(e string) string {
 		return "the clone's endpoint connects them"
 	case "redirect":
 		return "joined before"
+	case "remote":
+		return "the remote joined them"
 	}
 	return e
 }

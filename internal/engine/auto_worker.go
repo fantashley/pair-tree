@@ -905,7 +905,9 @@ func classifyOutcome(err error) string {
 	var ref *RemoteRefusal
 	switch {
 	case errors.Is(err, ErrGuardBusy), errors.Is(err, ErrPushIntentPending), errors.Is(err, store.ErrPullPending),
-		errors.Is(err, ErrGCBusy):
+		errors.Is(err, ErrGCBusy), errors.Is(err, ErrJoinUnapplied):
+		// (A join of the remote's not applied here: a manual pull
+		// applies it; automatic transfers never do.)
 		return AutoSkipped
 	case errors.As(err, &ref) && ref.onlyBusy():
 		return AutoSkipped

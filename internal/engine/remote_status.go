@@ -83,6 +83,12 @@ type RemoteStatusResult struct {
 	// Duplicates are the remote's projects whose canonical URL is a
 	// local project's under another ID.
 	Duplicates []ProjectDuplicate `json:"duplicates,omitempty"`
+	// Joins are the project joins the remote's state holds, each with
+	// whether it is applied here; Unpublished the joins made here (as
+	// this machine's redirects read them now) that it doesn't hold
+	// (docs/DESIGN.md, "Publishing a join").
+	Joins       []RemoteJoin `json:"joins,omitempty"`
+	Unpublished []RemoteJoin `json:"unpublished,omitempty"`
 }
 
 // Counts returns how many objects are in each state other than in sync.
@@ -262,6 +268,21 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 	}
 	if res.Duplicates, err = e.projectDuplicates(view, projs); err != nil {
 		return nil, err
+	}
+	if res.Joins, err = e.remoteJoins(view); err != nil {
+		return nil, err
+	}
+	for _, id := range slices.Sorted(mapsKeys(db.joined)) {
+		into := db.joined.resolve(id)
+		if scope != nil && !scope.projects[into] {
+			continue
+		}
+		// Only a join of projects the remote holds something of.
+		_, hasD := view.Docs[projectKey(id)]
+		_, hasS := view.Docs[projectKey(into)]
+		if j := view.Joined[id]; (j == nil || db.joined.resolve(j.Into) != into) && (hasD || hasS) {
+			res.Unpublished = append(res.Unpublished, RemoteJoin{Dropped: id, Into: into})
+		}
 	}
 	return res, nil
 }

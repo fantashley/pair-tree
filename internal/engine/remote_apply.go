@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -437,7 +438,21 @@ func (e *Engine) mismatch(view *remoteView, k string, th map[string]*Thread, wt 
 			return "starts from another state than the remote's", nil
 		}
 	}
-	if !docEqual(local, d.Proof.Doc) {
+	proof := d.Proof.Doc
+	if kind == objWorktree {
+		// A project a join moved since is the same project: both sides
+		// are read through this machine's redirects (the proof stays as
+		// recorded).
+		rs, err := e.redirects()
+		if err != nil {
+			return "", err
+		}
+		if lp, pp := docString(local, "project"), docString(proof, "project"); lp != pp && lp != "" && pp != "" && rs.resolve(lp) == rs.resolve(pp) {
+			local = maps.Clone(local)
+			local["project"] = proof["project"]
+		}
+	}
+	if !docEqual(local, proof) {
 		return "has fields changed since the delete", nil
 	}
 	return "", nil
