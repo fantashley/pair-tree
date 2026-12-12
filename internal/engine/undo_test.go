@@ -401,10 +401,6 @@ func TestSharedFork(t *testing.T) {
 	ctx := context.Background()
 	e := sc.e
 	appendMsg(t, e, sc.owner, MessageOptions{Role: RoleUser, Author: "Ann", Text: "owner's", Sync: true})
-	one := int64(1)
-	if _, err := e.ForkThread(ctx, sc.owner, ForkOptions{Share: true, At: &one}); err == nil {
-		t.Fatal("--share --at")
-	}
 	f, err := e.ForkThread(ctx, sc.owner, ForkOptions{Share: true, Author: "Ann"})
 	if err != nil {
 		t.Fatal(err)

@@ -375,7 +375,8 @@ func (e *Engine) revertHeld(ctx context.Context, held *store.Locks, thread strin
 		if err := e.atStep("revert-unreserve"); err != nil {
 			return res, err
 		}
-		if err := e.setReservation(id, p.Op, ""); err != nil && !errors.Is(err, ErrNotFound) {
+		_, restored := p.Heads[id]
+		if err := e.setReservation(id, p.Op, "", restored); err != nil && !errors.Is(err, ErrNotFound) {
 			return res, err
 		}
 	}
@@ -634,8 +635,10 @@ func (e *Engine) saveRevertPlan(p *RevertPlan) error {
 }
 
 // setReservation sets the worktree's reservation to to if it is from;
-// it leaves any other alone.
-func (e *Engine) setReservation(id, from, to string) error {
+// it leaves any other alone. Restored (a release by a revert that
+// restored the worktree) adds its head to Worktree.Reverts in the
+// same write.
+func (e *Engine) setReservation(id, from, to string, restored bool) error {
 	w, err := e.Worktree(id)
 	if err != nil {
 		return err
@@ -644,6 +647,15 @@ func (e *Engine) setReservation(id, from, to string) error {
 		return nil
 	}
 	w.ReservedBy = to
+	if restored {
+		head, err := e.Head(id)
+		if err != nil {
+			return err
+		}
+		if n := len(w.Reverts); n == 0 || w.Reverts[n-1] < head.Seq {
+			w.Reverts = append(w.Reverts, head.Seq)
+		}
+	}
 	path, err := e.worktreePath(id, WorktreeFile)
 	if err != nil {
 		return err
@@ -691,7 +703,7 @@ func (e *Engine) runRevert(ctx context.Context, held *store.Locks, p *RevertPlan
 		if err := e.atStep("revert-reserve"); err != nil {
 			return err
 		}
-		if err := e.setReservation(id, "", p.Op); err != nil {
+		if err := e.setReservation(id, "", p.Op, false); err != nil {
 			return err
 		}
 	}

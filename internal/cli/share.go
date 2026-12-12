@@ -87,11 +87,14 @@ others wrote there.
 ones a revert to EVENT lists as left); --worktree W only those in W;
 --edit SEQ (with --worktree, repeatable) only those records.
 
-A path someone else changed after T did isn't undone, nor is a result a
-checkout couldn't hold: the undo of that worktree is refused, recording
-nothing there, and the command exits 1, naming the paths. Each
-worktree's undo is one batch of revert edits, written back to its
-checkouts.`,
+Where others changed a path after T did, their later edits are replayed
+onto the path as it was before T's, so their changes stay; where they
+can't be merged cleanly (they overlap T's lines, or deleted the file),
+were renamed, or the worktree was reverted since T's edit, or the
+result is one a checkout couldn't hold, the undo of that
+worktree is refused, recording nothing there (an undo never writes a
+conflict), and the command exits 1, naming the paths. Each worktree's
+undo is one batch of revert edits, written back to its checkouts.`,
 		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			arg := ""
@@ -148,6 +151,9 @@ checkouts.`,
 					default:
 						fmt.Fprintf(&b, "undid %d %s in %s (%d %s recorded)\n", len(w.Undone), plural(len(w.Undone), "edit", "edits"),
 							w.Worktree, len(w.Edits), plural(len(w.Edits), "undo edit", "undo edits"))
+						if len(w.Replayed) > 0 {
+							fmt.Fprintf(&b, "  kept later changes by others in %s\n", strings.Join(w.Replayed, ", "))
+						}
 					}
 				}
 				if _, err := fmt.Fprint(a.stdout, b.String()); err != nil {

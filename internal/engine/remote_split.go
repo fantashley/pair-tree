@@ -726,6 +726,13 @@ func (e *Engine) planForks(sp *split, db *localDB, nv *remoteView) error {
 			if w.Owner != "" {
 				nw.Owner = sp.mapThread(w.Owner)
 			}
+			for _, r := range w.Reverts {
+				if r > sp.pseq[k] {
+					// A revert in the forked part (Worktree.Reverts),
+					// at its place in the fork's log.
+					nw.Reverts = append(nw.Reverts, r-sp.pseq[k])
+				}
+			}
 			if jf.Doc, err = json.Marshal(nw); err != nil {
 				return err
 			}
@@ -1289,6 +1296,15 @@ func (sp *split) memberDoc(db *localDB, k string, rem doc) (json.RawMessage, err
 		if len(w.Checkouts) == 0 {
 			w.Checkouts = nil
 		}
+		// The original takes the remote's reverts (Worktree.Reverts),
+		// plus this machine's in the common prefix; those past it went
+		// with the part cut off to the fork.
+		for _, r := range db.worktrees[id].Reverts {
+			if r <= sp.pseq[k] && !slices.Contains(w.Reverts, r) {
+				w.Reverts = append(w.Reverts, r)
+			}
+		}
+		slices.Sort(w.Reverts)
 		return json.Marshal(&w)
 	}
 	return db.updatedObject(k, rem)

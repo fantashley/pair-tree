@@ -965,11 +965,11 @@ func (h *handler) sharedContext(t *engine.Thread) (string, error) {
 		title = fmt.Sprintf(" (%q)", t.Title)
 	}
 	if t.Parent != nil {
-		parent = " of thread " + t.Parent.Thread
+		parent = fmt.Sprintf(" of thread %s at #%d", t.Parent.Thread, t.Parent.Event)
 	}
 	return h.transcriptWith(t, fmt.Sprintf("Pairtree: this session continues thread %s%s, a shared fork%s: it works on the same files, "+
-		"as they are now, and Pairtree records its edits as this thread's. This is the conversation it was forked with; "+
-		"you continue from it.\n", t.ID, title, parent))
+		"as they are now (not necessarily as the conversation left them), and Pairtree records its edits as this thread's. "+
+		"This is the conversation it was forked with; you continue from it.\n", t.ID, title, parent))
 }
 
 // transcriptWith describes the thread's conversation as it stands,

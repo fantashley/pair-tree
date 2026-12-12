@@ -40,7 +40,8 @@ func TestSharedFork(t *testing.T) {
 
 	// The claimed session binds to the fork, with its transcript.
 	res, errs := e.event(map[string]any{"event": EventSessionStart, "session": "s1", "source": "startup"})
-	if errs != "" || !strings.Contains(res.Context, "shared fork") || !strings.Contains(res.Context, "owner's prompt") {
+	if errs != "" || !strings.Contains(res.Context, "shared fork of thread") || !strings.Contains(res.Context, "as they are now") ||
+		!strings.Contains(res.Context, "owner's prompt") {
 		t.Fatalf("start: %+v %q", res, errs)
 	}
 	if s := e.contractSession("s1"); s.Thread != fork || s.Lease == nil {

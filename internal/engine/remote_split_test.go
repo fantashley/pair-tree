@@ -897,3 +897,92 @@ func followsOwner(t *testing.T, suspect bool) {
 	}
 	_ = a
 }
+
+// TestRemoteSplitReverted: a revert in this machine's forked part goes
+// with it to the fork (Worktree.Reverts, at its place in the fork's
+// log), and the original keeps only those in the common prefix.
+func TestRemoteSplitReverted(t *testing.T) {
+	_, b, wt, thread, _, _ := diverge(t)
+	ctx := context.Background()
+	events, err := b.e.Events(thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := events[len(events)-1].Seq
+	if _, err := b.e.Revert(ctx, thread, RevertOptions{To: &last, Author: "Ann"}); err != nil {
+		t.Fatal(err)
+	}
+	w, err := b.e.Worktree(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(w.Reverts) != 1 {
+		t.Fatalf("reverts %v", w.Reverts)
+	}
+	reverted := w.Reverts[0]
+	if reverted == 0 {
+		t.Fatal("the revert didn't mark the worktree")
+	}
+	res := b.pullWith(t, PullOptions{Fork: true})
+	wf := forkOf(t, res, worktreeKey(wt))
+	f, err := b.e.Worktree(wf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := f.ForkOrigin.Seq
+	if p >= reverted || !slices.Equal(f.Reverts, []int64{reverted - p}) {
+		t.Errorf("fork reverts %v, want %d - %d", f.Reverts, reverted, p)
+	}
+	if w, err = b.e.Worktree(wt); err != nil {
+		t.Fatal(err)
+	}
+	if len(w.Reverts) != 0 {
+		t.Errorf("original reverts %v, though it never reverted", w.Reverts)
+	}
+}
+
+// TestRemoteReverts: a worktree's reverts (Worktree.Reverts) travel with
+// it, and two machines' additions are merged as a union, not a
+// conflict.
+func TestRemoteReverts(t *testing.T) {
+	a, b, _ := twoMachines(t)
+	ctx := context.Background()
+	wt, thread, coA := a.start(t)
+	a.work(t, thread, coA, "base.txt", "base\n")
+	a.push(t)
+	b.pull(t)
+	revert := func(m *machine) []int64 {
+		t.Helper()
+		events, err := m.e.Events(thread)
+		if err != nil {
+			t.Fatal(err)
+		}
+		last := events[len(events)-1].Seq
+		if _, err := m.e.Revert(ctx, thread, RevertOptions{To: &last, Author: "Ann"}); err != nil {
+			t.Fatal(err)
+		}
+		w, err := m.e.Worktree(wt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w.Reverts
+	}
+	got := revert(a)
+	if len(got) != 1 {
+		t.Fatalf("reverts on a: %v", got)
+	}
+	a.push(t)
+	b.pull(t)
+	w, err := b.e.Worktree(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(w.Reverts, got) {
+		t.Fatalf("reverts on b %v, want %v", w.Reverts, got)
+	}
+
+	// Both sides adding one is merged as their union.
+	if merged, conflicts, _ := merge3(doc{"reverts": json.RawMessage(`[1]`)}, doc{"reverts": json.RawMessage(`[1,3]`)}, doc{"reverts": json.RawMessage(`[1,2]`)}); len(conflicts) != 0 || string(merged["reverts"]) != `[1,2,3]` {
+		t.Fatalf("merge3: %s %v", merged["reverts"], conflicts)
+	}
+}

@@ -18,8 +18,16 @@ func TestSharedForkCLI(t *testing.T) {
 	out, _ = mustRun(t, "thread", "create", "--title", "main", "--worktree", wt)
 	thread := strings.TrimSpace(out)
 
-	mustFail(t, "", "thread", "fork", thread, "--share", "--at", "1")
-	out, errs := mustRun(t, "thread", "fork", thread, "--share")
+	// --at forks the conversation earlier, sharing today's files.
+	out, errs := mustRun(t, "thread", "fork", thread, "--share", "--at", "0")
+	early := strings.TrimSpace(out)
+	if !strings.Contains(errs, "at #0") || !strings.Contains(errs, "it shares "+wt) {
+		t.Fatalf("fork --at: %q %q", out, errs)
+	}
+	if out, _ = mustRun(t, "thread", "show", early); !strings.Contains(out, "stops at #0") {
+		t.Fatalf("show --at: %q", out)
+	}
+	out, errs = mustRun(t, "thread", "fork", thread, "--share")
 	fork := strings.TrimSpace(out)
 	if !strings.HasPrefix(fork, "thread_") || !strings.Contains(errs, "it shares "+wt) || !strings.Contains(errs, "nothing claimed here") {
 		t.Fatalf("fork: %q %q", out, errs)

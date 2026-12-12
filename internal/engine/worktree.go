@@ -70,7 +70,14 @@ type Worktree struct {
 	// the worktree: until it finishes, no one else can attach it, bind
 	// a session to it or merge into it. See CheckNotReserved.
 	ReservedBy string `json:"reserved_by,omitempty"`
-	Tombstone  bool   `json:"tombstone,omitempty"`
+	// Reverts are the worktree's heads (records' sequences), ascending,
+	// when each revert that restored it finished, written with the
+	// reservation's release, so a revert that wrote nothing is known
+	// too: an undo of a guest edit recorded at or before one is refused
+	// (docs/DESIGN.md, "Undoing guest edits"). Portable (merged as a
+	// union); a split gives the fork those past the common prefix.
+	Reverts   []int64 `json:"reverts,omitempty"`
+	Tombstone bool    `json:"tombstone,omitempty"`
 	// Gitlinks says the worktree records submodules as gitlink entries.
 	// A worktree created before they were recorded has it unset and
 	// keeps skipping them. See docs/DESIGN.md, "Submodules".

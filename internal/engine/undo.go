@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/fantashley/pair-tree/internal/store"
@@ -42,10 +44,13 @@ type WorktreeUndo struct {
 	// Undone are the sequences of the guest edits undone, Edits the
 	// undo edits recorded for them (in Batch), and Refused why nothing
 	// was.
-	Undone  []int64       `json:"undone"`
-	Batch   string        `json:"batch,omitempty"`
-	Edits   []Edit        `json:"edits"`
-	Refused []UndoRefusal `json:"refused,omitempty"`
+	Undone []int64 `json:"undone"`
+	Batch  string  `json:"batch,omitempty"`
+	// Replayed are the paths whose undo kept later changes by replaying
+	// them (docs/DESIGN.md, "Undoing guest edits").
+	Replayed []string      `json:"replayed,omitempty"`
+	Edits    []Edit        `json:"edits"`
+	Refused  []UndoRefusal `json:"refused,omitempty"`
 	// Synced are the syncs run first, Written those that wrote the
 	// result back, and Failed the ones that failed (as in a merge).
 	Synced   []SyncResult `json:"synced,omitempty"`
@@ -140,8 +145,9 @@ func (e *Engine) UndoGuestEdits(ctx context.Context, thread string, opts UndoOpt
 
 // undoPath is what the walk found for one path.
 type undoPath struct {
-	undone   []int64 // the selected edits undone, newest first
+	undone   []int64 // the outstanding edits undone, oldest first
 	earliest int64
+	replay   []int64 // the later records replayed onto the result, oldest first
 }
 
 func (e *Engine) undoHeld(ctx context.Context, held *store.Locks, thread, wt string, since time.Time, opts UndoOptions) (*WorktreeUndo, error) {
@@ -227,37 +233,78 @@ func (e *Engine) undoHeld(ctx context.Context, held *store.Locks, thread, wt str
 		return res, nil
 	}
 
-	// The walk, path by path, from the head back.
+	// The walk, path by path: the edits an undo edit of the thread
+	// lists are done; the selected ones not done are outstanding.
 	walks := map[string]*undoPath{}
+	need := map[int64][]string{} // a record → the paths whose entries around it are needed
+	revertHeadOf := int64(-2)    // not read yet
+	reverted := func(earliest int64) (*UndoRefusal, error) {
+		if r := revertedSince(lg, -1, thread, earliest); r != nil {
+			return r, nil
+		}
+		if revertHeadOf == -2 {
+			h, err := e.revertHead(wt)
+			if err != nil {
+				return nil, err
+			}
+			revertHeadOf = h
+		}
+		return revertedSince(lg, revertHeadOf, thread, earliest), nil
+	}
 	for _, p := range paths {
 		u := &undoPath{}
-		passed := map[int64]bool{}
-		stop := int64(0)
-		for i := len(lg.recs) - 1; i >= 0; i-- {
-			ed, seq := lg.recs[i].edit, int64(i)+1
+		undoneBy := map[int64]int64{} // a done edit → the last undo edit that lists it
+		var mine []int64              // the records of p, oldest first
+		for i, r := range lg.recs {
+			ed, seq := r.edit, int64(i)+1
 			if ed == nil || !touches(ed, p) {
 				continue
 			}
-			switch {
-			case ed.Thread == thread && len(ed.Undo) > 0:
+			mine = append(mine, seq)
+			if ed.Thread == thread && len(ed.Undo) > 0 {
 				for _, s := range ed.Undo {
-					passed[s] = true
+					undoneBy[s] = seq
 				}
-				continue
-			case passed[seq]:
-				continue
-			case selected[seq]:
-				u.undone = append(u.undone, seq)
-				u.earliest = seq
+			}
+		}
+		var refusal *UndoRefusal
+		for _, seq := range mine {
+			if !selected[seq] {
 				continue
 			}
-			stop = seq
-			break
-		}
-		if stop > 0 {
-			if r := undoRefusal(lg, thread, p, stop, selected, touches); r != nil {
-				res.Refused = append(res.Refused, *r)
+			if by, ok := undoneBy[seq]; ok {
+				if refusal = rewoundUndo(lg, thread, p, seq, by, touches); refusal != nil {
+					break
+				}
 				continue
+			}
+			if u.earliest == 0 {
+				u.earliest = seq
+			}
+			u.undone = append(u.undone, seq)
+		}
+		if refusal != nil {
+			res.Refused = append(res.Refused, *refusal)
+			continue
+		}
+		if u.earliest > 0 {
+			if refusal, err := reverted(u.earliest); err != nil {
+				return res, err
+			} else if refusal != nil {
+				refusal.Path = p
+				res.Refused = append(res.Refused, *refusal)
+				continue
+			}
+			need[u.earliest] = append(need[u.earliest], p)
+			outstanding := func(seq int64) bool { return slices.Contains(u.undone, seq) }
+			replay, _, refusal := undoReplay(lg, thread, p, u.earliest, int64(len(lg.recs))+1, outstanding, touches)
+			if refusal != nil {
+				res.Refused = append(res.Refused, *refusal)
+				continue
+			}
+			u.replay = replay
+			for _, seq := range replay {
+				need[seq] = append(need[seq], p)
 			}
 		}
 		walks[p] = u
@@ -266,26 +313,69 @@ func (e *Engine) undoHeld(ctx context.Context, held *store.Locks, thread, wt str
 		return res, nil
 	}
 
-	// The entries before each path's earliest undone edit, by replaying
-	// the log once; the replay ends at the head.
-	need := map[int64][]string{}
-	for p, u := range walks {
-		if u.earliest > 0 {
-			need[u.earliest] = append(need[u.earliest], p)
-		}
+	// The entries around the records the walks need, by replaying the
+	// log once; the replay ends at the head.
+	type at struct {
+		seq  int64
+		path string
 	}
 	m := lg.start.Clone()
-	before := map[string]*Entry{}
+	before, after := map[at]*Entry{}, map[at]*Entry{}
 	for i, r := range lg.recs {
 		if r.edit == nil {
 			continue
 		}
-		for _, p := range need[int64(i)+1] {
-			before[p] = entryAt(m, p)
+		seq := int64(i) + 1
+		for _, p := range need[seq] {
+			before[at{seq, p}] = entryAt(m, p)
 		}
 		if err := m.Apply(*r.edit); err != nil {
 			return res, fmt.Errorf("worktree %s: %w", wt, err)
 		}
+		for _, p := range need[seq] {
+			after[at{seq, p}] = entryAt(m, p)
+		}
+	}
+
+	// Each path's result: its entry before the earliest outstanding
+	// edit, with every later edit that isn't outstanding replayed onto
+	// it.
+	blobs := e.s.NewBlobBatch(held)
+	merger := e.NewMerger(blobs, MergeLabels{Ours: "undo", Base: "before", Theirs: "after"})
+	results := map[string]*Entry{}
+	for _, p := range paths {
+		u := walks[p]
+		if u.earliest == 0 {
+			continue
+		}
+		acc := before[at{u.earliest, p}]
+		var refusal *UndoRefusal
+		for _, seq := range u.replay {
+			ed := lg.recs[seq-1].edit
+			ent, warnings, err := merger.MergeEntry(ctx, p, before[at{seq, p}], acc, after[at{seq, p}])
+			switch {
+			case errors.Is(err, ErrNestedConflict) || err == nil && ent != nil && ent.Type == TypeConflict:
+				refusal = &UndoRefusal{Path: p, Edit: seq, Reason: fmt.Sprintf("%s's change (record %d) can't be kept without thread %s's edit (record %d): undoing it would make a conflict",
+					describeAuthor(ed), seq, thread, u.earliest)}
+			case err != nil:
+				return res, err
+			case len(warnings) > 0:
+				refusal = &UndoRefusal{Path: p, Edit: seq, Reason: fmt.Sprintf("%s's change (record %d) can't be kept without thread %s's edit (record %d): %s",
+					describeAuthor(ed), seq, thread, u.earliest, strings.Join(warnings, "; "))}
+			}
+			if refusal != nil {
+				break
+			}
+			acc = ent
+		}
+		if refusal != nil {
+			res.Refused = append(res.Refused, *refusal)
+			continue
+		}
+		results[p] = acc
+	}
+	if len(res.Refused) > 0 {
+		return res, nil
 	}
 
 	// The result.
@@ -305,7 +395,7 @@ func (e *Engine) undoHeld(ctx context.Context, held *store.Locks, thread, wt str
 		if u.earliest == 0 {
 			continue
 		}
-		cur, want := entryAt(m, p), before[p]
+		cur, want := entryAt(m, p), results[p]
 		if cur.Equal(want) {
 			continue
 		}
@@ -329,6 +419,9 @@ func (e *Engine) undoHeld(ctx context.Context, held *store.Locks, thread, wt str
 		edits = append(edits, ed)
 		recorded[p] = true
 		res.Undone = append(res.Undone, undone...)
+		if len(u.replay) > 0 {
+			res.Replayed = append(res.Replayed, p)
+		}
 	}
 	// A rename's two ends are undone together or not at all.
 	for _, p := range paths {
@@ -351,7 +444,7 @@ func (e *Engine) undoHeld(ctx context.Context, held *store.Locks, thread, wt str
 	}
 	res.Refused = append(res.Refused, e.checkUndoResult(w, m, next, restored, changed)...)
 	if len(res.Refused) > 0 {
-		res.Undone, edits = []int64{}, nil
+		res.Undone, res.Replayed, edits = []int64{}, nil, nil
 		return res, nil
 	}
 	slices.Sort(res.Undone)
@@ -372,6 +465,10 @@ func (e *Engine) undoHeld(ctx context.Context, held *store.Locks, thread, wt str
 	}
 	log, err := e.s.WorktreeLog(wt, EditsLog)
 	if err != nil {
+		return res, err
+	}
+	// The merged contents a replay made, before the record naming them.
+	if err := blobs.Commit(); err != nil {
 		return res, err
 	}
 	if err := e.atStep("undo-append"); err != nil {
@@ -403,40 +500,126 @@ func (e *Engine) undoHeld(ctx context.Context, held *store.Locks, thread, wt str
 	return res, nil
 }
 
-// undoRefusal says why the walk of path p, stopped by record stop, can't
-// undo the selected edits of p before it, or nil if it can: each is
-// undone already, by an undo edit before stop that no revert after it
-// may have rewound.
-func undoRefusal(lg *worktreeLog, thread, p string, stop int64, selected map[int64]bool, touches func(*Edit, string) bool) *UndoRefusal {
-	undoneBy := map[int64]int64{} // a selected edit → the undo edit that compensates it
-	for i := int64(0); i < stop-1; i++ {
-		ed := lg.recs[i].edit
-		if ed != nil && ed.Thread == thread && len(ed.Undo) > 0 && touches(ed, p) {
-			for _, s := range ed.Undo {
-				undoneBy[s] = i + 1
+// revertedSince says why undoing the outstanding edit earliest is
+// refused if the worktree was reverted since (docs/DESIGN.md, "Undoing
+// guest edits"), by log position: one of Worktree.Reverts at or after
+// it, a revert edit (not an undo edit) at any path after it, or a
+// revert event of any thread whose heads put the worktree at or after
+// it (for reverts recorded before Worktree.Reverts). revertHead is the
+// highest such event head, -1 for none.
+func revertedSince(lg *worktreeLog, revertHead int64, thread string, earliest int64) *UndoRefusal {
+	if n := len(lg.w.Reverts); n > 0 && lg.w.Reverts[n-1] >= earliest {
+		return &UndoRefusal{Reason: fmt.Sprintf("the worktree was reverted (at record %d) after thread %s's edit (record %d): an undo can't tell what the revert would have restored without it",
+			lg.w.Reverts[n-1], thread, earliest)}
+	}
+	for seq := earliest + 1; seq <= int64(len(lg.recs)); seq++ {
+		ed := lg.recs[seq-1].edit
+		if ed != nil && ed.Origin == OriginRevert && len(ed.Undo) == 0 {
+			return &UndoRefusal{Edit: seq, Reason: fmt.Sprintf("the worktree was reverted (record %d, %s) after thread %s's edit (record %d): an undo can't tell what the revert would have restored without it",
+				seq, ed.Path, thread, earliest)}
+		}
+	}
+	if revertHead >= earliest {
+		return &UndoRefusal{Reason: fmt.Sprintf("the worktree was reverted (at record %d) after thread %s's edit (record %d): an undo can't tell what the revert would have restored without it",
+			revertHead, thread, earliest)}
+	}
+	return nil
+}
+
+// revertHead returns the highest head a revert event of any thread gives
+// the worktree wt it restored (not one it left alone), or -1.
+func (e *Engine) revertHead(wt string) (int64, error) {
+	head := int64(-1)
+	ents, err := os.ReadDir(filepath.Join(e.s.Root(), "threads"))
+	if err != nil {
+		return 0, err
+	}
+	for _, ent := range ents {
+		if !ent.IsDir() || !store.HasPrefix(ent.Name(), store.PrefixThread) {
+			continue
+		}
+		events, err := e.Events(ent.Name())
+		if errors.Is(err, ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		for _, ev := range events {
+			if h, ok := ev.Heads[wt]; ok && ev.Kind == EventRevert && !slices.Contains(ev.Left, wt) {
+				head = max(head, h)
 			}
 		}
 	}
-	stopper := lg.recs[stop-1].edit
-	for i := int64(0); i < stop-1; i++ {
-		seq := i + 1
-		ed := lg.recs[i].edit
-		if ed == nil || !selected[seq] || !touches(ed, p) {
+	return head, nil
+}
+
+// undoReplay returns the records of path p after record earliest and
+// before record end, oldest first, that an undo of the thread whose
+// outstanding edits those are replays (docs/DESIGN.md, "Undoing guest
+// edits"), and the ones it skips besides them: undo pairs wholly inside
+// the range, an undo edit (of any thread) and the edits it lists, which
+// cancel out. It refuses an undo edit listing edits both before and
+// inside the range, and a rename it would replay (it may carry the
+// thread's content to a path the undo doesn't look at). Blame reads a
+// replayed undo edit with it (earliest = its src's record + 1, end = the
+// undo edit).
+func undoReplay(lg *worktreeLog, thread, p string, earliest, end int64, outstanding func(int64) bool, touches func(*Edit, string) bool) ([]int64, map[int64]bool, *UndoRefusal) {
+	var mine []int64
+	for seq := earliest + 1; seq < end && seq <= int64(len(lg.recs)); seq++ {
+		if ed := lg.recs[seq-1].edit; ed != nil && touches(ed, p) {
+			mine = append(mine, seq)
+		}
+	}
+	skip := map[int64]bool{}
+	for _, seq := range mine {
+		ed := lg.recs[seq-1].edit
+		if len(ed.Undo) == 0 || outstanding(seq) {
 			continue
 		}
-		u, ok := undoneBy[seq]
-		if !ok {
-			return &UndoRefusal{Path: p, Edit: stop, Reason: fmt.Sprintf("%s changed it (record %d) after thread %s's edit (record %d)",
-				describeAuthor(stopper), stop, thread, seq)}
-		}
-		// Undone already; unless a revert after that undo may have
-		// brought it back.
-		for j := u; j < int64(len(lg.recs)); j++ {
-			later := lg.recs[j].edit
-			if later != nil && touches(later, p) && later.Origin == OriginRevert && len(later.Undo) == 0 {
-				return &UndoRefusal{Path: p, Edit: j + 1, Reason: fmt.Sprintf("a revert (record %d) may have brought back thread %s's edit (record %d), undone by record %d",
-					j+1, thread, seq, u)}
+		inside, outside := 0, 0
+		for _, s := range ed.Undo {
+			if s > earliest {
+				inside++
+			} else {
+				outside++
 			}
+		}
+		switch {
+		case inside > 0 && outside > 0:
+			return nil, nil, &UndoRefusal{Path: p, Edit: seq, Reason: fmt.Sprintf("an earlier undo (record %d) undid edits both before and after thread %s's edit (record %d), so it can't be kept or dropped whole",
+				seq, thread, earliest)}
+		case inside > 0:
+			skip[seq] = true
+			for _, s := range ed.Undo {
+				skip[s] = true
+			}
+		}
+	}
+	var replay []int64
+	for _, seq := range mine {
+		if outstanding(seq) || skip[seq] {
+			continue
+		}
+		if ed := lg.recs[seq-1].edit; ed.Op == OpRename {
+			return nil, nil, &UndoRefusal{Path: p, Edit: seq, Reason: fmt.Sprintf("%s renamed %s to %s (record %d) after thread %s's edit (record %d): an undo doesn't follow a rename",
+				describeAuthor(ed), ed.From, ed.Path, seq, thread, earliest)}
+		}
+		replay = append(replay, seq)
+	}
+	return replay, skip, nil
+}
+
+// rewoundUndo says why the selected edit seq of path p, done by the
+// undo edit by, can't be taken as done, or nil if it can: a revert edit
+// of p after that undo (one that isn't an undo edit) may have brought it
+// back.
+func rewoundUndo(lg *worktreeLog, thread, p string, seq, by int64, touches func(*Edit, string) bool) *UndoRefusal {
+	for j := by; j < int64(len(lg.recs)); j++ {
+		later := lg.recs[j].edit
+		if later != nil && touches(later, p) && later.Origin == OriginRevert && len(later.Undo) == 0 {
+			return &UndoRefusal{Path: p, Edit: j + 1, Reason: fmt.Sprintf("a revert (record %d) may have brought back thread %s's edit (record %d), undone by record %d",
+				j+1, thread, seq, by)}
 		}
 	}
 	return nil

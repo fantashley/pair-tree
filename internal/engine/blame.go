@@ -433,6 +433,26 @@ func (b *blamer) apply(lg *worktreeLog, seq int64, prev *fileBlame) (*fileBlame,
 		}
 		return carry(hash, lines, o, prev, followed), nil
 	}
+	if skipped := replayedUndo(lg, seq, ed); skipped != nil {
+		// An undo that kept later changes: the version it replaced,
+		// without the lines of what it skipped, holds them; then what
+		// it restored.
+		blames := []*fileBlame{unskipped(prev, lg.w.ID, skipped)}
+		srcs := []StateRef{*ed.Src}
+		for _, s := range ed.Undo {
+			if ref := (StateRef{Worktree: lg.w.ID, Seq: s - 1}); s > 0 && !slices.Contains(srcs, ref) {
+				srcs = append(srcs, ref)
+			}
+		}
+		for _, src := range srcs {
+			sfb, err := b.at(src.Worktree, src.Seq, ed.Path)
+			if err != nil {
+				return nil, err
+			}
+			blames = append(blames, sfb)
+		}
+		return carry(hash, lines, o, blames...), nil
+	}
 	srcs, prefer := b.sources(lg, seq, ed)
 	blames := make([]*fileBlame, 0, len(srcs)+1)
 	if !prefer {
@@ -451,6 +471,40 @@ func (b *blamer) apply(lg *worktreeLog, seq int64, prev *fileBlame) (*fileBlame,
 	return carry(hash, lines, o, blames...), nil
 }
 
+// replayedUndo returns the records the undo edit ed, record seq,
+// skipped if it replayed later changes (docs/DESIGN.md, "Undoing guest
+// edits"; undoReplay), else nil.
+func replayedUndo(lg *worktreeLog, seq int64, ed *Edit) map[int64]bool {
+	if ed.Origin != OriginRevert || len(ed.Undo) == 0 || ed.Src == nil || ed.After == nil || ed.Src.Worktree != lg.w.ID {
+		return nil
+	}
+	touches := func(r *Edit, p string) bool { return r.Path == p || r.Op == OpRename && r.From == p }
+	outstanding := func(s int64) bool { return slices.Contains(ed.Undo, s) }
+	replay, skip, _ := undoReplay(lg, ed.Thread, ed.Path, ed.Src.Seq+1, seq, outstanding, touches)
+	if len(replay) == 0 {
+		return nil
+	}
+	for _, s := range ed.Undo {
+		skip[s] = true
+	}
+	return skip
+}
+
+// unskipped returns fb with the lines credited to a record skipped (of
+// worktree wt) masked, so they match nothing.
+func unskipped(fb *fileBlame, wt string, skipped map[int64]bool) *fileBlame {
+	if fb == nil {
+		return nil
+	}
+	out := &fileBlame{lines: slices.Clone(fb.lines), attrs: fb.attrs}
+	for i, a := range fb.attrs {
+		if a.o != nil && a.o.wt == wt && a.o.edit != nil && skipped[a.o.edit.Seq] {
+			out.lines[i] = fmt.Sprintf("\x00skipped %d", i)
+		}
+	}
+	return out
+}
+
 // sources returns the states (at the edit's path) an edit took lines
 // from, besides the version it replaced, and whether their lines take
 // precedence over the ones the edit kept:
@@ -460,7 +514,8 @@ func (b *blamer) apply(lg *worktreeLog, seq int64, prev *fileBlame) (*fileBlame,
 //   - a revert's write: the state it restores (its src; for revert edits
 //     recorded without one, the last earlier version of the file with
 //     the same entry), so the lines it brings back are credited to the
-//     edits that first wrote them;
+//     edits that first wrote them (an undo edit that replayed later
+//     changes is handled in apply: replayedUndo);
 //   - an edit that resolves a conflict (at its path or a folder above
 //     it): the conflict's sides, that is the version before the
 //     conflict and, for a merge's conflict, the merge's source, so a

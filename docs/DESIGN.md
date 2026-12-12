@@ -1823,8 +1823,14 @@ pair-tree thread undo T [--since EVENT] [--worktree W] [--edit SEQ]... [--author
   is **outstanding**. A revert of the worktree after the earliest
   outstanding edit refuses the path: a `revert` edit that isn't an
   undo edit, at any path of the worktree, not only this one, or a
-  `revert` event of any thread whose heads name the worktree, made
-  since that edit (a revert that wrote nothing leaves no edit). A
+  revert that wrote nothing, which leaves no edit: each revert adds
+  the worktree's head when it finishes restoring it to the worktree's
+  document (`reverts`, a portable field, so it survives the reverting
+  thread's deletion and replicates with the worktree; see
+  [Conflicting fields](#conflicting-fields) for how two machines' are
+  merged), and, for reverts recorded before that field, a `revert`
+  event of any thread whose heads give the worktree a head at or after
+  that edit (log positions, never times, so clocks don't matter). A
   revert restores the whole worktree to an earlier state, which may or
   may not have held `T`'s edits, and changes no path that already
   matched it, so what it would have done without `T`'s edits can't be
@@ -3684,7 +3690,8 @@ A remote holds what history needs, in a form that names no local folder:
 * **Worktrees**: `start.json`; every complete batch of `edits.jsonl`
   (edits, merge records, commit records); and the portable fields `project`,
   `source`, `rev`, `base_commit`, `fork_origin`, `gitlinks`, `created`,
-  `owner` and `included`.
+  `owner`, `included` and `reverts` ([undoing guest
+  edits](#undoing-guest-edits)).
 * **Threads**: every complete batch of `events.jsonl`, and the portable
   fields `title`, `parent`, `archived`, `epoch`, `created` and `shares`.
 * **Projects**: every complete batch of `commit-aliases.jsonl` (it can't be
@@ -4601,7 +4608,10 @@ and taking one side's value would leave the other side's events saying
 otherwise. A conflict in either is resolved with `--fork`, which makes
 the object a member of the split, so each line keeps its value with its
 events. Members of a split have no conflicts: they take the remote's
-fields, and their forks this machine's.
+fields, and their forks this machine's. A worktree's `reverts` never
+conflict: both sides' additions are merged as their union; a member
+takes the remote's plus this machine's within the common prefix, and
+its fork this machine's past it, at their places in its log.
 
 ### Pull selections
 

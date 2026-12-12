@@ -1431,12 +1431,16 @@ Shared worktrees (#12), `internal/engine/share.go`, `undo.go`;
 `internal/hooks/share.go`; CLI `internal/cli/share.go` (`thread claim`,
 `thread undo`), `thread fork --share`:
 
-* No co-ownership: a **shared fork** (`ForkOptions.Share`, now only) owns
-  no worktree; `Thread.Shares` (`shares`) lists the worktrees it works in
-  as a guest (the parent's owned and shared ones). Copied events go
-  through `forkEvents` with no forks, so they give it no claim on them.
-  `e.Shares(t, wt)` (a share that exists and isn't tombstoned),
-  `liveShares`.
+* No co-ownership: a **shared fork** (`ForkOptions.Share`) owns no
+  worktree; `Thread.Shares` (`shares`) lists the worktrees it works in
+  as a guest (the parent's owned and shared ones, now, after a sync
+  under `ThreadLocks`, whatever `At` is). Copied events go through
+  `forkEvents` with no forks, so they give it no claim on them. With
+  `At` before the last event (#75), `sharedForkNote` (`changedPaths`
+  per shared worktree, T's head at `At` from `OwnedAt`, `PeekHead`
+  now) is a `system` event after the copies in their batch; the
+  hooks' `sharedContext` names `parent.event`. `e.Shares(t, wt)` (a
+  share that exists and isn't tombstoned), `liveShares`.
 * **Claims**: `claims/<checkout>.json` (`store.ClaimPath`, top-level
   `claims/`), `Claim{Thread, Checkout, Time, Expires}`, `ClaimTTL` (10m,
   a var), `e.ClaimCheckout(ctx, F, dir)` (checkout + F locks;
@@ -1453,12 +1457,36 @@ Shared worktrees (#12), `internal/engine/share.go`, `undo.go`;
   Undone, Batch, Edits, Refused []UndoRefusal}}`, `Refused()`;
   `ErrOwnWorktree`. Per worktree under `mergeLocks` + T's lock: guards
   and syncs as a merge (a failed sync refuses that worktree), then a
-  backward walk per path (`undoHeld`,
-  `undoRefusal`), `checkUndoResult` (prefix, case, nested repos), one
-  batch of `origin: revert` edits with `Edit.Undo` (the sequences
-  compensated) and `src` = before the earliest; no intent file (a rerun
-  finds the pairs). Steps `undo-sync`, `undo-append`, `undo-writeback`.
-  Blame needs nothing new: an undo edit restores its `src` exactly.
+  walk per path (`undoHeld`: edits an undo edit of T lists are done,
+  `rewoundUndo` refuses a done one a later non-undo revert may have
+  brought back; the selected rest are outstanding, `undoPath{undone,
+  earliest, replay}`; `revertedSince` refuses a path whose earliest
+  outstanding edit the worktree was reverted after: `Worktree.Reverts`
+  (`reverts`, the heads when reverts that restored it released their
+  reservation, `setReservation(…, restored)`; a portable field that
+  `merge3` merges as a union (`unionField`, `unionSeqs`); a split's
+  `memberDoc` takes the remote's plus this machine's in the common
+  prefix and its fork gets the rest, rebased), a revert edit at any
+  path, or any thread's revert event whose heads put the worktree at or
+  after the edit (`revertHead`, by log position; reverts from before
+  the field), then the replay (#75): from the entry before the
+  earliest outstanding edit, every later record of the path that
+  `undoReplay` keeps (not outstanding, not an undo pair of any thread
+  wholly inside the range; it refuses a straddling undo edit and a
+  rename it would replay), each through
+  `Merger.MergeEntry(before, acc, after)` (a conflict,
+  nested conflict or mode warning refuses the path; merged blobs in a
+  `BlobBatch` committed before the append; `WorktreeUndo.Replayed`),
+  `checkUndoResult` (prefix, case, nested
+  repos), one batch of `origin: revert` edits with `Edit.Undo` (the
+  sequences compensated) and `src` = before the earliest; no intent
+  file (a rerun finds the pairs). Steps `undo-sync`, `undo-append`,
+  `undo-writeback`. Blame: a plain undo edit restores its `src`; a
+  replayed one (`replayedUndo`, by `undoReplay` over `src`+1 to it,
+  returns the skipped records) takes the previous version first with
+  the skipped records' lines masked (`unskipped`), then `src` and each
+  listed edit's before-state (`blamer.apply`). Tests:
+  `undo_replay_test.go`.
 
 New conversations (#89), `internal/engine/handover.go`; hooks'
 `bind`, `displaced`, `handOver`, `withSession` (`internal/hooks/`);

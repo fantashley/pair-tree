@@ -440,7 +440,7 @@ func objectOfLog(k string) string {
 
 // Portable fields: see docs/DESIGN.md, "What replicates".
 var (
-	worktreeFields = []string{"project", "source", "rev", "base_commit", "fork_origin", "gitlinks", "created", "owner", "included"}
+	worktreeFields = []string{"project", "source", "rev", "base_commit", "fork_origin", "gitlinks", "created", "owner", "included", "reverts"}
 	threadFields   = []string{"title", "parent", "archived", "epoch", "created", "shares"}
 	projectFields  = []string{"identity_kind", "identity"}
 )
@@ -557,6 +557,9 @@ func merge3(base, local, rem doc) (merged doc, conflicts []string, agreed doc) {
 			m = r
 		case fieldEqual(r, b):
 			m = l
+		case k == unionField:
+			// Both sides added: both hold.
+			m = unionSeqs(l, r)
 		default:
 			conflicts = append(conflicts, k)
 			m = l
@@ -573,6 +576,29 @@ func merge3(base, local, rem doc) (merged doc, conflicts []string, agreed doc) {
 		}
 	}
 	return merged, conflicts, agreed
+}
+
+// unionField is the portable field merge3 merges as a union of sorted
+// sequences (a worktree's reverts: Worktree.Reverts) when both sides
+// changed it.
+const unionField = "reverts"
+
+// unionSeqs returns the sorted union of two JSON lists of sequences (an
+// unreadable one counts as empty).
+func unionSeqs(a, b json.RawMessage) json.RawMessage {
+	var x, y []int64
+	if !isNull(a) {
+		json.Unmarshal(a, &x)
+	}
+	if !isNull(b) {
+		json.Unmarshal(b, &y)
+	}
+	u := slices.Compact(slices.Sorted(slices.Values(append(x, y...))))
+	if len(u) == 0 {
+		return nil
+	}
+	out, _ := json.Marshal(u)
+	return out
 }
 
 func mapsKeys[K comparable, V any](m map[K]V) func(func(K) bool) {

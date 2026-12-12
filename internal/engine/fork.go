@@ -22,7 +22,8 @@ type ForkOptions struct {
 	// "" means Git's user.name.
 	Author string
 	// Share makes a shared fork: it forks no worktree, and works in the
-	// thread's worktrees as a guest (Thread.Shares). It forks now only.
+	// thread's worktrees, as they are now, as a guest (Thread.Shares),
+	// whatever At is.
 	Share bool
 }
 
@@ -45,13 +46,13 @@ type Forked struct {
 	Failed []string     `json:"failed,omitempty"`
 }
 
-// forkLocks returns the locks a fork of thread needs: forking now,
-// ThreadLocks (it syncs the checkouts first); at an event, the thread's
-// lock and the locks of the worktrees it owned then, which a delete
-// mustn't remove meanwhile. Then the new thread's lock.
-func (e *Engine) forkLocks(thread, newThread string, at *int64) ([]store.LockKey, error) {
+// forkLocks returns the locks a fork of thread needs: forking now, or
+// sharing, ThreadLocks (it syncs the checkouts first); at an event, the
+// thread's lock and the locks of the worktrees it owned then, which a
+// delete mustn't remove meanwhile. Then the new thread's lock.
+func (e *Engine) forkLocks(thread, newThread string, at *int64, share bool) ([]store.LockKey, error) {
 	var keys []store.LockKey
-	if at == nil {
+	if at == nil || share {
 		var err error
 		if keys, err = e.ThreadLocks(thread); err != nil {
 			return nil, err
@@ -88,19 +89,32 @@ func (e *Engine) ForkThread(ctx context.Context, thread string, opts ForkOptions
 	if _, err := e.Thread(thread); err != nil {
 		return nil, err
 	}
-	if opts.Share && opts.At != nil {
-		return nil, errors.New("a shared fork forks now: --share can't take --at (an earlier conversation would describe other files than the ones it shares)")
-	}
 	id := store.NewID(store.PrefixThread)
 	var res *Forked
 	err := e.s.WithLocks(ctx, func() ([]store.LockKey, error) {
-		return e.forkLocks(thread, id, opts.At)
+		return e.forkLocks(thread, id, opts.At, opts.Share)
 	}, func(held *store.Locks) error {
 		var err error
 		res, err = e.forkHeld(ctx, held, thread, id, opts)
 		return err
 	})
 	return res, err
+}
+
+// checkForkEvent refuses an event the thread doesn't have.
+func (e *Engine) checkForkEvent(thread string, at int64) error {
+	events, err := e.Events(thread)
+	if err != nil {
+		return err
+	}
+	var last int64
+	if n := len(events); n > 0 {
+		last = events[n-1].Seq
+	}
+	if at < 0 || at > last {
+		return fmt.Errorf("thread %s has no event #%d (its events are #1 to #%d)", thread, at, last)
+	}
+	return nil
 }
 
 func (e *Engine) forkHeld(ctx context.Context, held *store.Locks, thread, id string, opts ForkOptions) (*Forked, error) {
@@ -111,9 +125,16 @@ func (e *Engine) forkHeld(ctx context.Context, held *store.Locks, thread, id str
 	if err := e.CheckThreadSettled(thread); err != nil {
 		return nil, err
 	}
+	if opts.At != nil {
+		// Checked before anything is synced, so a bad event changes
+		// nothing; checked again below.
+		if err := e.checkForkEvent(thread, *opts.At); err != nil {
+			return nil, err
+		}
+	}
 	res := &Forked{Worktrees: []ForkedWorktree{}}
 	sources := Heads{}
-	if opts.At == nil {
+	if opts.At == nil || opts.Share {
 		res.Synced, res.Failed, err = e.SyncThreadHeld(ctx, held, thread, SyncOptions{Author: opts.Author, IfChanged: true})
 		if err != nil {
 			return nil, err
@@ -154,6 +175,8 @@ func (e *Engine) forkHeld(ctx context.Context, held *store.Locks, thread, id str
 		if at < 0 || at > last {
 			return nil, fmt.Errorf("thread %s has no event #%d (its events are #1 to #%d)", thread, at, last)
 		}
+	}
+	if opts.At != nil && !opts.Share {
 		sources = OwnedAt(events, at)
 		keys := []store.LockKey{}
 		for w := range sources {
@@ -255,6 +278,14 @@ func (e *Engine) forkHeld(ctx context.Context, held *store.Locks, thread, id str
 			zero := int64(0)
 			evs = append(evs, &Event{Kind: EventAttach, Worktree: forks[src], Head: &zero})
 		}
+	}
+	// A shared fork at an earlier event says its files are today's.
+	if opts.Share && at < last {
+		note, err := e.sharedForkNote(thread, at, events, shares)
+		if err != nil {
+			return res, err
+		}
+		evs = append(evs, &Event{Kind: EventMessage, Role: RoleSystem, Author: "pair-tree", Text: note})
 	}
 	if len(evs) > 0 {
 		if err := e.atStep("fork-events"); err != nil {

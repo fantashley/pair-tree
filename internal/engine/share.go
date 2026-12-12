@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/fantashley/pair-tree/internal/store"
@@ -153,4 +154,63 @@ func (e *Engine) ClaimCheckout(ctx context.Context, thread, dir string) (*Claime
 		return nil
 	})
 	return res, err
+}
+
+// sharedForkNote is the system event that ends a shared fork's copies
+// when it forks at an event before the thread's last: the conversation
+// stops there, while the shared files are as they are now. For each
+// shared worktree it lists the paths changed since (the thread's head
+// of it at the event, from events, against its head now).
+func (e *Engine) sharedForkNote(thread string, at int64, events []Event, shares []string) (string, error) {
+	then := OwnedAt(events, at)
+	var b strings.Builder
+	fmt.Fprintf(&b, "Forked from thread %s at #%d as a shared fork: this conversation stops at #%d, but the shared files are as they are now, not as they were then.", thread, at, at)
+	for _, wt := range shares {
+		now, err := e.PeekHead(wt)
+		if err != nil {
+			return "", err
+		}
+		h, ok := then[wt]
+		if !ok {
+			fmt.Fprintf(&b, "\nWorktree %s wasn't thread %s's at #%d.", wt, thread, at)
+			continue
+		}
+		old, err := e.StateAt(wt, h)
+		if err != nil {
+			return "", err
+		}
+		changed := changedPaths(old.Manifest, now.Manifest)
+		if len(changed) == 0 {
+			fmt.Fprintf(&b, "\nWorktree %s hasn't changed since #%d.", wt, at)
+			continue
+		}
+		fmt.Fprintf(&b, "\nIn worktree %s, %d %s changed since #%d:", wt, len(changed), plural(len(changed), "path", "paths"), at)
+		for _, p := range firstN(changed, maxForkPaths) {
+			b.WriteString("\n  ")
+			b.WriteString(p)
+		}
+		if n := len(changed) - maxForkPaths; n > 0 {
+			fmt.Fprintf(&b, "\n  (and %d more)", n)
+		}
+	}
+	return b.String(), nil
+}
+
+// changedPaths returns the paths whose entries differ between a and b,
+// sorted.
+func changedPaths(a, b Manifest) []string {
+	var out []string
+	for p := range a {
+		ea, eb := entryAt(a, p), entryAt(b, p)
+		if !ea.Equal(eb) {
+			out = append(out, p)
+		}
+	}
+	for p := range b {
+		if _, ok := a[p]; !ok {
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return out
 }

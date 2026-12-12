@@ -159,7 +159,7 @@ func (a *app) threadForkCommand() *cobra.Command {
 	var at int64
 	var share bool
 	cmd := &cobra.Command{
-		Use:   "fork [T] [--name N] [--at EVENT | --share]",
+		Use:   "fork [T] [--name N] [--at EVENT] [--share]",
 		Short: "Fork a thread and its worktrees",
 		Long: `Fork thread T: a new thread whose conversation is a copy of T's up to
 event EVENT (thread show numbers them; default: now), and, for each
@@ -175,12 +175,14 @@ keeps them out, with a warning.
 --name names the new thread (default: T's title, marked as a fork). A
 thread with an unfinished revert can't be forked.
 
---share makes a shared fork, now: it copies the conversation but no
-worktree, and works in T's worktrees as a guest; its edits are its own
-guest edits there, and pair-tree thread undo undoes them. If the current
-folder is in a checkout of one of them, it is claimed: the next agent
-session started there is the fork's (pair-tree thread claim claims a
-checkout later).
+--share makes a shared fork: it copies the conversation but no
+worktree, and works in T's worktrees, as they are now, as a guest; its
+edits are its own guest edits there, and pair-tree thread undo undoes
+them. With --at, the conversation stops at EVENT while the files are
+still today's: the copies end with a note listing the paths changed
+since. If the current folder is in a checkout of one of them, it is
+claimed: the next agent session started there is the fork's (pair-tree
+thread claim claims a checkout later).
 
 Prints the new thread's ID.`,
 		Args: cobra.MaximumNArgs(1),
@@ -238,7 +240,6 @@ Prints the new thread's ID.`,
 	cmd.Flags().StringVar(&name, "name", "", "the new thread's title")
 	cmd.Flags().Int64Var(&at, "at", 0, "the event to fork at (default: now)")
 	cmd.Flags().BoolVar(&share, "share", false, "share T's worktrees instead of copying them, and claim the current checkout")
-	cmd.MarkFlagsMutuallyExclusive("at", "share")
 	cmd.Flags().StringVar(&author, "author", "", "who the sync before forking attributes unsynced edits to (default: Git's user.name)")
 	return cmd
 }
