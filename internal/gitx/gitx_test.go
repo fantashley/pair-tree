@@ -284,3 +284,23 @@ func TestHistory(t *testing.T) {
 		t.Errorf("Blame of a quoted path = %+v, %v", bl, err)
 	}
 }
+
+// Under WithoutReplacements Git reads no grafts file, even one the
+// environment names: commit alias --github relies on git rev-parse
+// --git-path info/grafts saying so.
+func TestWithoutReplacementsGrafts(t *testing.T) {
+	gittest.Setup(t)
+	r := gittest.Init(t)
+	r.Commit("one")
+	repo, err := gitx.Open(ctx, r.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_GRAFT_FILE", r.Dir+"/grafts")
+	if gp, err := repo.GitPath(ctx, "info/grafts"); err != nil || gp != r.Dir+"/grafts" {
+		t.Fatalf("grafts file %q, %v", gp, err)
+	}
+	if gp, err := repo.GitPath(gitx.WithoutReplacements(ctx), "info/grafts"); err != nil || gp != gitx.NoGraftFile {
+		t.Fatalf("grafts file without replacements %q, %v", gp, err)
+	}
+}

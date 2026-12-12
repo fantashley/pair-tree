@@ -470,3 +470,29 @@ func TestAliasPullRequestIgnoresReplacements(t *testing.T) {
 		t.Fatalf("result %+v", res)
 	}
 }
+
+// A legacy grafts file can't change which commits are ancestors: with
+// it, the squash merge would look like a merge of the head, and nothing
+// would be recorded.
+func TestAliasPullRequestIgnoresGrafts(t *testing.T) {
+	sc := newPRScene(t)
+	sc.r.Git("merge", "-q", "--squash", "topic")
+	squash := sc.r.Commit("work (#1)")
+	grafts := filepath.Join(sc.r.Dir, ".git", "info", "grafts")
+	if err := os.MkdirAll(filepath.Dir(grafts), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(grafts, []byte(squash+" "+sc.upstream+" "+sc.c2+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sc.r.Git("config", "advice.graftFileDeprecated", "false")
+	git(t, sc.r.Dir, "merge-base", "--is-ancestor", sc.c2, squash) // fails unless the graft is in effect
+	sc.merged(t, squash, sc.c1, sc.c2)
+	res, err := sc.alias(PullRequestAliasOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Method != PRSquash || len(res.Aliases) != 1 || res.Aliases[0].Resolved != 2 {
+		t.Fatalf("result %+v", res)
+	}
+}

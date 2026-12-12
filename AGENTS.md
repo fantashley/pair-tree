@@ -1146,8 +1146,10 @@ commits":
   (unexported) answers for GitHub in tests (`fakeGH`); ghx and CLI tests
   put a shell-script `gh` first on `PATH`. gitx: `RawCommits`
   (`RawCommit{Parents, Author, Committer, Message}`, `Ident`),
-  `IsPartialClone`, `IsAncestor`. CLI `commit alias --github PR
-  [--all-rebased]`.
+  `IsPartialClone`, `IsAncestor`; `gitx.WithoutReplacements` also turns
+  grafts off (`GIT_GRAFT_FILE` = `gitx.NoGraftFile`), and a Git that
+  names another non-empty grafts file refuses (#111). CLI `commit alias
+  --github PR [--all-rebased]`.
 
 jj checkouts (#18), `internal/engine/jj.go`; `internal/jjx`:
 

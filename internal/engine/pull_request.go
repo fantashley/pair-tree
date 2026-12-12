@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -202,6 +203,15 @@ func (e *Engine) AliasPullRequest(ctx context.Context, dir string, opts PullRequ
 		return nil, err
 	} else if shallow {
 		return nil, fmt.Errorf("%s: %w: the repository is shallow, and its cut history can make a merge look like a rewrite; run\n  git fetch --unshallow -- %s\nthen try again", name, ErrUnsafeHistory, remote)
+	}
+	// Grafts are off under ctx (GIT_GRAFT_FILE): a Git that names
+	// another grafts file didn't take that, so one there refuses.
+	if gp, err := repo.GitPath(ctx, "info/grafts"); err != nil {
+		return nil, err
+	} else if gp != gitx.NoGraftFile {
+		if fi, err := os.Stat(gp); err == nil && fi.Size() > 0 {
+			return nil, fmt.Errorf("%s: %w: the repository has a grafts file (%s) this Git won't turn off, and grafts change which commits are ancestors; convert it with\n  git replace --convert-graft-file\nthen try again", name, ErrUnsafeHistory, gp)
+		}
 	}
 	if partial, err := repo.IsPartialClone(ctx); err != nil {
 		return nil, err

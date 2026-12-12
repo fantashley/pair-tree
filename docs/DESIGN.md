@@ -6364,7 +6364,14 @@ make a merge look like a rewrite or give a wrong merge base (`git fetch
 set, or a remote with `promisor` true), where Git may fetch a missing
 object by itself while it reads, which this command must not do. Git
 reads objects as stored here (`GIT_NO_REPLACE_OBJECTS`), so a
-replacement ref can't stand in for a commit GitHub named.
+replacement ref can't stand in for a commit GitHub named, and with no
+grafts (`GIT_GRAFT_FILE` names `/dev/null/grafts`, which can't exist),
+so a legacy `info/grafts` file can't change a commit's parents and make
+a squash look like a merge. Should `git rev-parse --git-path
+info/grafts` name another file anyway (a Git that doesn't honour the
+variable), a non-empty one there refuses (`git replace
+--convert-graft-file` turns it into replacement refs, which are
+ignored).
 
 How it was merged is decided from the local commits, and each method
 needs positive evidence, since an alias takes precedence over the

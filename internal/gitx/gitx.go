@@ -76,16 +76,23 @@ func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
 	cmd.Env = Env()
 	if noReplace, _ := ctx.Value(noReplaceKey{}).(bool); noReplace {
-		cmd.Env = append(cmd.Env, "GIT_NO_REPLACE_OBJECTS=1")
+		cmd.Env = append(cmd.Env, "GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE="+NoGraftFile)
 	}
 	return cmd
 }
 
 type noReplaceKey struct{}
 
+// NoGraftFile is the grafts file git reads under WithoutReplacements: a
+// path below /dev/null, which no one can create, and whose opening fails
+// with ENOTDIR, which Git takes as no grafts, silently.
+const NoGraftFile = "/dev/null/grafts"
+
 // WithoutReplacements returns a context under which every git command
 // this package runs reads objects as stored, ignoring replacement refs
-// (git replace), so a commit is the one its id names.
+// (git replace) and the legacy grafts file (info/grafts, through
+// GIT_GRAFT_FILE), so a commit is the one its id names and its parents
+// the ones it stores.
 func WithoutReplacements(ctx context.Context) context.Context {
 	return context.WithValue(ctx, noReplaceKey{}, true)
 }
