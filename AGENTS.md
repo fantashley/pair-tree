@@ -392,8 +392,9 @@ untracked non-ignored paths with none; sorted), `ReadBlobs` (one
   committed, then a new `project.json`, `start.json`, `head.json`, and
   `worktree.json`, which publishes it (every reader, `Head` included,
   treats a folder without it as missing); only then is an existing
-  project's root and remotes updated (a failure there is a `Warnings`
-  entry, not an error, and `Created.Project` stays what is on disk). No `edits.jsonl` until the first edit. A repository with no commits needs `FromWorkingCopy`; its
+  project's root and remotes refreshed (`refreshProject`: Project names
+  and roots below; a failure there is a `Warnings` entry, not an error,
+  and `Created.Project` stays what is on disk). No `edits.jsonl` until the first edit. A repository with no commits needs `FromWorkingCopy`; its
   `BaseCommit` is then empty. The working copy is read through `os.Root`
   folder by folder, checking each is the folder `Lstat` saw, so no link
   is followed even if one is swapped in; a path that can't be read fails
@@ -2357,6 +2358,46 @@ many spellings":
   `canonical_test.go` (a fake `ssh` on PATH), `project_lookup_test.go`
   (legacy identities, ambiguity, endpoint, adopt intent interrupted,
   two machines), `TestProjectEndpointCLI`.
+
+Project names and roots (#131), `internal/engine/project.go`,
+`project_root.go`; `gitx.RepositoryName`; CLI `project root [DIR]`;
+DESIGN.md, "The root":
+
+* `Project.Name()` / `ShortName()` (derived, never stored):
+  `gitx.RepositoryName(identity)` → the canonical form's path without
+  `.git`, whole on a forge (`OWNER/REPO`), the last two segments
+  elsewhere, short the last segment; else the root folder's base name,
+  the identity, the ID. `ProjectInfo.Name` / `ShortName` (`name`,
+  `short_name`); `project list` shows the name and a `root:` line; the
+  web UI's project pages use `Name`, breadcrumbs and edit notes
+  `ShortName`.
+* A create no longer moves a root that holds: `e.rootHolds(ctx, p)` →
+  the root's remotes, or why not (only what is known: gone, not a
+  folder, `ErrNotRepo`/`ErrNotTopLevel`, a linked worktree, not a
+  `Member` of p by `memberAt`), or an error when it can't be judged
+  (then nothing is written: a warning); `refreshProject(ctx, held, p,
+  root, remotes)` (create's `update-project` step) keeps such a root
+  and rewrites `remotes` from its Git config, else takes the create's
+  folder. Create's candidate is `candidateRoot(ctx, repo, root,
+  remotes)` (`rootCandidate{root, remotes, err}`: the main working
+  copy's own remotes for a linked worktree; one that can't be read or
+  recorded is never written: a new project then has no root, with a
+  warning). A folder Git calls no repository counts as one only with
+  no `.git` in it. `updateProject` is still the
+  one write, and refuses non-UTF-8 (`checkRecordable`).
+  `moveProjectRoot` (workspace remove) and a join's root choice are
+  unchanged.
+* `e.ProjectRootOf(ctx, dir)` (no lock) and `e.SetProjectRoot(ctx,
+  dir)` → `ProjectRootInfo{Project, Name, Root, Remotes, Problem,
+  Previous, Changed}`: the project is a checkout's worktree's, else the
+  folder's lookup, through the redirects (`projectOfTop`, which fails
+  on a `FindCheckout` error other than `ErrNotCheckout`); the set runs
+  `settableRoot(ctx, dir)` before the project's lock and again under
+  it (steps `project-root-locked`, `project-root`), writes that second
+  reading once; `ProjectRootInfo.Unchecked`; `ErrNotProjectFolder`
+  (not a top level, a linked worktree, a managed checkout, no project
+  recorded, not a working copy of it). Tests: `project_root_test.go`,
+  `TestRepositoryName`, `TestProjectRootCLI`, web `TestProjectNames`.
 
 Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
 `remote delete [NAME] (--thread T | --worktree W)... [--dry-run]`,

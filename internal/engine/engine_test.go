@@ -383,8 +383,9 @@ func TestProjectFoundAgain(t *testing.T) {
 		t.Errorf("other path joined project %s", c.Project.ID)
 	}
 
-	// With origin, two clones are one project; the latest create's folder
-	// and remotes are kept.
+	// With origin, two clones are one project; the first create's folder
+	// stays the root while it is a working copy of the project, with
+	// its own remotes (TestProjectRootLasts).
 	const url = "https://example.com/team/app.git"
 	r.Git("remote", "add", "origin", url)
 	other.Git("remote", "add", "origin", url)
@@ -401,7 +402,7 @@ func TestProjectFoundAgain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.Root != other.Dir || len(p.Remotes) != 2 || p.Remotes[0].Name != "fork" || p.Remotes[1] != (gitx.Remote{Name: "origin", URL: url}) {
+	if p.Root != r.Dir || len(p.Remotes) != 1 || p.Remotes[0] != (gitx.Remote{Name: "origin", URL: url}) {
 		t.Errorf("project.json: %+v", p)
 	}
 	if !p.Created.Equal(d.Project.Created) {
@@ -850,6 +851,11 @@ func TestCreateInterrupted(t *testing.T) {
 	first.Commit("one")
 	first.Git("remote", "add", "origin", url)
 	orig := create(t, e, CreateOptions{Repo: first.Dir})
+	// The first folder is gone, so the project's root no longer holds
+	// and a later create's folder takes its place.
+	if err := os.RemoveAll(first.Dir); err != nil {
+		t.Fatal(err)
+	}
 
 	second := gittest.Init(t)
 	second.Write("a.txt", "a\n", 0o644)

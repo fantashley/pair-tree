@@ -194,3 +194,28 @@ func TestResolveSSH(t *testing.T) {
 		t.Fatal("parsed a host that is an option")
 	}
 }
+
+func TestRepositoryName(t *testing.T) {
+	for _, c := range []struct {
+		raw, name, short string
+	}{
+		{"git@github.com:fantashley/pair-tree.git", "fantashley/pair-tree", "pair-tree"},
+		{"https://github.com/o/r/", "o/r", "r"},
+		{"ssh://git@ssh.github.com:443/o/r.git", "o/r", "r"},
+		{"https://gitlab.com/group/sub/app.git", "group/sub/app", "app"},
+		{"ssh://me@host.example:2222/srv/git/team/app.git", "team/app", "app"},
+		{"git://host.example/app", "app", "app"},
+		{"me@host.example:/srv/app.git", "srv/app", "app"},
+		{"github-personal:o/r", "", ""},
+		{"/srv/git/app.git", "", ""},
+		{"file:///srv/git/app.git", "", ""},
+		{"https://github.com/", "", ""},
+		{"https://host.example/", "", ""},
+		{"", "", ""},
+	} {
+		name, short, ok := RepositoryName(c.raw)
+		if name != c.name || short != c.short || ok != (c.name != "") {
+			t.Errorf("%q: %q, %q, %v; want %q, %q", c.raw, name, short, ok, c.name, c.short)
+		}
+	}
+}

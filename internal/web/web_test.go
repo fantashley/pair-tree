@@ -778,3 +778,25 @@ func TestAttribution(t *testing.T) {
 	p1 := sc.promptSeq(prompt1)
 	sc.page(sc.srv.u(fmt.Sprintf("t/%s/turn/%d/diff", sc.thread, p1), "wt", sc.wt, "seq", "1", "fragment", "1"), "too large to show as a diff")
 }
+
+// A project is named by its repository, with its root folder as
+// secondary text; breadcrumbs use the short name.
+func TestProjectNames(t *testing.T) {
+	sc := newScene(t)
+	r := gittest.Init(t)
+	r.Write("a.txt", "a\n", 0o644)
+	r.Commit("one")
+	r.Git("remote", "add", "origin", "git@github.com:someone/widgets.git")
+	c, err := sc.eng.CreateWorktree(context.Background(), engine.CreateOptions{Repo: r.Dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc.serve()
+	// The scene's own project has no remote: its root folder's name.
+	sc.page(sc.srv.u(""), ">someone/widgets</a>", `<div class="muted path">`+r.Dir+`</div>`, ">"+filepath.Base(sc.repo.Dir)+"</a>")
+	sc.page(sc.srv.u("p/"+c.Project.ID), "<h1>someone/widgets</h1>", `<div class="muted path">`+r.Dir+`</div>`, "https://github.com/someone/widgets")
+	tree := sc.page(sc.srv.u("w/"+c.Worktree.ID+"/tree"), ">widgets</a>", "a.txt")
+	if strings.Contains(tree, "someone/widgets") {
+		t.Errorf("the breadcrumbs use the long name:\n%s", tree)
+	}
+}

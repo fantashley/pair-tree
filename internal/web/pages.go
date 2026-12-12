@@ -202,16 +202,6 @@ func (s *Server) threadRows(sums []engine.ThreadSummary, only map[string]bool, l
 	return out
 }
 
-func projectName(p *engine.Project) string {
-	if p.Root != "" {
-		return filepath.Base(p.Root)
-	}
-	if p.Identity != "" {
-		return p.Identity
-	}
-	return p.ID
-}
-
 func (rq *request) projects() {
 	s := rq.s
 	// A folder PairDB was never made in has none of its folders.
@@ -237,7 +227,7 @@ func (rq *request) projects() {
 	pt := projectThreads(v)
 	body := projectsBody{}
 	for _, p := range list.Projects {
-		row := projectRow{Name: projectName(&p.Project), URL: s.u("p/" + p.ID), Root: p.Root, Worktrees: p.Worktrees}
+		row := projectRow{Name: p.Name, URL: s.u("p/" + p.ID), Root: p.Root, Worktrees: p.Worktrees}
 		if p.Identity != p.Root {
 			row.Identity = p.Identity
 		}
@@ -320,7 +310,7 @@ func (rq *request) project(id string) {
 	for _, t := range sums {
 		titles[t.ID] = threadTitle(t.Title, t.ID)
 	}
-	body := projectBody{Name: projectName(p), ID: p.ID, Root: p.Root, Identity: p.Identity}
+	body := projectBody{Name: p.Name(), ID: p.ID, Root: p.Root, Identity: p.Identity}
 	wts := v.Worktrees()
 	slices.Reverse(wts)
 	for _, w := range wts {
@@ -422,7 +412,7 @@ func (rq *request) stateCrumbs(v *engine.HistoryView, w *engine.Worktree, seq in
 	s := rq.s
 	name := w.Project
 	if proj, err := s.eng.Project(w.Project); err == nil {
-		name = projectName(proj)
+		name = proj.ShortName()
 	}
 	crumbs := []link{{Text: name, URL: s.u("p/" + w.Project)}, {Text: w.ID, URL: s.stateURL(v, "tree", w.ID, seq, "", "")}}
 	if p == "" {
@@ -1014,7 +1004,7 @@ func (rq *request) editGroups(groups []engine.EditGroup, v *engine.HistoryView, 
 			we := worktreeEdits{Worktree: link{Text: g.Worktree, URL: s.u("w/" + g.Worktree + "/tree")}}
 			if w, ok := v.Worktree(g.Worktree); ok {
 				if p, err := s.eng.Project(w.Project); err == nil {
-					we.Worktree.Note = projectName(p)
+					we.Worktree.Note = p.ShortName()
 				}
 			}
 			out = append(out, we)

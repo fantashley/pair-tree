@@ -18,6 +18,7 @@ func (a *app) projectCommand() *cobra.Command {
 	}
 	cmd.AddCommand(a.projectEndpointCommand())
 	cmd.AddCommand(a.projectListCommand())
+	cmd.AddCommand(a.projectRootCommand())
 	cmd.AddCommand(a.projectJoinCommand())
 	return cmd
 }
@@ -26,8 +27,10 @@ func (a *app) projectListCommand() *cobra.Command {
 	return &cobra.Command{
 		Use:   "list",
 		Short: "List the projects recorded here",
-		Long: `List the projects this PairDB records: each one's ID, identity, the
-canonical form of its URL and how many worktrees it has; which of them
+		Long: `List the projects this PairDB records: each one's ID, name (its
+repository, OWNER/REPO, else its root folder's name), identity and how
+many worktrees it has, its root folder (pair-tree project root sets
+it) and the canonical form of its URL; which of them
 are one repository recorded twice (pair-tree project join joins them);
 the IDs earlier joins dropped, with the project each leads to; and an
 interrupted join.`,
@@ -46,7 +49,10 @@ interrupted join.`,
 				if ident == "" {
 					ident = "(no identity here)"
 				}
-				fmt.Fprintf(&b, "%s  %s %s  %d worktrees\n", p.ID, p.IdentityKind, printable(ident), p.Worktrees)
+				fmt.Fprintf(&b, "%s  %s  %s %s  %d worktrees\n", p.ID, printable(p.Name), p.IdentityKind, printable(ident), p.Worktrees)
+				if p.Root != "" {
+					fmt.Fprintf(&b, "  root: %s\n", printable(homePath(p.Root)))
+				}
 				if p.Canonical != "" && p.Canonical != p.Identity {
 					fmt.Fprintf(&b, "  canonical: %s\n", printable(p.Canonical))
 				}
@@ -62,6 +68,62 @@ interrupted join.`,
 			}
 			if len(l.Joining) == 2 {
 				fmt.Fprintf(&b, "an interrupted join of %s into %s: run pair-tree project join to finish it\n", l.Joining[0], l.Joining[1])
+			}
+			_, err = fmt.Fprint(a.stdout, b.String())
+			return err
+		},
+	}
+}
+
+func (a *app) projectRootCommand() *cobra.Command {
+	return &cobra.Command{
+		Use:   "root [DIR]",
+		Short: "Show a project's root folder, or make DIR it",
+		Long: `A project's root is the working copy its managed checkouts are cloned
+from (pair-tree worktree mount), whose Git config gives them their
+remotes. The first create or adopt of a repository records its folder;
+later ones leave the root alone while it is still a working copy of the
+project, and move it to their own folder once it is gone or no longer
+the project's.
+
+With no DIR it shows the root of the current folder's project, and says
+if it no longer holds. With DIR it makes DIR the root of DIR's project,
+recording DIR's remotes: DIR must be the top level of a working copy of
+the project, not a linked worktree (its main working copy can be the
+root) and not a managed checkout.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var r *engine.ProjectRootInfo
+			var err error
+			if len(args) == 0 {
+				r, err = a.eng.ProjectRootOf(cmd.Context(), ".")
+			} else if args[0] == "" {
+				return errors.New("empty folder")
+			} else {
+				r, err = a.eng.SetProjectRoot(cmd.Context(), args[0])
+			}
+			if err != nil {
+				return err
+			}
+			if a.json {
+				return a.printJSON(r)
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "project: %s (%s)\n", r.Project, printable(r.Name))
+			switch {
+			case r.Root == "":
+				fmt.Fprintf(&b, "root: none (the next adopt or worktree create records one; pair-tree project root DIR sets it)\n")
+			case r.Problem != "":
+				fmt.Fprintf(&b, "root: %s\n  %s: the next adopt or worktree create moves it to its folder; pair-tree project root DIR sets it\n", printable(r.Root), printable(r.Problem))
+			case r.Unchecked != "":
+				fmt.Fprintf(&b, "root: %s\n  it can't be checked, so creates leave it alone: %s\n", printable(r.Root), printable(r.Unchecked))
+			case r.Previous != "":
+				fmt.Fprintf(&b, "root: %s (was %s)\n", printable(r.Root), printable(r.Previous))
+			default:
+				fmt.Fprintf(&b, "root: %s\n", printable(r.Root))
+			}
+			for _, rm := range r.Remotes {
+				fmt.Fprintf(&b, "remote %s: %s\n", printable(rm.Name), printable(rm.URL))
 			}
 			_, err = fmt.Fprint(a.stdout, b.String())
 			return err

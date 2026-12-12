@@ -199,6 +199,13 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 		if pid, kind, ident, err = look.choose(opts.Project); err != nil {
 			return nil, err
 		}
+		// The identity decides the ID and is stored: a path identity is
+		// the project folder's, which for a linked worktree is its main
+		// working copy's, not checked above. (As a root it is checked
+		// only if it is recorded: candidateRoot.)
+		if !utf8.ValidString(ident) {
+			return nil, fmt.Errorf("%q: Pairtree can't record a project identified by a path that isn't valid UTF-8", ident)
+		}
 		keys := []store.LockKey{store.WorktreeLock(w.ID)}
 		for _, id := range look.lockIDs(pid) {
 			keys = append(keys, store.ProjectLock(id))
@@ -242,9 +249,25 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 			return nil, err
 		}
 	}
-	p, created, err := e.findProject(held, pid, kind, ident, root, remotes)
+	// The remotes recorded with the root are the root's own: a linked
+	// worktree's Git config may differ from its main working copy's. A
+	// candidate that can't be read or recorded isn't: a new project
+	// then has no root until a later create or pair-tree project root
+	// gives it one, and an existing one keeps its document.
+	cand := candidateRoot(ctx, repo, root, remotes)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	newRoot, newRemotes := cand.root, cand.remotes
+	if cand.err != nil {
+		newRoot, newRemotes = "", nil
+	}
+	p, created, err := e.findProject(held, pid, kind, ident, newRoot, newRemotes)
 	if err != nil {
 		return nil, err
+	}
+	if created && cand.err != nil {
+		out.Warnings = append(out.Warnings, fmt.Sprintf("project %s is recorded without a root folder: %v", p.ID, cand.err))
 	}
 	w.Project = p.ID
 	w.Created = e.now()
@@ -282,9 +305,10 @@ func (e *Engine) CreateWorktree(ctx context.Context, opts CreateOptions) (*Creat
 	if !created {
 		// The worktree is published: a failure here leaves the project's
 		// previous root and remotes, which still work, and is a warning.
+		// A root that is still a working copy of the project stays.
 		err := e.atStep("update-project")
 		if err == nil {
-			err = e.updateProject(held, p, root, remotes)
+			err = e.refreshProject(ctx, held, p, cand)
 		}
 		if err != nil {
 			out.Warnings = append(out.Warnings, fmt.Sprintf("updating project %s's folder and remotes: %v", p.ID, err))

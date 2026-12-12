@@ -567,16 +567,21 @@ func TestMergeShallowRepository(t *testing.T) {
 	if res.Base.Kind != MergeBaseEmpty || len(res.Warnings) != 1 || !strings.Contains(res.Warnings[0], "shallow") {
 		t.Errorf("shallow merge: base %+v, warnings %q", res.Base, res.Warnings)
 	}
-	// Fresh worktrees from the shallow clone: once a worktree recorded
-	// from the full clone makes it the project's folder, their merge
-	// finds the real base there, though the shallow clone comes first.
+	// Fresh worktrees from the shallow clone: once the full clone is
+	// the project's root (set by hand: the shallow clone, still a
+	// working copy of the project, keeps the root otherwise), their
+	// merge finds the real base there, though the shallow clone comes
+	// first.
 	wm2 := create(t, e, CreateOptions{Repo: shallow, Rev: main}).Worktree
 	ws2 := create(t, e, CreateOptions{Repo: shallow, Rev: side}).Worktree
 	if create(t, e, CreateOptions{Repo: full}).Worktree.Project != wm.Project {
 		t.Fatal("the full clone is another project")
 	}
-	if p, err := e.Project(wm.Project); err != nil || p.Root != full {
+	if p, err := e.Project(wm.Project); err != nil || p.Root != shallow {
 		t.Fatalf("project root %+v (%v)", p, err)
+	}
+	if set, err := e.SetProjectRoot(context.Background(), full); err != nil || set.Root != full || set.Previous != shallow {
+		t.Fatalf("set the root: %+v (%v)", set, err)
 	}
 	res = merge(t, e, ws2.ID, wm2.ID)
 	if res.Base.Kind != MergeBaseCommit || res.Base.Commit != base || len(res.Warnings) != 0 || len(res.Conflicts) != 0 {

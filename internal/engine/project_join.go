@@ -1166,6 +1166,11 @@ func (e *Engine) joinRemove(j *joinJournal) error {
 // ProjectInfo is one local project as `project list` shows it.
 type ProjectInfo struct {
 	Project
+	// Name is the name it is shown by (Project.Name: its repository,
+	// OWNER/REPO, else its root folder's name), ShortName the short
+	// form (REPO).
+	Name      string `json:"name"`
+	ShortName string `json:"short_name"`
 	// Canonical is the canonical form of its identity ("" if none).
 	Canonical string `json:"canonical,omitempty"`
 	Worktrees int    `json:"worktrees"`
@@ -1206,7 +1211,7 @@ func (e *Engine) ListProjects() (*ProjectList, error) {
 	out := &ProjectList{}
 	byCanon := map[string][]string{}
 	for _, p := range ps {
-		pi := ProjectInfo{Project: *p, Worktrees: count[p.ID]}
+		pi := ProjectInfo{Project: *p, Name: p.Name(), ShortName: p.ShortName(), Worktrees: count[p.ID]}
 		if p.IdentityKind == IdentityRemote && p.Identity != "" {
 			if c, ok := gitx.CanonicalRemote(p.Identity); ok {
 				pi.Canonical = c

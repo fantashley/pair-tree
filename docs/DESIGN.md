@@ -43,7 +43,8 @@ same `origin`, or from the same folder, finds the same project; a URL is
 compared by its canonical form, so other spellings of it find it too
 ([One repository, many
 spellings](#one-repository-many-spellings)).
-`project.json` keeps the folder and remotes of the latest completed create.
+`project.json` keeps the project's **root**, a working copy of it, and
+that folder's remotes ([The root](#the-root)).
 
 A linked Git worktree (or jj workspace) counts as its repository's
 **main working copy** (the first entry of `git worktree list
@@ -79,6 +80,74 @@ predates the rule, the dog-fooding one, is identified by an scp-style
 address). Managed checkouts don't read remotes from `project.json`: they
 take every URL and push URL from the project folder's own Git config, so a
 credential configured there keeps working in the checkout.
+
+#### The root
+
+A project's root (`project.json`'s `root`) is the working copy that
+stands for it on this machine: managed checkouts are cloned from it, and
+take their remotes from its Git config. The first create or adopt of a
+repository records its own project folder (a linked worktree's main
+working copy, as above) and that folder's remotes: the root's own, read
+from the main working copy when the create runs in a linked worktree,
+whose Git config can differ (`extensions.worktreeConfig`).
+
+A later create of the same project **keeps the root while it holds**:
+the folder exists, is the top level of a Git working copy and that
+repository's own project folder (not a linked worktree), and still
+finds the project among its own (`Member`, as [One repository, many
+spellings](#one-repository-many-spellings) defines it). The create then
+only reads the root's remotes again from the root's Git config, so
+`remotes` keeps describing `root`. When the root doesn't hold (the
+folder is gone, is no longer a repository, or its remote now names
+another repository; also a project pulled from a remote, which has no
+root here), the create's own project folder and remotes take its place.
+Only what is known replaces a root: when the root can't be judged (the
+folder or a parent can't be read, Git fails there, as on a damaged
+config file, or Git finds no repository in a folder that still has a
+`.git`, which is what it says of one it can't read), the create leaves
+the document as it is and warns, so a
+lasting clone that is unreadable for a while isn't displaced either. A
+path or a remote that isn't valid UTF-8 is never written (JSON couldn't
+hold it), and a linked worktree's remotes never stand in for its main
+working copy's: when the create's own project folder can't be read or
+recorded, an existing project's document stays, with a warning, and a
+new project is recorded without a root until a later create or
+`project root` gives it one.
+Before this rule the root followed the latest create, so a short-lived
+clone (one made in a temporary folder for a check, and adopted there)
+became the root and took managed mounts and their remotes with it when
+it was deleted; a root that lasts is never displaced by one. As before,
+the update comes after the worktree is published, and its failure is a
+warning: the previous root and remotes stay.
+
+`pair-tree project root [DIR]` shows or sets it. With no DIR it prints
+the root of the current folder's project (a checkout's worktree's
+project, else the one the folder finds) and its recorded remotes, and
+says why if the root no longer holds; it takes no lock and writes
+nothing; a root that can't be judged is shown as such. With DIR it
+makes DIR the root of DIR's project (found the same way; a dropped
+project's ID stands for its survivor), under the project's lock,
+recording DIR's remotes as a create does: one atomic replacement of
+`project.json`, so an interrupted set has either happened or not. DIR
+is read twice, before the lock to find the project and again under it,
+and what is written is the second reading; a project that changed in
+between refuses. It refuses a folder that
+isn't the top level of a Git working copy, a linked worktree (it names
+the main working copy, which can be the root), a managed checkout (a
+clone of the root), a folder no project is recorded for, and a folder
+that isn't a working copy of the project; and it fails, rather than
+guess, when PairDB can't say whether DIR is a checkout. The root is
+local: it is never pushed.
+
+**Names.** A project is shown by its repository: the path of its
+identity URL's canonical form without a final `.git`, whole on a known
+forge (`OWNER/REPO`, a group path included) and its last two segments
+elsewhere; where space is short (the web UI's breadcrumbs and notes),
+by the last segment alone (`REPO`). A project whose identity has no
+canonical form (no remote, a local path, an unresolved host alias) is
+shown by its root folder's base name, else its identity, else its ID.
+`project list` and the web UI's project pages show the name first and
+the root folder as secondary text. The name is derived, never stored.
 
 #### One repository, many spellings
 
@@ -226,7 +295,8 @@ the other's ID, and the first project is gone from this machine. A
 project's ID still never changes: the **survivor** keeps its ID,
 identity and `project.json`; the **dropped** project's ID becomes a
 redirect to it. `pair-tree project list` shows the local projects (ID,
-identity, canonical form, worktrees), which of them are duplicates of
+name, identity, worktrees, root folder, canonical form), which of them
+are duplicates of
 one another, the redirects and an unfinished join.
 
 ```
@@ -7712,8 +7782,10 @@ answering when the opener starts, and doesn't wait for it.
 
 Every path is below `/<token>/`.
 
-* `/` lists the projects (`ListProjects`): the root folder or identity,
-  the number of worktrees, the latest threads.
+* `/` lists the projects (`ListProjects`): each by its name (its
+  repository, `OWNER/REPO`, else its root folder's name: [The
+  root](#the-root)), with its root folder and identity as secondary
+  text, the number of worktrees, the latest threads.
 * `/p/PROJECT` lists the project's worktrees (owner thread and its title,
   head sequence, checkouts and their folders, fork origin, tombstoned or
   not) and the threads that own or owned one of them.
@@ -7923,6 +7995,9 @@ pair-tree adopt [DIR] [--check] [--project REF]
                                         spellings)
 pair-tree project endpoint [DIR] [--ssh | --url URL | --remove]
 pair-tree project list
+pair-tree project root [DIR]            show the root folder of the current
+                                        folder's project, or make DIR (a working
+                                        copy of its project) the root (The root)
 pair-tree project join [A B] [--clone DIR] [--dry-run]
                                         the canonical URL a clone's origin
                                         stands for: --ssh resolves its SSH host

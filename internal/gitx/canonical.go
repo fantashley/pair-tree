@@ -318,3 +318,34 @@ func (u RemoteURL) escapedPath(p string) string {
 	}
 	return (&url.URL{Path: p}).EscapedPath()
 }
+
+// RepositoryName returns the name a remote URL's repository is shown
+// by, from its canonical form: on a forge its whole path (OWNER/REPO,
+// or a group path), elsewhere the path's last two segments, in both
+// cases without a final ".git"; short is the last segment alone. It
+// returns false for a URL without a canonical form, or whose path names
+// nothing.
+func RepositoryName(raw string) (name, short string, ok bool) {
+	u, ok := ParseRemoteURL(raw)
+	if !ok {
+		return "", "", false
+	}
+	if _, ok := u.Canonical(); !ok {
+		return "", "", false
+	}
+	p := strings.Trim(u.Path, "/")
+	p = strings.TrimRight(strings.TrimSuffix(p, ".git"), "/")
+	var segs []string
+	for _, s := range strings.Split(p, "/") {
+		if s != "" {
+			segs = append(segs, s)
+		}
+	}
+	if len(segs) == 0 {
+		return "", "", false
+	}
+	if _, forge := u.forge(); !forge && len(segs) > 2 {
+		segs = segs[len(segs)-2:]
+	}
+	return strings.Join(segs, "/"), segs[len(segs)-1], true
+}

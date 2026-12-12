@@ -770,6 +770,27 @@ the only project whose URL is the same repository. Where several are,
 chooses one. `remote pull` and `remote status` name a remote's project
 that is a local project's repository under another ID.
 
+**A project's name and root.** A project is shown, in `project list`
+and in the web UI, by its repository (`o/r`, from its URL's canonical
+form), or by its root folder's name if it has no such URL. Its **root**
+is the working copy its managed checkouts are cloned from. The first
+`adopt` or `worktree create` of a repository records its folder; later
+ones in other clones leave the root alone while it is still a working
+copy of the project (so a throwaway clone never takes it), and move it
+only once it is gone or no longer the project's. Show it, or choose
+another clone:
+
+```console
+$ pair-tree project root                 # the current folder's project
+project: proj_2d4tn0xk8wqa (o/r)
+root: /home/me/src/r
+remote origin: git@github.com:o/r.git
+$ pair-tree project root ~/work/r        # make this clone the root
+project: proj_2d4tn0xk8wqa (o/r)
+root: /home/me/work/r (was /home/me/src/r)
+remote origin: git@github.com:o/r.git
+```
+
 **Joining two projects of one repository.** `pair-tree project list`
 shows the projects recorded here and which of them are one repository
 recorded twice; `project join` makes them one:
