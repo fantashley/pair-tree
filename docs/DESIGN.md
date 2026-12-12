@@ -7684,6 +7684,203 @@ others' commits that a sync couldn't prove came from the move (see
 [Checked-out commits](#checked-out-commits)), which it records as the
 person's edits.
 
+## Browsing the history
+
+`pair-tree serve` is a local, read-only web UI over PairDB: a project's
+files with an agent-blame gutter, and behind each run of lines the prompt
+that asked for it, the agent's reply and what else that turn changed. It
+is a `net/http` server in the binary (`internal/web`): pages are rendered
+on the server with `html/template`, and one style sheet and one small
+script are embedded in the binary. There is no build step, no JSON API
+(the commands' `--json` serves scripts), and every page works without
+JavaScript: the script only loads a page's fragment into a panel beside
+the code instead of following the link.
+
+```
+pair-tree serve [--addr 127.0.0.1:0] [--open]
+```
+
+It prints the URL, which contains the token (see [Access](#access)), and
+serves until interrupted. `--addr` picks the port (0: any free one); its
+host must be a loopback IPv4 address. `--open` also opens the URL in the
+person's browser (`xdg-open`, or `open` on macOS).
+
+### Pages
+
+Every path is below `/<token>/`.
+
+* `/` lists the projects (`ListProjects`): the root folder or identity,
+  the number of worktrees, the latest threads.
+* `/p/PROJECT` lists the project's worktrees (owner thread and its title,
+  head sequence, checkouts and their folders, fork origin, tombstoned or
+  not) and the threads that own or owned one of them.
+* `/w/WT/tree?seq=S&dir=DIR` lists one folder of the worktree's state
+  after record S. `/w/WT/file?seq=S&path=PATH` shows one file with its
+  blame. A link without `seq` reads the head once (`PeekHead`) and
+  redirects to the URL with it, so a tree or file URL always names one
+  state: a sync between two clicks can't change what line 42 is. A
+  worktree's ID and a sequence don't name a state for ever, though: a
+  pull that splits a diverged worktree (see [Divergence](#divergence))
+  moves this machine's records past the common prefix to a fork and
+  gives the worktree the remote's. So every link the server writes to
+  a state or an edit also carries the ID of the batch that holds that
+  record (`b=BATCH`; none for sequence 0, the start, which no split
+  changes), and a link to a turn the ID of its opening event's batch. A
+  request whose record or event isn't in that batch any more gets a
+  page saying the history was replaced since the link was made, with a
+  link to the worktree's head or the thread; a URL without `b` (typed by
+  hand) is served as it reads now.
+* The file page groups its lines into runs of the same origin (the edit
+  that wrote them, or the Git commit of `git-only` lines). A run's gutter
+  shows the author (an agent or a person, coloured apart; `unknown` and
+  `git-only` muted), the model when the edit recorded one, the thread's
+  title and the time. A run links to its turn, `/t/THREAD/turn/EVENT`
+  (the origin edit's thread and event, which may be another worktree's:
+  a fork's parent, a merge's source, a guest's thread); the script opens
+  it in the panel and marks every run of that turn in the file. A
+  recorded run with no turn (an edit outside any turn, an `unknown` or
+  checked-out one) links to `/w/WT/edit/SEQ`, in the origin edit's
+  worktree: the edit, its author, its batch's other edits and its diff.
+  So does a run whose thread is gone (a deleted thread's edits keep
+  their credit in a tombstoned or surviving worktree), or whose event
+  the thread's log doesn't have: the gutter shows the thread's ID where
+  its title would be, marked "conversation deleted", and the edit page
+  says the same, with the event number the edit recorded. A symbolic link is shown as its
+  target, a binary file and a submodule as what they are, a conflict in
+  its disk form; a file over 1 MiB is shown without blame.
+* `/t/THREAD/turn/EVENT` is one turn (see [Turns and their
+  edits](#turns-and-their-edits)): its opening message, looked up by
+  its number among all the thread's events, so a turn a revert hid is
+  still shown, and labelled; the agent's replies (or "no reply
+  recorded"); background subagents' reports that name it (`turn`); and
+  its edits, per worktree, each file a link to the file and its diff
+  folded closed (`/t/THREAD/turn/EVENT/diff?wt=WT&seq=N`, loaded when
+  opened). With `?fragment=1` it is the same content without the page
+  around it. For a thread that is gone the page says so and lists the
+  edits that still credit that thread and event.
+* `/t/THREAD` is the conversation (`Visible` events; the turns reverts
+  hid are listed folded and marked): each turn as above, and between
+  them the attach, detach, handover, revert and system events where they
+  happened, the thread's parent (`parent`) and its forks, and the edits
+  recorded for the thread outside any turn.
+* `/threads` lists every thread, newest first (title, folders, updated,
+  archived ones marked).
+
+Not in this version: a worktree's timeline of batches and the commits
+recorded against it, a commit's tree and files (`blame --revision`),
+diffs between arbitrary states and of a fork against its parent, thread
+search, syntax highlighting, and refreshing a page when history grows.
+There is nothing to change history with.
+
+### Turns and their edits
+
+A turn is opened by a `user` message, or by a `system` message the
+agent's integration recorded for a prompt of its own (a background
+task's notification). The log marks the first kind by its role; the
+second looks like any other `system` message by an agent, so the
+server counts a `system` message as an opening only on evidence: it
+has a `prompt_id`, or an edit's `event` or a subagent report's `turn`
+names it. The turn's replies are the `agent` messages (other than
+subagent reports, which go by their `turn`) after its opening and
+before the next opening, a revert, or a `system` message by an agent
+that isn't a known opening. A reply after such a message may answer it
+or the turn before, and nothing recorded says which: it is shown where
+it is in the conversation, labelled as a reply whose prompt wasn't
+recorded, and belongs to no turn. (Marking openings in new events would
+remove the guess; it changes what the hooks record and what remotes
+replicate, so it isn't part of this.)
+
+A turn's edits are the edits whose `thread` is the thread and whose
+`event` is the turn's opening event, in whatever worktree they were
+recorded: the thread's own, one it shares, or another project's where it
+was a guest. An edit recorded before edits had `event` gets the event
+blame derives for it (see [Agent blame](#agent-blame)); `event` 0 is
+outside any turn. The server finds them in an index it keeps in memory,
+by thread, of the edits of every worktree's log (detached and tombstoned
+ones included), read lazily; nothing is stored. The index is checked
+against PairDB in every request that uses it, before anything is served
+from it: the worktrees are listed again, and one that is gone is
+dropped with its edits; for each log the index remembers the offset it
+read to and the ID and offsets of the last batch it read, and reads the
+log's end and that batch again (the tail only). The same batch at the
+same place and the same end: the log is unchanged. The same batch, a
+later end: the batches after it are added. Anything else (the batch
+gone or another in its place, as after a split's cut, even one that
+left the log as long as it was; a shorter log) drops the worktree's
+edits and reads its log again from the start. Nothing else is kept
+between requests: the in-memory commit index and the aliases a blame
+follows are made for that request.
+
+A turn's diff is never the difference between the heads at its prompt
+and at its reply: that would credit it with another writer's edits and
+miss a late subagent's. Each edit is diffed from its own `before` to its
+own `after` (a rename keeps its `from`), and edits of the turn at one
+path are shown as one diff while each one's `before` is the entry the
+one before left and no other record of the worktree's log wrote that
+path between them (so an agent's ten writes to a file read as one
+change); anything else starts a new diff.
+
+### Reading without writing
+
+The server only reads, and what it reads may be changing under it:
+
+* It opens PairDB without creating anything (`store.OpenReadOnly`): a
+  store handle whose writes (documents, blobs, log appends, lock files)
+  all refuse, so a code path that would write fails instead. It finishes
+  no pull's journal and starts no automatic push or pull.
+* It takes one lock, the blob guard, shared, as blame and `worktree
+  diff` do, through a file descriptor opened read-only on the existing
+  lock file (which it never creates: with none, PairDB has never been
+  written to, and the page says it is empty). It waits at most two
+  seconds for it (a gc, or a push or pull snapshotting, holds it
+  exclusive), then answers 503 with a page saying to try again; while a
+  pull's or a join's journal exists it says which command finishes it.
+  The guard is released before the response is written (pages are
+  rendered into a buffer). It takes no object lock, so it never stands
+  between an agent's hook and its sync; a hook's own lock sets take the
+  guard shared too, so they don't wait for the server.
+* Blame of a state (`BlameState`: a worktree, a sequence and a path,
+  with no checkout or file on disk; the state's conflicts in their disk
+  form) never touches the project's commit index, which a command's
+  blame catches up under the project's lock: following a checked-out
+  edit's commit uses an index built in memory from the commit records of
+  the project's worktree logs, and the project's aliases. `PeekHead`,
+  never `Head`, reads a head.
+* Git runs only in a local repository (a checkout of the worktree whose
+  folder still exists, else the project's folder), for `git-only`
+  lines' commits and checked-out commits, with optional locks off and
+  fetching of missing objects off (`GIT_OPTIONAL_LOCKS=0`,
+  `GIT_NO_LAZY_FETCH=1`), and nothing else leaves the process: no
+  outside request, in the server or in its pages.
+* A request has 30 seconds, and at most four blames run at once.
+
+### Access
+
+Anything that can reach the port could read the history, so:
+
+* The listener is `tcp4` on a loopback address only (default
+  `127.0.0.1`, any free port); any other host in `--addr` is refused.
+* A token (32 random bytes, in the URL's first path segment) is checked
+  on every request, assets included, in constant time; a request
+  without it gets a bare 404. It lives for the process. Requests aren't
+  logged.
+* Before routing, a request must name the listener exactly in `Host`
+  (the address and port it is bound to, as the printed URL has them;
+  `localhost:PORT` too when that address is `127.0.0.1`), so a page that rebinds its
+  own name to 127.0.0.1 is refused (421); an `Origin`, when sent, must
+  be that same origin (403); only `GET` and `HEAD` are served (405).
+* Every response says `Content-Security-Policy: default-src 'none';
+  style-src 'self'; script-src 'self'; img-src 'self'; connect-src
+  'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,
+  `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
+  `Cache-Control: no-store` and `Cross-Origin-Resource-Policy:
+  same-origin`. Pages have no inline script or style and load nothing
+  from elsewhere.
+* Recorded text (file contents, paths, messages, titles, author names)
+  is only ever written as escaped text, and no route serves a recorded
+  file's bytes as they are, so a recorded HTML file can't run in the
+  server's origin.
+
 ## Command surface
 
 Results go to stdout and diagnostics to stderr. `--json` gives
@@ -7786,6 +7983,11 @@ pair-tree commit alias --github PR [--all-rebased] [--json]
                                         on GitHub needs (asks gh; PR: N or URL)
 pair-tree commit alias list [--json]
 pair-tree commit alias remove --to REV
+
+pair-tree serve [--addr 127.0.0.1:0] [--open]
+                                        a local, read-only web UI: files with
+                                        blame, turns, threads (Browsing the
+                                        history); prints its URL
 
 pair-tree gc [--dry-run] [--grace DUR] [--wait DUR] [--json]
                                         delete the blobs nothing references;
@@ -8681,6 +8883,7 @@ internal/gitx/        thin wrapper over the git CLI
 internal/difftext/    Myers line diff and unified diff output
 internal/engine/      worktrees, checkouts, sync, merge, revert, fork, blame
 internal/cli/         commands (cobra)
+internal/web/         the local web UI (`serve`): handlers, templates, assets
 internal/hooks/       the hook core (contract events, session binding) and native adapters
 internal/proc/        process start times and parents, for session leases
 internal/remote/      the remote storage interface, its folder, GCS and
