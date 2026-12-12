@@ -335,18 +335,30 @@ the owner's history, revert and delete work as before, and the shared
 fork's edits are guest edits, credited to its own thread, turn, agent
 and model (see [Guest checkouts](#guest-checkouts)).
 
-* **Fork.** `pair-tree thread fork T --share [--name N]` forks now
-  (`--at` is refused: an earlier conversation would describe other
-  files than the ones shared). It syncs T's checkouts and copies T's
-  events as any fork does, but forks no worktree: every worktree in
-  the copies is one the new thread doesn't own (it leaves `heads` and a
-  revert's lists, and attaches and detaches lose their heads), so the
-  fork's revert never rewinds T's worktrees. `thread.json` gets `shares`:
-  the worktrees T owns, and those T itself shares, at that moment (IDs
-  only). `shares` gives no ownership, adds no reachability edge, and
-  names worktrees that may later be detached, change owner or be
-  deleted; a share of a worktree that is gone or tombstoned counts for
-  nothing.
+* **Fork.** `pair-tree thread fork T --share [--at EVENT] [--name N]`
+  syncs T's checkouts and copies T's events as any fork does (up to
+  `EVENT`, default T's last event), but forks no worktree: every
+  worktree in the copies is one the new thread doesn't own (it leaves
+  `heads` and a revert's lists, and attaches and detaches lose their
+  heads), so the fork's revert never rewinds T's worktrees.
+  `thread.json` gets `shares`: the worktrees T owns, and those T itself
+  shares, at that moment (IDs only), whatever `EVENT` is: a shared fork
+  works on the files as they are now. So with `--at` an event before
+  T's last, the conversation describes files that may have changed
+  since, and the fork's copies end with one `system` event (author
+  `pair-tree`, no heads, in the copies' batch) saying so: the
+  conversation stops at `#EVENT` while the shared files are as they are
+  now, and for each shared worktree, the paths changed since (T's head
+  of it at `EVENT`, read from T's own events as a revert reads them, not
+  from the copies, which lose their heads; against its head now, at most 50 paths listed and the rest counted; or that T
+  didn't own it at `#EVENT`). `parent.event` is `EVENT`. The fork's
+  order and recovery are an ordinary fork's: `thread.json`, then the
+  events (copies and note) in one batch; an interrupted one is a thread
+  with fewer events than planned, which the command never claimed for
+  (it claims only once the fork is made) and `thread delete` removes.
+  `shares` gives no ownership, adds no reachability edge, and names
+  worktrees that may later be detached, change owner or be deleted; a
+  share of a worktree that is gone or tombstoned counts for nothing.
 * **Claims.** A session binds to the owner of the checkout it starts in,
   so a session of the shared fork needs to be pointed at it: a
   **claim**, `claims/<checkout-id>.json` (the thread, the time, and an
@@ -366,10 +378,12 @@ and model (see [Guest checkouts](#guest-checkouts)).
   checkout's worktree in its `shares`, didn't revoke the session, and
   has no other live session. It removes the claim first, then saves the
   session's binding, in the same lock set, and gives the agent the
-  thread's transcript as context. A claim is used once: a SessionStart
-  stopped between the two writes leaves the claim gone and the session
-  unbound (it binds as usual at its next SessionStart; claim again for
-  the fork), never two sessions bound by one claim. The context is the
+  thread's transcript as context, after an introduction naming the
+  parent thread and the event it was forked at, and saying the files
+  are the shared ones as they are now. A claim is used once: a
+  SessionStart stopped between the two writes leaves the claim gone and
+  the session unbound (it binds as usual at its next SessionStart; claim
+  again for the fork), never two sessions bound by one claim. The context is the
   hook's answer, as the transcript after a revert is: a hook stopped
   after saving the binding leaves the session bound without it (`thread
   show F` gives it). If the claim can't be used, it stays, and the
@@ -1784,8 +1798,11 @@ before a revert must not continue the rewound thread.
 
 A revert rewinds only the worktrees a thread owns. A thread's guest
 edits in other threads' worktrees (a shared fork's are all of its
-edits) are undone separately, path by path, and only where no one else
-has changed the path since:
+edits) are undone separately, path by path, keeping every later change
+others made to the path: where none was made, the path goes back to
+what it was before the thread changed it; where one was, the later
+changes are replayed onto that, and the undo is refused where they
+can't be merged cleanly:
 
 ```
 pair-tree thread undo T [--since EVENT] [--worktree W] [--edit SEQ]... [--author NAME]
@@ -1801,34 +1818,67 @@ pair-tree thread undo T [--since EVENT] [--worktree W] [--edit SEQ]... [--author
   it instead.
 * **Walk.** For each path a selected edit touches (a rename touches its
   `from` and its path), the path's edits are walked back from the
-  head. A selected edit is undone, and the walk goes on. An undo edit
-  of `T` (one with `undo`) is passed over, and so are the edits it
-  lists: that pair left the path as it found it. Any other edit, by
-  anyone (the owner, another guest, `T` itself outside the selection),
-  ends the walk. The path's result is the entry before the earliest
-  edit undone: since nothing else changed the path after it, that is
-  the state the path had before `T` changed it.
-* **Refusals.** If a selected edit of the path lies before the point
-  where the walk ended, someone else changed the path after `T` did,
-  and undoing would silently drop or entangle their change: the
-  worktree's undo is refused, naming the path and the edit that
-  stopped it. So is the undo of a rename one of whose ends is refused.
-  A selected edit before that point that an undo edit of `T`, also
-  before it, lists is undone already, and the later change built on
-  the undo, so it isn't refused; unless a `revert` edit of the path
-  that isn't an undo edit follows that undo edit: a revert may have
-  brought the edit back, so it is refused, not taken as done. The whole result
-  is then checked as a checkout would have to hold it: a file where
-  the result has paths below it (or a gitlink with paths below it),
-  two paths spelled alike but for letter case that the head didn't
-  already have, a path it would change (restored or deleted) below a
-  nested repository in one of the worktree's checkouts, and a path whose
-  head entry or result is a conflict are refused too. All or nothing per
+  head. An undo edit of `T` (one with `undo`) marks the edits it lists
+  as done: that pair is an undo already made. A selected edit not done
+  is **outstanding**. A revert of the worktree after the earliest
+  outstanding edit refuses the path: a `revert` edit that isn't an
+  undo edit, at any path of the worktree, not only this one, or a
+  `revert` event of any thread whose heads name the worktree, made
+  since that edit (a revert that wrote nothing leaves no edit). A
+  revert restores the whole worktree to an earlier state, which may or
+  may not have held `T`'s edits, and changes no path that already
+  matched it, so what it would have done without `T`'s edits can't be
+  told, even for a path nothing else changed since (the state it
+  restored may have matched `T`'s entry and not the one before it). If
+  no outstanding edit of the path has a later
+  edit of the path that isn't outstanding, the path's result is its
+  entry before the earliest outstanding edit, as nothing else changed
+  it since.
+* **Replay.** Otherwise, the result starts as the entry before the
+  earliest outstanding edit, and every later edit of the path is taken
+  in log order, as it would have gone had `T`'s outstanding edits never
+  been made:
+  * The outstanding ones are skipped (that is the undo), and so is
+    every undo pair wholly inside that range: an undo edit, by any
+    thread, together with the edits it lists. The pair cancels out, and
+    replaying its halves apart would not (the first half can merge as
+    nothing onto a result without the outstanding edit, and the second
+    then undoes what was never there). An undo edit whose listed edits
+    are all before the range is replayed as below (it undid them in the
+    result's starting entry too); one listing edits both before and
+    inside the range is refused: its cancellation can't be kept either
+    way.
+  * Any other edit is replayed onto the result as a three-way merge of
+    the path's entries ([merge policy](#merge-policy)), with that edit's
+    entry before as the base, the result so far as ours, and its entry
+    after as theirs: the owner's and other guests' writes and deletes,
+    `T`'s own edits outside the selection, merges, and undo edits
+    outside skipped pairs. Each is a change from
+    a before to an after, so replaying it keeps its change. (A later
+    write that puts back `T`'s exact result is kept too: the replay
+    doesn't compare only the ends.)
+  * Refused: a merge that makes a conflict entry, meets one, or would
+    keep one side's mode over the other's (an undo never writes a
+    conflict; a shared fork owns no worktree that could hold one: the
+    only view of a shared worktree is its owner's); and a rename in the
+    range that isn't skipped (by anyone, at either end): it may carry
+    `T`'s content to a path this undo doesn't look at, so it isn't
+    followed.
+
+  Outstanding edits interleaved with others' are all skipped in the one
+  replay. The command names the paths it replayed.
+* **Refusals.** Besides a replay refused as above: a selected
+  edit already done whose undo edit is followed by a `revert` edit of
+  the path that isn't an undo edit is refused, since a revert may have
+  brought the edit back, so it isn't taken as done. The whole result is
+  then checked as a checkout would have to hold it: a file where the
+  result has paths below it (or a gitlink with paths below it), two
+  paths spelled alike but for letter case that the head didn't already
+  have, a path it would change (restored or deleted) below a nested
+  repository in one of the worktree's checkouts, and a path whose head
+  entry or result is a conflict are refused too. All or nothing per
   worktree: a refusal records nothing there; the command names the
-  paths and why, carries on with the other worktrees, and exits 1. It
-  never merges, so it never writes a conflict into another thread's
-  worktree; merging an undo through others' later changes to the same
-  file is left for later.
+  paths and why, carries on with the other worktrees, and exits 1.
 * **Recording.** One batch per worktree, holding the worktree's lock, its
   checkouts' and its owner thread's (what a merge into it holds) and
   `T`'s. First, as a merge into it does, it refuses while the worktree is
@@ -1839,9 +1889,11 @@ pair-tree thread undo T [--since EVENT] [--worktree W] [--edit SEQ]... [--author
   undone. Then it appends, for each
   path whose result differs from its head entry, one `revert` edit
   (`thread` = `T`, `guest: true`, the person as author, event 0) naming
-  the sequences of the edits it undid (`undo`) and, as `src`, the
-  worktree just before the earliest of them; a path whose result is
-  its head entry (`T` wrote a file and then put it back) records
+  the sequences of the outstanding edits it undid (`undo`) and, as
+  `src`, the worktree just before the earliest of them; a replayed
+  result's merged contents are blobs committed before the append. A
+  path whose result is its head entry (`T` wrote a file and then put it
+  back, or a later write by someone else put `T`'s version back) records
   nothing, and its edits stay as they were, so the next undo finds the
   same. A rename's two ends must both record an undo edit, or the
   worktree's undo is refused (`T` renamed `a` to `b` and then wrote
@@ -1853,8 +1905,9 @@ pair-tree thread undo T [--since EVENT] [--worktree W] [--edit SEQ]... [--author
   each undone edit paired with its undo edit and only syncs.
 * **History.** The undo edits are guest edits of `T`, listed by `thread
   show T`; blame credits the lines an undo edit restored to their first
-  authors through `src` (see [Agent blame](#agent-blame)). The owner's
-  revert rewinds them like any edit.
+  authors through `src`, and the lines a replay kept to the later edits
+  that wrote them (see [Agent blame](#agent-blame)). The owner's revert
+  rewinds them like any edit.
 
 ## Session leases
 
@@ -6246,7 +6299,18 @@ a line diff (`internal/difftext`).
   there are the revert's. (A revert undoes; it doesn't author.) Revert
   edits recorded before `src` existed fall back to the last earlier
   version with the same entry. An undo edit (one with `undo`) restores
-  its `src` the same way.
+  its `src` the same way, unless it was replayed: when the path has
+  edits between `src` and the undo edit that the undo replayed (told
+  from the log by the undo's own rule: not the ones it lists, nor an
+  undo pair wholly between; no field marks it). Then the version it
+  replaced comes first, without its lines credited to an edit the undo
+  skipped (the replay never kept those: a later edit that kept such a
+  line as it was is a change that didn't add it, and a revert that
+  could have brought one back refuses the undo), so lines the
+  replay kept stay credited to the later edits that wrote them, then
+  `src` and the state before each edit it lists, so lines it brought
+  back are credited to their first authors; lines found nowhere are the
+  undo edit's.
 * **Checked-out commits**: a `checkout` edit's lines that the version
   it replaced has keep their attribution; the others are blamed through
   its `commit` at its path, as `--revision` blames that commit (`git
@@ -6686,9 +6750,10 @@ pair-tree thread append T --role user|agent [--author NAME] [TEXT]   (stdin if T
 pair-tree thread search QUERY            title:, repo:, body:, model:, is:archived,
                                          after:, before:, wrote:PATH#La-Lb
 pair-tree thread revert T [--to EVENT]     without --to, resume an interrupted revert
-pair-tree thread fork T [--name N] [--at EVENT | --share] [--author NAME]
-                                        --share: work in T's worktrees as a guest,
-                                        claiming the current checkout
+pair-tree thread fork T [--name N] [--at EVENT] [--share] [--author NAME]
+                                        --share: work in T's worktrees (as they
+                                        are now) as a guest, claiming the
+                                        current checkout
 pair-tree thread claim F [DIR]           the next session started in DIR's checkout
                                         binds to F, a shared fork
 pair-tree thread undo T [--since EVENT] [--worktree W] [--edit SEQ]... [--author NAME]
