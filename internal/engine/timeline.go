@@ -352,7 +352,17 @@ func (pi *pathIndex) held(path string, s, rec int64) []int64 {
 // after returns the index in the path's edits of the first one a commit
 // record rec that matched edit s holds.
 func (pi *pathIndex) after(path string, s, rec int64) int {
-	var prev int64
+	prev := pi.boundary(path, s, rec)
+	eds := pi.edits[path]
+	return sort.Search(len(eds), func(i int) bool { return eds[i] > prev })
+}
+
+// boundary returns the edit that wrote the version before the ones a
+// commit record rec that matched edit s of the path holds (0: it holds
+// the path's edits from the worktree's start): the latest version
+// before s that a commit record matched before the first record that
+// matched s.
+func (pi *pathIndex) boundary(path string, s, rec int64) int64 {
 	m := pi.matched[path]
 	j := sort.Search(len(m), func(j int) bool { return m[j].seq >= s })
 	// recs are in log order: the first is the earliest.
@@ -361,12 +371,10 @@ func (pi *pathIndex) after(path string, s, rec int64) int {
 	}
 	for j--; j >= 0; j-- {
 		if m[j].recs[0] < rec {
-			prev = m[j].seq
-			break
+			return m[j].seq
 		}
 	}
-	eds := pi.edits[path]
-	return sort.Search(len(eds), func(i int) bool { return eds[i] > prev })
+	return 0
 }
 
 // CommitTurns returns the turns whose edits a commit record of the

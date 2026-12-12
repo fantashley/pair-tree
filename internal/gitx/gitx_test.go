@@ -3,6 +3,8 @@ package gitx_test
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -270,6 +272,54 @@ func TestHistory(t *testing.T) {
 		t.Errorf("FileAt(c3, b) = %+v, %v", ent, err)
 	}
 
+	// One folder at a time, and any entry by its path; sizes without
+	// reading the objects.
+	if ents, err := repo.LsDir(ctx, c2, ""); err != nil || len(ents) != 3 || ents[0].Path != "a" || ents[2].Path != "sp ace\"q" {
+		t.Errorf("LsDir(c2) = %+v, %v", ents, err)
+	}
+	if ents, err := repo.LsDir(ctx, c2, "a"); err != nil || len(ents) != 0 {
+		t.Errorf("LsDir(c2, a file) = %+v, %v", ents, err)
+	}
+	if ent, err := repo.PathAt(ctx, c2, "*"); err != nil || ent != nil {
+		t.Errorf("PathAt(c2, *) = %+v, %v", ent, err)
+	}
+	ent, err := repo.PathAt(ctx, c2, "b")
+	if err != nil || ent == nil || ent.Type != "blob" {
+		t.Fatalf("PathAt(c2, b) = %+v, %v", ent, err)
+	}
+	missing := strings.Repeat("1", len(c2))
+	if sizes, err := repo.ObjectSizes(ctx, []string{ent.OID, c2, missing}); err != nil || len(sizes) != 2 || sizes[ent.OID] == 0 || sizes[c2] == 0 {
+		t.Errorf("ObjectSizes = %+v, %v", sizes, err)
+	}
+	if _, err := repo.ObjectSizes(ctx, []string{"HEAD"}); err == nil {
+		t.Error("ObjectSizes took a name that isn't an object's")
+	}
+
+	// Under ReadOnly a blame doesn't need the configured file of
+	// revisions to ignore; a budget stops a command before it reads
+	// too much.
+	r.Git("config", "blame.ignoreRevsFile", "not-there")
+	if _, err := repo.Blame(ctx, c2, "a", nil); err == nil {
+		t.Error("a blame with a missing ignoreRevsFile worked: the test proves nothing")
+	}
+	if bl, err := repo.Blame(gitx.ReadOnly(ctx), c2, "a", nil); err != nil || len(bl) != 2 {
+		t.Errorf("a read-only blame with a missing ignoreRevsFile: %+v, %v", bl, err)
+	}
+	r.Git("config", "--unset", "blame.ignoreRevsFile")
+	small := gitx.WithBudget(ctx, &gitx.Budget{Object: 1})
+	if err := repo.ReadBlobs(small, []string{ent.OID}, func(string, []byte) error { return nil }); !errors.Is(err, gitx.ErrBudget) {
+		t.Errorf("a blob over the budget's object size: %v", err)
+	}
+	if _, err := repo.LsTree(gitx.WithBudget(ctx, &gitx.Budget{Output: 10}), c2); !errors.Is(err, gitx.ErrBudget) {
+		t.Errorf("a listing over the budget's output: %v", err)
+	}
+	if _, err := repo.LsDir(gitx.WithBudget(ctx, &gitx.Budget{Total: 60}), c2, ""); !errors.Is(err, gitx.ErrBudget) {
+		t.Errorf("a listing over the budget's total: %v", err)
+	}
+	if _, err := repo.LsDir(gitx.WithBudget(ctx, &gitx.Budget{Object: 1 << 20, Output: 1 << 20, Total: 1 << 20}), c2, ""); err != nil {
+		t.Errorf("a listing within its budget: %v", err)
+	}
+
 	bl, err := repo.Blame(ctx, c2, "a", nil)
 	if err != nil || len(bl) != 2 || bl[0].Commit != c1 || bl[1].Commit != c2 || bl[1].OrigLine != 2 ||
 		bl[0].Author != "Test Author" || bl[1].Summary != "two" || bl[0].Path != "a" || bl[0].AuthorTime.IsZero() {
@@ -302,5 +352,77 @@ func TestWithoutReplacementsGrafts(t *testing.T) {
 	}
 	if gp, err := repo.GitPath(gitx.WithoutReplacements(ctx), "info/grafts"); err != nil || gp != gitx.NoGraftFile {
 		t.Fatalf("grafts file without replacements %q, %v", gp, err)
+	}
+}
+
+// TestReadOnlyRunsNoVerifier: listing signed commits under ReadOnly
+// doesn't run the configured signature verifier, even with
+// log.showSignature on.
+func TestReadOnlyRunsNoVerifier(t *testing.T) {
+	gittest.Setup(t)
+	r := gittest.Init(t)
+	ctx := context.Background()
+	mark := filepath.Join(t.TempDir(), "verified")
+	gpg := filepath.Join(t.TempDir(), "gpg")
+	script := "#!/bin/sh\ncase \"$*\" in *--verify*) : > '" + mark + "'; echo '[GNUPG:] GOODSIG 0 t'; exit 0;; esac\n" +
+		"echo '[GNUPG:] SIG_CREATED D 1 8 00 0 9 0' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nabc\\n-----END PGP SIGNATURE-----\\n'\n"
+	if err := os.WriteFile(gpg, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.Write("a", "1\n", 0o644)
+	r.Git("add", "-A")
+	r.Git("-c", "gpg.program="+gpg, "commit", "-q", "-S", "-m", "signed")
+	c := r.Git("rev-parse", "HEAD")
+	r.Git("config", "gpg.program", gpg)
+	// Set where a setting is hardest to override: as an inherited
+	// command-line one.
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'log.showSignature=true'")
+	repo, err := gitx.Open(ctx, r.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.CommitInfo(ctx, []string{c}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(mark); err != nil {
+		t.Skipf("git didn't run the verifier for a plain log (%v): the test proves nothing here", err)
+	}
+	if err := os.Remove(mark); err != nil {
+		t.Fatal(err)
+	}
+	info, err := repo.CommitInfo(gitx.ReadOnly(ctx), []string{c})
+	if err != nil || len(info) != 1 {
+		t.Fatalf("CommitInfo under ReadOnly = %+v, %v", info, err)
+	}
+	if _, err := os.Stat(mark); err == nil {
+		t.Error("a read-only log ran the signature verifier")
+	}
+}
+
+// TestBlameAllocLimit: a blame under a budget with an allocation limit
+// stops when a version of the file in its history is larger, whatever
+// the size of the version asked for.
+func TestBlameAllocLimit(t *testing.T) {
+	gittest.Setup(t)
+	r := gittest.Init(t)
+	ctx := context.Background()
+	r.Write("f", strings.Repeat("0123456789abcdef\n", 1<<18), 0o644)
+	r.Commit("large")
+	r.Write("f", "small\n", 0o644)
+	head := r.Commit("small")
+	repo, err := gitx.Open(ctx, r.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bl, err := repo.Blame(gitx.ReadOnly(ctx), head, "f", nil); err != nil || len(bl) != 1 {
+		t.Fatalf("Blame = %+v, %v", bl, err)
+	}
+	limited := gitx.WithBudget(gitx.ReadOnly(ctx), &gitx.Budget{Alloc: 1 << 20})
+	if _, err := repo.Blame(limited, head, "f", nil); !errors.Is(err, gitx.ErrBudget) {
+		t.Errorf("a blame through a 4 MiB version with 1 MiB allocations: %v", err)
+	}
+	roomy := gitx.WithBudget(gitx.ReadOnly(ctx), &gitx.Budget{Alloc: 64 << 20})
+	if bl, err := repo.Blame(roomy, head, "f", nil); err != nil || len(bl) != 1 {
+		t.Errorf("the same blame with 64 MiB allocations: %+v, %v", bl, err)
 	}
 }

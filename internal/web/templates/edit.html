@@ -9,7 +9,7 @@
   {{if .Credit}}<div>In thread {{template "link" .Credit}}{{if .Event}}, turn {{.Event}}{{else}}, outside any turn{{end}}</div>{{else}}<div class="muted">Made outside any conversation.</div>{{end}}
 </div>
 {{end}}
-{{if .Commit}}<p>Git commit <code>{{.Commit}}</code></p>{{end}}
+{{if .Commit}}<p>Git commit <a href="{{.CommitURL}}"><code>{{.Commit}}</code></a></p>{{end}}
 {{if .DiffNote}}<p class="note">{{.DiffNote}}</p>{{end}}
 {{if .Row.Path}}{{template "diffs" .Diff}}{{end}}
 {{if .Others}}

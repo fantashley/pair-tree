@@ -16,16 +16,7 @@ import (
 func runInput(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, error) {
 	cmd := command(ctx, dir, args...)
 	cmd.Stdin = bytes.NewReader(stdin)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return nil, cerr
-		}
-		return stdout.Bytes(), &Error{Args: args, Stderr: stderr.String(), Err: err}
-	}
-	return stdout.Bytes(), nil
+	return runCmd(ctx, cmd, args)
 }
 
 // isOID reports whether s looks like a full object name: 40 (SHA-1) or 64
@@ -209,20 +200,81 @@ func (r *Repo) FileAt(ctx context.Context, commit, path string) (*TreeEntry, err
 	return nil, nil
 }
 
+// PathAt returns the entry at path in commit's tree, whatever it is (a
+// blob, a gitlink with type commit, or a tree), or nil if the tree
+// holds nothing there.
+func (r *Repo) PathAt(ctx context.Context, commit, path string) (*TreeEntry, error) {
+	ents, err := r.lsTree(ctx, commit, path)
+	if err != nil {
+		return nil, err
+	}
+	for i := range ents {
+		if ents[i].Path == path {
+			return &ents[i], nil
+		}
+	}
+	return nil, nil
+}
+
+// LsDir lists the entries of one folder of commit's tree (dir, "" for
+// the top), folders included (type tree), without descending into
+// them. A dir that isn't a folder there gives none.
+func (r *Repo) LsDir(ctx context.Context, commit, dir string) ([]TreeEntry, error) {
+	if dir == "" {
+		return r.lsTree(ctx, commit, "")
+	}
+	ents, err := r.lsTree(ctx, commit, dir+"/")
+	if err != nil {
+		return nil, err
+	}
+	out := ents[:0]
+	for _, ent := range ents {
+		if strings.HasPrefix(ent.Path, dir+"/") {
+			out = append(out, ent)
+		}
+	}
+	return out, nil
+}
+
+// lsTree runs one `git ls-tree` of commit, not recursive, for a literal
+// path ("" for the top folder).
+func (r *Repo) lsTree(ctx context.Context, commit, path string) ([]TreeEntry, error) {
+	args := []string{"--literal-pathspecs", "ls-tree", "-z", "--full-tree", "--end-of-options", commit}
+	if path != "" {
+		args = append(args, "--", path)
+	}
+	out, err := run(ctx, r.Dir, args...)
+	if err != nil {
+		return nil, err
+	}
+	var entries []TreeEntry
+	for _, rec := range splitZ(out) {
+		meta, p, ok := strings.Cut(rec, "\t")
+		f := strings.Fields(meta)
+		if !ok || len(f) != 3 {
+			return nil, fmt.Errorf("git ls-tree: unexpected line %q", rec)
+		}
+		entries = append(entries, TreeEntry{Mode: f[0], Type: f[1], OID: f[2], Path: p})
+	}
+	return entries, nil
+}
+
 // ObjectSizes returns the size in bytes of each of the objects oids
 // (full object names) the repository holds, with one `git cat-file
 // --batch-check`; a missing one is left out.
 func (r *Repo) ObjectSizes(ctx context.Context, oids []string) (map[string]int64, error) {
 	out := map[string]int64{}
-	if len(oids) == 0 {
-		return out, nil
-	}
 	var in bytes.Buffer
+	n := 0
 	for _, o := range oids {
 		if !isOID(o) {
 			return nil, fmt.Errorf("bad object name %q", o)
 		}
 		in.WriteString(o + "\n")
+		n++
+	}
+	if n == 0 {
+		return out, nil
 	}
 	res, err := runInput(ctx, r.Dir, in.Bytes(), "cat-file", "--batch-check=%(objectname) %(objectsize)")
 	if err != nil {
@@ -260,7 +312,13 @@ type BlameLine struct {
 // change on top of it (lines it can't find there are not committed).
 func (r *Repo) Blame(ctx context.Context, rev, path string, contents []byte) ([]BlameLine, error) {
 	// Raw bytes: a textconv driver would change the lines.
-	args := []string{"blame", "--line-porcelain", "--no-textconv"}
+	// --porcelain, not --line-porcelain: a commit's author and subject
+	// are printed once, not once for every line it wrote.
+	args := []string{"blame", "--porcelain", "--no-textconv"}
+	if isReadOnly(ctx) {
+		// Clears blame.ignoreRevsFile and blame.ignoreRevs as configured.
+		args = append(args, "--no-ignore-revs-file", "--no-ignore-rev")
+	}
 	if contents != nil {
 		args = append(args, "--contents", "-")
 	}
@@ -282,6 +340,9 @@ func (r *Repo) Blame(ctx context.Context, rev, path string, contents []byte) ([]
 func parseBlame(out []byte) ([]BlameLine, error) {
 	var lines []BlameLine
 	var cur *BlameLine
+	var curOID string
+	// What the output said of each commit, the first time it named it.
+	seen := map[string]BlameLine{}
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	sc.Buffer(make([]byte, 64<<10), 1<<30)
 	for sc.Scan() {
@@ -295,13 +356,18 @@ func parseBlame(out []byte) ([]BlameLine, error) {
 			if err != nil {
 				return nil, fmt.Errorf("git blame: unexpected line %q", l)
 			}
-			cur = &BlameLine{OrigLine: n}
+			meta := seen[f[0]]
+			cur = &meta
+			cur.OrigLine = n
+			cur.Commit = ""
 			if !isZeroOID(f[0]) {
 				cur.Commit = f[0]
 			}
+			curOID = f[0]
 			continue
 		}
 		if strings.HasPrefix(l, "\t") {
+			seen[curOID] = *cur
 			lines = append(lines, *cur)
 			cur = nil
 			continue

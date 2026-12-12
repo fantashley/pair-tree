@@ -169,7 +169,7 @@ func (rq *request) timeline(wt string) {
 		}
 		if e.Commit != nil {
 			c := e.Commit
-			he.Commit, he.CommitURL, he.Brought, he.Files, he.Outside = c.Commit, s.editURL(v, wt, e.Last), c.Brought, len(c.Paths), e.Outside
+			he.Commit, he.CommitURL, he.Brought, he.Files, he.Outside = c.Commit, s.commitURL(w.Project, c.Commit), c.Brought, len(c.Paths), e.Outside
 			if sum, ok := sums[c.Commit]; ok {
 				he.Subject, he.Author = sum.Subject, sum.Author
 			}
@@ -221,6 +221,12 @@ func (rq *request) timeline(wt string) {
 			he.Paths = append(he.Paths, historyPath{Path: p.Path, From: p.From, Op: p.Op, URL: s.editURL(v, wt, p.Seq), Count: p.Count})
 		}
 		body.Entries = append(body.Entries, he)
+	}
+	// A thread's events read out of time leave its links untitled:
+	// fail whole instead.
+	if err := rq.ctx.Err(); err != nil {
+		rq.failErr(err)
+		return
 	}
 	rq.render(http.StatusOK, "history", "History · "+wt, append(rq.stateCrumbs(v, w, head, "", false), link{Text: "history"}), append(v.Warnings, warnings...), body)
 }

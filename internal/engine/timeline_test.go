@@ -278,6 +278,29 @@ func TestCommitTurnsLateMatch(t *testing.T) {
 	if got, want := holds(), want+fmt.Sprintf("[%d ][%d %d ]", t1, t2, t1); got != want {
 		t.Errorf("after the same content was committed again, the commits hold %s, want %s", got, want)
 	}
+	// The reverse: the first turn's edit is held by all three commits
+	// (two of them matched the later version), the second turn's by the
+	// two that matched its version.
+	v, err := readOnly(t, e).NewHistory().View(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for turn, want := range map[int64]int{t1: 3, t2: 2} {
+		var edits []TurnEdit
+		for seq := int64(1); ; seq++ {
+			r, ok := v.Record(wt, seq)
+			if !ok {
+				break
+			}
+			if r.Edit != nil && r.Edit.Event != nil && *r.Edit.Event == turn {
+				edits = append(edits, TurnEdit{Worktree: wt, Edit: r.Edit})
+			}
+		}
+		tcs, err := v.TurnCommits(ctx, edits)
+		if err != nil || len(edits) != 1 || len(tcs) != want {
+			t.Errorf("turn %d (%d edits) is held by %d commits, want %d: %+v, %v", turn, len(edits), len(tcs), want, tcs, err)
+		}
+	}
 }
 
 // TestTurnSteps: the indexed lookup of an old edit's turn is

@@ -2786,6 +2786,52 @@ DESIGN.md, "Browsing the history":
   `internal/web/timeline_test.go` (`newHistory`: commits, a merge, a
   brought commit on top of `newOpenScene`), `internal/engine/
   timeline_test.go`.
+* Commit pages (#127), `internal/web/commit.go`, `templates/
+  commit.html`, `ctree.html`, `cfile.html` (the blame table is the
+  shared `code` define in `parts.html`); `internal/engine/
+  commit_view.go`; DESIGN.md, "Commits in the browser":
+  `/p/P/commit/SHA` (`request.commit`), `/tree?dir=` (`commitTree`),
+  `/file?path=` (`commitFile`: a blame slot, then `withGuard` around
+  the blame only), `/diff?path=` (`commitDiff`, the `diff` page);
+  `commitOf` redirects a hex prefix. engine, all under
+  `commitContext(ctx, maxObject)` (`gitx.ReadOnly` +
+  `gitx.WithoutReplacements` + a new `gitx.Budget`: `maxCommitBytes`
+  1 MiB per object, `maxCommitOutput`, `maxCommitRead`) in
+  `e.commitRepo(ctx, project, commit)` → `heldCommit{repo, raw,
+  parent}` (first of `projectFolders` holding it and its first parent,
+  else holding it; `maxCommitRepos` 12): `e.GitCommit` →
+  `GitCommit{Project, Commit, Parents, Author, Committer, AuthorTime,
+  CommitTime, Message, Changes, NoParent, TooMany}` (`ErrTooLarge`),
+  `e.ResolveCommitPrefix` (one commit across the folders),
+  `e.CommitTree(ctx, project, commit, dir)` (one folder),
+  `e.CommitBlob(…, path, maxBytes)` → `CommitBlob{Entry, Size, Data}`,
+  `e.CommitDiff(…, path, maxBytes)` (the path's two entries by
+  `PathAt`, the diff through memory blobs and `diffFiles`; no lock, no
+  `git diff`; `ErrNoParent`), `e.CommitAliasOf`; `gitPath` (a commit's
+  paths, not `CheckPath`); `tooLarge(err)` (budget → `ErrTooLarge`);
+  `v.CommitRecords(project, commit)` (`historyLog.commits`; latest
+  first), `v.CommitIndex(project)` (in memory), `v.TurnCommits(ctx,
+  edits)` → `[]TurnCommit{Commit, Worktree, Project, Seq, Paths}` (the
+  reverse of `CommitTurns` through `pathIndex.boundary`),
+  `v.BlameCommit(ctx, project, commit, path, maxBytes)` (a `blamer`
+  with the view's index and live aliases; `blamer.revisionLines`,
+  shared with `revision`; under a budget `blamer.rewrites` and
+  `gitText` abstain on `gitx.ErrBudget` instead of failing). gitx:
+  `PathAt`, `LsDir`, `ObjectSizes`; `Budget{Object, Output, Total, Alloc}`,
+  `WithBudget`, `ErrBudget` (checked in `runCmd`'s output writer and
+  `readObjects` before an object is allocated; `Alloc` is
+  `GIT_ALLOC_LIMIT`, the engine's `maxCommitAlloc`, a var); `ReadOnly`
+  now also overrides `log.showSignature` (`readOnlyConfig`, as `-c` on
+  the command line) and makes `Blame` pass `--no-ignore-revs-file
+  --no-ignore-rev`; `Blame` reads `--porcelain` (`parseBlame` keeps
+  each commit's metadata from its first mention). web:
+  `rq.runs(v, res, project)` (Git runs link to commit pages, followed
+  lines noted), `rq.turnCommits`, `failCommit`; limits `MaxCommitFiles`,
+  `MaxCommitRecords`, `MaxCommitTurns`, `MaxTreeEntries`,
+  `MaxTurnCommits`. Tests: `internal/web/commit_test.go` (`newCommits`:
+  `newHistory` plus an unrecorded rewritten copy and an aliased copy of
+  its second commit), `internal/engine/commit_view_test.go` (a shallow
+  clone, the budget), `TestReadOnlyRunsNoVerifier` (a fake `gpg`).
 
 ## How to work
 

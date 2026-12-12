@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // ErrNotTopLevel is returned by Open for a folder that is inside a Git
@@ -73,25 +74,162 @@ var repoEnv = []string{
 }
 
 func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	full := []string{"-C", dir}
+	if isReadOnly(ctx) {
+		// On the command line: the last word on a setting, after the
+		// repository's, the person's and anything the environment
+		// carries (GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT).
+		for _, c := range readOnlyConfig {
+			full = append(full, "-c", c)
+		}
+	}
+	cmd := exec.CommandContext(ctx, "git", append(full, args...)...)
 	cmd.Env = Env()
 	if noReplace, _ := ctx.Value(noReplaceKey{}).(bool); noReplace {
 		cmd.Env = append(cmd.Env, "GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE="+NoGraftFile)
 	}
-	if quiet, _ := ctx.Value(readOnlyKey{}).(bool); quiet {
+	if isReadOnly(ctx) {
 		cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0")
 	}
+	if b := budgetOf(ctx); b != nil && b.Alloc > 0 {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("GIT_ALLOC_LIMIT=%d", b.Alloc))
+	}
 	return cmd
+}
+
+// readOnlyConfig is the configuration every command under ReadOnly
+// runs with, whatever the repository's, the person's or the
+// environment's says: no signature is checked while commits are listed
+// (log.showSignature would run the configured verifier, a program).
+var readOnlyConfig = []string{
+	"log.showSignature=false",
+}
+
+// isReadOnly reports whether ctx is a ReadOnly one.
+func isReadOnly(ctx context.Context) bool {
+	quiet, _ := ctx.Value(readOnlyKey{}).(bool)
+	return quiet
 }
 
 type readOnlyKey struct{}
 
 // ReadOnly returns a context under which every git command this
 // package runs takes no optional lock (so it never refreshes a
-// repository's index) and fetches no missing object from a promisor
-// remote: for a reader that must change nothing and reach no network.
+// repository's index), fetches no missing object from a promisor
+// remote, and runs no signature verifier; a blame under it reads the
+// commits alone, not the configured lists of revisions to ignore
+// (blame.ignoreRevsFile names files of the working tree, which may be
+// missing): for a reader that must change nothing, reach no network,
+// start no configured program and depend on no working file.
 func ReadOnly(ctx context.Context) context.Context {
 	return context.WithValue(ctx, readOnlyKey{}, true)
+}
+
+// ErrBudget is wrapped by the error of a git command that would read
+// more than its context's Budget allows.
+var ErrBudget = errors.New("more than this reader may read")
+
+// Budget bounds what the git commands run under a context may read
+// into memory, for a reader that must not be made to hold a
+// repository's large objects: Object is the largest object read whole
+// (ReadBlobs, RawCommits; its size is known before it is read), Output
+// the most one command may print, and Total the most all of them
+// together may read. Alloc is the largest single allocation git itself
+// may make (GIT_ALLOC_LIMIT): a blame loads whole the versions of a
+// file it walks through, whatever the size of the one asked for. Zero
+// is no limit. A command over it stops and fails with an error
+// wrapping ErrBudget.
+type Budget struct {
+	Object, Output, Total, Alloc int64
+
+	mu   sync.Mutex
+	used int64
+}
+
+type budgetKey struct{}
+
+// WithBudget returns a context whose git commands read within b.
+func WithBudget(ctx context.Context, b *Budget) context.Context {
+	return context.WithValue(ctx, budgetKey{}, b)
+}
+
+func budgetOf(ctx context.Context) *Budget {
+	b, _ := ctx.Value(budgetKey{}).(*Budget)
+	return b
+}
+
+// take counts n more bytes read, or refuses.
+func (b *Budget) take(n int64) error {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.Total > 0 && b.used+n > b.Total {
+		return fmt.Errorf("git: %w (%d bytes in all)", ErrBudget, b.Total)
+	}
+	b.used += n
+	return nil
+}
+
+// object counts an object of size bytes about to be read whole, or
+// refuses.
+func (b *Budget) object(oid string, size int64) error {
+	if b == nil {
+		return nil
+	}
+	if b.Object > 0 && size > b.Object {
+		return fmt.Errorf("git: object %s is %d bytes: %w", oid, size, ErrBudget)
+	}
+	return b.take(size)
+}
+
+// output is where a command under a budget writes its standard output:
+// it refuses what passes the budget, which stops the command.
+type output struct {
+	// Not embedded: a bytes.Buffer's ReadFrom would be used instead of
+	// Write, past the checks.
+	buf bytes.Buffer
+	b   *Budget
+	err error
+}
+
+func (o *output) Write(p []byte) (int, error) {
+	if o.err != nil {
+		return 0, o.err
+	}
+	if o.b != nil {
+		if o.b.Output > 0 && int64(o.buf.Len()+len(p)) > o.b.Output {
+			o.err = fmt.Errorf("git: a command printed over %d bytes: %w", o.b.Output, ErrBudget)
+			return 0, o.err
+		}
+		if o.err = o.b.take(int64(len(p))); o.err != nil {
+			return 0, o.err
+		}
+	}
+	return o.buf.Write(p)
+}
+
+// runCmd runs a prepared command, collecting its output within the
+// context's budget.
+func runCmd(ctx context.Context, cmd *exec.Cmd, args []string) ([]byte, error) {
+	stdout := &output{b: budgetOf(ctx)}
+	var stderr bytes.Buffer
+	cmd.Stdout = stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		if stdout.err != nil {
+			return nil, stdout.err
+		}
+		if b := stdout.b; b != nil && b.Alloc > 0 && strings.Contains(stderr.String(), "attempting to allocate") {
+			return nil, fmt.Errorf("git %s needs more memory than %d bytes at once: %w", args[0], b.Alloc, ErrBudget)
+		}
+		return stdout.buf.Bytes(), &Error{Args: args, Stderr: stderr.String(), Err: err}
+	}
+	return stdout.buf.Bytes(), nil
 }
 
 type noReplaceKey struct{}
@@ -134,17 +272,7 @@ func Env() []string {
 
 // run runs git in dir and returns its standard output.
 func run(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := command(ctx, dir, args...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		if cerr := ctx.Err(); cerr != nil {
-			return nil, cerr
-		}
-		return stdout.Bytes(), &Error{Args: args, Stderr: stderr.String(), Err: err}
-	}
-	return stdout.Bytes(), nil
+	return runCmd(ctx, command(ctx, dir, args...), args)
 }
 
 // Open returns the repository whose top level is dir. It refuses a folder
@@ -547,6 +675,7 @@ func (r *Repo) readObjects(ctx context.Context, oids []string, typ string, fn fu
 		}
 	}()
 	br := bufio.NewReaderSize(stdout, 64<<10)
+	budget := budgetOf(ctx)
 	for _, oid := range oids {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -568,6 +697,9 @@ func (r *Repo) readObjects(ctx context.Context, oids []string, typ string, fn fu
 		size, err := strconv.ParseInt(f[2], 10, 64)
 		if err != nil || size < 0 {
 			return fmt.Errorf("git cat-file: bad size in %q", strings.TrimSpace(header))
+		}
+		if err := budget.object(oid, size); err != nil {
+			return err
 		}
 		data := make([]byte, size)
 		if _, err := io.ReadFull(br, data); err != nil {

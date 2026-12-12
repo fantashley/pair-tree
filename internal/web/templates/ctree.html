@@ -1,0 +1,11 @@
+{{define "body"}}
+{{template "commitbar" .Info}}
+<table class="list tree">
+<tbody>
+{{range .Entries}}<tr><td class="kind kind-{{.Kind}}">{{.Kind}}</td><td><a class="path" href="{{.URL}}">{{.Name}}{{if eq .Kind "dir"}}/{{end}}</a></td></tr>
+{{else}}<tr><td class="muted">This commit has no files.</td></tr>
+{{end}}
+{{if .More}}<tr><td></td><td class="muted">and {{.More}} more</td></tr>{{end}}
+</tbody>
+</table>
+{{end}}

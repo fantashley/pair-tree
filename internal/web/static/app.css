@@ -212,3 +212,5 @@ li.tl-merge { border-left-color: var(--link); }
 .tl-meta { font-size: 0.9em; }
 ul.tl-paths, ul.tl-turns { list-style: none; margin: 0.2rem 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0 1.2rem; font-size: 0.92em; }
 ul.tl-turns { display: block; }
+.commit-meta { margin: 0.4rem 0; }
+.commit-msg { margin: 0.6rem 0; padding: 0.5rem 0.8rem; border-left: 3px solid var(--line); max-width: 70rem; }

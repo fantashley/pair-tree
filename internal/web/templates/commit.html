@@ -1,0 +1,46 @@
+{{define "body"}}
+<h1>{{if .Subject}}{{.Subject}}{{else}}<span class="muted">(no message)</span>{{end}}</h1>
+<div class="state">
+  <span>commit <code>{{.Commit}}</code></span>
+  <a href="{{.TreeURL}}">browse its files</a>
+</div>
+<div class="commit-meta">
+  <div><span class="muted">author</span> {{.Author}} {{template "when" .AuthorWhen}}</div>
+  {{if ne .Committer .Author}}<div><span class="muted">committer</span> {{.Committer}} {{template "when" .CommitWhen}}</div>{{end}}
+  <div><span class="muted">{{if .Merge}}parents{{else}}parent{{end}}</span> {{range .Parents}}<a href="{{.URL}}"><code>{{.Text}}</code></a> {{else}}<span class="muted">none: the first commit</span>{{end}}</div>
+</div>
+{{if .Message}}<div class="msg-text commit-msg">{{.Message}}</div>{{end}}
+
+<h2>Recorded</h2>
+{{if .Records}}
+<ul class="edits">
+{{range .Records}}<li>seen in worktree {{template "link" .Worktree}} {{template "when" .When}}, <a href="{{.History}}">record {{.Seq}}</a>{{if .Brought}} <span class="badge">brought by a checkout</span> <span class="muted">made elsewhere: no edits recorded there</span>{{else}} <span class="muted">{{.Files}} of its files match recorded edits</span>{{end}}</li>
+{{end}}
+{{if .MoreRecords}}<li class="muted">and {{.MoreRecords}} earlier records</li>{{end}}
+</ul>
+{{else}}<p class="note">No sync on this machine recorded this commit.{{if not .Alias}} Its files' blame still follows the commits it rewrote, where that can be shown.{{end}}</p>{{end}}
+{{with .Alias}}<p>An alias{{if .By}} by {{.By}}{{end}} {{template "when" .When}} maps {{.Lines}} of its lines to the edits behind {{range .From}}<a href="{{.URL}}"><code>{{.Text}}</code></a> {{end}}</p>{{end}}
+{{if .Turns}}
+<h2>Turns it holds</h2>
+<ul class="tl-turns">{{range .Turns}}<li>{{template "link" .}}</li>{{end}}{{if .MoreTurns}}<li class="muted">and {{.MoreTurns}} more turns</li>{{end}}</ul>
+{{end}}
+{{if .Outside}}<p class="note">{{.Outside}} of the edits it holds were made outside any turn.</p>{{end}}
+
+<h2>Files changed</h2>
+{{if .Merge}}<p class="note">A merge: the changes against its first parent.</p>{{end}}
+{{if .NoParent}}<p class="note">The commit's parent isn't in a repository here (a shallow clone): what it changed can't be shown. Its files can.</p>
+{{else if .TooMany}}<p class="note">It changed too many files to list here. Its files can be browsed.</p>
+{{else if .Files}}
+<ul class="edits">
+{{range .Files}}
+  <li>
+    <details class="lazy" data-src="{{.DiffURL}}" data-path="{{.Path}}">
+      <summary><span class="op">{{.Status}}</span> {{if .FileURL}}<a class="path" href="{{.FileURL}}">{{.Path}}</a>{{else}}<span class="path">{{.Path}}</span>{{end}}</summary>
+      <div class="lazy-body"><a href="{{.DiffURL}}">Show the diff</a></div>
+    </details>
+  </li>
+{{end}}
+{{if .MoreFiles}}<li class="muted">and {{.MoreFiles}} more files</li>{{end}}
+</ul>
+{{else}}<p class="note">It changed no files.</p>{{end}}
+{{end}}

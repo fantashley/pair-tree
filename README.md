@@ -705,6 +705,13 @@ worktree and a file:
   first: each turn's edits as one entry (who, which model, the prompt,
   the files), people's edits, merges, and the Git commits made in its
   checkouts, each with the turns whose edits it holds.
+* **A commit's page** (from a worktree's history, or
+  `/p/PROJECT/commit/SHA`) shows its message, the files it changed with
+  their diffs, where it was recorded and the turns whose edits it
+  holds; "browse its files" shows the project as of that commit, each
+  file with who wrote its lines, in which turn, also for a commit that
+  was rebased, squashed or aliased since. A turn's page lists the
+  commits that hold its edits.
 * File and folder pages name one recorded state (`seq` in the URL), so a
   link keeps showing what it showed while agents carry on working.
 * **The search box** at the top of every page (press `/`) searches
@@ -729,8 +736,8 @@ it, takes no lock an agent's hooks wait for, and makes no request to
 anywhere else. It listens on 127.0.0.1 only, on a free port (`--addr
 127.0.0.1:PORT` picks one), and every page needs the random token in the
 URL, which lasts until the server stops: treat the URL as a password
-while it runs. Not there yet: files as of a Git commit, search of older
-states, and syntax highlighting.
+while it runs. Not there yet: search of older states, and syntax
+highlighting.
 
 ## Carrying history between machines: remotes
 

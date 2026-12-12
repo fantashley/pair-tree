@@ -56,6 +56,10 @@
   {{end}}
   <h3 class="changed">What this turn changed</h3>
   {{if .NoEdits}}<p class="note">No edits recorded in this turn.</p>{{else}}{{template "edits" .Worktrees}}{{end}}
+  {{if .Commits}}
+  <h3 class="changed">Commits that hold its edits</h3>
+  <ul class="edits">{{range .Commits}}<li><a href="{{.URL}}"><code>{{.Text}}</code></a>{{if .Note}} {{.Note}}{{end}}</li>{{end}}{{if .MoreCommits}}<li class="muted">and {{.MoreCommits}} more</li>{{end}}</ul>
+  {{end}}
 </article>
 {{end}}
 
@@ -101,3 +105,41 @@
 {{end}}
 
 {{define "segs"}}{{range .}}{{if .Mark}}<mark>{{.Text}}</mark>{{else}}{{.Text}}{{end}}{{end}}{{end}}
+
+{{define "code"}}
+{{if eq .Kind "text"}}
+<div class="split">
+<div class="code-wrap">
+<table class="code blame">
+{{range .Runs}}
+<tbody class="run k-{{.Kind}}" data-key="{{.Key}}">
+{{$r := .}}
+{{range $i, $l := .Lines}}<tr id="L{{$l.N}}">{{if eq $i 0}}<td class="g">{{if $r.URL}}<a class="run-link" href="{{$r.URL}}"{{if $r.Panel}} data-panel="1"{{end}}>{{template "runlabel" $r}}</a>{{else}}<span class="run-link">{{template "runlabel" $r}}</span>{{end}}</td>{{else}}<td class="g"></td>{{end}}<td class="n"><a href="#L{{$l.N}}">{{$l.N}}</a></td><td class="src">{{$l.Text}}</td></tr>
+{{end}}
+</tbody>
+{{end}}
+</table>
+</div>
+<aside id="panel" class="panel" hidden>
+  <div class="panel-bar"><span class="muted">The turn behind these lines</span><button type="button" id="panel-close">Close</button></div>
+  <div id="panel-body"></div>
+</aside>
+</div>
+{{else if eq .Kind "plain"}}
+<div class="code-wrap">
+<table class="code">
+{{range .Lines}}<tr id="L{{.N}}"><td class="n">{{.N}}</td><td class="src">{{.Text}}</td></tr>
+{{end}}
+</table>
+</div>
+{{end}}
+{{end}}
+
+{{define "runlabel"}}<span class="who k-{{.Who.Kind}}">{{if .Who.Name}}{{.Who.Name}}{{else}}Git{{end}}</span>{{if .Who.Model}}<span class="model">{{.Who.Model}}</span>{{end}}<span class="run-title" title="{{.Title}}{{if .Note}} ({{.Note}}){{end}}">{{.Title}}{{if .Note}} <span class="muted">({{.Note}})</span>{{end}}</span><span class="run-when">{{template "when" .When}}</span>{{end}}
+
+{{define "commitbar"}}
+<div class="state">
+  <span>Git commit <a href="{{.URL}}"><code>{{.Short}}</code></a></span>
+  {{if .Subject}}<span class="muted">{{.Subject}}</span>{{end}}
+</div>
+{{end}}

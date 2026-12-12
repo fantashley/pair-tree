@@ -7855,13 +7855,21 @@ Every path is below `/<token>/`.
   newest first, and the Git commits seen in its checkouts (see [A
   worktree's timeline](#a-worktrees-timeline)). The project's page, a
   state's bar and a record's page link to it.
+* `/p/PROJECT/commit/SHA` is a Git commit of the project: its message,
+  where it was recorded, the turns it holds and the files it changed,
+  each with its diff; `/p/PROJECT/commit/SHA/tree?dir=DIR` and
+  `/p/PROJECT/commit/SHA/file?path=PATH` browse its files, a text file
+  with the blame of its lines at that commit (see [Commits in the
+  browser](#commits-in-the-browser)). A timeline's commit entries, a
+  checked-out edit's page, a `git-only` run of a commit's file and a
+  turn's page (the commits that hold its edits) link to it.
 * `/search?q=QUERY` searches conversations, file names and code (see
   [Search](#search)); every page's header has its box.
 
-Not in this version: a commit's tree and files (`blame --revision`),
-diffs between arbitrary states and of a fork against its parent, search
-of states other than the heads, regular expressions, syntax
-highlighting, and refreshing a page when history grows. There is
+Not in this version: diffs between arbitrary states and of a fork
+against its parent, search of states other than the heads, regular
+expressions, syntax highlighting, and refreshing a page when history
+grows. There is
 nothing to change history with.
 
 ### Search
@@ -8025,6 +8033,109 @@ A page holds 100 entries; "Older" continues from the record before the
 last entry's first, so an entry is never cut between two pages (a URL
 typed with a `to` inside a run shows that run's records up to it).
 
+### Commits in the browser
+
+A commit's pages are addressed by project and full commit ID (a prefix
+of seven or more hexadecimal digits redirects to the full ID when the
+project's repositories here know it as one commit, and is not found
+when two of them know it as different ones; nothing else is resolved:
+no branch, tag or revision expression). The commit is read from a
+repository of the project on this machine: the project's folder, else
+a checkout of one of its worktrees, the latest worktree's first,
+twelve folders at most; the first that also holds the commit's first
+parent, else (a shallow clone's boundary) the first that holds the
+commit. A commit none of them holds is not found, whatever PairDB
+recorded of it.
+
+Git runs under the rules of [Reading without
+writing](#reading-without-writing), and further:
+
+* replacement refs and grafts are off, so the commit, its parents and
+  its files are the ones the ID names;
+* it reads objects only: `cat-file`, `ls-tree`, `diff-tree` (raw, for
+  the names of changed paths), `log` for commit metadata, and `git
+  blame` of the commit with `--no-textconv` and no `--contents`. No
+  diff driver, text conversion or filter runs; no signature is
+  verified (`log.showSignature` is overridden on git's command
+  line, the last word over any configuration or environment: a
+  verifier is a configured program); and blame reads no configured list of revisions
+  to ignore (`blame.ignoreRevsFile` names working files, which may be
+  missing, and would change what the commit's own history says);
+* it reads within a budget (`gitx.Budget`), whatever the repository
+  holds: no object over 1 MiB is read whole (its size is known before
+  it is read), no command prints over 8 MiB (it is stopped), and one
+  read takes no more than 96 MiB in all. Blame is asked for
+  `--porcelain`, which names a commit's author and subject once, not
+  once per line. Git itself is held to 64 MiB per allocation
+  (`GIT_ALLOC_LIMIT`): a blame loads whole each earlier version of the
+  file it walks through, whatever the size of the one asked for, and
+  one larger than that stops it.
+
+**The commit's page** shows the message (the subject as the title),
+author, committer and parents (links); then what PairDB knows of it:
+
+* each commit record that names it (the worktree, when a sync saw it,
+  how many of its files matched recorded edits, a link to that point of
+  the worktree's timeline; a brought one marked), the twenty recorded
+  latest;
+* its alias, if one is live: who made it, how many lines it maps, and
+  the commits it maps them from;
+* **the turns it holds**: those its commit records hold, by the rule of
+  [A worktree's timeline](#a-worktrees-timeline), and, for an aliased
+  commit, those the commits its alias maps from hold; fifty at most,
+  the rest counted. A commit no sync saw and no alias names lists none
+  here: its files' blame still follows it to the commits it rewrote.
+
+Then the files it changed against its first parent (a root commit's:
+all of them; a merge says so), three hundred at most, each with its
+status and a diff loaded on demand. A list over the output budget
+isn't shown (the page says so; the files can still be browsed), and
+neither is a commit's whose parent no repository here holds. A diff
+looks up only its path's two entries (`ls-tree` of the commit and of
+the parent), and is made here from the two blobs by the same code as a
+turn's diffs (a type change as a deletion and an addition, a gitlink
+as its commit), never by `git diff`; a version over the blame size
+limit isn't read (sizes are asked first), and the row says it is too
+large. A commit object over 1 MiB isn't read either: its page says it
+is too large.
+
+**Its files**: the tree page lists one folder (`git ls-tree` of that
+folder alone, five thousand entries at most; a listing over the output
+budget is too large to show); the file page shows a blob with the same
+limits as a state's file (size, lines, binary files and links
+described, a submodule by its commit). Paths are a commit's own: any
+slash-separated names but `.` and `..`, also ones PairDB wouldn't
+record. A text file is blamed as `blame --revision` blames it
+(`HistoryView.BlameCommit`): Git says which commit each line comes
+from, and that commit's alias, its commit records, or the commits it
+rewrote ([Rewritten commits](#rewritten-commits)) say which edit wrote
+it, so the margin shows turns and conversations exactly as a state's
+file does; a line found by following says through which commit, and
+whether an alias or inference found it. Lines of commits with no
+recorded edit are Git's: their run names the commit and links to its
+page. The budget holds here too: whether a commit rewrote another is
+told by comparing every path the two changed, and when that would
+read an object over the limit, or more than the budget, the commit
+isn't followed (its lines stay Git's, and a warning says so) where
+the command, which has no budget, would follow it; a blame that can't
+be made within the budget at all shows the file without it, and says
+so.
+
+The blame never touches the commit index on disk or the project's
+lock: it uses the index made in memory from the view's worktree logs,
+and the project's live aliases. It alone of a commit's pages reads
+PairDB's blobs (a commit record's version of a file): it takes a
+blame slot (four at once), then the blob guard (two seconds' wait,
+then 503), and gives both back before the page is written. The
+commit's page, tree, diffs, and files that aren't blamed (binary,
+large, links, submodules) read Git and the in-memory index only, and
+take no lock.
+
+A turn's page lists the commits that hold its edits, by the same rule
+read the other way: for each edit, every commit record that matched a
+version of its path at or after it and holds the edits back to it; the
+twenty recorded latest, with their subjects.
+
 ### Turns and their edits
 
 A turn is opened by a `user` message, or by a `system` message the
@@ -8105,10 +8216,14 @@ The server only reads, and what it reads may be changing under it:
   never `Head`, reads a head.
 * Git runs only in a local repository (a checkout of the worktree whose
   folder still exists, else the project's folder), for `git-only`
-  lines' commits, checked-out commits and the subjects of a timeline's
-  commits, with optional locks off and
+  lines' commits, checked-out commits, the subjects of a timeline's
+  commits and a commit's own pages ([Commits in the
+  browser](#commits-in-the-browser)), with optional locks off,
   fetching of missing objects off (`GIT_OPTIONAL_LOCKS=0`,
-  `GIT_NO_LAZY_FETCH=1`), and nothing else leaves the process: no
+  `GIT_NO_LAZY_FETCH=1`), signature checks off (`-c log.showSignature=false`
+  on every command: a verifier is a configured program) and blame's
+  configured lists of revisions to ignore unread; and nothing else
+  leaves the process: no
   outside request, in the server or in its pages. It never hands Git a
   file's contents to read as a working file (`git blame --contents`
   would run the clean filter the repository configures for the path, a

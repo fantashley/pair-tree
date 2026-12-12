@@ -1,0 +1,18 @@
+{{define "body"}}
+{{template "commitbar" .Info}}
+<div class="file-head">
+  <span class="path strong">{{.Path}}</span>
+  {{if .Target}}<span class="muted">a symbolic link to <code>{{.Target}}</code></span>{{end}}
+  {{if .Total}}<span class="muted">{{.Total}} lines</span>{{end}}
+  <a class="small" href="{{.TreeURL}}">its folder</a>
+</div>
+{{if .Note}}<p class="note">{{.Note}}</p>{{end}}
+{{if .Shares}}
+<div class="shares" title="Who wrote the lines of this file">
+  <div class="bar">{{range .Shares}}<span class="seg k-{{.Kind}} w{{.Percent}}"></span>{{end}}</div>
+  <div class="legend">{{range .Shares}}<span><i class="dot k-{{.Kind}}"></i>{{.Label}} {{.Percent}}% <span class="muted">({{.Lines}})</span></span>{{end}}</div>
+</div>
+<p class="hint">Click a run in the left margin to see the prompt that asked for it, the reply, and what else that turn changed.</p>
+{{end}}
+{{template "code" .}}
+{{end}}

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -628,7 +629,7 @@ func (rq *request) file(wt string) {
 		}
 		warnings = res.Warnings
 		body.Kind = "text"
-		body.Runs, body.Shares = rq.runs(v, res)
+		body.Runs, body.Shares = rq.runs(v, res, w.Project)
 		return nil
 	})
 	if err != nil {
@@ -640,8 +641,9 @@ func (rq *request) file(wt string) {
 
 // runs groups a blamed file's lines: adjacent lines of the same turn
 // (or, outside any turn, of the same edit; or of the same Git commit)
-// are one run.
-func (rq *request) runs(v *engine.HistoryView, res *engine.BlameResult) ([]run, []share) {
+// are one run. A Git commit's run links to the commit's page in
+// project.
+func (rq *request) runs(v *engine.HistoryView, res *engine.BlameResult, project string) ([]run, []share) {
 	s := rq.s
 	cache := map[string]*threadInfo{}
 	counts := map[string]int{}
@@ -687,6 +689,15 @@ func (rq *request) runs(v *engine.HistoryView, res *engine.BlameResult) ([]run, 
 					r.Note = strings.TrimPrefix(r.Note+", as a guest", ", ")
 				}
 			}
+			// At a commit: the edit was found by following the commit
+			// to one it rewrote.
+			if c := l.Commit; c != nil && c.Followed != nil {
+				how := "found through commit "
+				if c.Followed.How == engine.FollowAlias {
+					how = "by an alias, through commit "
+				}
+				r.Note = strings.TrimPrefix(r.Note+", "+how+short(c.Followed.Commit), ", ")
+			}
 		case l.Commit != nil:
 			r.Kind = "git"
 			r.Who = who{Kind: "git", Name: l.Commit.Author}
@@ -696,6 +707,9 @@ func (rq *request) runs(v *engine.HistoryView, res *engine.BlameResult) ([]run, 
 			r.Note = "Git commit " + short(l.Commit.Commit)
 			if l.Commit.Followed != nil {
 				r.Note += ", followed"
+			}
+			if project != "" && engine.ValidOID(l.Commit.Commit) {
+				r.URL = s.commitURL(project, l.Commit.Commit)
 			}
 		case l.Status == engine.BlameGitOnly:
 			r.Kind, r.Key, r.Title = "git", "g", "from Git, before recording began"
@@ -826,11 +840,13 @@ type editBody struct {
 	Event    int64
 	Guest    bool
 	Commit   string
-	Src      string
-	Diff     []diffFile
-	DiffNote string
-	Others   []editRow
-	Text     string
+	// CommitURL is the commit's page.
+	CommitURL string
+	Src       string
+	Diff      []diffFile
+	DiffNote  string
+	Others    []editRow
+	Text      string
 	// History is the worktree's timeline from this record down.
 	History string
 }
@@ -910,6 +926,9 @@ func (rq *request) edit(wt, rawSeq string) {
 		body.Commit = rec.Commit.Commit
 		body.Text = fmt.Sprintf("A Git commit seen in a checkout: %d of its files match recorded edits.", len(rec.Commit.Paths))
 	}
+	if body.Commit != "" {
+		body.CommitURL = s.commitURL(w.Project, body.Commit)
+	}
 	for _, o := range v.BatchRecords(wt, seq) {
 		if o.Seq == seq || o.Edit == nil {
 			continue
@@ -969,6 +988,9 @@ type turnBody struct {
 	Worktrees []worktreeEdits
 	NoEdits   bool
 	Summary   string
+	// Commits are the Git commits that hold the turn's edits.
+	Commits     []link
+	MoreCommits int
 }
 
 // turnBody builds what a turn shows. limit cuts its messages (0: whole).
@@ -1001,6 +1023,45 @@ func (rq *request) turnBody(v *engine.HistoryView, th *engine.ThreadHistory, tit
 	})
 	tb.NoEdits = len(tb.Worktrees) == 0
 	return tb
+}
+
+// MaxTurnCommits is how many of the commits that hold a turn's edits
+// its page lists. A variable so tests can lower it.
+var MaxTurnCommits = 20
+
+// turnCommits lists the commits that hold the edits, each by its
+// subject where a repository here has it.
+func (rq *request) turnCommits(v *engine.HistoryView, edits []engine.TurnEdit) (out []link, more int) {
+	s := rq.s
+	tcs, err := v.TurnCommits(rq.ctx, edits)
+	if err != nil {
+		return nil, 0
+	}
+	if len(tcs) > MaxTurnCommits {
+		tcs, more = tcs[:MaxTurnCommits], len(tcs)-MaxTurnCommits
+	}
+	byProject := map[string][]string{}
+	for _, tc := range tcs {
+		byProject[tc.Project] = append(byProject[tc.Project], tc.Commit)
+	}
+	sums := map[string]engine.CommitSummary{}
+	ctx, cancel := context.WithTimeout(rq.ctx, SummaryWait)
+	defer cancel()
+	for project, commits := range byProject {
+		if got, err := s.eng.CommitSummaries(ctx, project, commits); err == nil {
+			for c, sum := range got {
+				sums[c] = sum
+			}
+		}
+	}
+	for _, tc := range tcs {
+		l := link{Text: short(tc.Commit), URL: s.commitURL(tc.Project, tc.Commit)}
+		if sum, ok := sums[tc.Commit]; ok && sum.Subject != "" {
+			l.Note = sum.Subject
+		}
+		out = append(out, l)
+	}
+	return out, more
 }
 
 // editGroups lists edits as the changes to show, by worktree.
@@ -1103,6 +1164,11 @@ func (rq *request) turn(thread, rawEvent string) {
 	}
 	title := historyTitle(th)
 	tb := rq.turnBody(v, th, title, t, 0)
+	tb.Commits, tb.MoreCommits = rq.turnCommits(v, t.Edits)
+	if err := rq.ctx.Err(); err != nil {
+		rq.failErr(err)
+		return
+	}
 	rq.render(http.StatusOK, "turn", fmt.Sprintf("Turn %d · %s", t.Opening.Seq, title),
 		[]link{{Text: title, URL: rq.s.u("t/" + thread)}, {Text: fmt.Sprintf("turn %d", t.Opening.Seq)}}, v.Warnings, tb)
 }

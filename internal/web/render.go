@@ -6,7 +6,7 @@ import (
 
 // pageNames are the pages: each is templates/<name>.html, parsed with
 // the layout and the shared pieces.
-var pageNames = []string{"projects", "project", "threads", "tree", "file", "edit", "history", "thread", "turn", "diff", "search", "message"}
+var pageNames = []string{"projects", "project", "threads", "tree", "file", "edit", "history", "commit", "ctree", "cfile", "thread", "turn", "diff", "search", "message"}
 
 func (s *Server) parseTemplates() error {
 	funcs := template.FuncMap{

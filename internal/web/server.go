@@ -200,6 +200,14 @@ func (s *Server) route(rq *request, path string) {
 		rq.static(parts[1])
 	case n == 2 && parts[0] == "p":
 		rq.project(parts[1])
+	case n == 4 && parts[0] == "p" && parts[2] == "commit":
+		rq.commit(parts[1], parts[3])
+	case n == 5 && parts[0] == "p" && parts[2] == "commit" && parts[4] == "tree":
+		rq.commitTree(parts[1], parts[3])
+	case n == 5 && parts[0] == "p" && parts[2] == "commit" && parts[4] == "file":
+		rq.commitFile(parts[1], parts[3])
+	case n == 5 && parts[0] == "p" && parts[2] == "commit" && parts[4] == "diff":
+		rq.commitDiff(parts[1], parts[3])
 	case n == 3 && parts[0] == "w" && parts[2] == "tree":
 		rq.guarded(func() { rq.tree(parts[1]) })
 	case n == 3 && parts[0] == "w" && parts[2] == "file":

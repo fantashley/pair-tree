@@ -39,6 +39,8 @@ type historyLog struct {
 	lastStart, lastEnd int64
 	// byThread lists, per thread, the sequences of its edits.
 	byThread map[string][]int64
+	// commits lists, per commit, the sequences of its commit records.
+	commits map[string][]int64
 }
 
 // NewHistory returns an empty index.
@@ -119,6 +121,10 @@ func (h *History) refresh(have *historyLog, w Worktree) (*historyLog, error) {
 		for t, seqs := range have.byThread {
 			cp.byThread[t] = seqs
 		}
+		cp.commits = make(map[string][]int64, len(have.commits))
+		for c, seqs := range have.commits {
+			cp.commits[c] = seqs
+		}
 		// Appending may write into the arrays have's slices share, but
 		// only past their lengths, which no holder of have reads.
 		if err := cp.read(log, have.end); err == nil {
@@ -126,7 +132,7 @@ func (h *History) refresh(have *historyLog, w Worktree) (*historyLog, error) {
 		}
 		// The tail didn't follow: read it all again.
 	}
-	lg := &historyLog{w: w, byThread: map[string][]int64{}}
+	lg := &historyLog{w: w, byThread: map[string][]int64{}, commits: map[string][]int64{}}
 	if err := lg.read(log, 0); err != nil {
 		return nil, err
 	}
@@ -168,6 +174,9 @@ func (lg *historyLog) read(log *store.Log, from int64) error {
 				// A copy of the slice per thread is never shared with
 				// an earlier historyLog past its length either.
 				lg.byThread[ed.Thread] = append(lg.byThread[ed.Thread], ed.Seq)
+			}
+			if c := r.commit; c != nil && c.Commit != "" {
+				lg.commits[c.Commit] = append(lg.commits[c.Commit], hd.Seq)
 			}
 		}
 		lg.end, lg.last, lg.lastStart, lg.lastEnd = b.End, b.ID, b.Start, b.End
@@ -433,15 +442,7 @@ func (e *Engine) DiffEntries(ctx context.Context, path, from string, before, aft
 	if err != nil {
 		return nil, err
 	}
-	var out []FileDiff
-	for _, fd := range fds {
-		if fd.Status == DiffTypeChanged && fd.typeHalves != nil {
-			out = append(out, fd.typeHalves[0], fd.typeHalves[1])
-			continue
-		}
-		out = append(out, fd)
-	}
-	return out, nil
+	return splitTypeChanges(fds), nil
 }
 
 // Threads returns the threads the worktree's edits credit, sorted.

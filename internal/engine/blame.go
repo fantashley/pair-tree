@@ -1085,17 +1085,6 @@ func (b *blamer) revision(file, rev string) (*BlameResult, []lineAttr, *gitx.Rep
 	if ent.Mode == gitx.ModeGitlink {
 		return nil, nil, nil, fmt.Errorf("%s %w", rel, ErrSubmodule)
 	}
-	var data []byte
-	if err := repo.ReadBlobs(ctx, []string{ent.OID}, func(_ string, d []byte) error {
-		data = d
-		return nil
-	}); err != nil {
-		return nil, nil, nil, err
-	}
-	if difftext.IsBinary(data) {
-		return nil, nil, nil, fmt.Errorf("%s %w", rel, ErrBinary)
-	}
-	lines := difftext.Lines(data)
 	if _, err := b.e.Project(project); err == nil {
 		if b.idx, err = b.e.CommitIndex(ctx, project); err != nil {
 			return nil, nil, nil, err
@@ -1108,12 +1097,34 @@ func (b *blamer) revision(file, rev string) (*BlameResult, []lineAttr, *gitx.Rep
 		return nil, nil, nil, err
 	}
 	b.repo, b.idxTried, b.project = repo, true, project
-	rl, err := b.revLines(commit, rel, 0)
+	attrs, err := b.revisionLines(res, ent.OID)
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	return res, attrs, repo, nil
+}
+
+// revisionLines fills res.Lines with the lines of the blob oid, the
+// file res.Path of commit res.Revision, and returns where each comes
+// from. The blamer's repository, commit index and aliases are set.
+func (b *blamer) revisionLines(res *BlameResult, oid string) ([]lineAttr, error) {
+	var data []byte
+	if err := b.repo.ReadBlobs(b.ctx, []string{oid}, func(_ string, d []byte) error {
+		data = d
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	if difftext.IsBinary(data) {
+		return nil, fmt.Errorf("%s %w", res.Path, ErrBinary)
+	}
+	lines := difftext.Lines(data)
+	rl, err := b.revLines(res.Revision, res.Path, 0)
+	if err != nil {
+		return nil, err
+	}
 	if len(rl) != len(lines) {
-		return nil, nil, nil, fmt.Errorf("git blame gave %d lines for %s, which has %d", len(rl), rel, len(lines))
+		return nil, fmt.Errorf("git blame gave %d lines for %s, which has %d", len(rl), res.Path, len(lines))
 	}
 	res.Lines = make([]BlameLine, len(lines))
 	attrs := make([]lineAttr, len(lines))
@@ -1126,7 +1137,7 @@ func (b *blamer) revision(file, rev string) (*BlameResult, []lineAttr, *gitx.Rep
 		}
 		attrs[i] = l.attr
 	}
-	return res, attrs, repo, nil
+	return attrs, nil
 }
 
 // revLine is a line of a commit's file: where it comes from, the commit

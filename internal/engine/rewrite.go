@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"maps"
 	"slices"
 	"time"
@@ -115,10 +116,17 @@ func (b *blamer) gitText(repo *gitx.Repo, oid string) ([]string, bool, error) {
 		return t.lines, t.text, nil
 	}
 	var data []byte
-	if err := repo.ReadBlobs(b.ctx, []string{oid}, func(_ string, d []byte) error {
+	err := repo.ReadBlobs(b.ctx, []string{oid}, func(_ string, d []byte) error {
 		data = d
 		return nil
-	}); err != nil {
+	})
+	if errors.Is(err, gitx.ErrBudget) && b.ctx.Err() == nil {
+		// Too large for a reader with a budget: like a binary file,
+		// it has no lines to compare.
+		b.gitBlobs[oid] = gitBlob{}
+		return nil, false, nil
+	}
+	if err != nil {
 		return nil, false, err
 	}
 	t := gitBlob{text: !difftext.IsBinary(data)}
@@ -376,6 +384,12 @@ func (b *blamer) rewrites(c string) ([]rewriteSource, error) {
 		return srcs, nil
 	}
 	srcs, err := b.findRewrites(c)
+	if errors.Is(err, gitx.ErrBudget) && b.ctx.Err() == nil {
+		// A reader with a budget (the web UI) doesn't read what
+		// finding out would take: the commit isn't followed.
+		b.warn("commit %s wasn't followed to the commits it may have rewritten: that would read more of the repository than a page may", shortCommit(c))
+		srcs, err = nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
