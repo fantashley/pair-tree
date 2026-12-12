@@ -3723,8 +3723,10 @@ or its detaches.
 
 A remote is a set of **objects**, each written once and never changed
 (keys are slash-separated segments of `[a-z0-9_.-]`); only a [remote
-gc](#remote-garbage-collection) removes one, and only one no generation
-can name any more:
+gc](#remote-garbage-collection) removes a payload, and only one no
+generation can name any more, and only a
+[compaction](#compacting-the-generations) removes a generation, and only
+behind a checkpoint that holds what it said:
 
 ```
 format.json                   {"format":1}
@@ -3734,6 +3736,8 @@ w/<worktree-id>/b/<batch-id>  one batch of edits.jsonl
 t/<thread-id>/b/<batch-id>    one batch of events.jsonl
 p/<project-id>/aliases/b/<batch-id>   one batch of commit-aliases.jsonl
 gen/<000000000001>            generation 1, 2, 3…: the commit points
+ckpt/<000000000042>           the remote's state at compaction generation
+                              42 (Compacting the generations)
 rehome/<000000000009>/<key>   where a payload key lives once generation 9
                               retired it (Remote garbage collection)
 ```
@@ -3780,6 +3784,12 @@ whose name two writers compete for:
   format-2 state its cache moves from `view.json` to `view-2.json` (the
   old file is removed), so an older version, finding no cache, reads the
   generations from the first one and stops at the format-2 one.
+* A generation of **format 3** is a compaction generation ([Compacting
+  the generations](#compacting-the-generations)): it carries `compact`
+  and nothing else. Older versions refuse it the same way, and the first
+  one on a remote is its **fence**: no generation up to it is ever
+  removed, so an older version always finds it. A view that has passed a
+  fence is cached in `view-3.json` (the other two files are removed).
 
 A writer uploads everything a generation names (blobs before the batches
 and start objects that name them) and then **creates** the next generation's
@@ -3801,7 +3811,7 @@ accepted, so the receipt is saved (whole replacement) after every push and pull,
 fields merge three ways against it: a field changed on one side only takes
 that side's value; changed on both to different values, it is a conflict.
 Losing the receipt costs no history: the view is read again from
-generation 1, logs compare as usual, and a field that differs is a
+generation 1 (or the newest checkpoint), logs compare as usual, and a field that differs is a
 conflict until one side is changed to match. The receipt also records the
 `op` of the pull that saved it (see Divergence).
 
@@ -3852,8 +3862,10 @@ steps 2 and 3 to the objects it publishes.
    one's `prev` against the previous one's bytes (a mismatch means the
    remote's history changed, and push refuses). The receipt's own
    generation must still be there with the same bytes, cache or not (push,
-   pull and status check it), so a folder replaced by another remote isn't
-   taken for this one. With a selection, push also brings the [ownership
+   pull and status check it), or, once a
+   [compaction](#compacting-the-generations) removed it, be the one the
+   newest checkpoint's history gives for its number, so a folder replaced
+   by another remote isn't taken for this one. With a selection, push also brings the [ownership
    index](#pull-selections) up to the last generation.
 2. **Snapshot**, holding the blob guard exclusive (gc's lock: no lock set
    is held anywhere, so no operation is half done): every published
@@ -3903,7 +3915,9 @@ steps 2 and 3 to the objects it publishes.
 6. **Create** the next generation. If another machine created it first,
    push removes the intent and refuses: run it again (it reads the new
    generation, and refuses as in step 3 if it concerns what it
-   publishes).
+   publishes). A create that succeeded behind a checkpoint made since
+   counts as lost too ([Compacting the
+   generations](#compacting-the-generations), Writers).
 7. **Save the receipt**: the new generation as `read` (and as `gen` if
    `gen` was the one before it), and each published field's value as
    agreed; then remove the intent.
@@ -3912,7 +3926,10 @@ An interrupted push changed nothing locally but the intent. The next push
 or pull of that remote settles the intent first (after fsyncing its
 folder): if the receipt is already past it, it is dropped; else the
 receipt's own generation must still be on the remote with the same bytes
-(else it refuses, as in step 1). If the remote lacks the intent's
+(else it refuses, as in step 1). If a checkpoint is past the intent's
+number, its history decides: the intent's generation was created if the
+digest it gives for that number is the intent's bytes', and otherwise
+another machine took the number. Else, if the remote lacks the intent's
 generation but holds every object it names (batch and start objects with
 their digests, and the blobs they name), the generation is created now
 with the same bytes (it reads them `--jobs` at a time); if some are
@@ -6105,13 +6122,16 @@ the receipt's `read`, which recovery would take for a finished pull):
    downloaded into the remote's staging folder, to collect the blobs
    they name.
 2. **List** the remote's `blobs/`, `w/`, `t/`, `p/` and `rehome/`
-   objects. A key of no known shape is left alone, with a warning; so is
+   objects (never `gen/` or `ckpt/`, which only a
+   [compaction](#compacting-the-generations) removes). A key of no known shape is left alone, with a warning; so is
    a `rehome/<r>/…` with `r > M` (a generation gc hasn't read may have
    made it a location). Each listed object not reachable at `M` is
    either a **location** (the current location of its key: it needs
    retiring) or **dead** (a location a generation retired, or a key no
    generation made a location there: an upload that arrived after its
-   key moved).
+   key moved; or a batch or start of a deleted object whose retirements
+   a compaction forgot, which counts as retired at the time that
+   compaction kept for the object).
 3. **Retire.** If any listed object is an unreachable location, create
    generation `M+1`, of format 2, retiring every one of them, and save
    the receipt's `read` there (as a push does) and the view. If another
@@ -6137,8 +6157,10 @@ location never becomes a location again, so a delete that is slow,
 retried, repeated by another gc, or issued long after (a paused
 process) can only remove bytes nothing will name: no clock, version or
 completion marker matters to that, and an interrupted gc leaves a valid
-remote for the next to finish. Generations are never deleted, so a
-receipt's generation is always there.
+remote for the next to finish. gc never deletes a generation; a
+[compaction](#compacting-the-generations) does, and a writer whose
+number a compaction removed before it created it has lost the number
+like any other (Writers, there), before it sweeps anything.
 
 **Stale readers.** A pull reads every generation before it downloads
 anything, and downloads only before it writes a journal; a journal's
@@ -6165,13 +6187,12 @@ when they can go), and the unknown keys it leaves; it writes nothing on
 the remote (downloads still go to the staging folder, as a pull's dry
 run's do). `--json` prints the same.
 
-**Retention.** History an object the remote holds is kept whole, and so
-is every generation (small; the remote's state is their replay): what
-goes is what nothing can name. Compacting the generations themselves (a
-checkpoint from which old ones could go, and the per-key retirements
-with them) needs a new way for a receipt to recognize its remote, and
-is left to later work, as are deleting history kept objects still
-refer to (remote tombstones, issue #110) and running gc automatically.
+**Retention.** History an object the remote holds is kept whole: what
+goes is what nothing can name. The generations themselves, and the
+retirements of deleted objects' keys, go with `remote compact`
+([Compacting the generations](#compacting-the-generations)). Deleting
+history kept objects still refer to (remote tombstones, issue #110) and
+running gc and compaction automatically are left to later work.
 
 **Backends.** Deleting needs the storage interface's `Delete`; on GCS
 the principal needs `storage.objects.delete` (`roles/storage.objectAdmin`
@@ -6181,6 +6202,201 @@ through a second remote name for the same bucket and prefix, with
 `--credentials` naming one that may delete. A bucket with soft delete
 (the default retention is seven days) or object versioning keeps
 deleted objects, and bills them, until its own retention ends.
+
+### Compacting the generations
+
+`pair-tree remote compact [NAME] [--grace DUR] [--dry-run] [--jobs N]`
+writes a **checkpoint**, the remote's whole state in one object, and
+removes the generations behind it. Without it every generation is kept,
+and a machine reading the remote for the first time replays them all.
+Like gc it holds no lock on the remote, and other machines push, pull,
+delete and collect meanwhile. It reads no payload, so a [restricted
+remote](#restricted-remotes) may run it.
+
+**The compaction generation.** A compaction takes the next number like
+any other writer, with a generation of format 3:
+
+```json
+{"format":3,"gen":42,"prev":"…","time":"…",
+ "compact":{"forget_before":"<time>","checkpoint":"<sha256 of ckpt/000000000042>"}}
+```
+
+Applying it changes the state in three ways, each a function of the
+generations alone:
+
+* The first one on a remote becomes its **fence** (`fence` in the
+  state): generations 1 to the fence are never removed.
+* It **forgets retirements** of deleted objects' own keys: for each
+  batch key and start key under an object in `deleted`, if every
+  generation that retired one of its locations has a `time` before
+  `forget_before`, the key's retirements leave the state, and the
+  object's `forgot` becomes the latest of its earlier value and every
+  one of those times (generations' times needn't rise with their
+  numbers). A deleted object is never published again
+  ([Deleting on a remote](#deleting-on-a-remote)), so no generation
+  will name those keys: forgetting them can't make one a location
+  again, whatever any clock says. gc treats an object it lists under
+  such a key as dead, retired at `forgot`, so its grace for slow readers
+  still holds (`forget_before` is the compaction's time less `--grace`,
+  24 hours by default). Times of generations no retirement refers to
+  any more leave the state too.
+* Retirements of blobs, and of batch and start keys of objects the
+  remote still holds (an upload never published), **stay**: such a key
+  can be named again, and "a location once retired is never a location
+  again" is what makes a slow gc delete harmless. Forgetting those needs
+  the location of every reachable blob in the state, and is left to
+  later work.
+
+**The checkpoint** `ckpt/<K>` of compaction generation `K` is
+
+```json
+{"format":3,"gen":42,
+ "history":["<digest of generation 1>", …, "<digest of generation 41>"],
+ "state":{"gen":42,"logs":{…},"docs":{…},"starts":{…},"deleted":{…},
+          "retired":{…},"retire_times":{…},"fence":17}}
+```
+
+the state after applying `K` (without `K`'s own digest, which depends on
+the checkpoint's) and the digest of every generation before it. Its
+bytes are a function of generations 1 to `K-1` and `K`'s other fields,
+so the compactor computes them first and puts their digest in `K`: the
+generation that wins the number pins its checkpoint. The object is
+written after `K` is created, with create-if-absent, by the compactor or
+by any later compaction that finds `K` without one (it computes the same
+bytes). A reader checks a checkpoint's bytes against the digest in
+`gen/<K>`, which is kept as long as the checkpoint is; a checkpoint
+that doesn't match is damage, and nothing is read from it or removed
+behind it.
+
+So that any machine computes the same bytes, a checkpoint is written in
+one **canonical encoding**: UTF-8 JSON without whitespace; every
+object's members in ascending byte order of their names, at every depth
+(documents' own fields included); strings as Go's `encoding/json` writes
+them with HTML escaping off; numbers as the generations wrote them
+(all are integers); times in UTC, RFC 3339 with at most nine
+fractional digits and no trailing zeros. A document keeps every field
+the generations gave it, with its value: a zero, a `null` or an empty
+string is a value (fields merge by presence as well as value). Of the
+checkpoint's own members, `logs`, `docs` and `starts` are always
+present, and `deleted`, `retired`, `retire_times`, `fence` and a
+deleted object's `forgot` are left out when empty. A
+test holds a checkpoint's bytes and digest for a fixed chain (a
+document with a zero field in it), so a
+change to the encoding can't pass unnoticed. A compactor that computes
+other bytes than the digest a checkpoint-less `K` pins (another
+version's encoding, were it ever to differ) doesn't write them: it
+leaves `K` as an ordinary link and compacts anew with the next number,
+so an unfinished compaction can't block later ones.
+
+**What is removed**, once `ckpt/<K>` is on the remote and matches:
+`gen/<n>` for every `n` after the fence and before `K`, and every older
+checkpoint. Generations 1 to the fence stay for good, whole (their size
+is fixed on the day of the first compaction); `format.json` never
+changes.
+
+**Older versions.** A version that doesn't know format 3 reads the
+generations from its cache or from the first one, and stops at the
+fence, which is always there with everything before it: it can't take a
+removed generation for the end of the chain, and it can't create a
+generation after the fence, since it can't apply the fence. That holds
+for a process paused before the first compaction too: the number it
+would create is taken. So that an older version opening this PairDB
+finds no cache past the fence, a view that has passed one is saved only
+as `view-3.json`, and `view.json` and `view-2.json` are removed first:
+the older version then replays from generation 1 and refuses.
+
+**Readers.** Reading the remote starts by listing `ckpt/`. The newest
+checkpoint `C` is read and checked against `gen/<C>`; if either is
+missing, the reader lists again: a newer checkpoint replaced it, and it
+starts over with that one; the same checkpoint still the newest, without
+its object or its generation, is damage. Then:
+
+* a receipt that has read nothing (`R = 0`) has nothing to recognize;
+* a receipt read to `R > C` is recognized as before: `gen/<R>` must
+  be there with the receipt's digest. If it is missing or differs, the
+  reader lists `ckpt/` again before refusing: a newer checkpoint that
+  covers `R` decides instead;
+* a receipt read to `R = C` is recognized by `gen/<C>`'s digest, and
+  one read to `R < C` by `history[R]`, which must be its digest (else
+  the remote isn't the one this machine read, and everything refuses as
+  it does today). Its agreed values, and how far it pulled (`gen`),
+  keep their meaning: what is behind is derived from the state, not
+  from which generations were read;
+* the state is the cache when it is at the receipt's generation and
+  not before `C`, else the checkpoint's, then the generations after it.
+
+**A generation read counts only if, afterwards, no checkpoint is past
+it.** A generation is removed only after a checkpoint past it exists,
+and from then on one always does; an object found at a removed number
+is a stray (Writers, below). So when the next generation is missing, a
+reader lists `ckpt/` again before taking that for the end of the chain:
+with a checkpoint newer than its state it starts over from that
+checkpoint; with none, the generation wasn't there when it looked, and
+none of those it read was behind a checkpoint. A generation that
+doesn't follow the one before is treated the same way, and is damage
+when no newer checkpoint explains it. (A state at or past the newest
+checkpoint holds no stray: a stray lies before a checkpoint, and the
+checkpoint's own generation, which only a later checkpoint removes,
+doesn't follow one.)
+
+**Writers.** Whoever creates a generation (push, an interrupted push's
+recovery, `remote delete`, gc's retirement, a compaction) lists `ckpt/`
+after its create succeeds. If a checkpoint past its number exists, the
+real generation of that number was removed between its read and its
+create, and what it wrote is a stray nothing reads: unless the
+checkpoint's history gives its own digest for that number, it removes
+the stray and has lost the number, exactly as if another machine had
+taken it; nothing is reported, saved in the receipt or agreed. A stray
+left by a writer that stopped before this check is behind a checkpoint,
+where no reader or compactor looks; the next compaction removes it. So
+no clock or grace protects the chain: a paused writer can put an object
+at a removed number, but can't publish with it.
+
+**Interrupted pushes and pulls.** A push intent for generation `g`
+behind a checkpoint is settled by `history[g]` (Push). The same rule
+holds whatever recovery finds when it reads `gen/<g>`, the intent's
+bytes, other bytes or nothing: it lists `ckpt/` again before it records
+the generation as this machine's, drops the intent, or creates the
+generation from it, and a checkpoint past `g` decides by its history
+(an object there may be a stray written from the same intent; nothing
+there may be the published generation, removed since). So does the settling of an intent when a remote's
+projects or GCS settings change. A pull's journal
+is finished from what it staged here and the receipt, without the
+remote, as before; the receipt it saves is recognized at the next
+exchange like any other.
+
+**Steps**, under the remote's lock, never while a pull's journal exists
+(a compaction saves the receipt's `read`, as gc does):
+
+1. Settle an interrupted push's intent, find the newest checkpoint, and
+   read every generation after it (from the first, without one),
+   keeping their digests.
+2. If the last compaction generation after the newest checkpoint has
+   no checkpoint (an interrupted compaction's) and the bytes computed
+   for it have the digest it pins, it is the one to finish. Else, if
+   generations follow the newest checkpoint, create the compaction
+   generation `K` as the next one; if another machine took the number,
+   go back to step 1 (at most eight times). Else no checkpoint is
+   written, and `K` is the newest checkpoint, if there is one.
+3. Create `ckpt/<K>` if step 2 chose or created `K`; if it is there
+   already, its bytes must be the ones computed.
+4. Save the receipt's `read` at `K` if step 2 created it, and the view.
+5. With a checkpoint `K` (new, finished or found), list `gen/` and
+   `ckpt/`, and delete what it replaces, `--jobs` at a time: so a
+   compaction that stopped here, or a stray written since, is cleaned
+   up by the next run even when nothing new is compacted. Deleting one
+   that is gone is done; a key of no known shape is left, with a
+   warning.
+
+Each step can be repeated, and a compaction interrupted anywhere leaves
+a remote every machine reads: before step 3 the old checkpoint (or the
+whole chain) is still there, and after it the new one is. `--dry-run`
+reads as step 1 does, without settling an interrupted push, and prints
+the generation read, the checkpoint it would write or finish, the
+retirements it would forget and the objects it would delete.
+
+**Backends.** Compaction needs `Delete`, as gc does (on GCS,
+`storage.objects.delete`).
 
 ### Garbage collection and remotes
 
@@ -6237,6 +6453,11 @@ pair-tree remote gc [NAME] [--grace DUR] [--dry-run] [--jobs N]
                                    removes from the remote what no
                                    generation can name any more (Remote
                                    garbage collection)
+pair-tree remote compact [NAME] [--grace DUR] [--dry-run] [--jobs N]
+                                   writes a checkpoint of the remote's
+                                   state and removes the generations
+                                   behind it (Compacting the
+                                   generations)
 pair-tree remote auto [NAME] [--project[=REF]] [--git-remote R]... [--push] [--pull] [--pull-all]
                        | --off     a project's automatic push and pull
                                    (Automatic push and pull); with no
@@ -6263,7 +6484,11 @@ audience, so a generation chain never names what its readers can't read,
 with the backend's own access control); claims that stop two people writing
 one worktree before they diverge; applying a remote delete to the copies
 other machines hold, deleting history that kept objects still refer to,
-compacting the generations, and running remote gc automatically; and live
+forgetting the retirements of blobs (a location for every reachable blob
+in the state), replacing the generations before a fence with stubs (a
+compare-and-replace storage operation), and running remote gc and
+compaction automatically (its own consent per machine and remote, off by
+default); and live
 collaboration, which needs notifications that a generation chain alone
 doesn't give.
 
