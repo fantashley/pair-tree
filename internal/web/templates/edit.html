@@ -1,5 +1,6 @@
 {{define "body"}}
 <h1>Record {{.Seq}} <span class="muted">of {{template "link" .Worktree}}</span></h1>
+<p><a class="small" href="{{.History}}">The worktree's history from here</a></p>
 {{if .Text}}<p class="note">{{.Text}}</p>{{end}}
 {{if .Row.Path}}
 <div class="edit-meta">

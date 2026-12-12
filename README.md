@@ -700,6 +700,11 @@ worktree and a file:
 * **A thread** is the conversation: each turn's prompt, reply and edits,
   the edits made outside any turn, reverts and what they hid, forks and
   handovers.
+* **A worktree's history** (the "history" link beside a worktree, or
+  on any file or folder page) lists what was recorded in it, newest
+  first: each turn's edits as one entry (who, which model, the prompt,
+  the files), people's edits, merges, and the Git commits made in its
+  checkouts, each with the turns whose edits it holds.
 * File and folder pages name one recorded state (`seq` in the URL), so a
   link keeps showing what it showed while agents carry on working.
 * **The search box** at the top of every page (press `/`) searches
@@ -724,9 +729,8 @@ it, takes no lock an agent's hooks wait for, and makes no request to
 anywhere else. It listens on 127.0.0.1 only, on a free port (`--addr
 127.0.0.1:PORT` picks one), and every page needs the random token in the
 URL, which lasts until the server stops: treat the URL as a password
-while it runs. Not there yet: a worktree's timeline and its commits,
-files as of a Git commit, search of older states, and syntax
-highlighting.
+while it runs. Not there yet: files as of a Git commit, search of older
+states, and syntax highlighting.
 
 ## Carrying history between machines: remotes
 

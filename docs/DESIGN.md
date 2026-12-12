@@ -7851,11 +7851,14 @@ Every path is below `/<token>/`.
   (`guest`), never by who owns its worktree now.
 * `/threads` lists every thread, newest first (title, folders, updated,
   archived ones marked).
+* `/w/WT/history` is the worktree's timeline: what was recorded in it,
+  newest first, and the Git commits seen in its checkouts (see [A
+  worktree's timeline](#a-worktrees-timeline)). The project's page, a
+  state's bar and a record's page link to it.
 * `/search?q=QUERY` searches conversations, file names and code (see
   [Search](#search)); every page's header has its box.
 
-Not in this version: a worktree's timeline of batches and the commits
-recorded against it, a commit's tree and files (`blame --revision`),
+Not in this version: a commit's tree and files (`blame --revision`),
 diffs between arbitrary states and of a fork against its parent, search
 of states other than the heads, regular expressions, syntax
 highlighting, and refreshing a page when history grows. There is
@@ -7943,6 +7946,85 @@ the blob guard, as a tree page does, after the same bounded wait (503
 when it can't have it); a search of conversations' text alone takes no
 lock.
 
+### A worktree's timeline
+
+`/w/WT/history` lists the worktree's log from its head down;
+`?to=SEQ&b=BATCH` from record SEQ down (the batch as in every link to a
+record: a request whose record isn't in that batch any more gets the
+page for replaced history). It is read from the in-memory index alone:
+no state, no blob, so it takes no lock and renders while a gc holds the
+guard.
+
+An agent's turn is many batches (a sync around every tool call), so the
+list doesn't show one row per batch. An **entry** is a run of
+consecutive edits with one credit: the same thread, the same turn
+(`event`, or the one blame derives for an older edit), the same author
+(name and model), the same origin and the same guest mark. It shows the
+author and model, the first line of the turn's prompt as a link to the
+turn (else "outside any turn" with the conversation, or "outside any
+conversation"), the origin when it isn't a plain sync (`merge`,
+`conflict`, `resolve`, `revert`, `checkout`), when its last record was
+made, which records it is and in how many batches (a link to the last
+one's page, which lists its batch), a link to the files after it (the
+tree at its last record), and the paths it wrote, the last written
+first, each a link to the path's last edit in the entry (twelve, then a
+count; a rename with the path it moved the file from). A merge record
+joins the entry of the edits before it in its batch, which then says
+which state was merged, with a link to it; a merge record with no such
+edit is an entry of its own. A merge that leaves conflicts records its
+clean edits first (origin `merge`) and its conflicts last (origin
+`conflict`), so it is two entries: the conflicts' ends with the merge
+record, and the clean edits' names the same state from the edits' own
+`src`.
+
+A commit record is an entry of its own: the commit's ID, its subject
+and author, when a sync saw it, and how many of its files matched
+recorded edits; one a checkout brought ([Checked-out
+commits](#checked-out-commits)) is marked, and holds no edits of this
+worktree. Under it are **the turns the commit holds**, each by its
+prompt's first line with the number of the commit's files it wrote.
+A commit record names, for each path whose committed content the
+worktree recorded, the edit that wrote that content. The commit holds
+that edit and the edits of the same path before it, back to the latest
+earlier version that a commit record had matched for that path *before
+the first record that matched this same edit* (which that earlier
+commit holds), or to the worktree's start: what was written to the file
+between the two commits. The first record to match an edit sets the
+boundary for every record that matches it. So what a commit holds is
+fixed once it is recorded (a later commit of an older version of the
+file takes nothing away from it), and a commit rewritten with the same
+content holds what the one it replaced holds, whatever was committed
+between. The turns of those edits are listed, the latest first (twenty
+at most, the rest counted), and the edits among them made in no turn
+are counted.
+This is by path and by the log's order, not by line: a turn whose lines
+a later turn of the same commit replaced is still listed, and a commit
+rewritten with the same content (an amended message, a rebase) lists
+the same turns as the one it replaced.
+
+The subjects and authors come from Git: the commit objects, read with
+`git cat-file` under the rules of [Reading without
+writing](#reading-without-writing) and with replacement refs off (the
+object shown is the one the ID names), from the project's folder first,
+then its worktrees' checkouts (the latest worktree's first), six
+folders at most and for five seconds at most. Sizes are asked before
+anything is read: a commit object over 256 KiB isn't read, and a
+subject or author is cut to 200 characters. A commit none of the
+folders holds (rewritten and since collected, or made on another
+machine), or too large, is listed by its ID.
+
+Everything the page computes stops with the request's time: the walk of
+the log, the per-path index behind what commits hold (built once per
+request, in one pass over the worktree's records), the edits a commit
+holds, and reading threads' events, both for the titles of turns and
+for edits recorded before edits named their turn (those are looked up
+by a binary search per edit over an index made once per thread, not a
+scan). Out of time, the page fails whole.
+
+A page holds 100 entries; "Older" continues from the record before the
+last entry's first, so an entry is never cut between two pages (a URL
+typed with a `to` inside a run shows that run's records up to it).
+
 ### Turns and their edits
 
 A turn is opened by a `user` message, or by a `system` message the
@@ -8023,7 +8105,8 @@ The server only reads, and what it reads may be changing under it:
   never `Head`, reads a head.
 * Git runs only in a local repository (a checkout of the worktree whose
   folder still exists, else the project's folder), for `git-only`
-  lines' commits and checked-out commits, with optional locks off and
+  lines' commits, checked-out commits and the subjects of a timeline's
+  commits, with optional locks off and
   fetching of missing objects off (`GIT_OPTIONAL_LOCKS=0`,
   `GIT_NO_LAZY_FETCH=1`), and nothing else leaves the process: no
   outside request, in the server or in its pages. It never hands Git a

@@ -107,7 +107,7 @@ func (rq *request) threadInfo(cache map[string]*threadInfo, id string) *threadIn
 	if t, err := rq.s.eng.Thread(id); err == nil {
 		ti.Thread = t
 		ti.Title = threadTitle(t.Title, id)
-		if evs, err := rq.s.eng.Events(id); err == nil {
+		if evs, err := rq.s.eng.EventsContext(rq.ctx, id); err == nil {
 			ti.events = make(map[int64]*engine.Event, len(evs))
 			for i := range evs {
 				ti.events[evs[i].Seq] = &evs[i]
@@ -274,6 +274,7 @@ func nonNil(m map[string]bool) map[string]bool {
 
 type worktreeRow struct {
 	ID, URL   string
+	History   string
 	Head      int64
 	Owner     *link
 	Checkouts []string
@@ -319,7 +320,7 @@ func (rq *request) project(id string) {
 			continue
 		}
 		head, _ := v.Head(w.ID)
-		row := worktreeRow{ID: w.ID, URL: s.stateURL(v, "tree", w.ID, head, "", ""), Head: head, Tombstone: w.Tombstone, Base: short(w.BaseCommit)}
+		row := worktreeRow{ID: w.ID, URL: s.stateURL(v, "tree", w.ID, head, "", ""), Head: head, Tombstone: w.Tombstone, Base: short(w.BaseCommit), History: s.historyURL(v, w.ID, 0)}
 		if w.Owner != "" {
 			l := link{Text: w.Owner, URL: s.u("t/" + w.Owner)}
 			if t, ok := titles[w.Owner]; ok {
@@ -440,6 +441,8 @@ type stateInfo struct {
 	Seq, Head int64
 	IsHead    bool
 	LatestURL string
+	// History is the worktree's timeline from this state down.
+	History   string
 	Owner     *link
 	Tombstone bool
 	When      when
@@ -455,7 +458,7 @@ type treeBody struct {
 func (rq *request) stateInfo(v *engine.HistoryView, w *engine.Worktree, seq int64, kind, key, val string) stateInfo {
 	s := rq.s
 	head, _ := v.Head(w.ID)
-	si := stateInfo{Worktree: w.ID, Seq: seq, Head: head, IsHead: seq == head, Tombstone: w.Tombstone}
+	si := stateInfo{Worktree: w.ID, Seq: seq, Head: head, IsHead: seq == head, Tombstone: w.Tombstone, History: s.historyURL(v, w.ID, seq)}
 	if !si.IsHead {
 		si.LatestURL = s.u("w/"+w.ID+"/"+kind, key, val)
 	}
@@ -828,6 +831,8 @@ type editBody struct {
 	DiffNote string
 	Others   []editRow
 	Text     string
+	// History is the worktree's timeline from this record down.
+	History string
 }
 
 func (s *Server) fileURLAfter(v *engine.HistoryView, wt string, seq int64, ed *engine.Edit) string {
@@ -862,7 +867,7 @@ func (rq *request) edit(wt, rawSeq string) {
 		rq.fail(http.StatusNotFound, "Not found", fmt.Sprintf("Worktree %s has no record %d.", wt, seq), latest)
 		return
 	}
-	body := editBody{Worktree: link{Text: wt, URL: s.stateURL(v, "tree", wt, seq, "", "")}, Seq: seq, Kind: rec.Kind}
+	body := editBody{Worktree: link{Text: wt, URL: s.stateURL(v, "tree", wt, seq, "", "")}, Seq: seq, Kind: rec.Kind, History: s.historyURL(v, wt, seq)}
 	body.Row.When = s.when(rec.Time())
 	switch {
 	case rec.Edit != nil:

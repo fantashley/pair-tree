@@ -204,6 +204,8 @@ func (s *Server) route(rq *request, path string) {
 		rq.guarded(func() { rq.tree(parts[1]) })
 	case n == 3 && parts[0] == "w" && parts[2] == "file":
 		rq.guarded(func() { rq.file(parts[1]) })
+	case n == 3 && parts[0] == "w" && parts[2] == "history":
+		rq.timeline(parts[1])
 	case n == 4 && parts[0] == "w" && parts[2] == "edit":
 		rq.edit(parts[1], parts[3])
 	case n == 2 && parts[0] == "t":

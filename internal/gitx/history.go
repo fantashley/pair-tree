@@ -209,6 +209,39 @@ func (r *Repo) FileAt(ctx context.Context, commit, path string) (*TreeEntry, err
 	return nil, nil
 }
 
+// ObjectSizes returns the size in bytes of each of the objects oids
+// (full object names) the repository holds, with one `git cat-file
+// --batch-check`; a missing one is left out.
+func (r *Repo) ObjectSizes(ctx context.Context, oids []string) (map[string]int64, error) {
+	out := map[string]int64{}
+	if len(oids) == 0 {
+		return out, nil
+	}
+	var in bytes.Buffer
+	for _, o := range oids {
+		if !isOID(o) {
+			return nil, fmt.Errorf("bad object name %q", o)
+		}
+		in.WriteString(o + "\n")
+	}
+	res, err := runInput(ctx, r.Dir, in.Bytes(), "cat-file", "--batch-check=%(objectname) %(objectsize)")
+	if err != nil {
+		return nil, err
+	}
+	for _, l := range strings.Split(strings.TrimSuffix(string(res), "\n"), "\n") {
+		f := strings.Fields(l)
+		if len(f) != 2 || f[1] == "missing" {
+			continue
+		}
+		size, err := strconv.ParseInt(f[1], 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("git cat-file --batch-check: unexpected line %q", l)
+		}
+		out[f[0]] = size
+	}
+	return out, nil
+}
+
 // BlameLine is one line of `git blame`: the commit that introduced it
 // ("" for a line not committed yet), its line number (from 1) and path
 // in that commit, and the commit's author.

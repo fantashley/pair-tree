@@ -53,6 +53,13 @@ type HistoryView struct {
 	logs map[string]*historyLog
 	// Warnings name the logs that couldn't be read.
 	Warnings []string
+	// What one request derives and reuses: threads' events, per thread
+	// and worktree the turns its old edits were made in, and per
+	// worktree its paths' edits and committed versions.
+	// A view serves one request, so they need no lock.
+	evs       map[string][]Event
+	turnSteps map[[2]string]*turnSteps
+	paths     map[string]*pathIndex
 }
 
 // View brings the index up to date with PairDB and returns it. The

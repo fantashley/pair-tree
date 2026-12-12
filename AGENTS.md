@@ -2708,7 +2708,7 @@ DESIGN.md, "Browsing the history":
   `MaxBlames`, `MaxBlameBytes`, `MaxLines`, `MaxMessage`. Handlers are
   `request` methods in `pages.go` (`projects`, `project`, `threads`,
   `tree`, `file`, `edit`, `turn`, `turnDiff`, `thread`; `search` in
-  `search.go`); pages that read
+  `search.go`, `timeline` in `timeline.go`); pages that read
   blobs run inside `withGuard`, and `tree` and `file` wholly inside it
   (`guarded`: the link's batch check and the state's read under one
   hold); `render` buffers, and `?fragment=1`
@@ -2757,6 +2757,35 @@ DESIGN.md, "Browsing the history":
   kind, scopes and widening with a second project, every limit, the
   guard held exclusive → 503, the access checks on the form's request,
   PairDB unchanged, `TestMarking`), `TestSearchThreads`.
+* Timeline (#126), `internal/web/timeline.go`,
+  `templates/history.html`; `internal/engine/timeline.go`; DESIGN.md,
+  "A worktree's timeline": `/w/WT/history[?to=SEQ&b=BATCH]`
+  (`request.timeline`; no guard: the index alone). engine:
+  `v.Timeline(ctx, wt, to, limit)` → `[]TimelineEntry{Kind
+  (TimelineEdits|TimelineMerge|TimelineCommit), First, Last, Batch,
+  Batches, Start, End, Author, Origin, Thread, Event, Guest, Edits,
+  Paths []TimelinePath{Path, From, Op, Seq, Count}, Src, Merge, Commit, Turns,
+  Outside}`, newest first, and the record to continue from (entries are
+  runs of edits with one `timelineKey`; a merge record joins the edits
+  before it in its batch); `v.CommitTurns(ctx, wt, rec)` → `[]CommitTurn{
+  Thread, Event, Paths, Last}` and the edits outside any turn (per
+  matched path, the edits back to the latest earlier version a commit
+  record matched before the *first* record that matched the same edit,
+  so a later record changes nothing and a same-content rewrite holds
+  the same turns:
+  `pathIndex`, `held`, `after`, built once per view); `v.eventOf(ctx,
+  wt, ed)` (the edit's turn; for old edits `turnSteps`, derivedEvent's
+  answer by binary search, `v.steps` caches per thread and worktree).
+  `e.CommitSummaries(ctx, project, commits)` → `map[sha]CommitSummary{
+  Commit, Subject, Author, Time}` under `gitx.ReadOnly` and
+  `gitx.WithoutReplacements` from `e.projectFolders(project)` (root,
+  then checkouts; `maxSummaryRepos` 6; objects over `maxSummaryBytes`
+  skipped by `gitx.ObjectSizes` before reading; text cut to
+  `maxSummaryText`). web limits: `HistoryPage`, `HistoryPaths`, `HistoryTurns`, `SummaryWait`;
+  `s.historyURL(v, wt, to)`, `rq.turnLink`, `rq.threadLink`. Tests:
+  `internal/web/timeline_test.go` (`newHistory`: commits, a merge, a
+  brought commit on top of `newOpenScene`), `internal/engine/
+  timeline_test.go`.
 
 ## How to work
 

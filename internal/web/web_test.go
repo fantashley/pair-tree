@@ -103,6 +103,15 @@ const (
 
 func newScene(t *testing.T) *scene {
 	t.Helper()
+	sc := newOpenScene(t)
+	sc.event(map[string]any{"event": "session.end", "reason": "quit"})
+	return sc
+}
+
+// newOpenScene is newScene with the agent's session still running, for
+// tests that record more turns.
+func newOpenScene(t *testing.T) *scene {
+	t.Helper()
 	sc := &scene{t: t, home: gittest.Setup(t)}
 	sc.repo = gittest.Init(t)
 	sc.repo.Write("README.md", "# demo\n\nA small project.\n", 0o644)
@@ -151,7 +160,6 @@ func newScene(t *testing.T) *scene {
 	sc.turn("p3", prompt3, "Rewrote it.", map[string]string{
 		"greet.go": "package main\n\nfunc greet() string {\n\tpanic(\"rewritten\")\n}\n",
 	})
-	sc.event(map[string]any{"event": "session.end", "reason": "quit"})
 	return sc
 }
 

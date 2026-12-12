@@ -96,6 +96,7 @@
   {{if .Owner}}<span>thread {{template "link" .Owner}}</span>{{end}}
   {{if .Tombstone}}<span class="badge warn">kept for history only</span>{{end}}
   {{if .LatestURL}}<a href="{{.LatestURL}}">go to the latest</a>{{end}}
+  {{if .History}}<a href="{{.History}}">history</a>{{end}}
 </div>
 {{end}}
 

@@ -199,3 +199,16 @@ mark { background: var(--sel); color: inherit; border-radius: 2px; padding: 0 1p
 .w80{flex:80}.w81{flex:81}.w82{flex:82}.w83{flex:83}.w84{flex:84}.w85{flex:85}.w86{flex:86}.w87{flex:87}.w88{flex:88}.w89{flex:89}
 .w90{flex:90}.w91{flex:91}.w92{flex:92}.w93{flex:93}.w94{flex:94}.w95{flex:95}.w96{flex:96}.w97{flex:97}.w98{flex:98}.w99{flex:99}
 .w100{flex:100}
+
+ol.timeline { list-style: none; margin: 0.6rem 0; padding: 0; border: 1px solid var(--line); border-radius: 6px; }
+li.tl { padding: 0.5rem 0.9rem; border-bottom: 1px solid var(--line); border-left: 3px solid transparent; }
+li.tl:last-child { border-bottom: 0; }
+li.tl-commit { background: var(--bg2); border-left-color: var(--git); }
+li.tl-merge { border-left-color: var(--link); }
+.tl-head { display: flex; flex-wrap: wrap; gap: 0.2rem 0.6rem; align-items: baseline; }
+.tl-kind { text-transform: uppercase; letter-spacing: 0.04em; font-size: 0.8em; color: var(--muted); }
+.tl-title { flex: 1; min-width: 12rem; overflow-wrap: anywhere; }
+.tl-when { flex: none; color: var(--muted); font-size: 0.9em; }
+.tl-meta { font-size: 0.9em; }
+ul.tl-paths, ul.tl-turns { list-style: none; margin: 0.2rem 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 0 1.2rem; font-size: 0.92em; }
+ul.tl-turns { display: block; }

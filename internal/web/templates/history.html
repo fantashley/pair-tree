@@ -1,0 +1,29 @@
+{{define "body"}}
+<h1>History <span class="muted">of worktree <code>{{.Worktree}}</code></span></h1>
+<div class="state">
+  <span>{{.Head}} records</span>
+  {{if .Owner}}<span>thread {{template "link" .Owner}}</span>{{end}}
+  {{if .Tombstone}}<span class="badge warn">kept for history only</span>{{end}}
+  <a href="{{.TreeURL}}">browse files</a>
+  {{if .NewestURL}}<span>from record {{.To}} down</span> <a href="{{.NewestURL}}">go to the latest</a>{{end}}
+</div>
+{{if .Empty}}<p class="note">Nothing has been recorded in this worktree since it was made.</p>{{else}}
+<ol class="timeline">
+{{range .Entries}}
+<li class="tl tl-{{.Kind}}">
+  {{if eq .Kind "commit"}}
+  <div class="tl-head"><span class="tl-kind">commit</span> <a href="{{.CommitURL}}"><code>{{printf "%.12s" .Commit}}</code></a> <span class="tl-title">{{if .Subject}}{{.Subject}}{{else}}<span class="muted">its message isn't in a repository here</span>{{end}}</span>{{if .Brought}} <span class="badge">brought by a checkout</span>{{end}} <span class="tl-when">{{template "when" .When}}</span></div>
+  <div class="tl-meta muted">{{if .Author}}{{.Author}} · {{end}}{{.Records}}{{if .Brought}} · made elsewhere: no edits recorded here{{else}} · {{.Files}} of its files match recorded edits{{end}} · <a href="{{.StateURL}}">files when it was seen</a></div>
+  {{if .Turns}}<ul class="tl-turns">{{range .Turns}}<li>{{template "link" .}}</li>{{end}}{{if .MoreTurns}}<li class="muted">and {{.MoreTurns}} more turns</li>{{end}}</ul>{{end}}
+  {{if .Outside}}<div class="tl-meta muted">{{.Outside}} of the edits it holds were made outside any turn.</div>{{end}}
+  {{else}}
+  <div class="tl-head">{{template "who" .Who}} <span class="tl-title">{{template "link" .Title}}</span>{{if .Origin}} <span class="badge">{{.Origin}}</span>{{end}}{{if .Guest}} <span class="badge">guest</span>{{end}} <span class="tl-when">{{template "when" .When}}</span></div>
+  <div class="tl-meta muted">{{if .In}}in {{template "link" .In}} · {{end}}{{if .Source}}merged {{template "link" .Source}} · {{end}}<a href="{{.EditURL}}">{{.Records}}</a> · <a href="{{.StateURL}}">files after it</a></div>
+  {{if .Paths}}<ul class="tl-paths">{{range .Paths}}<li><span class="op op-{{.Op}}">{{.Op}}</span> {{if .From}}<span class="path muted">{{.From}}</span> → {{end}}<a class="path" href="{{.URL}}">{{.Path}}</a>{{if gt .Count 1}} <span class="muted">{{.Count}} edits</span>{{end}}</li>{{end}}{{if .More}}<li class="muted">and {{.More}} more</li>{{end}}</ul>{{end}}
+  {{end}}
+</li>
+{{end}}
+</ol>
+{{if .OlderURL}}<p><a href="{{.OlderURL}}">Older</a></p>{{end}}
+{{end}}
+{{end}}
