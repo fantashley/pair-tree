@@ -90,9 +90,13 @@ deleted, listing it, instead of refusing (#108, done), and a manual
 whole pull can remove this machine's copies of what a remote deleted
 where each is exactly what was deleted and nothing kept needs it
 (`remote pull --apply-deletes`, #107, done; remote tombstones for
-history kept objects refer to #110, compacting the generations and
-automatic gc #109). **Never run `remote delete` or `remote gc`
-against the lead's real remotes.** The rest are
+history kept objects refer to #110), and a remote's generations are
+compacted behind a checkpoint (`remote compact`, #109, done; running gc
+and compaction automatically #115, forgetting blob retirements and
+replacing the generations before a fence #116). **Never run `remote
+delete`, `remote gc` or `remote compact` against the lead's real
+remotes** (the first compaction of a remote makes every older binary
+refuse it). The rest are
 follow-up issues: other backends #84,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
 the default `$PAIRTREE_HOME`** while trying remotes: use temporary
@@ -2335,6 +2339,67 @@ Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
   crash brought back after a reimport, a restriction found under the
   lock, a dry run's pull changes, an adopt intent, history of a
   worktree already gone), `TestRemoteDeleteGCCLI`.
+
+* Remote compaction (#109), `internal/engine/remote_compact.go`; CLI
+  `remote compact [NAME] [--grace DUR] [--dry-run] [--jobs N]`;
+  DESIGN.md, "Compacting the generations": format 3
+  (`RemoteFormat3`): a compaction generation carries only
+  `generation.Compact` (`genCompact{ForgetBefore, Checkpoint}`: the
+  SHA-256 of its checkpoint's bytes); `remoteView.applyCompact` sets
+  `Fence` (the first one; generations 1 to it are never removed) and
+  forgets `Retired[key]` for batch and start keys under a deleted
+  object (`payloadOwner`) when every retiring generation's time is
+  before the cutoff, keeping the latest in `deletedObject.Forgot`
+  (blob retirements stay); gc counts an object under such a key as
+  dead, retired then (`remoteView.forgotten`). The checkpoint
+  `ckpt/<%012d K>` (`ckptKey`, `ckptBytes(view, history)`: canonical
+  bytes through the `ckpt*` structs, members in name order, document
+  field values as written, pinned by `TestCheckpointEncoding`'s golden
+  bytes and digest; **a change to those structs or to the view's
+  fields must keep them**) holds `history` (digests of generations 1
+  to K-1) and the state after K. `newestCheckpoint` (lists `ckpt/`),
+  `loadCheckpoint(k)` → `*checkpoint{Gen, History, State}` checked
+  against `gen/<k>` (nil: a newer one replaced it; `digestOf(n)`).
+  `loadView` and `intentFate` first run `soundChain`: the newest
+  checkpoint checked, and no generation from it to the last listed
+  missing (`checkChain`: a cached view or an intent mustn't cross a
+  lost checkpoint's gap); `loadView`
+  recognizes a receipt
+  behind it by its history, and returns the state at the receipt
+  (`cachedView`), or the checkpoint's when the receipt is behind it
+  with no cache (a whole pull then counts every object deleted here as
+  changed, for `Skipped`); `fetchGens` lists again when the next
+  generation is missing or doesn't follow, and jumps to a newer
+  checkpoint; past a fence the chain's end is checked by
+  `chainGoesOn` (a later generation with no checkpoint past the reader
+  is a lost checkpoint: damage; `replay` too). **Every generation
+  is created through `createGen(ctx, r, n, data)`** (push, intent
+  recovery, delete, gc's retirement, compact): after a create it
+  checks `coveredGen` (a checkpoint past n: won only if its history
+  gives n that digest; else the stray is removed, best effort, and the
+  number is lost). `intentFate(r, intent)` → `intentOpen|Won|Lost`
+  (reads `gen/<g>`, then the checkpoints) settles intents in
+  `finishPush` and `settleIntent`. A view past a fence is cached only
+  as `view-3.json` (`remoteView3File`; `saveView` removes the other
+  two first, so an older binary replays from generation 1 and refuses
+  at the fence). `e.RemoteCompact(ctx, name, RemoteCompactOptions{Grace,
+  DryRun, Jobs})` → `RemoteCompactResult{Read, Gen, Checkpoint,
+  Written, Fence, Forgot, Deleted, Unknown, PushPending}`:
+  `remoteMaintenance(…, restricted=true)` (a restricted remote may
+  compact), `replay` (from the newest checkpoint, keeping digests; an
+  open compaction generation and its bytes if they match its pin),
+  finish or create the compaction generation, put the checkpoint,
+  save the receipt, `behindCheckpoint` (generations after the fence
+  and before K, older checkpoints) deleted. Steps
+  `remote-compact-gen`, `-ckpt`, `-receipt`, `-delete`. Tests:
+  `remote_compact_test.go` (`onBoth`: folder and GCS fake;
+  `compactScene`, `numbered`, `oldVersionReads`; each step interrupted
+  and finished by either machine, a stale create, intents won and lost
+  (with a stray), an offline journal, compaction and gc concurrent
+  with two machines, forgetting and gc's grace, damage, an
+  unreproducible pin, a stale read, a wrong or lost checkpoint under a
+  cached view, a checkpoint read across a compaction (`getHook`),
+  skipped objects across a checkpoint), `TestRemoteCompactCLI`.
 
 ## How to work
 

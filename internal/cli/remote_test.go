@@ -481,3 +481,50 @@ func TestRemoteGCSSettingsCLI(t *testing.T) {
 	// A folder remote takes none.
 	mustFail(t, "only a GCS remote", "remote", "add", "f", filepath.Join(t.TempDir(), "r"), "--user-project", "billed-project")
 }
+
+func TestRemoteCompactCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	r.Git("remote", "add", "origin", "https://example.com/team/proj.git")
+	shared := filepath.Join(t.TempDir(), "shared")
+	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "a"))
+	out, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt := strings.TrimSpace(out)
+	mustRun(t, "thread", "create", "--title", "one", "--worktree", wt)
+	mustRun(t, "remote", "add", "shared", shared)
+	mustRun(t, "remote", "push", "--all")
+
+	out, _ = mustRun(t, "remote", "compact", "--dry-run")
+	if !strings.Contains(out, "shared at generation 1") || !strings.Contains(out, "would write checkpoint 2 (a new compaction generation)") {
+		t.Fatalf("dry run:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "compact")
+	if !strings.Contains(out, "wrote checkpoint 2") || !strings.Contains(out, "generation 2 is the remote's fence") {
+		t.Fatalf("compact:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "compact")
+	if !strings.Contains(out, "checkpoint 2 is the newest: nothing new to compact") {
+		t.Fatalf("compact again:\n%s", out)
+	}
+	mustRun(t, "thread", "create", "--title", "two")
+	mustRun(t, "remote", "push", "--all")
+	out, _ = mustRun(t, "--json", "remote", "compact")
+	var res engine.RemoteCompactResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil || res.Gen != 4 || res.Checkpoint != 4 || res.Fence != 2 || len(res.Deleted) != 2 {
+		t.Fatalf("compact: %s (%v)", out, err)
+	}
+	mustFail(t, "negative", "remote", "compact", "--grace", "-1s")
+	mustFail(t, "at least 1", "remote", "compact", "--jobs", "0")
+	// Another machine starts from the checkpoint.
+	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "b"))
+	mustRun(t, "remote", "add", "shared", shared)
+	mustRun(t, "remote", "pull")
+	out, _ = mustRun(t, "thread", "list")
+	if !strings.Contains(out, "one") || !strings.Contains(out, "two") {
+		t.Fatalf("threads after a pull from the checkpoint:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "status")
+	if !strings.Contains(out, "in sync") && !strings.Contains(out, "generation 4") {
+		t.Fatalf("status:\n%s", out)
+	}
+}

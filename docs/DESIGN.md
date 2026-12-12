@@ -6191,8 +6191,9 @@ run's do). `--json` prints the same.
 goes is what nothing can name. The generations themselves, and the
 retirements of deleted objects' keys, go with `remote compact`
 ([Compacting the generations](#compacting-the-generations)). Deleting
-history kept objects still refer to (remote tombstones, issue #110) and
-running gc and compaction automatically are left to later work.
+history kept objects still refer to (remote tombstones, issue #110),
+running gc and compaction automatically (issue #115) and forgetting the
+retirements of blobs (issue #116) are left to later work.
 
 **Backends.** Deleting needs the storage interface's `Delete`; on GCS
 the principal needs `storage.objects.delete` (`roles/storage.objectAdmin`
@@ -6270,13 +6271,15 @@ behind it.
 
 So that any machine computes the same bytes, a checkpoint is written in
 one **canonical encoding**: UTF-8 JSON without whitespace; every
-object's members in ascending byte order of their names, at every depth
-(documents' own fields included); strings as Go's `encoding/json` writes
-them with HTML escaping off; numbers as the generations wrote them
-(all are integers); times in UTC, RFC 3339 with at most nine
-fractional digits and no trailing zeros. A document keeps every field
-the generations gave it, with its value: a zero, a `null` or an empty
-string is a value (fields merge by presence as well as value). Of the
+object's members in ascending byte order of their names (a document's
+fields too); strings as Go's `encoding/json` writes them with HTML
+escaping off; times in UTC, RFC 3339 with at most nine fractional
+digits and no trailing zeros. A document keeps every field the
+generations gave it, and each field's value byte for byte as the
+generation wrote it, less any whitespace between its tokens: a zero, a
+`null` or an empty string is a value (fields merge by presence as well
+as value), and fields are compared as bytes, so a value's own escapes
+and the order of its members stay as written. Of the
 checkpoint's own members, `logs`, `docs` and `starts` are always
 present, and `deleted`, `retired`, `retire_times`, `fence` and a
 deleted object's `forgot` are left out when empty. A
@@ -6306,10 +6309,14 @@ as `view-3.json`, and `view.json` and `view-2.json` are removed first:
 the older version then replays from generation 1 and refuses.
 
 **Readers.** Reading the remote starts by listing `ckpt/`. The newest
-checkpoint `C` is read and checked against `gen/<C>`; if either is
-missing, the reader lists again: a newer checkpoint replaced it, and it
-starts over with that one; the same checkpoint still the newest, without
-its object or its generation, is damage. Then:
+checkpoint `C` is read and checked against `gen/<C>`, by every reader,
+whatever it has cached (a machine must not go on publishing to a remote
+a new machine would refuse); if either is missing, or they don't match
+(they are read in two requests, and a stray can take the generation's
+number between them), the reader lists again: a newer checkpoint
+replaced it, and it starts over with that one; the same checkpoint
+still the newest, without its object or its generation or not the one
+its generation names, is damage. Then:
 
 * a receipt that has read nothing (`R = 0`) has nothing to recognize;
 * a receipt read to `R > C` is recognized as before: `gen/<R>` must
@@ -6322,8 +6329,13 @@ its object or its generation, is damage. Then:
   it does today). Its agreed values, and how far it pulled (`gen`),
   keep their meaning: what is behind is derived from the state, not
   from which generations were read;
-* the state is the cache when it is at the receipt's generation and
-  not before `C`, else the checkpoint's, then the generations after it.
+* the state is the cache when it is at the receipt's generation, else
+  the checkpoint's; then the generations after it (from a cached state
+  before `C`, the first missing one leads to the checkpoint, as below).
+  A whole pull lists the objects deleted here that the remote changed
+  since the receipt by comparing the two states; with a receipt behind
+  `C` and no cache of its state, what changed between is unknown, and
+  it lists every object deleted here that the remote holds.
 
 **A generation read counts only if, afterwards, no checkpoint is past
 it.** A generation is removed only after a checkpoint past it exists,
@@ -6334,7 +6346,21 @@ with a checkpoint newer than its state it starts over from that
 checkpoint; with none, the generation wasn't there when it looked, and
 none of those it read was behind a checkpoint. A generation that
 doesn't follow the one before is treated the same way, and is damage
-when no newer checkpoint explains it. (A state at or past the newest
+when no newer checkpoint explains it. Past a fence a missing generation
+can also be one a compaction removed, so a reader past the fence that
+finds no next generation and no newer checkpoint lists `gen/` too: a
+later generation there, with still neither the next one nor a
+checkpoint past the reader's state, means the checkpoint that replaced
+the missing ones is lost. That is damage (taking the reader's state for
+the remote's would roll it back, and its next write would fork the
+chain), and a compaction refuses the same way. For the same reason
+every reader, before it trusts a cached state, and whoever settles an
+interrupted push's intent (a push, a pull, or a change of the remote's
+settings that discards it), lists `gen/` once and checks that no generation is
+missing between the newest checkpoint (the first generation without
+one) and the last one listed; a number the listing left out is asked
+for by name, and the checkpoints are listed again, before it is called
+lost. (A state at or past the newest
 checkpoint holds no stray: a stray lies before a checkpoint, and the
 checkpoint's own generation, which only a later checkpoint removes,
 doesn't follow one.)
@@ -6344,11 +6370,13 @@ recovery, `remote delete`, gc's retirement, a compaction) lists `ckpt/`
 after its create succeeds. If a checkpoint past its number exists, the
 real generation of that number was removed between its read and its
 create, and what it wrote is a stray nothing reads: unless the
-checkpoint's history gives its own digest for that number, it removes
-the stray and has lost the number, exactly as if another machine had
-taken it; nothing is reported, saved in the receipt or agreed. A stray
-left by a writer that stopped before this check is behind a checkpoint,
-where no reader or compactor looks; the next compaction removes it. So
+checkpoint's history gives its own digest for that number, it has lost
+the number, exactly as if another machine had taken it; nothing is
+reported, saved in the receipt or agreed. It removes the stray if it
+may (a machine that pushes needn't be allowed to delete). A stray left
+there, or by a writer that stopped before this check, is behind a
+checkpoint, where no reader or compactor looks; the next compaction
+removes it. So
 no clock or grace protects the chain: a paused writer can put an object
 at a removed number, but can't publish with it.
 
@@ -7042,6 +7070,8 @@ pair-tree remote delete [NAME] (--thread T | --worktree W)... [--dry-run]
                                         Deleting on a remote)
 pair-tree remote gc [NAME] [--grace DUR] [--dry-run] [--jobs N]
                                         see Remote garbage collection
+pair-tree remote compact [NAME] [--grace DUR] [--dry-run] [--jobs N]
+                                        see Compacting the generations
 pair-tree remote status [NAME]
 
 pair-tree hook claude-code|codex|antigravity   an agent's native hook entry point (stdin JSON)

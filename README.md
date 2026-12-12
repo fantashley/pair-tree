@@ -809,6 +809,24 @@ machine using the remote: an older one refuses the remote from the first
 delete or gc on (update it, then push and pull as usual). Neither runs on
 a remote this machine restricts to some projects.
 
+**Compacting a remote.** Every push, delete and gc adds a generation to
+the remote, and a machine reading it for the first time reads them all.
+`remote compact` writes a checkpoint, the remote's whole state in one
+object, and removes the generations behind it:
+
+```console
+$ pair-tree remote compact --dry-run
+$ pair-tree remote compact
+```
+
+It runs while other machines push and pull. The first compaction of a
+remote writes its *fence*: a version of Pairtree without `remote
+compact` stops there and refuses the remote, so update every machine
+that uses it first. The generations up to the fence are kept for good;
+later compactions remove everything between the fence and the newest
+checkpoint. Compaction also forgets what gc recorded about the keys of
+deleted threads and worktrees once it is older than `--grace`.
+
 **Divergence is never merged silently.** If both machines record in the
 same thread or worktree between a push and a pull, their logs diverge:
 pull refuses, naming them, and changes nothing; each machine keeps its
@@ -924,8 +942,8 @@ $ gcloud storage buckets create gs://my-pairtree --location=us-central1 \
 ```
 
 Threads hold your conversations, so keep it private, and keep the prefix
-out of any lifecycle rule that deletes objects: only `remote gc` may
-delete, and an object missing otherwise breaks every machine's pull. The
+out of any lifecycle rule that deletes objects: only `remote gc` and
+`remote compact` may delete, and an object missing otherwise breaks every machine's pull. The
 storage class doesn't matter; object versioning and soft delete (on by
 default, for seven days) keep what `remote gc` removes, and bill for it,
 until their retention ends.
@@ -933,11 +951,12 @@ until their retention ends.
 **Permissions.** Whoever uses the remote needs to create, read and list
 objects: `roles/storage.objectCreator` and `roles/storage.objectViewer`
 on the bucket. Neither can delete or overwrite, so a principal holding
-only these can add to the remote but never damage it. `remote gc` also
-needs to delete objects (`storage.objects.delete`, in
-`roles/storage.objectAdmin`): give that to one principal, and on the
-machine that runs gc, add the bucket a second time under another name
-with that principal's `--credentials`, used only for `remote gc`.
+only these can add to the remote but never damage it. `remote gc` and
+`remote compact` also need to delete objects (`storage.objects.delete`,
+in `roles/storage.objectAdmin`): give that to one principal, and on the
+machine that runs them, add the bucket a second time under another name
+with that principal's `--credentials`, used only for `remote gc` and
+`remote compact`.
 
 ```console
 $ gcloud storage buckets add-iam-policy-binding gs://my-pairtree \

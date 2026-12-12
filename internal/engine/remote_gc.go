@@ -51,6 +51,10 @@ type deletedObject struct {
 	// must equal for a pull to apply the delete (docs/DESIGN.md,
 	// "Applying a delete here").
 	Proof *deletedProof `json:"proof,omitempty"`
+	// Forgot is the latest time of the retirements of its keys that
+	// compactions forgot (in the view only): gc counts an object it
+	// finds under one of its keys as retired then.
+	Forgot *time.Time `json:"forgot,omitempty"`
 }
 
 // deletedProof is a deleted object's state on the remote just before its
@@ -185,6 +189,7 @@ func (v *remoteView) applyDeleted(g *generation) error {
 			v.Deleted = map[string]deletedObject{}
 		}
 		d.Gen = g.Gen
+		d.Forgot = nil
 		d.Proof = v.proofOf(k, kind, id, d)
 		v.Deleted[k] = d
 		delete(v.Docs, k)
@@ -470,7 +475,7 @@ func (r *RemoteDeleteRefusal) Unwrap() error { return ErrRemoteRefused }
 // remoteMaintenance opens the remote named name for a delete or gc: its
 // lock, an unrestricted configuration, no pull journal, an interrupted
 // push settled (or, with dryRun, reported), and the remote's state.
-func (e *Engine) remoteMaintenance(ctx context.Context, name string, dryRun bool, jobs int) (r remote.Remote, rec *receipt, unlock func() error, pending bool, err error) {
+func (e *Engine) remoteMaintenance(ctx context.Context, name string, dryRun bool, jobs int, restricted bool) (r remote.Remote, rec *receipt, unlock func() error, pending bool, err error) {
 	c, r, unlock, err := e.remoteSession(ctx, name)
 	if err != nil {
 		return nil, nil, nil, false, err
@@ -479,7 +484,7 @@ func (e *Engine) remoteMaintenance(ctx context.Context, name string, dryRun bool
 		unlock()
 		return nil, nil, nil, false, err
 	}
-	if len(c.Projects) > 0 {
+	if len(c.Projects) > 0 && !restricted {
 		return fail(fmt.Errorf("%s: %w", name, ErrRemoteRestricted))
 	}
 	if j, err := e.readJournal(); err != nil {
@@ -509,7 +514,7 @@ func (e *Engine) RemoteDelete(ctx context.Context, name string, opts RemoteDelet
 	if len(opts.Threads)+len(opts.Worktrees) == 0 {
 		return nil, errors.New("name a thread or worktree to delete")
 	}
-	r, rec, unlock, pending, err := e.remoteMaintenance(ctx, name, opts.DryRun, opts.Jobs)
+	r, rec, unlock, pending, err := e.remoteMaintenance(ctx, name, opts.DryRun, opts.Jobs, false)
 	if err != nil {
 		return nil, err
 	}
@@ -648,7 +653,7 @@ func (e *Engine) remoteDelete(ctx context.Context, name string, r remote.Remote,
 	if err != nil {
 		return nil, err
 	}
-	created, err := r.PutIfAbsent(ctx, genKey(g.Gen), strings.NewReader(string(data)))
+	created, err := createGen(ctx, r, g.Gen, data)
 	if err != nil {
 		return nil, err
 	}
@@ -720,7 +725,7 @@ func (e *Engine) RemoteGC(ctx context.Context, name string, opts RemoteGCOptions
 	if opts.Grace < 0 {
 		return nil, errors.New("the grace can't be negative")
 	}
-	r, rec, unlock, pending, err := e.remoteMaintenance(ctx, name, opts.DryRun, opts.Jobs)
+	r, rec, unlock, pending, err := e.remoteMaintenance(ctx, name, opts.DryRun, opts.Jobs, false)
 	if err != nil {
 		return nil, err
 	}
@@ -774,6 +779,9 @@ func (e *Engine) remoteGC(ctx context.Context, name string, r remote.Remote, rec
 	type deadObj struct {
 		loc string
 		gen int64 // the generation that retired it, 0 if none
+		// at is when it counts as retired, for a key whose retirements
+		// a compaction forgot.
+		at *time.Time
 	}
 	var retire []string
 	var dead []deadObj
@@ -794,11 +802,16 @@ func (e *Engine) remoteGC(ctx context.Context, name string, r remote.Remote, rec
 			res.Unknown = append(res.Unknown, loc)
 			continue
 		}
+		if at, ok := view.forgotten(key); ok {
+			// A deleted object's key: never a location again.
+			dead = append(dead, deadObj{loc: loc, at: &at})
+			continue
+		}
 		if view.loc(key) == loc {
 			retire = append(retire, loc)
 			continue
 		}
-		dead = append(dead, deadObj{loc, view.retiredBy(key, loc)})
+		dead = append(dead, deadObj{loc: loc, gen: view.retiredBy(key, loc)})
 	}
 	now := e.now()
 	// 3. Retire the unreachable locations.
@@ -811,7 +824,7 @@ func (e *Engine) remoteGC(ctx context.Context, name string, r remote.Remote, rec
 			if err != nil {
 				return nil, false, err
 			}
-			created, err := r.PutIfAbsent(ctx, genKey(g.Gen), strings.NewReader(string(data)))
+			created, err := createGen(ctx, r, g.Gen, data)
 			if err != nil {
 				return nil, false, err
 			}
@@ -834,7 +847,7 @@ func (e *Engine) remoteGC(ctx context.Context, name string, r remote.Remote, rec
 			res.Gen = g.Gen
 		}
 		for _, loc := range retire {
-			dead = append(dead, deadObj{loc, -1})
+			dead = append(dead, deadObj{loc: loc, gen: -1})
 		}
 	}
 	// 4. Sweep what the grace doesn't keep.
@@ -842,12 +855,14 @@ func (e *Engine) remoteGC(ctx context.Context, name string, r remote.Remote, rec
 	for _, d := range dead {
 		var at time.Time
 		switch {
+		case d.at != nil:
+			at = *d.at
 		case d.gen < 0:
 			at = now
 		case d.gen > 0:
 			at = view.RetireTimes[d.gen]
 		}
-		if d.gen != 0 && now.Sub(at) < opts.Grace {
+		if (d.gen != 0 || d.at != nil) && now.Sub(at) < opts.Grace {
 			res.Kept = append(res.Kept, RemoteGCKept{Key: d.loc, Until: at.Add(opts.Grace)})
 			continue
 		}

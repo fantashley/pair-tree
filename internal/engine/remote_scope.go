@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,7 +11,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/fantashley/pair-tree/internal/remote"
 	"github.com/fantashley/pair-tree/internal/store"
 )
 
@@ -459,22 +457,27 @@ func (e *Engine) settleIntent(ctx context.Context, c *RemoteConfig, rec *receipt
 	if err != nil {
 		return "", 0, err
 	}
-	have, err := remote.ReadAll(ctx, r, genKey(in.Gen))
-	switch {
-	case err == nil && bytes.Equal(have, in.Data):
-		// Published already: record it as any push would.
-		if _, err := e.finishPush(ctx, c.Name, r, rec, 0); err != nil {
-			return "", 0, err
-		}
-		return "published", in.Gen, nil
-	case err == nil || errors.Is(err, remote.ErrNotFound):
-		if err := e.removePushIntent(c.Name); err != nil {
-			return "", 0, err
-		}
-		return "discarded", 0, nil
-	default:
+	fate, err := intentFate(ctx, r, in)
+	if err != nil {
 		return "", 0, err
 	}
+	if fate == intentWon {
+		// Published already: record it as any push would.
+		next, err := e.finishPush(ctx, c.Name, r, rec, 0)
+		if err != nil {
+			return "", 0, err
+		}
+		if read, _ := next.readTo(); read >= in.Gen {
+			return "published", in.Gen, nil
+		}
+		// A generation written meanwhile made it lost after all, and
+		// finishPush dropped it.
+		return "discarded", 0, nil
+	}
+	if err := e.removePushIntent(c.Name); err != nil {
+		return "", 0, err
+	}
+	return "discarded", 0, nil
 }
 
 // autoOffExcept removes the automatic mappings to remote name of every

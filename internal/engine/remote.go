@@ -59,6 +59,8 @@ const (
 	// remoteView2File caches a view holding format-2 state, which an
 	// older version mustn't read.
 	remoteView2File = "view-2.json"
+	// remoteView3File caches a view past a fence (format 3).
+	remoteView3File = "view-3.json"
 )
 
 // Errors of remote commands.
@@ -257,6 +259,10 @@ type remoteView struct {
 	// times.
 	Retired     map[string][]int64  `json:"retired,omitempty"`
 	RetireTimes map[int64]time.Time `json:"retire_times,omitempty"`
+	// Fence is the remote's first compaction generation: no generation
+	// up to it is ever removed (docs/DESIGN.md, "Compacting the
+	// generations").
+	Fence int64 `json:"fence,omitempty"`
 }
 
 func newView() *remoteView {
@@ -264,7 +270,7 @@ func newView() *remoteView {
 }
 
 func (v *remoteView) clone() *remoteView {
-	c := &remoteView{Gen: v.Gen, Digest: v.Digest, Logs: map[string][]viewBatch{}, Docs: map[string]doc{}, Starts: map[string]string{}}
+	c := &remoteView{Gen: v.Gen, Digest: v.Digest, Fence: v.Fence, Logs: map[string][]viewBatch{}, Docs: map[string]doc{}, Starts: map[string]string{}}
 	for k, b := range v.Logs {
 		c.Logs[k] = slices.Clone(b)
 	}
@@ -300,6 +306,9 @@ type generation struct {
 	// the locations it retires.
 	Deleted map[string]deletedObject `json:"deleted,omitempty"`
 	Retire  []string                 `json:"retire,omitempty"`
+	// Compact is format 3's: a compaction generation carries it and
+	// nothing else.
+	Compact *genCompact `json:"compact,omitempty"`
 }
 
 type genLog struct {
@@ -311,10 +320,17 @@ type genLog struct {
 func (v *remoteView) apply(g *generation, digest string) error {
 	switch g.Format {
 	case RemoteFormat:
-		if len(g.Deleted) > 0 || len(g.Retire) > 0 {
-			return fmt.Errorf("%w: generation %d of format %d deletes or retires", ErrRemoteChanged, g.Gen, g.Format)
+		if len(g.Deleted) > 0 || len(g.Retire) > 0 || g.Compact != nil {
+			return fmt.Errorf("%w: generation %d of format %d deletes, retires or compacts", ErrRemoteChanged, g.Gen, g.Format)
 		}
 	case RemoteFormat2:
+		if g.Compact != nil {
+			return fmt.Errorf("%w: generation %d of format %d compacts", ErrRemoteChanged, g.Gen, g.Format)
+		}
+	case RemoteFormat3:
+		if g.Compact == nil || !validSHA(g.Compact.Checkpoint) || len(g.Logs)+len(g.Docs)+len(g.Starts)+len(g.Deleted)+len(g.Retire) > 0 {
+			return fmt.Errorf("%w: generation %d of format %d isn't a compaction generation", ErrRemoteChanged, g.Gen, g.Format)
+		}
 	default:
 		return fmt.Errorf("%w: generation %d has format %d, which this version doesn't read", ErrRemoteChanged, g.Gen, g.Format)
 	}
@@ -364,6 +380,9 @@ func (v *remoteView) apply(g *generation, digest string) error {
 	}
 	if err := v.applyRetire(g); err != nil {
 		return err
+	}
+	if g.Compact != nil {
+		v.applyCompact(g)
 	}
 	v.Gen, v.Digest = g.Gen, digest
 	return nil
@@ -1105,11 +1124,35 @@ func (e *Engine) saveReceipt(name string, r *receipt) error {
 // saveView caches the remote's state; a failure only costs a rebuild. A
 // view holding format-2 state goes to view-2.json, and view.json is
 // removed, so an older version finds no cache it could use past the
-// first format-2 generation.
+// first format-2 generation. A view past a fence goes to view-3.json,
+// and the other two are removed first: an older version then replays
+// the generations from the first, and refuses at the fence.
 func (e *Engine) saveView(name string, v *remoteView) {
-	file, other := remoteViewFile, remoteView2File
-	if v.format2() {
-		file, other = other, file
+	files := []string{remoteViewFile, remoteView2File, remoteView3File}
+	file := remoteViewFile
+	switch {
+	case v.Fence > 0:
+		file = remoteView3File
+	case v.format2():
+		file = remoteView2File
+	}
+	remove := func() bool {
+		for _, other := range files {
+			if other == file {
+				continue
+			}
+			q, err := e.remoteFile(name, other)
+			if err != nil {
+				return false
+			}
+			if err := e.s.RemoveFile(q); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return false
+			}
+		}
+		return true
+	}
+	if v.Fence > 0 && !remove() {
+		return
 	}
 	p, err := e.remoteFile(name, file)
 	if err != nil {
@@ -1118,9 +1161,7 @@ func (e *Engine) saveView(name string, v *remoteView) {
 	if e.s.WriteJSON(p, v) != nil {
 		return
 	}
-	if q, err := e.remoteFile(name, other); err == nil {
-		_ = e.s.RemoveFile(q)
-	}
+	remove()
 }
 
 // readGen reads generation n, or nil if it doesn't exist.
@@ -1140,24 +1181,111 @@ func readGen(ctx context.Context, r remote.Remote, n int64) (*generation, string
 }
 
 // loadView returns the remote's state at the receipt's generation read
-// to: the cache if it matches, else replayed from generation 1.
+// to: the cache if it matches, else replayed from the newest checkpoint
+// (from generation 1 without one); with a receipt behind the newest
+// checkpoint and no cache of its state, the checkpoint's state. It first
+// recognizes the remote as the one the receipt read, and checks the
+// newest checkpoint against its generation whatever is cached: see
+// docs/DESIGN.md, "Compacting the generations", Readers.
 func (e *Engine) loadView(ctx context.Context, name string, r remote.Remote, rec *receipt) (*remoteView, error) {
 	gen, want := rec.readTo()
-	// The remote must still hold the generation this machine last read:
-	// a folder replaced by another remote mustn't pass for this one.
-	if gen > 0 {
-		g, digest, err := readGen(ctx, r, gen)
+	for range maxRelist {
+		cp, err := soundChain(ctx, r)
 		if err != nil {
 			return nil, err
 		}
-		if g == nil {
-			return nil, fmt.Errorf("%w: generation %d is gone", ErrRemoteChanged, gen)
+		var k int64
+		if cp != nil {
+			k = cp.Gen
 		}
-		if digest != want {
+		if gen < k {
+			// Behind a checkpoint: its history recognizes the receipt.
+			if gen > 0 && cp.History[gen-1] != want {
+				return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, gen)
+			}
+			// The state this machine read, if it kept it, says what
+			// changed since; reading on from it reaches the checkpoint.
+			if gen > 0 {
+				if v, err := e.cachedView(name, gen, want); err != nil {
+					return nil, err
+				} else if v != nil {
+					return v, nil
+				}
+			}
+			return cp.State, nil
+		}
+		// The remote must still hold the generation this machine last
+		// read: a folder replaced by another remote mustn't pass for
+		// this one.
+		if gen > 0 {
+			g, digest, err := readGen(ctx, r, gen)
+			if err != nil {
+				return nil, err
+			}
+			if g == nil || digest != want {
+				// A checkpoint made since may cover it.
+				k2, err := newestCheckpoint(ctx, r)
+				if err != nil {
+					return nil, err
+				}
+				if k2 > gen {
+					continue
+				}
+				if g == nil {
+					return nil, fmt.Errorf("%w: generation %d is gone", ErrRemoteChanged, gen)
+				}
+				return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, gen)
+			}
+		}
+		if v, err := e.cachedView(name, gen, want); err != nil {
+			return nil, err
+		} else if v != nil {
+			return v, nil
+		}
+		nv := newView()
+		if cp != nil {
+			nv = cp.State
+		}
+		moved := false
+		for n := nv.Gen + 1; n <= gen; n++ {
+			g, digest, err := readGen(ctx, r, n)
+			if err != nil {
+				return nil, err
+			}
+			if g == nil {
+				k2, err := newestCheckpoint(ctx, r)
+				if err != nil {
+					return nil, err
+				}
+				if k2 > k {
+					moved = true
+					break
+				}
+				return nil, fmt.Errorf("%w: generation %d is gone", ErrRemoteChanged, n)
+			}
+			if err := nv.apply(g, digest); err != nil {
+				if k2, lerr := newestCheckpoint(ctx, r); lerr == nil && k2 > k {
+					moved = true
+					break
+				}
+				return nil, err
+			}
+		}
+		if moved {
+			continue
+		}
+		if nv.Digest != want {
 			return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, gen)
 		}
+		return nv, nil
 	}
-	for _, file := range []string{remoteView2File, remoteViewFile} {
+	return nil, fmt.Errorf("%w: its checkpoints kept changing; try again", ErrRemoteChanged)
+}
+
+// cachedView returns the cached view of the remote at generation gen
+// with that digest, or nil without one.
+func (e *Engine) cachedView(name string, gen int64, digest string) (*remoteView, error) {
+	for _, file := range []string{remoteView3File, remoteView2File, remoteViewFile} {
 		p, err := e.remoteFile(name, file)
 		if err != nil {
 			return nil, err
@@ -1165,46 +1293,180 @@ func (e *Engine) loadView(ctx context.Context, name string, r remote.Remote, rec
 		var v remoteView
 		// A view an older version cached holds its deletions without
 		// their proofs: it is replayed again.
-		if err := store.ReadJSON(p, &v); err == nil && v.Gen == gen && v.Digest == want && v.Logs != nil && v.Docs != nil && v.Starts != nil && v.proved() {
+		if err := store.ReadJSON(p, &v); err == nil && v.Gen == gen && v.Digest == digest && v.Logs != nil && v.Docs != nil && v.Starts != nil && v.proved() {
 			return &v, nil
 		}
 	}
-	nv := newView()
-	for n := int64(1); n <= gen; n++ {
-		g, digest, err := readGen(ctx, r, n)
-		if err != nil {
-			return nil, err
-		}
-		if g == nil {
-			return nil, fmt.Errorf("%w: generation %d is gone", ErrRemoteChanged, n)
-		}
-		if err := nv.apply(g, digest); err != nil {
-			return nil, err
-		}
-	}
-	if nv.Digest != want {
-		return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, gen)
-	}
-	return nv, nil
+	return nil, nil
 }
 
 // fetchGens applies to v every generation after its own, and returns how
-// many there were.
+// many there were. A generation read counts only if no checkpoint is
+// past it afterwards: when the next one is missing, or doesn't follow,
+// and a checkpoint newer than v exists, v becomes that checkpoint's
+// state and the reading goes on from there.
 func fetchGens(ctx context.Context, r remote.Remote, v *remoteView) (int, error) {
 	n := 0
-	for {
+	for jumps := 0; ; {
 		g, digest, err := readGen(ctx, r, v.Gen+1)
 		if err != nil {
 			return n, err
 		}
-		if g == nil {
-			return n, nil
+		var aerr error
+		if g != nil {
+			if aerr = v.apply(g, digest); aerr == nil {
+				n++
+				continue
+			}
 		}
-		if err := v.apply(g, digest); err != nil {
+		k, err := newestCheckpoint(ctx, r)
+		if err != nil {
 			return n, err
 		}
-		n++
+		if k <= v.Gen {
+			if aerr != nil {
+				return n, aerr // damage
+			}
+			again, err := chainGoesOn(ctx, r, v)
+			if err != nil {
+				return n, err
+			}
+			if !again {
+				return n, nil // the end of the chain
+			}
+		}
+		if jumps++; jumps > maxRelist {
+			return n, fmt.Errorf("%w: its checkpoints kept changing; try again", ErrRemoteChanged)
+		}
+		if k <= v.Gen {
+			continue
+		}
+		cp, err := loadCheckpoint(ctx, r, k)
+		if err != nil {
+			return n, err
+		}
+		if cp == nil {
+			continue // replaced again: look once more
+		}
+		n += int(cp.State.Gen - v.Gen)
+		*v = *cp.State
 	}
+}
+
+// soundChain reads the newest checkpoint (nil without one) and checks
+// the chain a reader or a writer is about to trust. The newest
+// checkpoint is what a machine new to the remote starts from, so every
+// reader refuses a remote whose checkpoint isn't the one its generation
+// names, a cached view or not; and no generation after it may be
+// missing: a cached state or an interrupted push's intent mustn't carry
+// a machine over a gap a lost checkpoint left.
+func soundChain(ctx context.Context, r remote.Remote) (*checkpoint, error) {
+	for range maxRelist {
+		k, err := newestCheckpoint(ctx, r)
+		if err != nil {
+			return nil, err
+		}
+		var cp *checkpoint
+		if k > 0 {
+			if cp, err = loadCheckpoint(ctx, r, k); err != nil {
+				return nil, err
+			}
+			if cp == nil {
+				continue // a newer one replaced it
+			}
+		}
+		if again, err := checkChain(ctx, r, k); err != nil {
+			return nil, err
+		} else if again {
+			continue
+		}
+		return cp, nil
+	}
+	return nil, fmt.Errorf("%w: its checkpoints kept changing; try again", ErrRemoteChanged)
+}
+
+// checkChain checks that the remote holds every generation from the
+// newest checkpoint k (from the first without one) to the last one
+// listed: generations are created in order and removed only behind a
+// checkpoint, so a gap there means a checkpoint is lost. It reports
+// whether to look again (a newer checkpoint appeared meanwhile).
+func checkChain(ctx context.Context, r remote.Remote, k int64) (bool, error) {
+	keys, err := r.List(ctx, "gen")
+	if err != nil {
+		return false, err
+	}
+	have := map[int64]bool{}
+	var last int64
+	for _, key := range keys {
+		if n, ok := parseNumbered(key, "gen/"); ok {
+			have[n] = true
+			last = max(last, n)
+		}
+	}
+	for n := max(k, 1); n < last; n++ {
+		if have[n] {
+			continue
+		}
+		// A listing isn't a snapshot: one created while it ran may be
+		// left out though a later one is in.
+		if ok, err := r.Exists(ctx, genKey(n)); err != nil {
+			return false, err
+		} else if ok {
+			continue
+		}
+		k2, err := newestCheckpoint(ctx, r)
+		if err != nil {
+			return false, err
+		}
+		if k2 > k {
+			return true, nil
+		}
+		return false, fmt.Errorf("%w: generation %d exists, but generation %d doesn't and no checkpoint is past it: a checkpoint is lost", ErrRemoteChanged, last, n)
+	}
+	return false, nil
+}
+
+// chainGoesOn is asked when a reader at v found no generation after v's
+// and no checkpoint past it. Before a fence that is the chain's end.
+// Past one, generations are removed, so a missing one is the end only
+// if no later generation exists: with one, and still neither the next
+// generation nor a checkpoint past v, the checkpoint that replaced the
+// missing ones is lost, and reading v as the remote's state would roll
+// it back. It reports whether to read again.
+func chainGoesOn(ctx context.Context, r remote.Remote, v *remoteView) (bool, error) {
+	if v.Fence == 0 {
+		return false, nil
+	}
+	keys, err := r.List(ctx, "gen")
+	if err != nil {
+		return false, err
+	}
+	var later int64
+	for _, key := range keys {
+		if n, ok := parseNumbered(key, "gen/"); ok && n > v.Gen && (later == 0 || n < later) {
+			later = n
+		}
+	}
+	if later == 0 {
+		return false, nil
+	}
+	// Generations are created in order, and one is removed only behind
+	// a checkpoint: what was listed arrived since the read, or one of
+	// these explains it.
+	if later == v.Gen+1 {
+		return true, nil
+	}
+	if ok, err := r.Exists(ctx, genKey(v.Gen+1)); err != nil || ok {
+		return ok, err
+	}
+	k, err := newestCheckpoint(ctx, r)
+	if err != nil {
+		return false, err
+	}
+	if k > v.Gen {
+		return true, nil
+	}
+	return false, fmt.Errorf("%w: generation %d exists, but neither generation %d nor a checkpoint past it: a checkpoint is lost", ErrRemoteChanged, later, v.Gen+1)
 }
 
 // The local snapshot.

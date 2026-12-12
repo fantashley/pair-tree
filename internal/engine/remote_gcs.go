@@ -188,19 +188,17 @@ func (e *Engine) checkRestore(ctx context.Context, next *RemoteConfig, discard b
 		return err
 	}
 	journal := j != nil && j.Remote == name
-	read, digest := rec.readTo()
+	read, _ := rec.readTo()
 	switch {
 	case read > 0:
 		r, err := e.openRemote(ctx, next)
 		if err != nil {
 			return err
 		}
-		have, d, err := readGen(ctx, r, read)
-		if err != nil {
-			return err
-		}
-		if have == nil || d != digest {
+		if _, err := e.loadView(ctx, name, r, rec); errors.Is(err, ErrRemoteChanged) {
 			return fmt.Errorf("remote %s: %w: generation %d at %s isn't the one this machine read; nothing was saved: restore the endpoint it was reached through", name, ErrRemoteChanged, read, gcsEndpointName(next))
+		} else if err != nil {
+			return err
 		}
 	case journal:
 		return fmt.Errorf("remote %s: %w (an interrupted pull, no generation read)", name, ErrRestoreUnverified)

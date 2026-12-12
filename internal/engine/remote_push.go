@@ -349,7 +349,7 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 	if err := e.atStep("remote-push-intent"); err != nil {
 		return nil, err
 	}
-	created, err := r.PutIfAbsent(ctx, genKey(g.Gen), bytes.NewReader(data))
+	created, err := createGen(ctx, r, g.Gen, data)
 	if err != nil {
 		return nil, err
 	}
@@ -493,24 +493,24 @@ func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, r
 	} else if j != nil {
 		return nil, store.ErrPullPending
 	}
-	// The remote must be the one this machine last read.
-	if read > 0 {
-		have, digest, err := readGen(ctx, r, read)
-		if err != nil {
-			return nil, err
-		}
-		if have == nil || digest != readDigest {
-			return nil, fmt.Errorf("%w: generation %d isn't the one this machine read", ErrRemoteChanged, read)
-		}
+	// The remote must be the one this machine last read (loadView
+	// recognizes it, behind a checkpoint too).
+	view, err := e.loadView(ctx, name, r, rec)
+	if err != nil {
+		return nil, err
 	}
-	have, err := remote.ReadAll(ctx, r, genKey(g.Gen))
-	switch {
-	case errors.Is(err, remote.ErrNotFound):
+	fate, err := intentFate(ctx, r, &in)
+	if err != nil {
+		return nil, err
+	}
+	switch fate {
+	case intentOpen:
 		// The objects are at their locations in the generation the
-		// push read: the receipt's.
-		view, err := e.loadView(ctx, name, r, rec)
-		if err != nil {
-			return nil, err
+		// push read: the receipt's. With the number still open no
+		// checkpoint is past the receipt's generation, so the view is
+		// at it.
+		if view.Gen != read {
+			return nil, fmt.Errorf("%w: generation %d is open, but a checkpoint is past it", ErrRemoteChanged, g.Gen)
 		}
 		ok, err := genComplete(ctx, r, &g, jobs, view.loc)
 		if err != nil {
@@ -521,16 +521,14 @@ func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, r
 			// push uploads them again.
 			return rec, e.removePushIntent(name)
 		}
-		created, err := r.PutIfAbsent(ctx, genKey(g.Gen), bytes.NewReader(in.Data))
+		created, err := createGen(ctx, r, g.Gen, in.Data)
 		if err != nil {
 			return nil, err
 		}
 		if !created {
 			return e.finishPush(ctx, name, r, rec, jobs) // someone raced: look again
 		}
-	case err != nil:
-		return nil, err
-	case !bytes.Equal(have, in.Data):
+	case intentLost:
 		// Another machine took the number: nothing was published.
 		return rec, e.removePushIntent(name)
 	}
@@ -540,6 +538,46 @@ func (e *Engine) finishPush(ctx context.Context, name string, r remote.Remote, r
 		return nil, err
 	}
 	return next, e.removePushIntent(name)
+}
+
+// What became of a push intent's generation number.
+const (
+	intentOpen = iota // nothing is there: it can still be created
+	intentWon         // the remote holds, or held, the intent's bytes there
+	intentLost        // another generation took the number
+)
+
+// intentFate reads the generation an intent was to create and says what
+// became of its number. Whatever it finds there (the intent's bytes,
+// others, nothing), it lists the checkpoints afterwards: one past the
+// number decides by its history, since an object there may be a stray
+// and nothing there a generation removed since. It first checks the
+// chain (soundChain): with a checkpoint lost, an empty number or other
+// bytes say nothing about a push that may have won.
+func intentFate(ctx context.Context, r remote.Remote, in *pushIntent) (int, error) {
+	if _, err := soundChain(ctx, r); err != nil {
+		return 0, err
+	}
+	have, err := remote.ReadAll(ctx, r, genKey(in.Gen))
+	if err != nil && !errors.Is(err, remote.ErrNotFound) {
+		return 0, err
+	}
+	found := err == nil
+	covered, won, err := coveredGen(ctx, r, in.Gen, sha(in.Data))
+	if err != nil {
+		return 0, err
+	}
+	switch {
+	case covered && won:
+		return intentWon, nil
+	case covered:
+		return intentLost, nil
+	case !found:
+		return intentOpen, nil
+	case bytes.Equal(have, in.Data):
+		return intentWon, nil
+	}
+	return intentLost, nil
 }
 
 // genComplete reports whether the remote holds every object g names, and

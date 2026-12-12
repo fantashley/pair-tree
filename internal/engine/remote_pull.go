@@ -463,6 +463,17 @@ func (e *Engine) pullFrom(ctx context.Context, name string, c *RemoteConfig, r r
 		for k := range db.behindSet(nv, rec) {
 			touched[k] = true
 		}
+		if read, _ := rec.readTo(); view.Gen > read {
+			// The receipt is behind a checkpoint, and the state it read
+			// isn't cached: what the generations between changed is
+			// unknown, so every object deleted here that the remote
+			// holds counts as changed (it is listed as skipped).
+			for k := range nv.Docs {
+				if _, agreed := rec.Agreed[k]; agreed && !db.has(k) {
+					touched[k] = true
+				}
+			}
+		}
 		if len(touched) == 0 {
 			if s, _ := newSettler(opts); len(s.specs) > 0 {
 				return nil, s.unused()

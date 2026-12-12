@@ -35,7 +35,7 @@ refuses, naming what diverged, and both histories stay as they were.
 See docs/DESIGN.md, "Remotes".`,
 	}
 	cmd.AddCommand(a.remoteAddCommand(), a.remoteListCommand(), a.remoteRemoveCommand(), a.remoteProjectsCommand(),
-		a.remoteCredentialsCommand(), a.remoteGCSCommand(), a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand(), a.remoteDeleteCommand(), a.remoteGCCommand(), a.remoteAutoCommand(), a.remoteAutoRunCommand())
+		a.remoteCredentialsCommand(), a.remoteGCSCommand(), a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand(), a.remoteDeleteCommand(), a.remoteGCCommand(), a.remoteCompactCommand(), a.remoteAutoCommand(), a.remoteAutoRunCommand())
 	return cmd
 }
 
@@ -1117,6 +1117,95 @@ collection".`,
 	cmd.Flags().DurationVar(&opts.Grace, "grace", engine.DefaultRemoteGCGrace, "keep a retired location this long after the generation that retired it")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "report what would be retired and removed, writing nothing on the remote")
 	cmd.Flags().IntVar(&opts.Jobs, "jobs", engine.DefaultRemoteJobs, "how many objects to download or remove at once")
+	return cmd
+}
+
+func (a *app) remoteCompactCommand() *cobra.Command {
+	var opts engine.RemoteCompactOptions
+	cmd := &cobra.Command{
+		Use:   "compact [NAME] [--grace DUR] [--dry-run] [--jobs N]",
+		Short: "Write a checkpoint of a remote's state and remove the generations behind it",
+		Long: `Write a checkpoint of the state of the remote NAME (the only remote if
+there is one), and remove the generations it replaces, so the remote's
+chain of generations stops growing and a machine reading it for the
+first time reads one object instead of every generation.
+
+compact holds no lock on the remote, and other machines push, pull,
+delete and collect meanwhile. The first compaction of a remote makes it
+unreadable to older versions of pair-tree, which stop at the
+generation it writes (the fence): upgrade every machine that uses the
+remote first. The generations up to the fence are kept for good.
+
+It also forgets the retirements remote gc recorded for the keys of
+deleted threads and worktrees, once they are older than --grace (24h
+by default).
+
+--dry-run lists what would be written and removed, writing nothing on
+the remote. On Google Cloud Storage compact needs permission to delete
+objects, as remote gc does. See docs/DESIGN.md, "Compacting the
+generations".`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if opts.Jobs < 1 {
+				return fmt.Errorf("--jobs must be at least 1")
+			}
+			if opts.Grace < 0 {
+				return fmt.Errorf("--grace can't be negative")
+			}
+			name, err := a.eng.RemoteName(optName(args))
+			if err != nil {
+				return err
+			}
+			res, err := a.eng.RemoteCompact(cmd.Context(), name, opts)
+			if err != nil {
+				return a.remoteError(err)
+			}
+			if a.json {
+				return a.printJSON(res)
+			}
+			if res.PushPending {
+				fmt.Fprintf(a.stdout, "an interrupted push is waiting: remote compact (not --dry-run) settles it first\n")
+			}
+			fmt.Fprintf(a.stdout, "%s at generation %d\n", name, res.Read)
+			wrote, removed := "wrote", "removed"
+			if res.DryRun {
+				wrote, removed = "would write", "would remove"
+			}
+			switch {
+			case res.Gen > 0:
+				fmt.Fprintf(a.stdout, "%s checkpoint %d (a new compaction generation)\n", wrote, res.Checkpoint)
+			case res.Written:
+				fmt.Fprintf(a.stdout, "%s checkpoint %d (finishing an interrupted compaction)\n", wrote, res.Checkpoint)
+			case res.Checkpoint > 0:
+				fmt.Fprintf(a.stdout, "checkpoint %d is the newest: nothing new to compact\n", res.Checkpoint)
+			default:
+				fmt.Fprintf(a.stdout, "nothing to compact\n")
+			}
+			if res.Gen > 0 && res.Fence == res.Gen {
+				fmt.Fprintf(a.stdout, "generation %d is the remote's fence: older versions of pair-tree no longer read it\n", res.Fence)
+			}
+			if res.Forgot > 0 {
+				fmt.Fprintf(a.stdout, "forgot the retirements of %d %s of deleted objects\n", res.Forgot, plural(res.Forgot, "key", "keys"))
+			}
+			if len(res.Deleted) > 0 {
+				gens := 0
+				for _, k := range res.Deleted {
+					if strings.HasPrefix(k, "gen/") {
+						gens++
+					}
+				}
+				fmt.Fprintf(a.stdout, "%s %d %s and %d %s\n", removed, gens, plural(gens, "generation", "generations"),
+					len(res.Deleted)-gens, plural(len(res.Deleted)-gens, "checkpoint", "checkpoints"))
+			}
+			for _, k := range res.Unknown {
+				fmt.Fprintf(a.stdout, "left alone: %s\n", k)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().DurationVar(&opts.Grace, "grace", engine.DefaultRemoteGCGrace, "forget the retirements of deleted objects' keys older than this")
+	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "report what would be written and removed, writing nothing on the remote")
+	cmd.Flags().IntVar(&opts.Jobs, "jobs", engine.DefaultRemoteJobs, "how many objects to remove at once")
 	return cmd
 }
 
