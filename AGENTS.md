@@ -1148,7 +1148,9 @@ commits":
   (`RawCommit{Parents, Author, Committer, Message}`, `Ident`),
   `IsPartialClone`, `IsAncestor`; `gitx.WithoutReplacements` also turns
   grafts off (`GIT_GRAFT_FILE` = `gitx.NoGraftFile`), and a Git that
-  names another non-empty grafts file refuses (#111). CLI `commit alias
+  names another grafts file refuses unless nothing or an empty regular
+  file is there (`graftFileProblem`, #111, #112; tested with a
+  wrapper `git` that drops the variable). CLI `commit alias
   --github PR [--all-rebased]`.
 
 jj checkouts (#18), `internal/engine/jj.go`; `internal/jjx`:

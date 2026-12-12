@@ -391,9 +391,20 @@ the consent is for that origin only.
 principal needs serviceusage.services.use on it), as a requester-pays
 bucket requires; --user-project "" stops.
 
-A flag left out keeps its setting. Nothing is sent to the remote. The
-remote stays the same bucket and prefix, but an automatic push and pull
-mapping does nothing until pair-tree remote auto is run again. Changing
+A flag left out keeps its setting. The settings are checked locally;
+the remote is contacted only in two cases, with authenticated requests.
+Restoring settings an older version lost (both flags in one command)
+first reads, through the restored settings, the format marker and the
+generation this machine last read, if it read one, and refuses them
+unless that generation is the same, digest for digest. And
+--discard-intent, when the endpoint changes or lost settings are
+restored while the remote has an interrupted push, settles that push
+(below) through the old endpoint, or for a restore through the restored
+settings: it reads the push's generation and records it as published if
+it is there, finishing the push as pair-tree remote push would (which
+can write that generation again, should it have gone meanwhile).
+Otherwise --discard-intent does nothing. The remote stays the same
+bucket and prefix, but an automatic push and pull mapping does nothing until pair-tree remote auto is run again. Changing
 the endpoint is refused while the remote has an interrupted push
 (settle it with pair-tree remote push or pull first, or pass
 --discard-intent: through the old endpoint, it is recorded if its

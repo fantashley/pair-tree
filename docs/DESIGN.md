@@ -5591,12 +5591,22 @@ library would bring in about a hundred.
   * `remote gcs NAME` with no flag prints the endpoint (with its
     consent) and the user project; a flag changes that setting, an
     omitted one keeps it, and an empty value (`--endpoint ""`) clears
-    it. It checks locally, sends nothing, and writes `remote.json`
-    under the remote's lock. `remote add` uses the settings for its
-    format read, occupancy check and format marker. `remote list`,
-    `remote status` and `remote gcs` show settings that aren't the
-    defaults (`endpoint`, `token_endpoint_consent`, `user_project` in
-    JSON). Folder remotes refuse all three flags.
+    it. It checks the settings locally and writes `remote.json` under
+    the remote's lock. It contacts the remote only in two cases, with
+    authenticated requests: restoring settings an older version lost
+    (below) reads, through the restored settings, the format marker
+    and the generation this machine last read, when it read one; and
+    `--discard-intent`, with a live push intent while the endpoint
+    changes or lost settings are restored, settles the intent (below)
+    through the old endpoint, or the restored settings for a restore:
+    it reads the intent's generation and, when it is there, records the
+    push as `remote push` would on finding it (which can publish the
+    generation again, should it have gone meanwhile). `remote add`
+    uses the settings for its format read, occupancy check and format
+    marker. `remote list`, `remote status` and `remote gcs` show
+    settings that aren't the defaults (`endpoint`,
+    `token_endpoint_consent`, `user_project` in JSON). Folder remotes
+    refuse all three flags.
   * **Identity**: the remote is still its bucket and prefix
     (`gs://BUCKET[/PREFIX]`, its location): the endpoint and billing
     project are how it is reached, so changing them keeps the receipt,
@@ -6521,9 +6531,12 @@ grafts (`GIT_GRAFT_FILE` names `/dev/null/grafts`, which can't exist),
 so a legacy `info/grafts` file can't change a commit's parents and make
 a squash look like a merge. Should `git rev-parse --git-path
 info/grafts` name another file anyway (a Git that doesn't honour the
-variable), a non-empty one there refuses (`git replace
---convert-graft-file` turns it into replacement refs, which are
-ignored).
+variable), only nothing there (or a missing folder above it) or an empty
+regular file is accepted, looked at without following a link; anything
+else refuses: a non-empty file holds grafts, and a FIFO, device or other
+special file reports no size while Git could read grafts through it or
+block opening it (`git replace --convert-graft-file` turns a grafts file
+into replacement refs, which are ignored).
 
 How it was merged is decided from the local commits, and each method
 needs positive evidence, since an alias takes precedence over the

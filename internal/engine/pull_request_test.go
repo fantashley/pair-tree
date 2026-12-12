@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/fantashley/pair-tree/internal/ghx"
 )
@@ -494,5 +497,134 @@ func TestAliasPullRequestIgnoresGrafts(t *testing.T) {
 	}
 	if res.Method != PRSquash || len(res.Aliases) != 1 || res.Aliases[0].Resolved != 2 {
 		t.Fatalf("result %+v", res)
+	}
+}
+
+// A Git that ignores GIT_GRAFT_FILE reads the repository's own grafts
+// file, so only nothing or an empty regular file there is accepted:
+// a special file reports no size, yet Git could read grafts through it
+// or block opening it.
+func TestGraftFileProblem(t *testing.T) {
+	dir := t.TempDir()
+	file := func(name string, data string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	empty := file("empty", "")
+	full := file("full", "a b\n")
+	fifo := filepath.Join(dir, "fifo")
+	if err := syscall.Mkfifo(fifo, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(empty, link); err != nil {
+		t.Fatal(err)
+	}
+	folder := filepath.Join(dir, "folder")
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		path, want string
+		holds      bool
+	}{
+		{filepath.Join(dir, "missing"), "", false},
+		{filepath.Join(dir, "missing", "grafts"), "", false},
+		{filepath.Join(empty, "grafts"), "", false}, // ENOTDIR: no grafts for Git either
+		{empty, "", false},
+		{full, "isn't empty", true},
+		{fifo, "a FIFO", false},
+		{link, "a symbolic link", false},
+		{folder, "a folder", false},
+		{"/dev/null", "a device", false},
+	} {
+		got, holds := graftFileProblem(c.path)
+		if c.want == "" && got != "" || !strings.Contains(got, c.want) || holds != c.holds {
+			t.Errorf("%s: %q, %v, want %q, %v", c.path, got, holds, c.want, c.holds)
+		}
+	}
+}
+
+// With a Git that ignores GIT_GRAFT_FILE, an empty grafts file is
+// accepted and a FIFO there refuses, without opening it.
+func TestAliasPullRequestGraftsFallback(t *testing.T) {
+	sc := newPRScene(t)
+	sc.r.Git("merge", "-q", "--squash", "topic")
+	squash := sc.r.Commit("work (#1)")
+	sc.merged(t, squash, sc.c1, sc.c2)
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	wrapper := "#!/bin/sh\nunset GIT_GRAFT_FILE\nexec " + shellQuote(realGit) + " \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(wrapper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	grafts := filepath.Join(sc.r.Dir, ".git", "info", "grafts")
+	if err := os.MkdirAll(filepath.Dir(grafts), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(grafts, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := sc.alias(PullRequestAliasOptions{}); err != nil || res.Method != PRSquash {
+		t.Fatalf("empty grafts file: %+v, %v", res, err)
+	}
+
+	if err := os.WriteFile(grafts, []byte(squash+" "+sc.upstream+" "+sc.c2+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sc.alias(PullRequestAliasOptions{}); !errors.Is(err, ErrUnsafeHistory) || !strings.Contains(err.Error(), "isn't empty") ||
+		!strings.Contains(err.Error(), "git replace --convert-graft-file") {
+		t.Errorf("grafts: %v", err)
+	}
+
+	if err := os.Remove(grafts); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(grafts, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Should anything open the FIFO to read, writers opened after a
+	// while let each reader go on, and the test fails instead of
+	// hanging.
+	done := make(chan struct{})
+	opened := make(chan bool, 1)
+	go func() {
+		was := false
+		wait := time.After(10 * time.Second)
+		for {
+			select {
+			case <-done:
+				opened <- was
+				return
+			case <-wait:
+				if f, err := os.OpenFile(grafts, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
+					f.Close()
+					was = true
+				}
+				wait = time.After(20 * time.Millisecond)
+			}
+		}
+	}()
+	sc.gh.calls = nil
+	_, err = sc.alias(PullRequestAliasOptions{})
+	close(done)
+	if <-opened {
+		t.Error("the grafts FIFO was opened")
+	}
+	// Converting would open the FIFO too: the advice is to remove it.
+	if !errors.Is(err, ErrUnsafeHistory) || !strings.Contains(err.Error(), "a FIFO") || !strings.Contains(err.Error(), "remove it") ||
+		strings.Contains(err.Error(), "convert-graft-file") {
+		t.Errorf("FIFO: %v", err)
+	}
+	if len(sc.gh.calls) != 0 {
+		t.Errorf("asked GitHub: %q", sc.gh.calls)
 	}
 }

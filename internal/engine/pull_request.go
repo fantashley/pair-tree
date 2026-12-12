@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/fantashley/pair-tree/internal/ghx"
@@ -205,12 +207,19 @@ func (e *Engine) AliasPullRequest(ctx context.Context, dir string, opts PullRequ
 		return nil, fmt.Errorf("%s: %w: the repository is shallow, and its cut history can make a merge look like a rewrite; run\n  git fetch --unshallow -- %s\nthen try again", name, ErrUnsafeHistory, remote)
 	}
 	// Grafts are off under ctx (GIT_GRAFT_FILE): a Git that names
-	// another grafts file didn't take that, so one there refuses.
+	// another grafts file didn't take that, so anything there but
+	// nothing or an empty regular file refuses.
 	if gp, err := repo.GitPath(ctx, "info/grafts"); err != nil {
 		return nil, err
 	} else if gp != gitx.NoGraftFile {
-		if fi, err := os.Stat(gp); err == nil && fi.Size() > 0 {
-			return nil, fmt.Errorf("%s: %w: the repository has a grafts file (%s) this Git won't turn off, and grafts change which commits are ancestors; convert it with\n  git replace --convert-graft-file\nthen try again", name, ErrUnsafeHistory, gp)
+		if why, holds := graftFileProblem(gp); why != "" {
+			// Only a regular file can be converted: git would open
+			// anything else too (and block on a FIFO).
+			fix := "remove it (or replace it with a regular file)"
+			if holds {
+				fix = "convert it into replacement refs, which are ignored, with\n  git replace --convert-graft-file\nor remove it"
+			}
+			return nil, fmt.Errorf("%s: %w: this Git won't turn grafts off, and the repository's grafts file (%s) %s (grafts change which commits are ancestors); %s, then try again", name, ErrUnsafeHistory, gp, why, fix)
 		}
 	}
 	if partial, err := repo.IsPartialClone(ctx); err != nil {
@@ -532,4 +541,44 @@ func squashSource(ctx context.Context, b *blamer, ps []string, head, m, parent s
 		return nil, err
 	}
 	return &aliasSource{base: bases[0], from: slices.Clone(ps), to: m, src: src}, nil
+}
+
+// graftFileProblem says why a grafts file a Git would read is unsafe, or
+// "" when there is none (nothing at the path, or a folder above it
+// missing or not a folder) or it is an empty regular file. Anything
+// else refuses: a non-empty file holds grafts, and a special file (a
+// FIFO, a device) reports no size while Git could read grafts through
+// it, or block opening it. The path isn't followed: a link refuses.
+// holds says the file is a non-empty regular file, which git replace
+// --convert-graft-file can convert.
+func graftFileProblem(path string) (why string, holds bool) {
+	fi, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+		return "", false
+	case err != nil:
+		return fmt.Sprintf("can't be checked (%v)", err), false
+	case !fi.Mode().IsRegular():
+		return fmt.Sprintf("isn't a regular file (%s)", fileKind(fi.Mode())), false
+	case fi.Size() > 0:
+		return "isn't empty", true
+	}
+	return "", false
+}
+
+// fileKind names a file mode's type, for a refusal.
+func fileKind(m fs.FileMode) string {
+	switch {
+	case m.IsDir():
+		return "a folder"
+	case m&fs.ModeSymlink != 0:
+		return "a symbolic link"
+	case m&fs.ModeNamedPipe != 0:
+		return "a FIFO"
+	case m&fs.ModeSocket != 0:
+		return "a socket"
+	case m&fs.ModeDevice != 0:
+		return "a device"
+	}
+	return "a special file"
 }
