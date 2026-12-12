@@ -37,6 +37,7 @@ the thread and turn of the conversation that asked for it
 * [Using the history](#using-the-history): [blame](#blame),
   [revert](#revert-a-thread), [fork](#fork-a-thread),
   [diff and merge](#diff-and-merge-worktrees)
+* [Browsing the history](#browsing-the-history)
 * [Safety](#safety)
 * [Status](#status)
 
@@ -674,6 +675,41 @@ wrote greet.py
 merged wt_hv9t9dygjotz (seq 1) into wt_ql6ed2i3mb5j at seq 6, base wt_ql6ed2i3mb5j (seq 4): 1 edit
 M greet.py
 ```
+
+## Browsing the history
+
+`pair-tree serve` shows the history in your browser: a project's files
+with a blame margin, and behind each run of lines the prompt that asked
+for it, the agent's reply and what else that turn changed.
+
+```console
+$ pair-tree serve
+http://127.0.0.1:40529/weH4nRszYNJtAsNhFzNjZnMogfWuUYW7GPv-CkZUsTQ/
+serving /home/you/.local/share/pairtree read-only; Ctrl-C stops it
+```
+
+Open the URL (or run `pair-tree serve --open`), pick a project, a
+worktree and a file:
+
+* **A file** has a margin that says who wrote each run of lines: an agent
+  (with its model), a person, or Git, for lines from before recording
+  began. Click a run and the turn behind it opens beside the code: the
+  prompt, the reply, and every file that turn changed, each with its
+  diff. The other lines of the same turn are marked in the file. A link
+  to a line (`…#L42`) opens the turn behind that line.
+* **A thread** is the conversation: each turn's prompt, reply and edits,
+  the edits made outside any turn, reverts and what they hid, forks and
+  handovers.
+* File and folder pages name one recorded state (`seq` in the URL), so a
+  link keeps showing what it showed while agents carry on working.
+
+The server only reads: it opens PairDB without being able to write to
+it, takes no lock an agent's hooks wait for, and makes no request to
+anywhere else. It listens on 127.0.0.1 only, on a free port (`--addr
+127.0.0.1:PORT` picks one), and every page needs the random token in the
+URL, which lasts until the server stops: treat the URL as a password
+while it runs. Not there yet: a worktree's timeline and its commits,
+files as of a Git commit, search, and syntax highlighting.
 
 ## Carrying history between machines: remotes
 

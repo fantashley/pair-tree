@@ -270,6 +270,9 @@ func (s *Store) lock(ctx context.Context, keys []LockKey) (*Locks, error) {
 }
 
 func (s *Store) lockOne(ctx context.Context, k LockKey) (*os.File, error) {
+	if err := s.writable(); err != nil {
+		return nil, err
+	}
 	p, err := s.lockPath(k)
 	if err != nil {
 		return nil, err
@@ -399,11 +402,16 @@ func (s *Store) acquireGuard(ctx context.Context) error {
 		s.guard.n++
 		return nil
 	}
-	p, err := s.guardPath()
-	if err != nil {
-		return err
+	var f *os.File
+	var err error
+	if s.readOnly {
+		f, err = s.readGuard(ctx)
+	} else {
+		var p string
+		if p, err = s.guardPath(); err == nil {
+			f, err = s.lockFile(ctx, p, GuardKey, syscall.LOCK_SH)
+		}
 	}
-	f, err := s.lockFile(ctx, p, GuardKey, syscall.LOCK_SH)
 	if err != nil {
 		return err
 	}
@@ -505,6 +513,9 @@ func (s *Store) LockExclusive(ctx context.Context, recovering bool) (*Locks, err
 }
 
 func (s *Store) lockExclusive(ctx context.Context, recovering bool) (*Locks, error) {
+	if err := s.writable(); err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -555,6 +566,9 @@ func (s *Store) LockRemote(ctx context.Context, name string) (func() error, erro
 // until the returned function releases it. Without wait it fails with
 // ErrLockBusy when another holds it.
 func (s *Store) lockOutside(ctx context.Context, p, id string, wait bool) (func() error, error) {
+	if err := s.writable(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return nil, err
 	}
@@ -648,6 +662,24 @@ func (s *Store) releaseGuard() error {
 	return errors.Join(errs...)
 }
 
+// readGuard takes the blob guard shared for a read-only handle: through
+// a descriptor opened read-only on the lock file, which it never
+// creates (ErrNeverWritten without one). flock needs no write access.
+func (s *Store) readGuard(ctx context.Context) (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(s.root, "locks", "gc", "gc.lock"), os.O_RDONLY, 0)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrNeverWritten
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := flock(ctx, f, syscall.LOCK_SH); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("locking %s: %w", GuardKey, err)
+	}
+	return f, nil
+}
+
 func (s *Store) guardPath() (string, error) {
 	p := filepath.Join(s.root, "locks", "gc", "gc.lock")
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -701,6 +733,9 @@ func (s *Store) LockGCExclusive(ctx context.Context) (*GCLock, error) {
 }
 
 func (s *Store) lockGCExclusive(ctx context.Context) (*GCLock, error) {
+	if err := s.writable(); err != nil {
+		return nil, err
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

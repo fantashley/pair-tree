@@ -447,3 +447,20 @@ func (r *Repo) TreeDiff(ctx context.Context, from, to string) ([]TreeChange, err
 	}
 	return out, nil
 }
+
+// CheckAttr returns the values of the attributes attrs for path, as
+// `git check-attr` reports them: "set", "unset", "unspecified" or the
+// value given. It reads attribute files and runs no filter.
+func (r *Repo) CheckAttr(ctx context.Context, path string, attrs ...string) (map[string]string, error) {
+	args := append([]string{"check-attr", "-z"}, attrs...)
+	out, err := run(ctx, r.Dir, append(args, "--", path)...)
+	if err != nil {
+		return nil, err
+	}
+	f := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
+	vals := map[string]string{}
+	for i := 0; i+2 < len(f); i += 3 {
+		vals[f[i+1]] = f[i+2]
+	}
+	return vals, nil
+}

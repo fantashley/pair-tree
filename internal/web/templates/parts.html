@@ -1,0 +1,100 @@
+{{define "who"}}<span class="who k-{{.Kind}}">{{.Name}}</span>{{if .Model}} <span class="model">{{.Model}}</span>{{end}}{{end}}
+
+{{define "when"}}{{if .Ago}}<time title="{{.Full}}">{{.Ago}}</time>{{end}}{{end}}
+
+{{define "link"}}{{if .URL}}<a href="{{.URL}}">{{.Text}}</a>{{else}}{{.Text}}{{end}}{{if .Note}} <span class="muted">({{.Note}})</span>{{end}}{{end}}
+
+{{define "message"}}
+{{if .Hidden}}<details class="hidden-msg"><summary><span class="label">{{.Label}}</span> {{template "who" .Who}} <span class="badge warn">hidden by a revert</span></summary>{{end}}
+<div class="msg k-{{.Who.Kind}}{{if .Hidden}} reverted{{end}}">
+  <div class="msg-head"><span class="label">{{.Label}}</span> {{template "who" .Who}} {{template "when" .When}}</div>
+  <div class="msg-text">{{.Text}}{{if .More}}<span class="muted">…</span>{{end}}</div>
+  {{if .More}}<div class="more">{{if .MoreURL}}<a href="{{.MoreURL}}">Show the whole message</a> {{end}}<span class="muted">({{.More}} more characters)</span></div>{{end}}
+</div>
+{{if .Hidden}}</details>{{end}}
+{{end}}
+
+{{define "edits"}}
+{{range .}}
+<div class="wt-edits">
+  <div class="wt-name">In {{template "link" .Worktree}}</div>
+  <ul class="edits">
+  {{range .Rows}}
+    <li>
+    {{if .DiffURL}}
+      <details class="lazy" data-src="{{.DiffURL}}" data-path="{{.Path}}">
+        <summary>{{template "editrow" .}}</summary>
+        <div class="lazy-body"><a href="{{.DiffURL}}">Show the diff</a></div>
+      </details>
+    {{else}}
+      <div class="edit-line">{{template "editrow" .}} <a class="small" href="{{.EditURL}}">the edit</a></div>
+    {{end}}
+    </li>
+  {{end}}
+  </ul>
+</div>
+{{end}}
+{{end}}
+
+{{define "editrow"}}<span class="op op-{{.Op}}">{{.Op}}</span> {{if .From}}<span class="path muted">{{.From}}</span> → {{end}}{{if .FileURL}}<a class="path" href="{{.FileURL}}">{{.Path}}</a>{{else}}<span class="path">{{.Path}}</span>{{end}}{{if gt .Count 1}} <span class="muted">{{.Count}} edits</span>{{end}} <span class="by">{{template "who" .Who}}</span>{{if .Guest}} <span class="badge">guest</span>{{end}}{{end}}
+
+{{define "turn"}}
+<article class="turn{{if .Hidden}} reverted{{end}}">
+  <div class="turn-head">
+    {{if .InThread}}<a class="turn-thread" href="{{.URL}}">Turn {{.Event}}</a>{{else}}<a class="turn-thread" href="{{.Thread.URL}}">{{.Thread.Text}}</a>
+    <span class="muted">turn {{.Event}}</span>{{end}}
+    {{if .Hidden}}<span class="badge warn">hidden by a revert</span>{{end}}
+    {{if and .URL (not .InThread)}}<a class="small" href="{{.URL}}">permalink</a>{{end}}
+  </div>
+  {{if .Missing}}
+    <p class="note">This conversation was deleted. The edits below still credit thread <code>{{.Thread.Text}}</code>, turn {{.Event}}.</p>
+  {{else}}
+    {{template "message" .Opening}}
+    {{range .Replies}}{{template "message" .}}{{end}}
+    {{if .NoReply}}<p class="note">No reply recorded.</p>{{end}}
+    {{range .Reports}}{{template "message" .}}{{end}}
+  {{end}}
+  <h3 class="changed">What this turn changed</h3>
+  {{if .NoEdits}}<p class="note">No edits recorded in this turn.</p>{{else}}{{template "edits" .Worktrees}}{{end}}
+</article>
+{{end}}
+
+{{define "diffs"}}
+{{range .}}
+<div class="diff">
+  <div class="diff-head"><span class="op">{{.Status}}</span> {{if .From}}<span class="path muted">{{.From}}</span> → {{end}}<span class="path">{{.Path}}</span> <span class="added">+{{.Added}}</span> <span class="removed">−{{.Removed}}</span></div>
+  {{if .Hunks}}
+  <table class="code diff-lines">
+  {{range .Hunks}}
+    <tr class="hunk"><td class="n"></td><td class="n"></td><td class="src">{{.Header}}</td></tr>
+    {{range .Lines}}<tr class="d-{{.Op}}"><td class="n">{{.Old}}</td><td class="n">{{.New}}</td><td class="src">{{.Text}}{{if .NoNewline}}<span class="muted"> (no newline at the end)</span>{{end}}</td></tr>
+    {{end}}
+  {{end}}
+  </table>
+  {{end}}
+  {{if .Note}}<p class="note">{{.Note}}</p>{{end}}
+</div>
+{{else}}
+<p class="note">Nothing to show.</p>
+{{end}}
+{{end}}
+
+{{define "threadrows"}}
+<table class="list">
+<thead><tr><th>Thread</th><th>Folders</th><th>Updated</th></tr></thead>
+<tbody>
+{{range .}}<tr><td><a href="{{.URL}}">{{.Title}}</a>{{if .Archived}} <span class="badge">archived</span>{{end}}</td><td class="muted path">{{.Folders}}</td><td>{{template "when" .Updated}}</td></tr>
+{{end}}
+</tbody>
+</table>
+{{end}}
+
+{{define "state"}}
+<div class="state">
+  <span>worktree <code>{{.Worktree}}</code> at record {{.Seq}}{{if .IsHead}} <span class="badge">latest</span>{{else}} of {{.Head}}{{end}}</span>
+  {{if .When.Ago}}<span class="muted">recorded {{template "when" .When}}</span>{{end}}
+  {{if .Owner}}<span>thread {{template "link" .Owner}}</span>{{end}}
+  {{if .Tombstone}}<span class="badge warn">kept for history only</span>{{end}}
+  {{if .LatestURL}}<a href="{{.LatestURL}}">go to the latest</a>{{end}}
+</div>
+{{end}}

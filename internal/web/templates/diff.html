@@ -1,0 +1,6 @@
+{{define "body"}}
+<p><a href="{{.Back.URL}}">← {{.Back.Text}}</a></p>
+{{if .Note}}<p class="note">{{.Note}}</p>{{end}}
+{{template "diffs" .Files}}
+{{end}}
+{{define "fragment"}}{{if .Note}}<p class="note">{{.Note}}</p>{{end}}{{template "diffs" .Files}}{{end}}

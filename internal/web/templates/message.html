@@ -1,0 +1,6 @@
+{{define "body"}}
+<h1>{{.Heading}}</h1>
+<p>{{.Text}}</p>
+{{if .Links}}<ul>{{range .Links}}<li><a href="{{.URL}}">{{.Text}}</a></li>{{end}}</ul>{{end}}
+{{end}}
+{{define "fragment"}}<p class="note">{{.Heading}}. {{.Text}}</p>{{end}}

@@ -2617,6 +2617,75 @@ Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
   stale writer, restricted remotes, descendants),
   `TestRemoteTombstoneCLI`.
 
+Web UI (#124), `internal/web` (`server.go`, `pages.go`, `render.go`,
+`templates/*.html`, `static/app.css`, `static/app.js`, all embedded);
+`internal/engine/history.go`, `turns.go`, `blame_state.go`; CLI
+`internal/cli/serve.go` (`serve [--addr 127.0.0.1:0] [--open]`);
+DESIGN.md, "Browsing the history":
+
+* store: `store.OpenReadOnly(root)` (creates nothing; `ReadOnly()`):
+  every write (`WriteJSON`/`WriteFile`/`RemoveFile`/`RemoveTree`, blob
+  puts, `Log.Append`/`Sync`/`Truncate`, every lock but the guard)
+  returns `ErrReadOnly`; `Lock(ctx)` with no keys takes the blob guard
+  shared through a read-only descriptor on the existing lock file
+  (`readGuard`; `ErrNeverWritten` when there is none), and still
+  refuses under a pull's or join's journal, recovering nothing. **A new
+  store write path must call `s.writable()`** (`TestOpenReadOnly`).
+* gitx: `gitx.ReadOnly(ctx)` makes every Git run under that context set
+  `GIT_OPTIONAL_LOCKS=0`, `GIT_NO_LAZY_FETCH=1`, `GIT_TERMINAL_PROMPT=0`.
+* engine: `e.BlameState(ctx, StateRef, path)` → `*BlameResult` for a
+  recorded state (no checkout; conflicts in disk form; `ErrNotFound`,
+  `ErrSubmodule`, `ErrBinary`), with `blamer.memIndex`: checked-out
+  commits are followed through `memoryCommitIndex(project)` (built from
+  the worktree logs' commit records), never `CommitIndex`.
+  `e.StateFiles(ref)` → the state's manifest and conflict disk entries.
+  With `memIndex`, `gitBlame` uses `blameFromBase` (the base commit's
+  own blame matched by a line diff), never `git blame --contents`,
+  which runs the path's clean filter (`TestBlameStateRunsNoFilter`).
+  `derivedEvent(evs, wt, seq)` is `blamer.event`'s rule, shared.
+  `decodeLogRecord(kind, raw)`.
+* `e.NewHistory()` → `*History`; `View(ctx)` → `*HistoryView`, an
+  in-memory index of every worktree's log, revalidated per call (the
+  last batch's ID and offsets: unchanged, extended, or read again):
+  `Worktrees`, `Worktree(id)`, `Head(wt)`, `BatchOf(wt, seq)`,
+  `Record(wt, seq)` (`Record{Seq, Batch, Edit, Merge, Commit}`),
+  `BatchRecords`, `Threads(wt)`, `GroupEdits([]TurnEdit)` →
+  `[]EditGroup` (a turn's consecutive edits at a path by one author
+  fold into one while nothing else wrote it; `SingleEdits` folds
+  nothing), `Warnings`. `e.DiffEntries(ctx, path, from, before, after,
+  maxBytes)` → `[]FileDiff` (memory blobs; `ErrTooLarge`).
+  `v.ThreadHistory(id)` → `ThreadHistory{Thread (nil: deleted), Events,
+  Items []ThreadItem{Turn, Event, Unmatched, Hidden}, Outside, Orphans}`
+  with `Turn(seq)`, `OrphanTurn(seq)`, `HiddenEvent(seq)`; `ThreadTurn{Opening, Replies,
+  Reports, Hidden, Edits}`. A `system` message opens a turn only on
+  evidence (`prompt_id`, an edit's `event`, a report's `turn`); #125
+  would mark openings.
+* web: `web.Listen(addr)` (loopback IPv4 only), `web.NewToken()`,
+  `web.New(eng, addr, token)` (needs a read-only store) → `*Server`
+  (`URL()`, `HTTPServer()`, `ServeHTTP`: headers, method, Host, Origin,
+  token, then `route`). Limits are vars: `RequestTimeout`, `GuardWait`,
+  `MaxBlames`, `MaxBlameBytes`, `MaxLines`, `MaxMessage`. Handlers are
+  `request` methods in `pages.go` (`projects`, `project`, `threads`,
+  `tree`, `file`, `edit`, `turn`, `turnDiff`, `thread`); pages that read
+  blobs run inside `withGuard`, and `tree` and `file` wholly inside it
+  (`guarded`: the link's batch check and the state's read under one
+  hold); `render` buffers, and `?fragment=1`
+  renders a page's `fragment` template. **Pages have no inline script or
+  style** (the CSP forbids them: `TestAccess` checks), and every link
+  goes through `s.u(path, kv...)`, which adds the token. A new page: a
+  template in `templates/` listed in `parseTemplates`, a route, and a
+  line in `TestPagesRender` (its crawl follows every link).
+* Tests: `internal/web/web_test.go` (`newScene`: an agent's turns
+  through `hooks.RunEvent`, a person's sync, a fork, a revert; every
+  page, a crawl, PairDB and `.git` unchanged byte for byte; access
+  refusals; stale links; a deleted thread; gc holding the guard and a
+  pull journal → 503; serving while syncs run),
+  `internal/engine/history_test.go`, `TestOpenReadOnly`,
+  `TestServeCLI`.
+* To look at it: build a demo PairDB under a temporary `PAIRTREE_HOME`
+  (never the default) and run `pair-tree serve` there; against the
+  default PairDB it only reads.
+
 ## How to work
 
 * **Build and test:** `go vet ./... && go test -race -timeout 40m ./...`

@@ -1,0 +1,11 @@
+{{define "body"}}
+{{template "state" .State}}
+{{if .Empty}}<p class="note">This state has no files.</p>{{else}}
+<table class="list tree">
+<tbody>
+{{range .Entries}}<tr><td class="kind kind-{{.Kind}}">{{.Kind}}</td><td><a class="path" href="{{.URL}}">{{.Name}}{{if eq .Kind "dir"}}/{{end}}</a></td></tr>
+{{end}}
+</tbody>
+</table>
+{{end}}
+{{end}}

@@ -99,22 +99,9 @@ func (e *Engine) readWorktreeLog(id string) (*worktreeLog, error) {
 			if h.Seq != int64(len(lg.recs))+1 {
 				return fmt.Errorf("worktree %s: record %d follows record %d", id, h.Seq, len(lg.recs))
 			}
-			r := logRecord{kind: h.Kind}
-			var err error
-			switch h.Kind {
-			case KindEdit:
-				r.edit = &Edit{}
-				err = json.Unmarshal(raw, r.edit)
-			case KindMerge:
-				r.merge = &MergeRecord{}
-				if err = json.Unmarshal(raw, r.merge); err == nil {
-					lg.mergeSrc[r.merge.Batch] = r.merge.Src
-				}
-			case KindCommit:
-				r.commit = &CommitRecord{}
-				err = json.Unmarshal(raw, r.commit)
-			default:
-				err = fmt.Errorf("unknown kind %q", h.Kind)
+			r, err := decodeLogRecord(h.Kind, raw)
+			if r.merge != nil {
+				lg.mergeSrc[r.merge.Batch] = r.merge.Src
 			}
 			if err != nil {
 				return fmt.Errorf("worktree %s, record %d: %w", id, h.Seq, err)
@@ -128,6 +115,29 @@ func (e *Engine) readWorktreeLog(id string) (*worktreeLog, error) {
 		return nil, err
 	}
 	return lg, nil
+}
+
+// decodeLogRecord decodes one record of edits.jsonl of the given kind.
+func decodeLogRecord(kind string, raw json.RawMessage) (logRecord, error) {
+	r := logRecord{kind: kind}
+	var err error
+	switch kind {
+	case KindEdit:
+		r.edit = &Edit{}
+		err = json.Unmarshal(raw, r.edit)
+	case KindMerge:
+		r.merge = &MergeRecord{}
+		err = json.Unmarshal(raw, r.merge)
+	case KindCommit:
+		r.commit = &CommitRecord{}
+		err = json.Unmarshal(raw, r.commit)
+	default:
+		err = fmt.Errorf("unknown kind %q", kind)
+	}
+	if err != nil {
+		return logRecord{kind: kind}, err
+	}
+	return r, nil
 }
 
 // recordCommits writes a commit record for each commit the checkout's

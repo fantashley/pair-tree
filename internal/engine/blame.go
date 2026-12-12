@@ -182,6 +182,10 @@ type blamer struct {
 	// whose they are.
 	idxTried bool
 	project  string
+	// memIndex makes the commit index in memory from the worktrees'
+	// logs (memoryCommitIndex) instead of catching up the project's,
+	// which writes: for BlameState.
+	memIndex bool
 }
 
 func (e *Engine) newBlamer(ctx context.Context) *blamer {
@@ -732,6 +736,13 @@ func (b *blamer) event(ed *Edit, wt string) *int64 {
 		}
 		b.events[thread] = evs
 	}
+	return derivedEvent(evs, wt, seq)
+}
+
+// derivedEvent is the turn of record seq of worktree wt, for an edit
+// that doesn't record its own, from its thread's events evs: see
+// blamer.event.
+func derivedEvent(evs []Event, wt string, seq int64) *int64 {
 	var at *int64
 	for i := range evs {
 		ev := &evs[i]
@@ -1428,7 +1439,12 @@ func (b *blamer) gitBlame(o *lineOrigin, repo *gitx.Repo) ([]gitx.BlameLine, err
 		b.warn("no repository holds %s, the base commit of %s: git-only lines are shown without their commits", shortCommit(base), o.wt)
 		return nil, nil
 	}
-	gl, err := repo.Blame(b.ctx, base, o.path, data)
+	var gl []gitx.BlameLine
+	if b.memIndex {
+		gl, err = b.blameFromBase(repo, base, o.path, data)
+	} else {
+		gl, err = repo.Blame(b.ctx, base, o.path, data)
+	}
 	if err != nil {
 		if b.ctx.Err() != nil {
 			return nil, b.ctx.Err()
@@ -1474,7 +1490,12 @@ func (b *blamer) checkoutLines(lg *worktreeLog, ed *Edit, hash string, lines []s
 			project = lg.w.Project
 		}
 		if _, err := b.e.Project(project); err == nil {
-			if b.idx, err = b.e.CommitIndex(b.ctx, project); err != nil {
+			if b.memIndex {
+				b.idx, err = b.memoryCommitIndex(project)
+			} else {
+				b.idx, err = b.e.CommitIndex(b.ctx, project)
+			}
+			if err != nil {
 				return nil, err
 			}
 			b.warnings = append(b.warnings, b.idx.Warnings...)

@@ -78,7 +78,20 @@ func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	if noReplace, _ := ctx.Value(noReplaceKey{}).(bool); noReplace {
 		cmd.Env = append(cmd.Env, "GIT_NO_REPLACE_OBJECTS=1", "GIT_GRAFT_FILE="+NoGraftFile)
 	}
+	if quiet, _ := ctx.Value(readOnlyKey{}).(bool); quiet {
+		cmd.Env = append(cmd.Env, "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0")
+	}
 	return cmd
+}
+
+type readOnlyKey struct{}
+
+// ReadOnly returns a context under which every git command this
+// package runs takes no optional lock (so it never refreshes a
+// repository's index) and fetches no missing object from a promisor
+// remote: for a reader that must change nothing and reach no network.
+func ReadOnly(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readOnlyKey{}, true)
 }
 
 type noReplaceKey struct{}
@@ -828,6 +841,19 @@ func (r *Repo) Config(ctx context.Context, key string) (string, bool, error) {
 		return "", false, err
 	}
 	return strings.TrimSuffix(string(out), "\n"), true, nil
+}
+
+// ConfigBool returns the value of key as Git reads a boolean (yes, on,
+// 1, True, ...). ok is false if it isn't set or isn't a boolean.
+func (r *Repo) ConfigBool(ctx context.Context, key string) (value, ok bool, err error) {
+	out, err := run(ctx, r.Dir, "config", "--type=bool", "--get", key)
+	if err != nil {
+		if exitCode(err) == 1 || exitCode(err) == 128 {
+			return false, false, nil
+		}
+		return false, false, err
+	}
+	return strings.TrimSpace(string(out)) == "true", true, nil
 }
 
 // UserConfig returns the value of key in the user's and the system's Git

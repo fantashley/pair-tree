@@ -1,0 +1,34 @@
+{{define "body"}}
+<h1>{{.Title}}{{if .Archived}} <span class="badge">archived</span>{{end}}</h1>
+<div class="thread-meta">
+  <span class="muted"><code>{{.ID}}</code></span>
+  {{if .Created.Ago}}<span class="muted">started {{template "when" .Created}}</span>{{end}}
+  {{if .Parent}}<span>forked from {{template "link" .Parent}}</span>{{end}}
+  {{range .Worktrees}}<span>owns {{template "link" .}}</span>{{end}}
+  {{range .Shares}}<span>works in {{template "link" .}} as a guest</span>{{end}}
+</div>
+{{if .Forks}}<div class="thread-meta"><span>Forks:</span>{{range .Forks}}<span>{{template "link" .}}</span>{{end}}</div>{{end}}
+{{if .Missing}}<p class="note">This conversation was deleted. Edits that credit it are still recorded:</p>{{end}}
+{{if .Empty}}<p class="note">Nothing was said in this thread yet.</p>{{end}}
+<div class="timeline">
+{{range .Items}}
+  {{if .Hidden}}
+  <details class="hidden-item" id="e{{.Seq}}">
+    <summary><span class="badge warn">hidden by a revert</span> {{if .Turn}}turn {{.Seq}}: {{.Turn.Summary}}{{else}}event {{.Seq}}{{end}}</summary>
+    {{template "item" .}}
+  </details>
+  {{else}}
+  <div id="e{{.Seq}}">{{template "item" .}}</div>
+  {{end}}
+{{end}}
+</div>
+{{if .Outside}}<h2>Edits outside any turn</h2>{{template "edits" .Outside}}{{end}}
+{{if .Orphans}}{{if not .Missing}}<h2>Edits whose turn isn't in the conversation</h2>{{end}}{{template "edits" .Orphans}}{{end}}
+{{end}}
+
+{{define "item"}}
+{{if .Turn}}{{template "turn" .Turn}}
+{{else if .Event}}<div class="loose{{if .Unmatched}} unmatched{{end}}">{{template "message" .Event}}</div>
+{{else}}<div class="event-line"><span class="muted">event {{.Seq}}</span> {{.Line}} {{range .Links}}{{template "link" .}} {{end}}{{template "when" .When}}</div>
+{{end}}
+{{end}}

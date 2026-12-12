@@ -1,0 +1,16 @@
+{{define "body"}}
+<h1>Projects</h1>
+<p class="lead">Every edit recorded here, by an agent or a person, with the conversation that caused it. Open a project, pick a file, and click a run of lines to see the prompt behind it.</p>
+{{if .Empty}}<p class="note">Nothing is recorded yet. Run <code>pair-tree adopt</code> in a repository to start.</p>{{end}}
+<div class="cards">
+{{range .Projects}}
+<section class="card">
+  <h2><a href="{{.URL}}">{{.Name}}</a></h2>
+  <div class="muted path">{{.Root}}</div>
+  {{if .Identity}}<div class="muted path">{{.Identity}}</div>{{end}}
+  <div class="muted">{{.Worktrees}} worktree{{if ne .Worktrees 1}}s{{end}}{{if .Note}} · {{.Note}}{{end}}</div>
+  {{if .Threads}}<ul class="recent">{{range .Threads}}<li><a href="{{.URL}}">{{.Title}}</a> <span class="muted">{{template "when" .Updated}}</span></li>{{end}}</ul>{{end}}
+</section>
+{{end}}
+</div>
+{{end}}

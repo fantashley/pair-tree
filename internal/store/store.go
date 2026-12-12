@@ -39,6 +39,43 @@ type Store struct {
 	// joining is set while this handle runs a project join: its locks
 	// pass the join journal's gate (SetJoining).
 	joining atomic.Bool
+	// readOnly marks a handle from OpenReadOnly: every write refuses.
+	readOnly bool
+}
+
+// ErrReadOnly is returned by every operation that would change PairDB
+// through a handle OpenReadOnly gave.
+var ErrReadOnly = errors.New("PairDB is open read-only")
+
+// ErrNeverWritten is returned, by a read-only handle, for the blob
+// guard of a PairDB whose guard's lock file doesn't exist: nothing has
+// ever taken a lock there, so it holds no history.
+var ErrNeverWritten = errors.New("PairDB holds no history yet")
+
+// OpenReadOnly opens the PairDB folder at root as OpenExisting does,
+// for a reader that must never change it: writes of documents, blobs
+// and logs, and every lock but the shared blob guard, fail with
+// ErrReadOnly. Lock (with no keys) takes the guard through a
+// descriptor opened read-only on its existing lock file, creating
+// nothing; without that file it fails with ErrNeverWritten.
+func OpenReadOnly(root string) (*Store, error) {
+	s, err := OpenExisting(root)
+	if err != nil {
+		return nil, err
+	}
+	s.readOnly = true
+	return s, nil
+}
+
+// ReadOnly says whether the handle is from OpenReadOnly.
+func (s *Store) ReadOnly() bool { return s.readOnly }
+
+// writable returns ErrReadOnly for a read-only handle.
+func (s *Store) writable() error {
+	if s.readOnly {
+		return ErrReadOnly
+	}
+	return nil
 }
 
 // PullRecovery is called when taking a lock set or the blob guard alone
@@ -215,6 +252,9 @@ func (s *Store) rel(p string) (string, error) {
 // folders that already exist too, because another process may have created
 // one and been interrupted before syncing it.
 func (s *Store) ensureDir(dir string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	r, err := s.rel(dir)
 	if err != nil {
 		return err

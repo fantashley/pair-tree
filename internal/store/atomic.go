@@ -112,6 +112,9 @@ func ReadJSON(path string, v any) error {
 // folder. A missing file is not an error, but the folder is still fsynced,
 // so a retry makes an interrupted removal durable.
 func (s *Store) RemoveFile(path string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	if _, err := s.rel(path); err != nil {
 		return err
 	}
@@ -134,6 +137,9 @@ func (s *Store) RemoveFile(path string) error {
 // finishes the job. A missing folder is not an error. The caller holds
 // the lock that guards dir, so no two calls work on the same name.
 func (s *Store) RemoveTree(dir string) error {
+	if err := s.writable(); err != nil {
+		return err
+	}
 	r, err := s.rel(dir)
 	if err != nil {
 		return err

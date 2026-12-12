@@ -7703,7 +7703,10 @@ pair-tree serve [--addr 127.0.0.1:0] [--open]
 It prints the URL, which contains the token (see [Access](#access)), and
 serves until interrupted. `--addr` picks the port (0: any free one); its
 host must be a loopback IPv4 address. `--open` also opens the URL in the
-person's browser (`xdg-open`, or `open` on macOS).
+person's browser (`xdg-open`, or `open` on macOS): the opener is given
+a private temporary file that redirects to the URL, removed soon after,
+so the token is in no process's arguments. The server is already
+answering when the opener starts, and doesn't wait for it.
 
 ### Pages
 
@@ -7730,14 +7733,20 @@ Every path is below `/<token>/`.
   page saying the history was replaced since the link was made, with a
   link to the worktree's head or the thread; a URL without `b` (typed by
   hand) is served as it reads now.
-* The file page groups its lines into runs of the same origin (the edit
-  that wrote them, or the Git commit of `git-only` lines). A run's gutter
+* The file page groups its lines into runs of the same origin: adjacent
+  lines of one turn (the same thread and event, whichever of the turn's
+  edits wrote them), else of one edit, else of one Git commit
+  (`git-only` lines). A run's gutter
   shows the author (an agent or a person, coloured apart; `unknown` and
-  `git-only` muted), the model when the edit recorded one, the thread's
-  title and the time. A run links to its turn, `/t/THREAD/turn/EVENT`
+  `git-only` muted), the model when the edit recorded one, the first
+  line of the turn's prompt (for a run with no turn, that it has none)
+  and the time; above the code a bar says how many lines agents, people
+  and Git account for. A run links to its turn, `/t/THREAD/turn/EVENT`
   (the origin edit's thread and event, which may be another worktree's:
   a fork's parent, a merge's source, a guest's thread); the script opens
-  it in the panel and marks every run of that turn in the file. A
+  it in the panel, with the turn's diff of this file unfolded, and marks
+  every run of that turn in the file; a URL with a line's fragment
+  (`#L42`) opens the turn behind that line. A
   recorded run with no turn (an edit outside any turn, an `unknown` or
   checked-out one) links to `/w/WT/edit/SEQ`, in the origin edit's
   worktree: the edit, its author, its batch's other edits and its diff.
@@ -7755,14 +7764,18 @@ Every path is below `/<token>/`.
   recorded"); background subagents' reports that name it (`turn`); and
   its edits, per worktree, each file a link to the file and its diff
   folded closed (`/t/THREAD/turn/EVENT/diff?wt=WT&seq=N`, loaded when
-  opened). With `?fragment=1` it is the same content without the page
+  opened; its link carries the edit's batch as `eb`, beside the turn's
+  `b`). With `?fragment=1` it is the same content without the page
   around it. For a thread that is gone the page says so and lists the
   edits that still credit that thread and event.
 * `/t/THREAD` is the conversation (`Visible` events; the turns reverts
-  hid are listed folded and marked): each turn as above, and between
+  hid are listed folded and marked, and so is a reply or a report a
+  revert hid in a turn whose prompt it kept): each turn as above, and between
   them the attach, detach, handover, revert and system events where they
   happened, the thread's parent (`parent`) and its forks, and the edits
-  recorded for the thread outside any turn.
+  recorded for the thread outside any turn, one by one (they may be
+  several people's). An edit is marked a guest's by what it recorded
+  (`guest`), never by who owns its worktree now.
 * `/threads` lists every thread, newest first (title, folders, updated,
   archived ones marked).
 
@@ -7785,8 +7798,8 @@ subagent reports, which go by their `turn`) after its opening and
 before the next opening, a revert, or a `system` message by an agent
 that isn't a known opening. A reply after such a message may answer it
 or the turn before, and nothing recorded says which: it is shown where
-it is in the conversation, labelled as a reply whose prompt wasn't
-recorded, and belongs to no turn. (Marking openings in new events would
+it is in the conversation, labelled as a reply that could not be
+matched to a prompt, and belongs to no turn. (Marking openings in new events would
 remove the guess; it changes what the hooks record and what remotes
 replicate, so it isn't part of this.)
 
@@ -7817,8 +7830,9 @@ miss a late subagent's. Each edit is diffed from its own `before` to its
 own `after` (a rename keeps its `from`), and edits of the turn at one
 path are shown as one diff while each one's `before` is the entry the
 one before left and no other record of the worktree's log wrote that
-path between them (so an agent's ten writes to a file read as one
-change); anything else starts a new diff.
+path between them, and both have the same author (so an agent's ten
+writes to a file read as one change); anything else starts a new diff.
+A change holding a version over 1 MiB isn't diffed: the page says so.
 
 ### Reading without writing
 
@@ -7835,6 +7849,9 @@ The server only reads, and what it reads may be changing under it:
   seconds for it (a gc, or a push or pull snapshotting, holds it
   exclusive), then answers 503 with a page saying to try again; while a
   pull's or a join's journal exists it says which command finishes it.
+  A tree or file page holds it from before it checks the link's batch
+  until it has read the state: only a holder of the guard, exclusive,
+  replaces records, so the state read is the one the link named.
   The guard is released before the response is written (pages are
   rendered into a buffer). It takes no object lock, so it never stands
   between an agent's hook and its sync; a hook's own lock sets take the
@@ -7851,7 +7868,13 @@ The server only reads, and what it reads may be changing under it:
   lines' commits and checked-out commits, with optional locks off and
   fetching of missing objects off (`GIT_OPTIONAL_LOCKS=0`,
   `GIT_NO_LAZY_FETCH=1`), and nothing else leaves the process: no
-  outside request, in the server or in its pages.
+  outside request, in the server or in its pages. It never hands Git a
+  file's contents to read as a working file (`git blame --contents`
+  would run the clean filter the repository configures for the path, a
+  command): `git-only` lines get their commits from the base commit's
+  own blame, matched to the state's lines by a line diff against the
+  commit's blob, a CRLF ending read as LF where the path's `text` and
+  `eol` attributes and `core.autocrlf` make Git read it so.
 * A request has 30 seconds, and at most four blames run at once.
 
 ### Access
@@ -7868,7 +7891,8 @@ Anything that can reach the port could read the history, so:
   (the address and port it is bound to, as the printed URL has them;
   `localhost:PORT` too when that address is `127.0.0.1`), so a page that rebinds its
   own name to 127.0.0.1 is refused (421); an `Origin`, when sent, must
-  be that same origin (403); only `GET` and `HEAD` are served (405).
+  be exactly `http://` and that request's `Host` (403: `localhost` and
+  the address are different origins); only `GET` and `HEAD` are served (405).
 * Every response says `Content-Security-Policy: default-src 'none';
   style-src 'self'; script-src 'self'; img-src 'self'; connect-src
   'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`,

@@ -1,0 +1,45 @@
+{{define "body"}}
+{{template "state" .State}}
+<div class="file-head">
+  <span class="path strong">{{.Path}}</span>
+  {{if .Target}}<span class="muted">a symbolic link to <code>{{.Target}}</code></span>{{end}}
+  {{if .Total}}<span class="muted">{{.Total}} lines</span>{{end}}
+  <a class="small" href="{{.TreeURL}}">its folder</a>
+</div>
+{{if .Note}}<p class="note">{{.Note}}</p>{{end}}
+{{if .Shares}}
+<div class="shares" title="Who wrote the lines of this file">
+  <div class="bar">{{range .Shares}}<span class="seg k-{{.Kind}} w{{.Percent}}"></span>{{end}}</div>
+  <div class="legend">{{range .Shares}}<span><i class="dot k-{{.Kind}}"></i>{{.Label}} {{.Percent}}% <span class="muted">({{.Lines}})</span></span>{{end}}</div>
+</div>
+<p class="hint">Click a run in the left margin to see the prompt that asked for it, the reply, and what else that turn changed.</p>
+{{end}}
+{{if eq .Kind "text"}}
+<div class="split">
+<div class="code-wrap">
+<table class="code blame">
+{{range .Runs}}
+<tbody class="run k-{{.Kind}}" data-key="{{.Key}}">
+{{$r := .}}
+{{range $i, $l := .Lines}}<tr id="L{{$l.N}}">{{if eq $i 0}}<td class="g">{{if $r.URL}}<a class="run-link" href="{{$r.URL}}"{{if $r.Panel}} data-panel="1"{{end}}>{{template "runlabel" $r}}</a>{{else}}<span class="run-link">{{template "runlabel" $r}}</span>{{end}}</td>{{else}}<td class="g"></td>{{end}}<td class="n"><a href="#L{{$l.N}}">{{$l.N}}</a></td><td class="src">{{$l.Text}}</td></tr>
+{{end}}
+</tbody>
+{{end}}
+</table>
+</div>
+<aside id="panel" class="panel" hidden>
+  <div class="panel-bar"><span class="muted">The turn behind these lines</span><button type="button" id="panel-close">Close</button></div>
+  <div id="panel-body"></div>
+</aside>
+</div>
+{{else if eq .Kind "plain"}}
+<div class="code-wrap">
+<table class="code">
+{{range .Lines}}<tr id="L{{.N}}"><td class="n">{{.N}}</td><td class="src">{{.Text}}</td></tr>
+{{end}}
+</table>
+</div>
+{{end}}
+{{end}}
+
+{{define "runlabel"}}<span class="who k-{{.Who.Kind}}">{{if .Who.Name}}{{.Who.Name}}{{else}}Git{{end}}</span>{{if .Who.Model}}<span class="model">{{.Who.Model}}</span>{{end}}<span class="run-title" title="{{.Title}}{{if .Note}} ({{.Note}}){{end}}">{{.Title}}{{if .Note}} <span class="muted">({{.Note}})</span>{{end}}</span><span class="run-when">{{template "when" .When}}</span>{{end}}

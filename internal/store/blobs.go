@@ -135,6 +135,9 @@ func (b *BlobBatch) Put(data []byte) (string, error) {
 		}
 		return hash, nil
 	}
+	if err := b.s.writable(); err != nil {
+		return "", err
+	}
 	if !b.held.HoldsIn(b.s, GuardKey) {
 		return "", ErrNoGuard
 	}
@@ -173,6 +176,9 @@ func (b *BlobBatch) Put(data []byte) (string, error) {
 func (b *BlobBatch) PutStaged(hash, path string) (bool, error) {
 	if b.mem != nil {
 		return false, errors.New("a memory batch can't take a staged blob")
+	}
+	if err := b.s.writable(); err != nil {
+		return false, err
 	}
 	if !b.held.HoldsIn(b.s, GuardKey) {
 		return false, ErrNoGuard
@@ -229,6 +235,9 @@ func (b *BlobBatch) Commit() error {
 	if len(b.shards) == 0 {
 		return nil
 	}
+	if err := b.s.writable(); err != nil {
+		return err
+	}
 	shards := slices.Sorted(maps.Keys(b.shards))
 	for _, d := range shards {
 		if err := SyncDir(d); err != nil {
@@ -245,6 +254,19 @@ func (b *BlobBatch) Commit() error {
 // GetBlob returns the contents of the blob named hash, checking them against
 // the hash.
 func (s *Store) GetBlob(hash string) ([]byte, error) {
+	return s.getBlob(hash, -1)
+}
+
+// ErrBlobTooLarge is a blob larger than a reader asked for.
+var ErrBlobTooLarge = errors.New("blob too large")
+
+// GetBlobMax is GetBlob for a blob of at most max bytes: it stops
+// reading a larger one at that size, with ErrBlobTooLarge.
+func (s *Store) GetBlobMax(hash string, max int) ([]byte, error) {
+	return s.getBlob(hash, max)
+}
+
+func (s *Store) getBlob(hash string, max int) ([]byte, error) {
 	p, err := s.blobPath(hash)
 	if err != nil {
 		return nil, err
@@ -262,9 +284,16 @@ func (s *Store) GetBlob(hash string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %s: %v", ErrBlobCorrupt, hash, err)
 	}
 	defer zr.Close()
-	data, err := io.ReadAll(zr)
+	var r io.Reader = zr
+	if max >= 0 {
+		r = io.LimitReader(zr, int64(max)+1)
+	}
+	data, err := io.ReadAll(r)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s: %v", ErrBlobCorrupt, hash, err)
+	}
+	if max >= 0 && len(data) > max {
+		return nil, fmt.Errorf("%w: %s is over %d bytes", ErrBlobTooLarge, hash, max)
 	}
 	if HashBytes(data) != hash {
 		return nil, fmt.Errorf("%w: %s: contents don't match", ErrBlobCorrupt, hash)

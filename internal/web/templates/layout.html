@@ -1,0 +1,27 @@
+{{define "layout"}}<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>{{.Title}} · Pairtree</title>
+<link rel="stylesheet" href="{{.CSS}}">
+<script src="{{.JS}}" defer></script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="{{.Home}}">Pairtree</a>
+  <nav class="crumbs">
+    <a href="{{.Home}}">Projects</a>
+    {{range .Crumbs}}<span class="sep">/</span>{{if .URL}}<a href="{{.URL}}">{{.Text}}</a>{{else}}<span class="here">{{.Text}}</span>{{end}}{{end}}
+  </nav>
+  <a class="all-threads" href="{{.Threads}}">Threads</a>
+</header>
+{{if .Warnings}}<ul class="warnings">{{range .Warnings}}<li>{{.}}</li>{{end}}</ul>{{end}}
+<main>
+{{template "body" .Body}}
+</main>
+<footer>Read-only. Served to this machine only.</footer>
+</body>
+</html>
+{{end}}

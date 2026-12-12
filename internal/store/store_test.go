@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func newStore(t *testing.T) *Store {
@@ -411,5 +412,139 @@ func TestRemoveTreeFinishesLeftover(t *testing.T) {
 	}
 	if ents, _ := os.ReadDir(filepath.Dir(dir)); len(ents) != 0 {
 		t.Errorf("left %v", ents)
+	}
+}
+
+// TestOpenReadOnly: a read-only handle reads, takes the blob guard
+// shared without creating its lock file, and refuses everything else.
+func TestOpenReadOnly(t *testing.T) {
+	dir := t.TempDir()
+	ro, err := OpenReadOnly(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := ro.Lock(ctx); !errors.Is(err, ErrNeverWritten) {
+		t.Errorf("the guard of an empty folder: %v", err)
+	}
+	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
+		t.Errorf("a read-only handle made %v", ents)
+	}
+	rw, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := rw.Lock(ctx, WorktreeLock("wt_aaaaaaaaaaaa"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := rw.PutBlob(held, []byte("data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := rw.WorktreeLog("wt_aaaaaaaaaaaa", "edits.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := log.Append(held, "b_1", []any{map[string]any{"seq": 1}}); err != nil {
+		t.Fatal(err)
+	}
+	doc := filepath.Join(dir, "worktrees", "wt_aaaaaaaaaaaa", "worktree.json")
+	if err := rw.WriteJSON(doc, map[string]string{"id": "x"}); err != nil {
+		t.Fatal(err)
+	}
+	held.Release()
+
+	// Reads work, under the guard taken through a read-only descriptor.
+	guard, err := ro.Lock(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nested, err := ro.Lock(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nested.Release()
+	if data, err := ro.GetBlob(hash); err != nil || string(data) != "data" {
+		t.Errorf("GetBlob: %q %v", data, err)
+	}
+	rlog, err := ro.WorktreeLog("wt_aaaaaaaaaaaa", "edits.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bs, err := rlog.ReadAll(); err != nil || len(bs) != 1 {
+		t.Errorf("ReadAll: %v %v", bs, err)
+	}
+	// While it is held shared, gc's exclusive hold waits.
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	if _, err := rw.LockGCExclusive(short); err == nil {
+		t.Error("the guard was taken exclusive under a reader's hold")
+	}
+	cancel()
+	// Every write refuses.
+	refused := func(name string, err error) {
+		t.Helper()
+		if !errors.Is(err, ErrReadOnly) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	refused("WriteJSON", ro.WriteJSON(doc, map[string]string{"id": "y"}))
+	refused("WriteFile", ro.WriteFile(doc, []byte("{}"), 0o644))
+	refused("RemoveFile", ro.RemoveFile(doc))
+	refused("RemoveTree", ro.RemoveTree(filepath.Dir(doc)))
+	_, err = ro.PutBlob(guard, []byte("more"))
+	refused("PutBlob", err)
+	_, err = ro.NewBlobBatch(guard).PutStaged(hash, doc)
+	refused("PutStaged", err)
+	_, err = rlog.Append(guard, "b_2", []any{map[string]any{"seq": 2}})
+	refused("Append", err)
+	refused("Truncate", rlog.Truncate(guard, 0))
+	refused("Sync", rlog.Sync(guard))
+	_, err = ro.Lock(ctx, WorktreeLock("wt_aaaaaaaaaaaa"))
+	refused("Lock", err)
+	_, err = ro.LockExclusive(ctx, false)
+	refused("LockExclusive", err)
+	_, err = ro.LockGCExclusive(ctx)
+	if !errors.Is(err, ErrReadOnly) && !errors.Is(err, ErrGuardHeld) {
+		t.Errorf("LockGCExclusive: %v", err)
+	}
+	_, err = ro.LockRemote(ctx, "origin")
+	refused("LockRemote", err)
+	_, err = ro.LockAuto(ctx)
+	refused("LockAuto", err)
+	guard.Release()
+	_, err = ro.LockGCExclusive(ctx)
+	refused("LockGCExclusive", err)
+	if data, _ := os.ReadFile(doc); !strings.Contains(string(data), `"x"`) {
+		t.Errorf("the document changed: %s", data)
+	}
+	// A pull's journal refuses the guard, and nothing recovers it.
+	if err := os.WriteFile(rw.PullPendingPath(), []byte("{}"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ro.Lock(ctx); !errors.Is(err, ErrPullPending) {
+		t.Errorf("the guard under a pull journal: %v", err)
+	}
+}
+
+func TestGetBlobMax(t *testing.T) {
+	s := newStore(t)
+	held, err := s.Lock(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	hash, err := s.PutBlob(held, bytes.Repeat([]byte("x"), 1000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := s.GetBlobMax(hash, 1000); err != nil || len(data) != 1000 {
+		t.Errorf("at the limit: %d %v", len(data), err)
+	}
+	if _, err := s.GetBlobMax(hash, 999); !errors.Is(err, ErrBlobTooLarge) {
+		t.Errorf("over the limit: %v", err)
+	}
+	if _, err := s.GetBlobMax(hash, 0); !errors.Is(err, ErrBlobTooLarge) {
+		t.Errorf("over a limit of none: %v", err)
 	}
 }

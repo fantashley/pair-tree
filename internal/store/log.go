@@ -561,6 +561,9 @@ func EncodeRecord(batch string, v any) ([]byte, error) {
 // merges into this batch. If the log is damaged in a way a crash can't
 // explain, it returns ErrLogCorrupt and changes nothing.
 func (l *Log) Append(held *Locks, batch string, records []any) (Batch, error) {
+	if err := l.s.writable(); err != nil {
+		return Batch{}, err
+	}
 	if !held.HoldsIn(l.s, l.lock) {
 		return Batch{}, fmt.Errorf("appending to %s: %w: %s", l.path, ErrLockNotHeld, l.lock)
 	}
@@ -666,6 +669,9 @@ var errStop = errors.New("stop")
 // it before that process fsynced it (if it died first); recovery calls
 // Sync, holding the log's lock, before acting on what it found.
 func (l *Log) Sync(held *Locks) error {
+	if err := l.s.writable(); err != nil {
+		return err
+	}
 	if !held.HoldsIn(l.s, l.lock) {
 		return fmt.Errorf("syncing %s: %w: %s", l.path, ErrLockNotHeld, l.lock)
 	}
@@ -755,6 +761,9 @@ func (l *Log) Last() (*Batch, error) {
 // batches or a torn append, is gone. An end that isn't a batch boundary
 // is refused, changing nothing. A missing log can only be cut to 0.
 func (l *Log) Truncate(held *Locks, end int64) error {
+	if err := l.s.writable(); err != nil {
+		return err
+	}
 	if !held.HoldsIn(l.s, l.lock) {
 		return fmt.Errorf("truncating %s: %w: %s", l.path, ErrLockNotHeld, l.lock)
 	}
