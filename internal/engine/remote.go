@@ -669,8 +669,25 @@ func (e *Engine) remoteFile(name, file string) (string, error) {
 	return filepath.Join(dir, file), nil
 }
 
-// Remote returns the configuration of the remote named name.
+// Remote returns the configuration of the remote named name. Its list
+// of projects is read through the redirects joins left (docs/DESIGN.md,
+// "Joining two projects"): a dropped project's ID stands for its
+// survivor.
 func (e *Engine) Remote(name string) (*RemoteConfig, error) {
+	c, err := e.remoteRaw(name)
+	if err != nil || len(c.Projects) == 0 {
+		return c, err
+	}
+	rs, err := e.redirects()
+	if err != nil {
+		return nil, err
+	}
+	c.Projects = rs.resolveList(c.Projects)
+	return c, nil
+}
+
+// remoteRaw returns the remote's configuration as remote.json holds it.
+func (e *Engine) remoteRaw(name string) (*RemoteConfig, error) {
 	p, err := e.remoteFile(name, remoteConfigFile)
 	if err != nil {
 		return nil, err
@@ -919,7 +936,21 @@ func (e *Engine) RemoteAddWith(ctx context.Context, name, target string, opts Re
 	} else if c, err = e.addFolder(ctx, name, target); err != nil {
 		return nil, err
 	}
-	c.Projects = projects
+	// The list is resolved through the redirects and saved holding the
+	// blob guard, which a join holds exclusive while it reads the lists:
+	// it sees this list, or this list sees its redirect.
+	if len(projects) > 0 {
+		guard, err := e.s.Lock(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer guard.Release()
+		rs, err := e.redirects()
+		if err != nil {
+			return nil, err
+		}
+		c.Projects = rs.resolveList(projects)
+	}
 	if err := e.saveRemote(c); err != nil {
 		return nil, err
 	}
@@ -1558,6 +1589,75 @@ type localDB struct {
 	worktrees map[string]*Worktree
 	projects  map[string]*Project
 	logs      map[string][]localBatch
+	// joined are the redirects joins left: scope and selections read a
+	// project ID through them (docs/DESIGN.md, "Joining two projects").
+	joined redirects
+}
+
+// projectOf returns the project the ID p leads to through the
+// redirects.
+func (db *localDB) projectOf(p string) string { return db.joined.resolve(p) }
+
+// droppedInto lists the projects the redirects lead to p, sorted.
+func (db *localDB) droppedInto(p string) []string {
+	var out []string
+	for id := range db.joined {
+		if id != p && db.projectOf(id) == p {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// returned lists the keys of the dropped projects that aren't here and
+// whose alias log on the remote holds a batch their redirect doesn't
+// list as consumed: an alias or unalias recorded elsewhere since the
+// join.
+func (db *localDB) returned(nv *remoteView) []string {
+	var out []string
+	for id, r := range db.joined {
+		k := projectKey(id)
+		if _, onRemote := nv.Docs[k]; !onRemote || db.projects[id] != nil {
+			continue
+		}
+		for _, b := range nv.Logs[aliasesKey(id)] {
+			if !slices.Contains(r.Aliases, b.ID) {
+				out = append(out, k)
+				break
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// refersProject returns the project key the worktree key k's remote
+// document refers to as project p: none ("") when p is a dropped
+// project whose survivor is here and the worktree is too, since this
+// machine's document, which names the survivor, decides.
+func (db *localDB) refersProject(k, p string) string {
+	if _, id, err := parseObjectKey(k); err == nil && db.keepsProject(id, p) {
+		return ""
+	}
+	return projectKey(p)
+}
+
+// keepsProject reports whether the worktree id here keeps its project
+// when a remote document names p for it: p is a dropped project and the
+// worktree is in the project p leads to, so a join here moved it. Every
+// document a pull writes for a worktree goes through keptProject.
+func (db *localDB) keepsProject(id, p string) bool {
+	w := db.worktrees[id]
+	return w != nil && p != w.Project && db.projectOf(p) == w.Project && db.projects[w.Project] != nil
+}
+
+// keptProject undoes, in the document w a pull is about to write for
+// the worktree id, a move back to the project a join dropped.
+func (db *localDB) keptProject(id string, w *Worktree) {
+	if db.keepsProject(id, w.Project) {
+		w.Project = db.worktrees[id].Project
+	}
 }
 
 // batchObject returns the remote object of a batch.
@@ -1638,6 +1738,10 @@ func (e *Engine) readLog(log *store.Log) ([]localBatch, error) {
 // logs.
 func (e *Engine) readLocal() (*localDB, error) {
 	db := &localDB{threads: map[string]*Thread{}, worktrees: map[string]*Worktree{}, projects: map[string]*Project{}, logs: map[string][]localBatch{}}
+	var err error
+	if db.joined, err = e.redirects(); err != nil {
+		return nil, err
+	}
 	threads, err := e.readThreads()
 	if err != nil {
 		return nil, err

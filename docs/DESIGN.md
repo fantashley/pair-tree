@@ -343,6 +343,9 @@ refuses the join.
    that differ, refuse the join before anything is written: the person
    first sets up the same mapping on both (`remote auto`), or turns it
    off (`remote auto --off`) and sets it up again after the join.
+   When a join is repeated, the survivor's mapping has covered both
+   since the first join (the dropped project came back without one),
+   and stays as it is.
 8. **The dropped project's folder** is removed, then the journal.
 
 Endpoints are kept by folder and hold a URL, not an ID: untouched. A

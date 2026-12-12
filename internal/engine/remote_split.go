@@ -357,7 +357,7 @@ func (e *Engine) planSplit(db *localDB, nv *remoteView, rec *receipt, strict boo
 		return sp, nil
 	}
 
-	sp.db = &localDB{threads: db.threads, worktrees: db.worktrees, projects: db.projects, logs: maps.Clone(db.logs)}
+	sp.db = &localDB{threads: db.threads, worktrees: db.worktrees, projects: db.projects, logs: maps.Clone(db.logs), joined: db.joined}
 	for k, c := range sp.keep {
 		if c == 0 {
 			delete(sp.db.logs, k)
@@ -1292,6 +1292,7 @@ func (sp *split) memberDoc(db *localDB, k string, rem doc) (json.RawMessage, err
 		if err := applyPortable(&w, rem, worktreeFields); err != nil {
 			return nil, err
 		}
+		db.keptProject(id, &w)
 		w.Checkouts = sp.stayed[id]
 		if len(w.Checkouts) == 0 {
 			w.Checkouts = nil

@@ -144,17 +144,21 @@ func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo, as adoptAs) (*A
 			if werr != nil && !errors.Is(werr, ErrNotFound) {
 				return nil, werr
 			}
-			switch {
+			// Both read through the redirects: a join since may have
+			// moved the project either names.
+			as.project = look.rs.resolve(as.project)
+			switch chosen := look.rs.resolve(intent.Project); {
 			case as.project == "":
-				as.project = intent.Project
-			case as.project != intent.Project && published:
+				as.project = chosen
+			case as.project != chosen && published:
 				return nil, fmt.Errorf("%s: an interrupted adopt of it chose project %s, not %s, and recorded worktree %s there: run pair-tree adopt --project %s to finish it", top, intent.Project, as.project, intent.Worktree, intent.Project)
 			}
 		}
 		// Checked before an intent records it, so a choice that isn't
 		// the folder's never sticks.
 		if as.project != "" {
-			if _, _, _, err := look.choose(as.project); err != nil {
+			// The project it leads to is what the intent records.
+			if as.project, _, _, err = look.choose(as.project); err != nil {
 				return nil, err
 			}
 		}
@@ -475,7 +479,7 @@ func (e *Engine) resumeAdopt(ctx context.Context, repo *gitx.Repo, intent adoptI
 	switch {
 	case w.Tombstone || w.Owner != owner || len(w.Checkouts) > 0 || w.PendingEvent != nil || w.Handover != nil || w.ReservedBy != "":
 		return false, fmt.Sprintf("worktree %s, from an interrupted adopt of %s, is in use elsewhere now; left as it is", w.ID, repo.Dir), nil
-	case !look.Member(w.Project) || project != "" && w.Project != project:
+	case !look.Member(w.Project) || project != "" && look.rs.resolve(w.Project) != look.rs.resolve(project):
 		return false, fmt.Sprintf("worktree %s, from an interrupted adopt of %s, belongs to another project now; left as it is", w.ID, repo.Dir), nil
 	}
 	return true, "", nil

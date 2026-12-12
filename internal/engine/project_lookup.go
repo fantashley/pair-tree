@@ -90,6 +90,10 @@ type ProjectLookup struct {
 	Ambiguous []string `json:"ambiguous,omitempty"`
 
 	exactID, canonID string
+	// rs are the redirects joins left: exactID and canonID are the
+	// projects the derived IDs lead to, and a project ID that leads to a
+	// member is one too.
+	rs redirects
 	// idents are the identity each candidate (or new ID) has, or is
 	// given when it has none (pulled without one).
 	idents map[string][2]string
@@ -118,16 +122,43 @@ func (e *Engine) lookupProject(root string, remotes []gitx.Remote) (*ProjectLook
 			}
 		}
 	}
+	rs, err := e.redirects()
+	if err != nil {
+		return nil, err
+	}
+	l.rs = rs
+	// derived returns the project the ID an identity gives leads to
+	// through the redirects, recording the identity a create gives it:
+	// the survivor's stored one, if it was redirected.
+	derived := func(kind, ident string) (string, error) {
+		id := ProjectID(kind, ident)
+		to := rs.resolve(id)
+		if to != id {
+			p, err := e.Project(to)
+			if err == nil {
+				l.idents[to] = [2]string{p.IdentityKind, p.Identity}
+				return to, nil
+			}
+			if !errors.Is(err, ErrNotFound) {
+				return "", err
+			}
+			// A redirect into a project that isn't here leads nowhere.
+		}
+		l.idents[id] = [2]string{kind, ident}
+		return id, nil
+	}
 	// An endpoint says what the spelling stands for here: the spelling
 	// itself, which another machine may have pointed elsewhere, is then
-	// no candidate.
+	// no candidate (redirected or not).
 	if l.Endpoint == nil {
-		l.exactID = ProjectID(kind, ident)
-		l.idents[l.exactID] = [2]string{kind, ident}
+		if l.exactID, err = derived(kind, ident); err != nil {
+			return nil, err
+		}
 	}
 	if l.Canonical != "" {
-		l.canonID = ProjectID(IdentityRemote, l.Canonical)
-		l.idents[l.canonID] = [2]string{IdentityRemote, l.Canonical}
+		if l.canonID, err = derived(IdentityRemote, l.Canonical); err != nil {
+			return nil, err
+		}
 	}
 	exists := func(id string) (bool, error) {
 		if id == "" {
@@ -165,6 +196,11 @@ func (e *Engine) lookupProject(root string, remotes []gitx.Remote) (*ProjectLook
 			if p.ID == l.exactID || p.ID == l.canonID || p.IdentityKind != IdentityRemote || p.Identity == "" {
 				continue
 			}
+			if rs[p.ID] != nil {
+				// A dropped project that came back: its survivor stands
+				// for it.
+				continue
+			}
 			if c, ok := gitx.CanonicalRemote(p.Identity); ok && c == l.Canonical {
 				equiv = append(equiv, p.ID)
 				l.idents[p.ID] = [2]string{p.IdentityKind, p.Identity}
@@ -193,7 +229,13 @@ func (e *Engine) lookupProject(root string, remotes []gitx.Remote) (*ProjectLook
 // Member reports whether the project id is this folder's repository: a
 // candidate, or the ID its identity (or canonical URL) gives.
 func (l *ProjectLookup) Member(id string) bool {
-	return id != "" && (id == l.exactID || id == l.canonID || slices.Contains(l.Candidates, id))
+	if id == "" {
+		return false
+	}
+	// A dropped project's ID (on a worktree pulled since) stands for
+	// its survivor.
+	id = l.rs.resolve(id)
+	return id == l.exactID || id == l.canonID || slices.Contains(l.Candidates, id)
 }
 
 // choose returns the project a create uses, with the identity it has or
@@ -204,7 +246,7 @@ func (l *ProjectLookup) choose(project string) (id, kind, ident string, err erro
 			return "", "", "", l.ambiguousError()
 		}
 		project = l.Project
-	} else if !l.Member(project) {
+	} else if project = l.rs.resolve(project); !l.Member(project) {
 		return "", "", "", fmt.Errorf("project %s %w (%s): its projects are %s", project, ErrNotCandidate, l.describe(), l.listMembers())
 	}
 	ki, ok := l.idents[project]
@@ -422,12 +464,17 @@ type ProjectDuplicate struct {
 	// Remote is the remote's project, Local the local one.
 	Remote    string `json:"remote"`
 	Local     string `json:"local"`
-	Canonical string `json:"canonical"`
+	Canonical string `json:"canonical,omitempty"`
+	// Joined is set when Remote was joined into Local here and is here
+	// again (a pull brought it back): the join is to be run again.
+	Joined bool `json:"joined,omitempty"`
 }
 
 // projectDuplicates returns the duplicates among the view's projects
 // (keys, project object keys; nil is every project the view has).
 func (e *Engine) projectDuplicates(view *remoteView, keys []string) ([]ProjectDuplicate, error) {
+	// Keys given are what a pull brings in: here once it is applied.
+	imported := keys != nil
 	if keys == nil {
 		for k := range view.Docs {
 			keys = append(keys, k)
@@ -435,9 +482,23 @@ func (e *Engine) projectDuplicates(view *remoteView, keys []string) ([]ProjectDu
 	}
 	var local map[string][]string
 	var out []ProjectDuplicate
+	rs, err := e.redirects()
+	if err != nil {
+		return nil, err
+	}
 	for _, k := range keys {
 		kind, id, err := parseObjectKey(k)
 		if err != nil || kind != objProject {
+			continue
+		}
+		if to := rs.resolve(id); to != id {
+			// A dropped project: a duplicate only while it is here
+			// again.
+			if _, err := e.Project(id); err == nil || imported && errors.Is(err, ErrNotFound) {
+				out = append(out, ProjectDuplicate{Remote: id, Local: to, Joined: true})
+			} else if !errors.Is(err, ErrNotFound) {
+				return nil, err
+			}
 			continue
 		}
 		d, ok := view.Docs[k]
@@ -455,7 +516,7 @@ func (e *Engine) projectDuplicates(view *remoteView, keys []string) ([]ProjectDu
 			}
 			local = map[string][]string{}
 			for _, p := range ps {
-				if p.IdentityKind != IdentityRemote {
+				if p.IdentityKind != IdentityRemote || rs[p.ID] != nil {
 					continue
 				}
 				if pc, ok := gitx.CanonicalRemote(p.Identity); ok {

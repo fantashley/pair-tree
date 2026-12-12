@@ -482,6 +482,7 @@ func autoSignature(ctx context.Context, repo *gitx.Repo, common string, m *AutoM
 // when there is work. A project without a mapping costs one missing-file
 // stat. It returns warnings to show: failures not reported yet.
 func (e *Engine) AutoDispatch(ctx context.Context, project, dir string) []string {
+	project = e.operationalProject(project)
 	p, err := e.autoPath(project, autoMappingFile)
 	if err != nil {
 		return nil
@@ -662,6 +663,7 @@ type AutoStatus struct {
 // ProjectAutoStatus returns the project's automatic push and pull, or
 // nil if it has no mapping. It writes nothing.
 func (e *Engine) ProjectAutoStatus(ctx context.Context, project string) (*AutoStatus, error) {
+	project = e.operationalProject(project)
 	m, err := e.AutoMappingOf(project)
 	if err != nil || m == nil {
 		return nil, err

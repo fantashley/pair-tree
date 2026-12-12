@@ -307,10 +307,10 @@ func remoteField(nv *remoteView, k, f string) string {
 // else the local one's.
 func projectOfWorktree(db *localDB, nv *remoteView, id string) string {
 	if p := remoteField(nv, worktreeKey(id), "project"); p != "" {
-		return p
+		return db.projectOf(p)
 	}
 	if w := db.worktrees[id]; w != nil {
-		return w.Project
+		return db.projectOf(w.Project)
 	}
 	return ""
 }
@@ -349,14 +349,24 @@ func selectRoots(db *localDB, nv *remoteView, idx *ownerIndex, sel PushSelection
 		root(projectKey(p))
 		rs.aliases[p] = true
 		rs.allowed[p] = true
+		// The projects joined into it that are here again, or come back
+		// with this pull, are its history under their own IDs: roots
+		// too, so their alias logs' references are followed.
+		back := db.returned(nv)
+		for _, d := range db.droppedInto(p) {
+			if dk := projectKey(d); db.projects[d] != nil || slices.Contains(back, dk) {
+				root(dk)
+				rs.aliases[d] = true
+			}
+		}
 		mine := map[string]bool{}
 		for _, id := range remoteWorktrees {
-			if remoteField(nv, worktreeKey(id), "project") == p {
+			if db.projectOf(remoteField(nv, worktreeKey(id), "project")) == p {
 				mine[id] = true
 			}
 		}
 		for id, w := range db.worktrees {
-			if w.Project == p {
+			if db.projectOf(w.Project) == p {
 				mine[id] = true
 			}
 		}
@@ -527,7 +537,7 @@ func (e *Engine) selectPull(db *localDB, nv *remoteView, rec *receipt, idx *owne
 		var crossing []string
 		for _, k := range rs.keys {
 			kind, id, _ := parseObjectKey(k)
-			p := id
+			p := db.projectOf(id)
 			if kind == objWorktree {
 				p = projectOfWorktree(db, nv, id)
 			}
@@ -855,8 +865,8 @@ func (s *pullSelector) followWorktree(k, id string) error {
 		if err := applyPortable(&w, d, worktreeFields); err != nil {
 			return fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
 		}
-		if w.Project != "" {
-			if err := s.refer(k, projectKey(w.Project), 0, refReplay, "the project of "+k); err != nil {
+		if pk := s.db.refersProject(k, w.Project); w.Project != "" && pk != "" {
+			if err := s.refer(k, pk, 0, refReplay, "the project of "+k); err != nil {
 				return err
 			}
 		}
@@ -1046,7 +1056,7 @@ func checkAllowed(j *pullJournal, db *localDB, nv *remoteView, allowed map[strin
 		}
 		switch kind {
 		case objProject:
-			if !allowed[id] {
+			if !allowed[db.projectOf(id)] {
 				out[k] = true
 			}
 		case objWorktree:

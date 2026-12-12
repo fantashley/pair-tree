@@ -407,6 +407,10 @@ func (s *Store) acquireGuard(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := s.checkJoinPending(); err != nil {
+		unlockClose(f)
+		return err
+	}
 	if err := s.checkPullPending(); err != nil {
 		unlockClose(f)
 		return err
@@ -432,6 +436,40 @@ func (s *Store) checkPullPending() error {
 		return nil
 	}
 	return err
+}
+
+// ErrJoinPending is wrapped by the error every lock returns while an
+// interrupted project join's journal exists: see docs/DESIGN.md,
+// "Joining two projects".
+var ErrJoinPending = errors.New("an interrupted project join must be finished first: run pair-tree project join")
+
+// checkJoinPending returns an error wrapping ErrJoinPending if a join's
+// journal exists and this handle isn't the one joining.
+func (s *Store) checkJoinPending() error {
+	if s.joining.Load() {
+		return nil
+	}
+	_, err := os.Lstat(s.JoinPendingPath())
+	if err == nil {
+		return fmt.Errorf("%w", ErrJoinPending)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// gated returns an outside lock just taken, unless a join's journal
+// exists: then it releases the lock and returns ErrJoinPending.
+func (s *Store) gated(unlock func() error, err error) (func() error, error) {
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkJoinPending(); err != nil {
+		unlock()
+		return nil, err
+	}
+	return unlock, nil
 }
 
 func unlockClose(f *os.File) error {
@@ -483,6 +521,10 @@ func (s *Store) lockExclusive(ctx context.Context, recovering bool) (*Locks, err
 	if err != nil {
 		return nil, err
 	}
+	if err := s.checkJoinPending(); err != nil {
+		unlockClose(f)
+		return nil, err
+	}
 	if !recovering {
 		if err := s.checkPullPending(); err != nil {
 			unlockClose(f)
@@ -505,7 +547,7 @@ func (s *Store) LockRemote(ctx context.Context, name string) (func() error, erro
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return nil, err
 	}
-	return s.lockOutside(ctx, p, "remote:"+name, true)
+	return s.gated(s.lockOutside(ctx, p, "remote:"+name, true))
 }
 
 // lockOutside takes the lock file at p, outside every lock set, waiting
@@ -555,13 +597,17 @@ var ErrLockBusy = errors.New("held by another process")
 // it. It is taken before any other lock. See docs/DESIGN.md, "Automatic
 // push and pull".
 func (s *Store) LockAuto(ctx context.Context) (func() error, error) {
+	return s.gated(s.lockAuto(ctx))
+}
+
+func (s *Store) lockAuto(ctx context.Context) (func() error, error) {
 	return s.lockOutside(ctx, filepath.Join(s.root, "locks", "auto.lock"), "auto", false)
 }
 
 // AutoRunning reports whether a worker holds the automatic worker's
 // lock, without keeping it.
 func (s *Store) AutoRunning(ctx context.Context) (bool, error) {
-	unlock, err := s.LockAuto(ctx)
+	unlock, err := s.lockAuto(ctx)
 	if errors.Is(err, ErrLockBusy) {
 		return true, nil
 	}
@@ -576,7 +622,7 @@ func (s *Store) AutoRunning(ctx context.Context) (bool, error) {
 // after the worker's lock or a remote's, never holding a lock set or the
 // blob guard.
 func (s *Store) LockAutoState(ctx context.Context) (func() error, error) {
-	return s.lockOutside(ctx, filepath.Join(s.root, "locks", "auto-state.lock"), "auto-state", true)
+	return s.gated(s.lockOutside(ctx, filepath.Join(s.root, "locks", "auto-state.lock"), "auto-state", true))
 }
 
 // releaseGuard ends a shared hold of the blob guard.
@@ -670,6 +716,10 @@ func (s *Store) lockGCExclusive(ctx context.Context) (*GCLock, error) {
 	}
 	f, err := s.lockFile(ctx, p, GuardKey, syscall.LOCK_EX)
 	if err != nil {
+		return nil, err
+	}
+	if err := s.checkJoinPending(); err != nil {
+		unlockClose(f)
 		return nil, err
 	}
 	if err := s.checkPullPending(); err != nil {

@@ -78,7 +78,7 @@ func newScope(c *RemoteConfig, db *localDB, nv *remoteView) *remoteScope {
 		db: db, nv: nv, owners: map[string][]string{}, optional: map[string]bool{}, lacking: map[string]bool{}, memo: map[string]scopeVerdict{}, memoProjs: map[string]map[string]bool{},
 	}
 	for _, p := range c.Projects {
-		s.projects[p] = true
+		s.projects[db.projectOf(p)] = true
 	}
 	for id, w := range db.worktrees {
 		if w.Owner != "" {
@@ -287,7 +287,7 @@ func (s *remoteScope) check(k string) (scopeVerdict, error) {
 	if err != nil {
 		return scopeVerdict{}, err
 	}
-	p := id
+	p := s.db.projectOf(id)
 	switch kind {
 	case objThread:
 		v, err := s.thread(id)
@@ -405,6 +405,13 @@ func (e *Engine) RemoteProjects(ctx context.Context, name string, opts RemotePro
 	if err != nil {
 		return nil, err
 	}
+	// A dropped project's ID stands for its survivor. A join holds this
+	// remote's lock throughout, so the redirects are settled here.
+	rs, err := e.redirects()
+	if err != nil {
+		return nil, err
+	}
+	list = rs.resolveList(list)
 	res := &RemoteProjectsResult{Remote: name, Projects: list}
 	if j, err := e.readJournal(); err != nil {
 		return nil, err
@@ -439,6 +446,14 @@ func (e *Engine) RemoteProjects(ctx context.Context, name string, opts RemotePro
 		if err := e.atStep("remote-projects-auto"); err != nil {
 			return nil, err
 		}
+	}
+	// Saved holding the blob guard, as every write of a list is.
+	if len(list) > 0 {
+		guard, err := e.s.Lock(ctx)
+		if err != nil {
+			return nil, err
+		}
+		defer guard.Release()
 	}
 	c.Projects = list
 	if err := e.saveRemote(c); err != nil {

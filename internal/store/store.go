@@ -36,6 +36,9 @@ type Store struct {
 	outside atomic.Int64
 	// recovery is the PullRecovery set by SetPullRecovery.
 	recovery atomic.Pointer[PullRecovery]
+	// joining is set while this handle runs a project join: its locks
+	// pass the join journal's gate (SetJoining).
+	joining atomic.Bool
 }
 
 // PullRecovery is called when taking a lock set or the blob guard alone
@@ -73,7 +76,7 @@ func DefaultHome() (string, error) {
 }
 
 // topDirs are PairDB's top-level folders.
-var topDirs = []string{"blobs", "projects", "threads", "worktrees", "checkouts", "sessions", "adopt", "workspaces", "claims", "locks", "remotes", "endpoints"}
+var topDirs = []string{"blobs", "projects", "threads", "worktrees", "checkouts", "sessions", "adopt", "workspaces", "claims", "locks", "remotes", "endpoints", "joined"}
 
 // Open opens the PairDB folder at root, creating it and its top-level
 // folders durably if they don't exist.
@@ -347,6 +350,24 @@ func (s *Store) RemoteDir(name string) (string, error) {
 	}
 	return filepath.Join(s.root, "remotes", name), nil
 }
+
+// JoinedPath returns joined/<id>.json, the redirect of a project ID a
+// join moved to another project (docs/DESIGN.md, "Joining two
+// projects").
+func (s *Store) JoinedPath(id string) (string, error) {
+	return s.objectPath(id, "joined", id+".json")
+}
+
+// JoinPendingPath returns the path of an unfinished project join's
+// journal. While it exists every lock fails with ErrJoinPending, except
+// for the handle running the join (SetJoining).
+func (s *Store) JoinPendingPath() string {
+	return filepath.Join(s.root, "join-pending.json")
+}
+
+// SetJoining says whether this handle is running a project join, whose
+// locks pass the gate of the join's journal.
+func (s *Store) SetJoining(on bool) { s.joining.Store(on) }
 
 // PullPendingPath returns the path of an unfinished remote pull's
 // journal. While it exists, taking the blob guard fails with

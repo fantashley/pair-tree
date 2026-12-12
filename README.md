@@ -734,6 +734,36 @@ the only project whose URL is the same repository. Where several are,
 chooses one. `remote pull` and `remote status` name a remote's project
 that is a local project's repository under another ID.
 
+**Joining two projects of one repository.** `pair-tree project list`
+shows the projects recorded here and which of them are one repository
+recorded twice; `project join` makes them one:
+
+```console
+$ pair-tree project join proj_9f31c0aa72de proj_2d4tn0xk8wqa --dry-run
+would join proj_9f31c0aa72de into proj_2d4tn0xk8wqa (their URLs have the same canonical form)
+worktrees moved: 3
+$ pair-tree project join proj_9f31c0aa72de proj_2d4tn0xk8wqa
+```
+
+Every worktree, commit record and commit alias of one moves under the
+other's ID; which one survives is computed (the project whose ID its
+URL's canonical form gives, else the one whose ID sorts first), so every
+machine joins the same way round. The two must have URLs with the same
+canonical form, or be connected by a clone's endpoint (`--clone DIR`,
+for the project an SSH alias made before it had one). Afterwards the
+dropped ID leads to the survivor: a clone with the old spelling finds
+it, and `--project` and `--only-project` given the old ID use it. A join
+refuses, changing nothing, when a restricted remote takes exactly one of
+the two (`remote projects`: allow both or neither first) or their
+automatic mappings aren't the same (`remote auto`). If a join is
+interrupted, nothing else is recorded until `pair-tree project join`
+(no arguments) has finished it.
+
+A join contacts no remote: the next push publishes the moved worktrees,
+and each other machine runs the same join. History another machine
+publishes under the old ID later brings that project back on a pull,
+which says so; run the join again.
+
 **Pushing part of your history.** `--all` publishes every thread and
 worktree. To publish only what a project, thread or worktree needs, so
 unrelated (private) threads stay on this machine, select it instead:

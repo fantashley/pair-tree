@@ -328,7 +328,7 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 	}
 	rootWorktree := func(id string) {
 		root(worktreeKey(id))
-		s.allowed[db.worktrees[id].Project] = true
+		s.allowed[db.projectOf(db.worktrees[id].Project)] = true
 	}
 	for _, p := range sel.Projects {
 		if db.projects[p] == nil {
@@ -341,9 +341,22 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 			s.pub.aliases[p] = true
 		}
 		s.allowed[p] = true
+		// A project joined into it that is here again is its history
+		// under another ID.
+		for _, d := range db.droppedInto(p) {
+			if db.projects[d] == nil {
+				continue
+			}
+			root(projectKey(d))
+			if left != nil && left.aliases[d] != "" {
+				omitted[aliasesKey(d)] = left.aliases[d]
+			} else {
+				s.pub.aliases[d] = true
+			}
+		}
 		mine := map[string]bool{}
 		for _, id := range slices.Sorted(mapsKeys(db.worktrees)) {
-			if w := db.worktrees[id]; w.Project == p && !w.Tombstone {
+			if w := db.worktrees[id]; db.projectOf(w.Project) == p && !w.Tombstone {
 				mine[id] = true
 				rootWorktree(id)
 				if w.Owner != "" && db.threads[w.Owner] != nil {
@@ -642,7 +655,7 @@ func (s *selector) refer(from, k string, pos int64, kind refKind, desc string) e
 	}
 	okind, id, _ := parseObjectKey(k)
 	if okind == objWorktree {
-		if p := s.db.worktrees[id].Project; !s.allowed[p] {
+		if p := s.db.projectOf(s.db.worktrees[id].Project); !s.allowed[p] {
 			if !s.crossed[k] {
 				s.crossed[k] = true
 				s.ref.Crossing = append(s.ref.Crossing, fmt.Sprintf("%s (project %s) ← %s ← %s", k, p, desc, s.pub.chain(from)))

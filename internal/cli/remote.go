@@ -611,6 +611,24 @@ func (a *app) selection(cmd *cobra.Command, op string, sel *engine.PushSelection
 // projectRef resolves --project's value: a project ID, or a folder in a
 // clone of the project.
 func (a *app) projectRef(cmd *cobra.Command, ref string) (string, error) {
+	id, err := a.rawProjectRef(cmd, ref)
+	if err != nil {
+		return "", err
+	}
+	// A project a join dropped stands for its survivor.
+	to, redirected, err := a.eng.ResolveProject(id)
+	if err != nil {
+		return "", err
+	}
+	if redirected {
+		a.diag("project %s was joined into %s: using %s", id, to, to)
+	}
+	return to, nil
+}
+
+// rawProjectRef resolves a project ID, taken as written, or a folder in
+// a clone of the project.
+func (a *app) rawProjectRef(cmd *cobra.Command, ref string) (string, error) {
 	if strings.HasPrefix(ref, "proj_") && !strings.ContainsAny(ref, `/\`) {
 		return ref, nil
 	}
@@ -934,7 +952,11 @@ func (a *app) remoteError(err error) error {
 // project's repository under another ID.
 func (a *app) printDuplicates(ds []engine.ProjectDuplicate) {
 	for _, d := range ds {
-		fmt.Fprintf(a.stdout, "project %s is %s, as local project %s is: choose one with --project (adopt, worktree create)\n", d.Remote, d.Canonical, d.Local)
+		if d.Joined {
+			fmt.Fprintf(a.stdout, "project %s was joined into %s here and is here again: run pair-tree project join %s %s\n", d.Remote, d.Local, d.Remote, d.Local)
+			continue
+		}
+		fmt.Fprintf(a.stdout, "project %s is %s, as local project %s is: choose one with --project (adopt, worktree create), or join them (pair-tree project join %[1]s %[3]s)\n", d.Remote, d.Canonical, d.Local)
 	}
 }
 

@@ -93,7 +93,9 @@ where each is exactly what was deleted and nothing kept needs it
 history kept objects refer to #110), and a remote's generations are
 compacted behind a checkpoint (`remote compact`, #109, done; running gc
 and compaction automatically #115, forgetting blob retirements and
-replacing the generations before a fence #116). **Never run `remote
+replacing the generations before a fence #116), and two projects of
+one repository are joined on one machine (`project join`, #106, done;
+it contacts no remote: publishing a join as such is #117). **Never run `remote
 delete`, `remote gc` or `remote compact` against the lead's real
 remotes** (the first compaction of a remote makes every older binary
 refuse it). The rest are
@@ -1156,6 +1158,66 @@ commits":
   file is there (`graftFileProblem`, #111, #112; tested with a
   wrapper `git` that drops the variable). CLI `commit alias
   --github PR [--all-rebased]`.
+
+Project joins (#106), `internal/engine/project_join.go`; store
+`JoinedPath`, `JoinPendingPath`, `ErrJoinPending`, `SetJoining`; CLI
+`internal/cli/project.go` (`project join [A B] [--clone DIR]
+[--dry-run]`, `project list`); DESIGN.md, "Joining two projects":
+
+* `e.JoinProjects(ctx, ProjectJoinOptions{A, B, Clone, DryRun})` →
+  `ProjectJoin{Dropped, Survivor, Evidence (canonical|clone|redirect),
+  Resumed, Worktrees, AliasBatches, AliasSkipped, Overlaps, Records,
+  Remotes []JoinRemote, Auto}`; both IDs empty finishes an interrupted
+  join (`ErrNoJoin`). `joinPair` decides eligibility and the survivor
+  (canonically identified, else the smaller ID; an existing redirect
+  fixes it); `ErrNotJoinable`, `ErrJoinRefused` (a restricted list with
+  exactly one of the two, a live push intent on a remote whose list
+  changes, one automatic mapping only or two that differ:
+  `sameMapping`). `planJoin` → `joinJournal` (`join-pending.json`: the
+  redirect, worktrees, alias batches `joinBatch{Source, Identity, New}`,
+  record files, lists before/after, the mapping), written before the
+  first change; `joinApply` (aliases under the survivor's project lock,
+  identity kept with `movedAlias`; redirect; worktrees and adopt and
+  workspace records through `setProjectField`; survivor's root and
+  commit index; lists), `joinAuto` (under `LockAutoState`, guard
+  released), `joinRemove` (the dropped folder, then the journal). Steps:
+  `join-journal`, `join-aliases`, `join-alias-append`, `join-redirect`,
+  `join-worktree` (each), `join-records`, `join-index`, `join-remotes`,
+  `join-auto`, `join-remove`, `join-clear`. Locks: `LockAuto`, every
+  remote's (`lockAllRemotes`), the guard exclusive.
+* **The gate:** while `join-pending.json` exists every lock set, the
+  guard alone, `LockRemote`, `LockAuto` and `LockAutoState` fail with
+  `store.ErrJoinPending` (`checkJoinPending`, `gated`), except on the
+  handle that joins (`SetJoining`); hooks deny tools with the advice.
+* **Redirects:** `joined/<id>.json` (`Redirect{ID, Into, IdentityKind,
+  Identity, Time, Aliases}`; `Aliases` = the dropped alias log's batch
+  IDs consumed), `e.redirects()` → `redirects` (`resolve`,
+  `resolveList`), `e.Redirects()`, `e.ResolveProject(id)`.
+  **Wherever a project ID is compared or looked up, read it through
+  them:** `lookupProject` (`derived`, `Member`, `choose`; a dropped
+  project that came back is no candidate), `e.Remote` (a list's
+  entries; `remoteRaw` is the file as written), `localDB.joined` /
+  `projectOf` (scope, push and pull selections, `projectOfWorktree`,
+  `checkAllowed`), the CLI's `projectRef` (`rawProjectRef` for `project
+  join`). A list is resolved and saved holding the blob guard
+  (`RemoteAddWith`, `RemoteProjects`).
+* Pull: `localDB.refersProject` (a worktree here whose remote document
+  still names the dropped project needs nothing), `localDB.returned`
+  (dropped projects whose remote alias log has batches the redirect
+  doesn't list: a whole pull, and a pull of the survivor's aliases,
+  import them again; a selection of the survivor takes them, and the
+  dropped projects here again, as roots: `localDB.droppedInto`);
+  `ProjectDuplicate.Joined`. `e.operationalProject(id)` (automatic
+  dispatch and status of a checkout still under a dropped ID use the
+  survivor's mapping). `e.ListProjects()` →
+  `ProjectList{Projects []ProjectInfo, Redirects, Joining}`.
+* Tests: `project_join_test.go` (`duplicate`: a machine with the old
+  spelling's project and the canonical one; `startIn`, `stepAt`; every
+  step interrupted and finished from another handle, survivors,
+  clone evidence, refusals, two machines on a folder remote and the GCS
+  fake with a restricted list, a dropped project coming back by an
+  alias and by a worktree), `TestProjectJoinCLI`,
+  `TestEventJoinPending`.
 
 jj checkouts (#18), `internal/engine/jj.go`; `internal/jjx`:
 
@@ -2403,7 +2465,8 @@ Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
 
 ## How to work
 
-* **Build and test:** `go vet ./... && go test -race ./...`. Tests build
+* **Build and test:** `go vet ./... && go test -race -timeout 40m ./...`
+  (the engine package alone passes Go's 10-minute default). Tests build
   temporary Git repositories and PairDB folders; never touch the real
   `$PAIRTREE_HOME`. Crash-recovery behaviour gets a test that interrupts
   each step.

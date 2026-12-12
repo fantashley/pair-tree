@@ -223,8 +223,19 @@ func (ad *Adapter) handle(ctx context.Context, eng *engine.Engine, ev *Event, op
 		return h.res, err
 	}
 	err = h.dispatch()
-	if err == nil || !errors.Is(err, store.ErrPullPending) {
+	if err == nil || !errors.Is(err, store.ErrPullPending) && !errors.Is(err, store.ErrJoinPending) {
 		h.autoDispatch()
+	}
+	if errors.Is(err, store.ErrJoinPending) {
+		// As for an interrupted pull: see docs/DESIGN.md, "Joining two
+		// projects".
+		msg := "Pairtree: an interrupted `pair-tree project join` must be finished before anything can be recorded: ask the person to run `pair-tree project join` in a terminal."
+		if ev.Event == EventToolStart {
+			h.res.Deny = msg
+		} else {
+			h.res.Warning = msg
+		}
+		return h.res, nil
 	}
 	if errors.Is(err, store.ErrPullPending) {
 		// Nothing can be recorded until the pull is finished, and

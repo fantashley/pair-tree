@@ -874,6 +874,27 @@ func TestEventPullPending(t *testing.T) {
 	e.mustEvent(map[string]any{"event": EventToolStart, "session": "s1", "call": "c2", "tool": "edit"})
 }
 
+// TestEventJoinPending: while an interrupted project join's journal
+// exists nothing can be recorded either.
+func TestEventJoinPending(t *testing.T) {
+	e := newEnv(t)
+	e.bindContract("s1")
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s1", "turn": "p1", "text": "go"})
+	if err := os.WriteFile(e.eng.Store().JoinPendingPath(), []byte(`{"dropped":"proj_a","survivor":"proj_b"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, _ := e.event(map[string]any{"event": EventToolStart, "session": "s1", "call": "c1", "tool": "edit"})
+	if !strings.Contains(res.Deny, "pair-tree project join") {
+		t.Fatalf("tool.start: %+v", res)
+	}
+	res, _ = e.event(map[string]any{"event": EventTurnEnd, "session": "s1", "turn": "p1", "text": "done"})
+	if !strings.Contains(res.Warning, "pair-tree project join") || res.Deny != "" {
+		t.Fatalf("turn.end: %+v", res)
+	}
+	os.Remove(e.eng.Store().JoinPendingPath())
+	e.mustEvent(map[string]any{"event": EventToolStart, "session": "s1", "call": "c2", "tool": "edit"})
+}
+
 // TestValidateRunningSubagents: running_subagents is turn.end's, and
 // names subagents.
 func TestValidateRunningSubagents(t *testing.T) {

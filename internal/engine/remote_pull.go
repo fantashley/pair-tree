@@ -463,6 +463,9 @@ func (e *Engine) pullFrom(ctx context.Context, name string, c *RemoteConfig, r r
 		for k := range db.behindSet(nv, rec) {
 			touched[k] = true
 		}
+		for _, k := range db.returned(nv) {
+			touched[k] = true
+		}
 		if read, _ := rec.readTo(); view.Gen > read {
 			// The receipt is behind a checkpoint, and the state it read
 			// isn't cached: what the generations between changed is
@@ -1024,7 +1027,7 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 				continue
 			}
 			kind, id, _ := parseObjectKey(k)
-			proj := id
+			proj := orig.projectOf(id)
 			if kind == objWorktree {
 				proj = projectOfWorktree(orig, nv, id)
 			}
@@ -1090,6 +1093,21 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 			needed[k] = pub.why[k].from != ""
 		}
 	}
+	// A dropped project comes back, document and alias log, when the
+	// remote's alias log for it holds a batch no join here consumed: a
+	// whole pull, and a pull of its survivor's aliases, check that
+	// (docs/DESIGN.md, "Joining two projects").
+	back := map[string]bool{}
+	for _, k := range db.returned(nv) {
+		_, id, _ := parseObjectKey(k)
+		if pub != nil && !pub.aliases[id] {
+			continue // a selection takes it as a root of its survivor's
+		}
+		back[k], needed[k] = true, true
+		if !touched[k] {
+			queue = append(queue, k)
+		}
+	}
 	if sp != nil {
 		queue = append(queue, slices.Sorted(mapsKeys(sp.forked))...)
 		queue = append(queue, slices.Sorted(mapsKeys(sp.follow))...)
@@ -1146,7 +1164,7 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 		// Logs: a project that comes in by reference brings its
 		// document only.
 		for _, lk := range logsOf(k) {
-			if pub != nil && kind == objProject && !pub.aliases[id] {
+			if pub != nil && kind == objProject && !pub.aliases[id] && !back[k] {
 				continue
 			}
 			rem, local := nv.Logs[lk], db.logs[lk]
@@ -1217,7 +1235,9 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 					refer(k, worktreeKey(w.ForkOrigin.Worktree))
 				}
 				if w.Project != "" {
-					refer(k, projectKey(w.Project))
+					if pk := db.refersProject(k, w.Project); pk != "" {
+						refer(k, pk)
+					}
 				}
 			}
 			srcs, err := stagedSources(dl, newBatches[k])
@@ -1416,8 +1436,12 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 			if w.Owner != "" && !keepsLocalOwner(k) && !exists(threadKey(w.Owner)) {
 				ref.Missing = append(ref.Missing, fmt.Sprintf("%s (the owner of %s)", w.Owner, id))
 			}
-			if w.Project != "" && !exists(projectKey(w.Project)) {
-				ref.Missing = append(ref.Missing, fmt.Sprintf("%s (the project of %s)", w.Project, id))
+			// A worktree here that a join moved keeps its project, whatever
+			// the remote's document still says.
+			if w.Project != "" {
+				if pk := db.refersProject(k, w.Project); pk != "" && !exists(pk) {
+					ref.Missing = append(ref.Missing, fmt.Sprintf("%s (the project of %s)", w.Project, id))
+				}
 			}
 		}
 		srcs, err := stagedSources(dl, newBatches[k])
@@ -1627,6 +1651,7 @@ func (db *localDB) updatedObject(k string, d doc) (json.RawMessage, error) {
 		if tomb {
 			w.Owner = owner
 		}
+		db.keptProject(id, &w)
 		return json.Marshal(&w)
 	case objThread:
 		t := *db.threads[id]
