@@ -262,9 +262,9 @@ func TestGCSCredentialsFile(t *testing.T) {
 		{"service account", serviceAccountCreds(t, tok), "tok-sa"},
 		{"impersonation", impersonatedCreds(ts.URL+"/", tok), "tok-imp"},
 	} {
-		s := gcsfake.New(t)
+		s := gcsfake.NewTLS(t)
 		s.Token = c.token
-		g, err := remote.OpenGCS(context.Background(), remote.GCSOptions{Bucket: testBucket, Endpoint: s.URL, Retry: fastRetry, CredentialsFile: writeCreds(t, c.v, 0o600)})
+		g, err := remote.OpenGCS(context.Background(), tlsFake(s, remote.GCSOptions{Bucket: testBucket, Retry: fastRetry, CredentialsFile: writeCreds(t, c.v, 0o600)}))
 		if err != nil {
 			t.Fatalf("%s: %v", c.name, err)
 		}
@@ -276,7 +276,7 @@ func TestGCSCredentialsFile(t *testing.T) {
 		}
 	}
 	// A file that fails its checks fails the open: no fallback.
-	if _, err := remote.OpenGCS(context.Background(), remote.GCSOptions{Bucket: testBucket, Endpoint: ts.URL, CredentialsFile: filepath.Join(t.TempDir(), "gone.json")}); !errors.Is(err, remote.ErrCredentialsFile) {
+	if _, err := remote.OpenGCS(context.Background(), remote.GCSOptions{Bucket: testBucket, CredentialsFile: filepath.Join(t.TempDir(), "gone.json")}); !errors.Is(err, remote.ErrCredentialsFile) {
 		t.Fatalf("a missing file: %v", err)
 	}
 	// A refused token request shows the status and OAuth error code, not
@@ -284,9 +284,9 @@ func TestGCSCredentialsFile(t *testing.T) {
 	ts.refuse = true
 	for i, v := range []any{userCreds(tok), impersonatedCreds(ts.URL+"/", tok), userCreds(tok)} {
 		ts.badCode = i == 2
-		s := gcsfake.New(t)
+		s := gcsfake.NewTLS(t)
 		p := writeCreds(t, v, 0o600)
-		g, err := remote.OpenGCS(context.Background(), remote.GCSOptions{Bucket: testBucket, Endpoint: s.URL, Retry: fastRetry, CredentialsFile: p})
+		g, err := remote.OpenGCS(context.Background(), tlsFake(s, remote.GCSOptions{Bucket: testBucket, Retry: fastRetry, CredentialsFile: p}))
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -1791,6 +1791,54 @@ DESIGN.md, "GCS backend":
   `gcscreds_test.go` (a fake token endpoint and IAM API, generated
   keys), `remote_creds_test.go` (`newCredsScene`: two buckets, two
   accounts), `TestRemoteCredentialsCLI`.
+* Endpoints and billing (#88), `internal/remote/gcs_endpoint.go`,
+  `internal/engine/remote_gcs.go`; CLI `remote gcs NAME [--endpoint
+  URL [--allow-token-to-endpoint]] [--user-project ID]
+  [--discard-intent]`, the same flags on `remote add`; DESIGN.md, "GCS
+  backend", Endpoint and billing project: `CanonicalGCSEndpoint`
+  (https origin, "" for the default), `IsGoogleEndpoint` (exactly
+  storage/www, `storage.L.rep`, `storage-N.p` under googleapis.com,
+  port 443), `CheckGCSEndpoint(endpoint, consent)` (`ErrEndpoint`,
+  `ErrEndpointNotAllowed`), `CheckUserProject`, `sameOrigin`.
+  `GCSOptions.TokenEndpointConsent`, `UserProject` (sent as
+  `userProject` by `g.query` on every built URL: `objectURL`,
+  `mediaURL`, `uploadURL`, list; never on session chunks),
+  `Transport` (the base under the token transport, tests). With
+  `Client` nil, `OpenGCS` checks the endpoint before loading
+  credentials; `tokenTransport.origin` refuses any request off it
+  (`errOffEndpoint`); `checkSession` wants an absolute same-origin
+  URL without userinfo or fragment and never quotes it; a named
+  endpoint (`GCS.download`) reads media through
+  `/download/storage/v1`. engine: `RemoteConfig.Endpoint`,
+  `TokenEndpointConsent`, `UserProject`; stored as kind `gcs2`
+  (`remoteKindGCS2`, `saveRemote`; every remote.json write goes
+  through it) when any is set, so older versions refuse the remote;
+  `Remote` reads `gcs2` back as `gcs`, marking one with no settings
+  `lost` (`ErrGCSSettingsLost` at open, until `remote gcs` sets
+  them; `SettingsLost()`; a restore needs both settings,
+  `ErrRestoreBoth`, and `checkRestore` finds the receipt's read
+  generation through them before saving, else `ErrRemoteChanged`; with
+  none read, unsettled work refuses, `ErrRestoreUnverified`, a push
+  intent unless `DiscardIntent`). `GCSSettings{Endpoint, UserProject *string,
+  AllowTokenToEndpoint, DiscardIntent}.apply`, `RemoteSetGCS` →
+  `GCSSettingsChanged{Config, Intent, Gen}` (an endpoint change
+  refuses under a pull journal, `ErrPullPendingHere`, or a live push
+  intent, `ErrPushIntentHere`, unless `DiscardIntent`, which runs
+  `settleIntent`, shared with `RemoteProjects`, through the old
+  endpoint); `RemoteAddOptions.Endpoint`, `AllowTokenToEndpoint`,
+  `UserProject`; `ErrNotGCSSettings`, `ErrConsentNeedsEndpoint`;
+  `requesterPaysAdvice` (`GCSError.Reason` `userProjectMissing`).
+  `AutoMapping.RemoteEndpoint` / `RemoteUserProject`, compared by
+  `AutoUsable`; `autoKind` records `gcs2` for a mapping made with
+  settings, so older workers never run it.
+  `RemoteStatusResult.Endpoint` / `TokenEndpointConsent` /
+  `UserProject`. gcsfake: `NewTLS`, `RequesterPays(bucket, project)`,
+  `Requests()` (`Request{Method, Host, Path, Query, Auth}`),
+  `RefusePlainMedia`, the `/download` media route, sessions on the
+  request's own origin. Tests: `gcs_endpoint_test.go` (`tlsFake`,
+  `asGoogle`: the fake under Google's names through a dialer),
+  `remote_gcs_settings_test.go` (`useGCSFakeSeen`, `diskKind`),
+  `TestRemoteGCSSettingsCLI`.
 * engine: `RemoteKindGCS`, `RemoteKindOf(target)`, `RemoteConfig.Bucket`
   / `Prefix` / `Location()`; `RemoteAdd` dispatches to `addFolder` /
   `addGCS` (`ErrRemoteOccupied`); `Engine.gcsOptions` (unexported) points

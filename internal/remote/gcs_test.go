@@ -311,11 +311,11 @@ func TestGCSTokenTimeout(t *testing.T) {
 	creds := filepath.Join(t.TempDir(), "adc.json")
 	os.WriteFile(creds, []byte(`{"type":"authorized_user","client_id":"id","client_secret":"secret","refresh_token":"token","token_uri":"`+stall.URL+`"}`), 0o600)
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", creds)
-	s := gcsfake.New(t)
+	s := gcsfake.NewTLS(t)
 	retry := fastRetry
 	retry.Attempt = 100 * time.Millisecond
 	retry.Attempts = 2
-	g, err := remote.OpenGCS(context.Background(), remote.GCSOptions{Bucket: testBucket, Endpoint: s.URL, Retry: retry})
+	g, err := remote.OpenGCS(context.Background(), tlsFake(s, remote.GCSOptions{Bucket: testBucket, Retry: retry}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -332,7 +332,7 @@ func TestGCSTokenTimeout(t *testing.T) {
 	// A call's context ending stops it waiting for the token at once,
 	// well before the token request's own timeout.
 	retry.Attempt = 3 * time.Second
-	g, err = remote.OpenGCS(context.Background(), remote.GCSOptions{Bucket: testBucket, Endpoint: s.URL, Retry: retry})
+	g, err = remote.OpenGCS(context.Background(), tlsFake(s, remote.GCSOptions{Bucket: testBucket, Retry: retry}))
 	if err != nil {
 		t.Fatal(err)
 	}

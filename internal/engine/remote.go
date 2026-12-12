@@ -36,6 +36,10 @@ const (
 	RemoteKindFolder = "folder"
 	// RemoteKindGCS is a Google Cloud Storage bucket, or a prefix in one.
 	RemoteKindGCS = "gcs"
+	// remoteKindGCS2 is how remote.json stores a GCS remote with an
+	// endpoint or a user project, so older versions refuse it rather
+	// than ignore them (docs/DESIGN.md, "GCS backend", Older versions).
+	remoteKindGCS2 = "gcs2"
 )
 
 // RemoteKindOf returns the kind of remote a remote add target names: a
@@ -145,10 +149,27 @@ type RemoteConfig struct {
 	// credentials file, read at every open; never its contents
 	// (docs/DESIGN.md, "GCS backend").
 	CredentialsFile string `json:"credentials_file,omitempty"`
+	// Endpoint is a GCS remote's endpoint, canonical ("" for the
+	// default); TokenEndpointConsent the origin, not one of Google's, the
+	// person allowed to receive its tokens; UserProject the project
+	// billed for its requests (docs/DESIGN.md, "GCS backend", Endpoint
+	// and billing project).
+	Endpoint             string `json:"endpoint,omitempty"`
+	TokenEndpointConsent string `json:"token_endpoint_consent,omitempty"`
+	UserProject          string `json:"user_project,omitempty"`
 	// Projects, if set, are the only projects whose history the remote
 	// takes and gives (docs/DESIGN.md, "Restricted remotes"); never
 	// empty. Unset, it is unrestricted.
 	Projects []string `json:"projects,omitempty"`
+	// lost is set for a remote stored as gcs2 whose settings an older
+	// version dropped: it isn't opened until they are set again.
+	lost bool
+}
+
+// hasGCSSettings reports whether the remote has an endpoint, a consent
+// or a user project.
+func (c *RemoteConfig) hasGCSSettings() bool {
+	return c.Endpoint != "" || c.TokenEndpointConsent != "" || c.UserProject != ""
 }
 
 // Location returns where the remote is: its folder, or its gs:// URL.
@@ -616,8 +637,33 @@ func (e *Engine) Remote(name string) (*RemoteConfig, error) {
 		}
 		return nil, err
 	}
+	if c.Kind == remoteKindGCS2 {
+		c.Kind, c.lost = RemoteKindGCS, !c.hasGCSSettings()
+	}
 	return &c, nil
 }
+
+// saveRemote writes c as remotes/<name>/remote.json: a GCS remote with
+// settings (or whose settings were lost) as kind gcs2.
+func (e *Engine) saveRemote(c *RemoteConfig) error {
+	p, err := e.remoteFile(c.Name, remoteConfigFile)
+	if err != nil {
+		return err
+	}
+	disk := *c
+	if disk.Kind == RemoteKindGCS && (disk.hasGCSSettings() || disk.lost) {
+		disk.Kind = remoteKindGCS2
+	}
+	return e.s.WriteJSON(p, &disk)
+}
+
+// ErrGCSSettingsLost is returned for a GCS remote whose endpoint and
+// user project an older version of Pairtree dropped from remote.json.
+var ErrGCSSettingsLost = errors.New(`its endpoint and user project were lost (an older version of Pairtree rewrote remote.json): set both again with pair-tree remote gcs NAME --endpoint URL --user-project ID ("" for the default)`)
+
+// SettingsLost reports whether the remote's GCS settings were lost:
+// stored as kind gcs2 with none of them (ErrGCSSettingsLost).
+func (c *RemoteConfig) SettingsLost() bool { return c.lost }
 
 // Remotes returns every configured remote, by name.
 func (e *Engine) Remotes() ([]RemoteConfig, error) {
@@ -676,7 +722,7 @@ func (e *Engine) openRemote(ctx context.Context, c *RemoteConfig) (remote.Remote
 		}
 		r = f
 	case c.Kind == RemoteKindGCS:
-		g, err := e.openGCS(ctx, c.Bucket, c.Prefix, c.CredentialsFile)
+		g, err := e.openGCS(ctx, c)
 		if err != nil {
 			return nil, credentialsAdvice(c.Name, err)
 		}
@@ -686,7 +732,7 @@ func (e *Engine) openRemote(ctx context.Context, c *RemoteConfig) (remote.Remote
 	}
 	data, err := remote.ReadAll(ctx, r, remoteFormatKey)
 	if err != nil {
-		return nil, fmt.Errorf("remote %s: reading its format: %w", c.Name, err)
+		return nil, fmt.Errorf("remote %s: reading its format: %w%s", c.Name, err, requesterPaysAdvice("pair-tree remote gcs "+c.Name+" --user-project ID", err))
 	}
 	if err := checkFormat(data); err != nil {
 		return nil, fmt.Errorf("remote %s: %w", c.Name, err)
@@ -708,11 +754,15 @@ func formatObject() []byte {
 	return []byte(fmt.Sprintf("{\"format\":%d}\n", RemoteFormat))
 }
 
-// openGCS opens the GCS remote at bucket and prefix, with the
-// credentials file creds if it is set, else Application Default
-// Credentials.
-func (e *Engine) openGCS(ctx context.Context, bucket, prefix, creds string) (*remote.GCS, error) {
-	opts := remote.GCSOptions{Bucket: bucket, Prefix: prefix, CredentialsFile: creds}
+// openGCS opens the GCS remote c: its bucket and prefix, through its
+// endpoint and billed to its user project, with its credentials file if
+// it is set, else Application Default Credentials.
+func (e *Engine) openGCS(ctx context.Context, c *RemoteConfig) (*remote.GCS, error) {
+	if c.lost {
+		return nil, ErrGCSSettingsLost
+	}
+	opts := remote.GCSOptions{Bucket: c.Bucket, Prefix: c.Prefix, CredentialsFile: c.CredentialsFile,
+		Endpoint: c.Endpoint, TokenEndpointConsent: c.TokenEndpointConsent, UserProject: c.UserProject}
 	if e.gcsOptions != nil {
 		e.gcsOptions(&opts)
 	}
@@ -741,6 +791,11 @@ type RemoteAddOptions struct {
 	// Credentials is a GCS remote's credentials file: an absolute path,
 	// checked locally first (remote.ReadCredentialsFile).
 	Credentials string
+	// Endpoint, AllowTokenToEndpoint and UserProject are a GCS remote's
+	// settings, as GCSSettings takes them.
+	Endpoint             string
+	AllowTokenToEndpoint bool
+	UserProject          string
 }
 
 // ErrRemoteOccupied is returned by RemoteAdd for a bucket prefix that
@@ -775,6 +830,22 @@ func (e *Engine) RemoteAddWith(ctx context.Context, name, target string, opts Re
 			return nil, credentialsAdvice(name, err)
 		}
 	}
+	settings := &RemoteConfig{Name: name, Kind: RemoteKindGCS}
+	if opts.Endpoint != "" || opts.AllowTokenToEndpoint || opts.UserProject != "" {
+		if !gcs {
+			return nil, fmt.Errorf("remote %s: %w", name, ErrNotGCSSettings)
+		}
+		set := GCSSettings{AllowTokenToEndpoint: opts.AllowTokenToEndpoint}
+		if opts.Endpoint != "" || opts.AllowTokenToEndpoint {
+			set.Endpoint = &opts.Endpoint
+		}
+		if opts.UserProject != "" {
+			set.UserProject = &opts.UserProject
+		}
+		if _, err := set.apply(settings); err != nil {
+			return nil, fmt.Errorf("remote %s: %w", name, err)
+		}
+	}
 	unlock, err := e.s.LockRemote(ctx, name)
 	if err != nil {
 		return nil, err
@@ -793,7 +864,8 @@ func (e *Engine) RemoteAddWith(ctx context.Context, name, target string, opts Re
 	}
 	var c *RemoteConfig
 	if gcs {
-		if c, err = e.addGCS(ctx, name, target, opts.Credentials); err != nil {
+		settings.CredentialsFile = opts.Credentials
+		if c, err = e.addGCS(ctx, target, settings); err != nil {
 			if !strings.HasPrefix(err.Error(), "remote "+name+":") {
 				err = fmt.Errorf("remote %s: %w", name, err)
 			}
@@ -803,11 +875,7 @@ func (e *Engine) RemoteAddWith(ctx context.Context, name, target string, opts Re
 		return nil, err
 	}
 	c.Projects = projects
-	p, err := e.remoteFile(name, remoteConfigFile)
-	if err != nil {
-		return nil, err
-	}
-	if err := e.s.WriteJSON(p, c); err != nil {
+	if err := e.saveRemote(c); err != nil {
 		return nil, err
 	}
 	return c, nil
@@ -840,14 +908,16 @@ func (e *Engine) addFolder(ctx context.Context, name, dir string) (*RemoteConfig
 	return &RemoteConfig{Name: name, Kind: RemoteKindFolder, Path: f.Dir()}, nil
 }
 
-// addGCS opens the GCS remote at url, writing its format when nothing is
-// under its prefix.
-func (e *Engine) addGCS(ctx context.Context, name, url, creds string) (*RemoteConfig, error) {
+// addGCS opens the GCS remote at url, with c's name, credentials and
+// settings, writing its format when nothing is under its prefix.
+func (e *Engine) addGCS(ctx context.Context, url string, c *RemoteConfig) (*RemoteConfig, error) {
 	bucket, prefix, err := remote.ParseGCSURL(url)
 	if err != nil {
 		return nil, err
 	}
-	g, err := e.openGCS(ctx, bucket, prefix, creds)
+	c.Bucket, c.Prefix = bucket, prefix
+	name := c.Name
+	g, err := e.openGCS(ctx, c)
 	if err != nil {
 		return nil, credentialsAdvice(name, err)
 	}
@@ -858,7 +928,7 @@ func (e *Engine) addGCS(ctx context.Context, name, url, creds string) (*RemoteCo
 		// remote: read the format again before refusing.
 		occupied, oerr := g.Occupied(ctx)
 		if oerr != nil {
-			return nil, oerr
+			return nil, fmt.Errorf("%w%s", oerr, requesterPaysAdvice("--user-project ID", oerr))
 		}
 		if !occupied {
 			if _, err := g.PutIfAbsent(ctx, remoteFormatKey, bytes.NewReader(formatObject())); err != nil {
@@ -871,12 +941,12 @@ func (e *Engine) addGCS(ctx context.Context, name, url, creds string) (*RemoteCo
 		}
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w%s", err, requesterPaysAdvice("--user-project ID", err))
 	}
 	if err := checkFormat(data); err != nil {
 		return nil, fmt.Errorf("%s: %w", g.URL(), err)
 	}
-	return &RemoteConfig{Name: name, Kind: RemoteKindGCS, Bucket: bucket, Prefix: prefix, CredentialsFile: creds}, nil
+	return c, nil
 }
 
 // RemoteSetCredentials sets the credentials file of the GCS remote named
@@ -907,11 +977,7 @@ func (e *Engine) RemoteSetCredentials(ctx context.Context, name, path string) (*
 		return c, nil
 	}
 	c.CredentialsFile = path
-	p, err := e.remoteFile(name, remoteConfigFile)
-	if err != nil {
-		return nil, err
-	}
-	if err := e.s.WriteJSON(p, c); err != nil {
+	if err := e.saveRemote(c); err != nil {
 		return nil, err
 	}
 	return c, nil

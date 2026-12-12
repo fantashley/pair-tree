@@ -57,13 +57,15 @@ func newCredsScene(t *testing.T) *credsScene {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sc := &credsScene{e: New(st), personal: write("personal.json", "personal"), work: gcsfake.New(t), home: gcsfake.New(t)}
+	sc := &credsScene{e: New(st), personal: write("personal.json", "personal"), work: gcsfake.NewTLS(t), home: gcsfake.NewTLS(t)}
 	sc.work.Token, sc.home.Token = "tok-work", "tok-personal"
 	sc.e.gcsOptions = func(o *remote.GCSOptions) {
-		o.Endpoint = sc.work.URL
+		// The fakes are origins of their own, allowed to get tokens.
+		f := sc.work
 		if o.Bucket == "personal-b" {
-			o.Endpoint = sc.home.URL
+			f = sc.home
 		}
+		o.Endpoint, o.TokenEndpointConsent, o.Transport = f.URL, f.URL, f.Client().Transport
 		o.Retry = remote.GCSRetry{Initial: time.Millisecond, Max: 4 * time.Millisecond, Attempt: 5 * time.Second}
 	}
 	return sc

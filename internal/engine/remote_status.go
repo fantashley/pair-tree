@@ -45,6 +45,12 @@ type RemoteStatusResult struct {
 	// CredentialsFile is a GCS remote's own credentials file, if it has
 	// one (else Application Default Credentials).
 	CredentialsFile string `json:"credentials_file,omitempty"`
+	// Endpoint, TokenEndpointConsent and UserProject are a GCS remote's
+	// settings (docs/DESIGN.md, "GCS backend", Endpoint and billing
+	// project).
+	Endpoint             string `json:"endpoint,omitempty"`
+	TokenEndpointConsent string `json:"token_endpoint_consent,omitempty"`
+	UserProject          string `json:"user_project,omitempty"`
 	// Pulled is the generation this machine has pulled to (everything
 	// in it is here), Read the one it has read to (a selected pull's or
 	// a push's, at least Pulled); Gen the remote's latest.
@@ -104,7 +110,8 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 		return nil, err
 	}
 	read, _ := rec.readTo()
-	res := &RemoteStatusResult{Remote: name, Kind: c.Kind, CredentialsFile: c.CredentialsFile, Pulled: rec.Gen, Read: read, Gen: view.Gen, Objects: []RemoteObjectStatus{}}
+	res := &RemoteStatusResult{Remote: name, Kind: c.Kind, CredentialsFile: c.CredentialsFile,
+		Endpoint: c.Endpoint, TokenEndpointConsent: c.TokenEndpointConsent, UserProject: c.UserProject, Pulled: rec.Gen, Read: read, Gen: view.Gen, Objects: []RemoteObjectStatus{}}
 	if j, err := e.readJournal(); err != nil {
 		return nil, err
 	} else if j != nil {

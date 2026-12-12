@@ -40,8 +40,7 @@ func (g *GCS) putResumable(ctx context.Context, name string, sp *spooled, id str
 // with the call's outcome when the start already settles it (the name is
 // taken).
 func (g *GCS) startSession(ctx context.Context, name string, sp *spooled, meta []byte, id string, rt *retrier) (uri string, done, created bool, err error) {
-	q := url.Values{"uploadType": {"resumable"}, "ifGenerationMatch": {"0"}, "fields": {"name,metadata"}}
-	u := g.endpoint + "/upload/storage/v1/b/" + url.PathEscape(g.bucket) + "/o?" + q.Encode()
+	u := g.uploadURL(url.Values{"uploadType": {"resumable"}, "ifGenerationMatch": {"0"}, "fields": {"name,metadata"}})
 	newReq := func(actx context.Context) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(actx, http.MethodPost, u, bytes.NewReader(meta))
 		if err != nil {
@@ -104,22 +103,21 @@ func (g *GCS) startSession(ctx context.Context, name string, sp *spooled, meta [
 	}
 }
 
-// checkSession refuses a session URI that isn't on the endpoint, so the
-// token is never sent elsewhere. Its errors never carry the URI.
+// checkSession refuses a session URI that isn't an absolute URL on the
+// endpoint's origin (scheme, host and port), or that has user
+// information or a fragment, so the token is never sent elsewhere. Its
+// errors never carry the URI, nor its host.
 func (g *GCS) checkSession(loc string) error {
 	if loc == "" {
 		return errors.New("the upload session's start answered without its location")
 	}
 	got, err := url.Parse(loc)
-	if err != nil {
-		return errors.New("the upload session's location isn't a URL")
+	if err != nil || !got.IsAbs() || got.Opaque != "" || got.User != nil ||
+		got.Fragment != "" || got.RawFragment != "" || strings.Contains(loc, "#") {
+		return errors.New("the upload session's location isn't a plain absolute URL")
 	}
-	want, err := url.Parse(g.endpoint)
-	if err != nil {
-		return err
-	}
-	if got.Scheme != want.Scheme || got.Host != want.Host {
-		return fmt.Errorf("the upload session's location is on %s://%s, not the endpoint %s://%s", got.Scheme, got.Host, want.Scheme, want.Host)
+	if !sameOrigin(got, g.origin) {
+		return fmt.Errorf("the upload session's location isn't on the endpoint %s", g.endpoint)
 	}
 	return nil
 }

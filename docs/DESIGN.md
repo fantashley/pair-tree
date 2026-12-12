@@ -5618,7 +5618,11 @@ library would bring in about a hundred.
     to either makes it do nothing until `remote auto` is run again, so
     queued work never sends history to another origin or bills another
     project unasked (a mapping written before these settings existed
-    has neither, which matches a remote with the defaults).
+    has neither, which matches a remote with the defaults). A mapping
+    set up for a remote with any of the settings records the remote's
+    kind as `gcs2`, as `remote.json` does, so an older worker, which
+    compares only kind and location, does nothing with it even after
+    the settings are cleared and the remote is kind `gcs` again.
   * **Older versions**: an older Pairtree reading `remote.json` would
     ignore the new fields, and could send a queued automatic transfer
     to the default endpoint without the project, or rewrite the file
@@ -5633,8 +5637,22 @@ library would bring in about a hundred.
     rewrite the file, dropping the settings but keeping kind `gcs2`;
     this version then refuses to open a `gcs2` remote with none of the
     settings, saying they were lost and to set them again with `remote
-    gcs`, rather than reach the default endpoint unasked. Clearing every
-    setting writes kind `gcs` again.
+    gcs`, rather than reach the default endpoint unasked. Restoring
+    them takes both `--endpoint` and `--user-project` in one command
+    (`""` for the default; a non-Google endpoint with its consent):
+    a partial change leaves the remote lost. The old endpoint being
+    unknown, a restore isn't an endpoint change; instead, before
+    anything is saved, the restored settings must reach the store this
+    machine last read: the receipt's read generation there, digest for
+    digest, else the restore is refused and the remote stays lost. A
+    live push intent or a pull journal is then settled through them by
+    the next push or pull (with `--discard-intent`, the intent at once,
+    as above). With no generation read nothing can show which store
+    they reach, so a pull journal refuses the restore, and a push intent
+    does unless `--discard-intent`, which settles it through the
+    restored settings (recorded if its generation is there byte for
+    byte, else removed unpublished, for a fresh push to upload again).
+    Clearing every setting writes kind `gcs` again.
 * **Add**: `remote add NAME gs://BUCKET[/PREFIX]` opens a valid
   `format.json` there, or creates it when no object at all is under
   `PREFIX/` (in the whole bucket without a prefix): a raw listing of one

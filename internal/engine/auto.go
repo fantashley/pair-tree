@@ -34,6 +34,11 @@ type AutoMapping struct {
 	Remote         string `json:"remote"`
 	RemoteKind     string `json:"remote_kind"`
 	RemoteLocation string `json:"remote_location"`
+	// RemoteEndpoint and RemoteUserProject are a GCS remote's endpoint
+	// and user project when it was written (none for a mapping written
+	// before they existed: the defaults).
+	RemoteEndpoint    string `json:"remote_endpoint,omitempty"`
+	RemoteUserProject string `json:"remote_user_project,omitempty"`
 	// GitRemotes are the Git remotes whose refs it watches (every one
 	// when empty).
 	GitRemotes []string `json:"git_remotes,omitempty"`
@@ -247,10 +252,24 @@ func (e *Engine) AutoUsable(m *AutoMapping) string {
 	if err != nil {
 		return fmt.Sprintf("this PairDB has no remote %s", m.Remote)
 	}
-	if c.Kind != m.RemoteKind || c.Location() != m.RemoteLocation {
+	if autoKind(c) != m.RemoteKind || c.Location() != m.RemoteLocation {
 		return fmt.Sprintf("remote %s is now %s, not %s, which the mapping was set up for: run pair-tree remote auto again", m.Remote, c.Location(), m.RemoteLocation)
 	}
+	if c.Endpoint != m.RemoteEndpoint || c.UserProject != m.RemoteUserProject {
+		return fmt.Sprintf("remote %s's endpoint or user project changed since the mapping was set up (it sends history only where, and bills only whom, it was set up for): run pair-tree remote auto again", m.Remote)
+	}
 	return scopeNote(c, m.Project)
+}
+
+// autoKind is the remote kind a mapping records for c: gcs2 for a GCS
+// remote with an endpoint or a user project, as remote.json stores it,
+// so an older worker, which compares only kind and location, never runs
+// a mapping made with them (docs/DESIGN.md, "GCS backend", Identity).
+func autoKind(c *RemoteConfig) string {
+	if c.Kind == RemoteKindGCS && c.hasGCSSettings() {
+		return remoteKindGCS2
+	}
+	return c.Kind
 }
 
 // AutoOptions are AutoConfigure's options.
@@ -289,7 +308,8 @@ func (e *Engine) AutoConfigure(ctx context.Context, opts AutoOptions) (*AutoMapp
 		}
 		m = &AutoMapping{
 			ID: "am_" + randomHex(8), Project: opts.Project,
-			Remote: cfg.Name, RemoteKind: cfg.Kind, RemoteLocation: cfg.Location(),
+			Remote: cfg.Name, RemoteKind: autoKind(cfg), RemoteLocation: cfg.Location(),
+			RemoteEndpoint: cfg.Endpoint, RemoteUserProject: cfg.UserProject,
 			GitRemotes: slices.Compact(slices.Sorted(slices.Values(opts.GitRemotes))),
 			Push:       opts.Push, Pull: opts.Pull, PullAll: opts.PullAll, Time: e.now(),
 		}

@@ -425,24 +425,7 @@ func (e *Engine) RemoteProjects(ctx context.Context, name string, opts RemotePro
 		if !opts.DiscardIntent {
 			return nil, fmt.Errorf("remote %s: %w", name, ErrPushIntentHere)
 		}
-		r, err := e.openRemote(ctx, c)
-		if err != nil {
-			return nil, err
-		}
-		have, err := remote.ReadAll(ctx, r, genKey(in.Gen))
-		switch {
-		case err == nil && bytes.Equal(have, in.Data):
-			// Published already: record it as any push would.
-			if _, err := e.finishPush(ctx, name, r, rec, 0); err != nil {
-				return nil, err
-			}
-			res.Intent, res.Gen = "published", in.Gen
-		case err == nil || errors.Is(err, remote.ErrNotFound):
-			if err := e.removePushIntent(name); err != nil {
-				return nil, err
-			}
-			res.Intent = "discarded"
-		default:
+		if res.Intent, res.Gen, err = e.settleIntent(ctx, c, rec, in); err != nil {
 			return nil, err
 		}
 		if err := e.atStep("remote-projects-intent"); err != nil {
@@ -460,14 +443,38 @@ func (e *Engine) RemoteProjects(ctx context.Context, name string, opts RemotePro
 		}
 	}
 	c.Projects = list
-	p, err := e.remoteFile(name, remoteConfigFile)
-	if err != nil {
-		return nil, err
-	}
-	if err := e.s.WriteJSON(p, c); err != nil {
+	if err := e.saveRemote(c); err != nil {
 		return nil, err
 	}
 	return res, nil
+}
+
+// settleIntent settles the live push intent in of the remote c, whose
+// lock the caller holds, before a change of the remote's configuration:
+// through the remote as configured now, an intent whose generation is
+// there byte for byte is recorded as published ("published", its
+// generation), one whose generation isn't is removed ("discarded").
+func (e *Engine) settleIntent(ctx context.Context, c *RemoteConfig, rec *receipt, in *pushIntent) (string, int64, error) {
+	r, err := e.openRemote(ctx, c)
+	if err != nil {
+		return "", 0, err
+	}
+	have, err := remote.ReadAll(ctx, r, genKey(in.Gen))
+	switch {
+	case err == nil && bytes.Equal(have, in.Data):
+		// Published already: record it as any push would.
+		if _, err := e.finishPush(ctx, c.Name, r, rec, 0); err != nil {
+			return "", 0, err
+		}
+		return "published", in.Gen, nil
+	case err == nil || errors.Is(err, remote.ErrNotFound):
+		if err := e.removePushIntent(c.Name); err != nil {
+			return "", 0, err
+		}
+		return "discarded", 0, nil
+	default:
+		return "", 0, err
+	}
 }
 
 // autoOffExcept removes the automatic mappings to remote name of every

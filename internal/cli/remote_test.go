@@ -425,3 +425,59 @@ func TestRemoteDeleteGCCLI(t *testing.T) {
 	}
 	mustFail(t, "not found", "thread", "show", thread)
 }
+
+func TestRemoteGCSSettingsCLI(t *testing.T) {
+	gittest.Setup(t)
+	home := filepath.Join(t.TempDir(), "pairdb")
+	t.Setenv("PAIRTREE_HOME", home)
+	// A GCS remote, configured as remote add leaves it.
+	if err := os.MkdirAll(filepath.Join(home, "remotes", "personal"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(home, "remotes", "personal", "remote.json")
+	if err := os.WriteFile(cfg, []byte(`{"name":"personal","kind":"gcs","bucket":"b","prefix":"p"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := mustRun(t, "remote", "gcs", "personal")
+	if !strings.Contains(out, "endpoint: https://storage.googleapis.com (the default)") || !strings.Contains(out, "user project: none") {
+		t.Fatalf("show: %q", out)
+	}
+	out, _ = mustRun(t, "remote", "gcs", "personal", "--endpoint", "https://Storage.us-east1.rep.googleapis.com/", "--user-project", "billed-project")
+	if !strings.Contains(out, "endpoint: https://storage.us-east1.rep.googleapis.com\n") || !strings.Contains(out, "user project: billed-project") {
+		t.Fatalf("set: %q", out)
+	}
+	if raw, _ := os.ReadFile(cfg); !strings.Contains(string(raw), `"kind": "gcs2"`) {
+		t.Fatalf("stored: %s", raw)
+	}
+	out, _ = mustRun(t, "--json", "remote", "list")
+	var list []engine.RemoteConfig
+	if err := json.Unmarshal([]byte(out), &list); err != nil || len(list) != 1 || list[0].Kind != engine.RemoteKindGCS ||
+		list[0].Endpoint != "https://storage.us-east1.rep.googleapis.com" || list[0].UserProject != "billed-project" {
+		t.Fatalf("list: %s (%v)", out, err)
+	}
+	out, _ = mustRun(t, "remote", "list")
+	if !strings.Contains(out, "\tgcs\t") || !strings.Contains(out, "endpoint: https://storage.us-east1.rep.googleapis.com") || !strings.Contains(out, "user project: billed-project") {
+		t.Fatalf("list: %q", out)
+	}
+	// Another origin needs consent, for itself only.
+	mustFail(t, "--allow-token-to-endpoint", "remote", "gcs", "personal", "--endpoint", "https://10.0.0.5")
+	mustFail(t, "goes with", "remote", "gcs", "personal", "--allow-token-to-endpoint")
+	mustFail(t, "https://", "remote", "gcs", "personal", "--endpoint", "http://storage.googleapis.com")
+	mustFail(t, "invalid user project", "remote", "gcs", "personal", "--user-project", "No")
+	out, _ = mustRun(t, "--json", "remote", "gcs", "personal", "--endpoint", "https://10.0.0.5:443", "--allow-token-to-endpoint")
+	var got map[string]any
+	if err := json.Unmarshal([]byte(out), &got); err != nil || got["endpoint"] != "https://10.0.0.5" || got["token_endpoint_consent"] != "https://10.0.0.5" || got["user_project"] != "billed-project" {
+		t.Fatalf("json: %s (%v)", out, err)
+	}
+	out, _ = mustRun(t, "remote", "gcs", "personal")
+	if !strings.Contains(out, "tokens allowed") {
+		t.Fatalf("consent shown: %q", out)
+	}
+	// Empty values clear; nothing set is kind gcs again.
+	mustRun(t, "remote", "gcs", "personal", "--endpoint", "", "--user-project", "")
+	if raw, _ := os.ReadFile(cfg); strings.Contains(string(raw), "gcs2") || strings.Contains(string(raw), "endpoint") {
+		t.Fatalf("cleared: %s", raw)
+	}
+	// A folder remote takes none.
+	mustFail(t, "only a GCS remote", "remote", "add", "f", filepath.Join(t.TempDir(), "r"), "--user-project", "billed-project")
+}

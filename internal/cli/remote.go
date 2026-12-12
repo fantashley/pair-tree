@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/fantashley/pair-tree/internal/engine"
+	"github.com/fantashley/pair-tree/internal/remote"
 )
 
 func (a *app) remoteCommand() *cobra.Command {
@@ -34,15 +35,16 @@ refuses, naming what diverged, and both histories stay as they were.
 See docs/DESIGN.md, "Remotes".`,
 	}
 	cmd.AddCommand(a.remoteAddCommand(), a.remoteListCommand(), a.remoteRemoveCommand(), a.remoteProjectsCommand(),
-		a.remoteCredentialsCommand(), a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand(), a.remoteDeleteCommand(), a.remoteGCCommand(), a.remoteAutoCommand(), a.remoteAutoRunCommand())
+		a.remoteCredentialsCommand(), a.remoteGCSCommand(), a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand(), a.remoteDeleteCommand(), a.remoteGCCommand(), a.remoteAutoCommand(), a.remoteAutoRunCommand())
 	return cmd
 }
 
 func (a *app) remoteAddCommand() *cobra.Command {
-	var kind, creds string
+	var kind, creds, endpoint, userProject string
+	var allowToken bool
 	var only []string
 	cmd := &cobra.Command{
-		Use:   "add NAME DIR|gs://BUCKET[/PREFIX] [--only-project REF]... [--credentials FILE]",
+		Use:   "add NAME DIR|gs://BUCKET[/PREFIX] [--only-project REF]... [--credentials FILE] [--endpoint URL [--allow-token-to-endpoint]] [--user-project ID]",
 		Short: "Add a folder or Google Cloud Storage remote",
 		Long: `Add a remote named NAME.
 
@@ -60,6 +62,13 @@ remote's own, which every use of the remote reads instead (change it
 with pair-tree remote credentials). PairDB keeps only the file's path,
 never credentials; the principal needs to create, read and list
 objects in the bucket.
+
+--endpoint URL reaches a GCS remote through another endpoint (a
+regional endpoint, storage.LOCATION.rep.googleapis.com, or a Private
+Service Connect one, storage-NAME.p.googleapis.com); any other origin
+gets the remote's OAuth tokens only with --allow-token-to-endpoint.
+--user-project ID bills the remote's requests to that project, as a
+requester-pays bucket needs. Change them with pair-tree remote gcs.
 
 The kind follows from the target; --kind, if given, must agree.
 
@@ -90,7 +99,8 @@ projects.`,
 					return err
 				}
 			}
-			c, err := a.eng.RemoteAddWith(cmd.Context(), args[0], args[1], engine.RemoteAddOptions{Only: projects, Credentials: path})
+			c, err := a.eng.RemoteAddWith(cmd.Context(), args[0], args[1], engine.RemoteAddOptions{Only: projects, Credentials: path,
+				Endpoint: endpoint, AllowTokenToEndpoint: allowToken, UserProject: userProject})
 			if err != nil {
 				return err
 			}
@@ -104,11 +114,15 @@ projects.`,
 			if c.CredentialsFile != "" {
 				fmt.Fprintf(a.stdout, "credentials: %s\n", c.CredentialsFile)
 			}
+			for _, l := range gcsSettingsLines(c) {
+				fmt.Fprintln(a.stdout, l)
+			}
 			return nil
 		},
 	}
 	cmd.Flags().StringVar(&kind, "kind", "", "the kind of remote: folder or gcs")
 	cmd.Flags().StringVar(&creds, "credentials", "", "a GCS remote's own credentials `FILE`, instead of Application Default Credentials")
+	gcsSettingsFlags(cmd, &endpoint, &allowToken, &userProject)
 	cmd.Flags().StringArrayVar(&only, "only-project", nil, "limit the remote to a project (`REF`: an ID or a folder); repeatable")
 	return cmd
 }
@@ -232,6 +246,9 @@ func (a *app) remoteListCommand() *cobra.Command {
 				}
 				if c.Kind == engine.RemoteKindGCS {
 					line += "\tcredentials: " + credentialsLabel(c.CredentialsFile)
+					for _, l := range gcsSettingsLines(&c) {
+						line += "\t" + l
+					}
 				}
 				fmt.Fprintln(a.stdout, line)
 			}
@@ -324,6 +341,107 @@ without touching your default one:
 	}
 	cmd.Flags().StringVar(&file, "file", "", "use this credentials `FILE`")
 	cmd.Flags().BoolVar(&adc, "adc", false, "use Application Default Credentials")
+	return cmd
+}
+
+// gcsSettingsFlags adds a GCS remote's endpoint and user project flags.
+func gcsSettingsFlags(cmd *cobra.Command, endpoint *string, allow *bool, project *string) {
+	cmd.Flags().StringVar(endpoint, "endpoint", "", "reach a GCS remote through this endpoint (`URL`: https://HOST[:PORT])")
+	cmd.Flags().BoolVar(allow, "allow-token-to-endpoint", false, "allow sending the remote's OAuth tokens to an --endpoint that isn't one of Google's")
+	cmd.Flags().StringVar(project, "user-project", "", "bill the remote's requests to this project (`ID`), as a requester-pays bucket needs")
+}
+
+// gcsSettingsLines describes a GCS remote's settings that aren't the
+// defaults, one per line.
+func gcsSettingsLines(c *engine.RemoteConfig) []string {
+	var out []string
+	if c.Endpoint != "" {
+		l := "endpoint: " + c.Endpoint
+		if c.TokenEndpointConsent != "" && c.TokenEndpointConsent == c.Endpoint {
+			l += " (tokens allowed: not one of Google's endpoints)"
+		}
+		out = append(out, l)
+	}
+	if c.UserProject != "" {
+		out = append(out, "user project: "+c.UserProject)
+	}
+	return out
+}
+
+func (a *app) remoteGCSCommand() *cobra.Command {
+	var endpoint, userProject string
+	var allowToken, discard bool
+	cmd := &cobra.Command{
+		Use:   "gcs NAME [--endpoint URL [--allow-token-to-endpoint]] [--user-project ID] [--discard-intent]",
+		Short: "Show or change a GCS remote's endpoint and billing project",
+		Long: `With no flag, print the endpoint the GCS remote NAME is reached through
+and the project its requests are billed to.
+
+--endpoint URL (an https origin, https://HOST[:PORT]) reaches the
+remote through another endpoint; --endpoint "" goes back to
+https://storage.googleapis.com. Google's endpoints are
+storage.googleapis.com, www.googleapis.com, regional endpoints
+(storage.LOCATION.rep.googleapis.com) and Private Service Connect
+endpoints (storage-NAME.p.googleapis.com). Any other origin (an IP
+address, another name, another port) receives the remote's OAuth
+tokens, so it needs --allow-token-to-endpoint in the same command:
+the consent is for that origin only.
+
+--user-project ID bills the remote's requests to that project (the
+principal needs serviceusage.services.use on it), as a requester-pays
+bucket requires; --user-project "" stops.
+
+A flag left out keeps its setting. Nothing is sent to the remote. The
+remote stays the same bucket and prefix, but an automatic push and pull
+mapping does nothing until pair-tree remote auto is run again. Changing
+the endpoint is refused while the remote has an interrupted push
+(settle it with pair-tree remote push or pull first, or pass
+--discard-intent: through the old endpoint, it is recorded if its
+generation is there, else dropped unpublished) or an interrupted pull.`,
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var s engine.GCSSettings
+			if cmd.Flags().Changed("endpoint") {
+				s.Endpoint = &endpoint
+			}
+			if cmd.Flags().Changed("user-project") {
+				s.UserProject = &userProject
+			}
+			s.AllowTokenToEndpoint, s.DiscardIntent = allowToken, discard
+			res, err := a.eng.RemoteSetGCS(cmd.Context(), args[0], s)
+			if err != nil {
+				return err
+			}
+			c := res.Config
+			if a.json {
+				return a.printJSON(map[string]any{"remote": c.Name, "endpoint": c.Endpoint,
+					"token_endpoint_consent": c.TokenEndpointConsent, "user_project": c.UserProject, "intent": res.Intent})
+			}
+			switch res.Intent {
+			case "published":
+				fmt.Fprintf(a.stdout, "remote %s: the interrupted push had published generation %d: recorded\n", c.Name, res.Gen)
+			case "discarded":
+				fmt.Fprintf(a.stdout, "remote %s: the interrupted push was discarded, unpublished\n", c.Name)
+			}
+			if c.SettingsLost() {
+				fmt.Fprintf(a.stdout, "remote %s: its endpoint and user project were lost (an older version of Pairtree rewrote remote.json): restore both with --endpoint URL --user-project ID (\"\" for the default)\n", c.Name)
+				return nil
+			}
+			lines := gcsSettingsLines(c)
+			if c.Endpoint == "" {
+				lines = append([]string{"endpoint: " + remote.GCSEndpoint + " (the default)"}, lines...)
+			}
+			if c.UserProject == "" {
+				lines = append(lines, "user project: none")
+			}
+			for _, l := range lines {
+				fmt.Fprintf(a.stdout, "remote %s: %s\n", c.Name, l)
+			}
+			return nil
+		},
+	}
+	gcsSettingsFlags(cmd, &endpoint, &allowToken, &userProject)
+	cmd.Flags().BoolVar(&discard, "discard-intent", false, "let an endpoint change settle the remote's interrupted push first, through the old endpoint")
 	return cmd
 }
 
@@ -714,6 +832,9 @@ remote and writes nothing.`,
 			}
 			if res.Kind == engine.RemoteKindGCS {
 				fmt.Fprintf(a.stdout, "credentials: %s\n", credentialsLabel(res.CredentialsFile))
+				for _, l := range gcsSettingsLines(&engine.RemoteConfig{Endpoint: res.Endpoint, TokenEndpointConsent: res.TokenEndpointConsent, UserProject: res.UserProject}) {
+					fmt.Fprintln(a.stdout, l)
+				}
 			}
 			if res.Pending != "" {
 				fmt.Fprintf(a.stdout, "an interrupted pull from %s: run pair-tree remote pull\n", res.Pending)

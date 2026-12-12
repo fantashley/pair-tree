@@ -46,6 +46,9 @@ type GCS struct {
 	bucket    string
 	prefix    string
 	endpoint  string
+	origin    *url.URL // the endpoint's, parsed
+	download  bool     // media reads go through /download (a named endpoint)
+	project   string   // userProject on every request, if set
 	client    *http.Client
 	retry     GCSRetry
 	resumable GCSResumable
@@ -182,8 +185,21 @@ type GCSOptions struct {
 	// failure is an error: it never falls back to Application Default
 	// Credentials.
 	CredentialsFile string
-	// Endpoint replaces GCSEndpoint (tests).
-	Endpoint  string
+	// Endpoint, if set, replaces GCSEndpoint: an https origin, checked
+	// by CheckGCSEndpoint against TokenEndpointConsent before any
+	// credentials are loaded. With Client set (tests), only its form is
+	// checked: no token of the backend's goes anywhere.
+	Endpoint string
+	// TokenEndpointConsent is the canonical origin the person allowed to
+	// receive this remote's tokens though it isn't one of Google's.
+	TokenEndpointConsent string
+	// UserProject, if set, is sent as userProject on every request the
+	// backend builds (not a session's chunks): the project billed.
+	UserProject string
+	// Transport, if set, replaces the transport under the token
+	// transport that Client nil builds (tests: a TLS fake, under
+	// Google's names or its own).
+	Transport http.RoundTripper
 	Retry     GCSRetry
 	Resumable GCSResumable
 	// wrap, if set, wraps the client's transport (tests: faults against a
@@ -208,17 +224,39 @@ func OpenGCS(ctx context.Context, opts GCSOptions) (*GCS, error) {
 	if err != nil {
 		return nil, err
 	}
+	if opts.UserProject != "" {
+		if err := CheckUserProject(opts.UserProject); err != nil {
+			return nil, err
+		}
+	}
 	g := &GCS{
 		bucket:    opts.Bucket,
 		prefix:    opts.Prefix,
-		endpoint:  strings.TrimSuffix(opts.Endpoint, "/"),
+		project:   opts.UserProject,
 		client:    opts.Client,
 		retry:     opts.Retry.withDefaults(),
 		resumable: res,
 	}
+	if g.client == nil {
+		// The endpoint decides where tokens go: checked before any
+		// credentials are loaded.
+		ep, err := CheckGCSEndpoint(opts.Endpoint, opts.TokenEndpointConsent)
+		if err != nil {
+			return nil, err
+		}
+		g.endpoint, g.download = ep, ep != ""
+	} else {
+		g.endpoint = strings.TrimSuffix(opts.Endpoint, "/")
+		g.download = g.endpoint != "" && g.endpoint != GCSEndpoint
+	}
 	if g.endpoint == "" {
 		g.endpoint = GCSEndpoint
 	}
+	origin, err := url.Parse(g.endpoint)
+	if err != nil || origin.Host == "" || origin.Scheme != "https" && origin.Scheme != "http" {
+		return nil, fmt.Errorf("%w %q isn't an http(s) URL", ErrEndpoint, g.endpoint)
+	}
+	g.origin = origin
 	if g.client == nil {
 		// Token requests are made outside any attempt's context, so they
 		// get their own timeout: their client is the one the context
@@ -242,14 +280,17 @@ func OpenGCS(ctx context.Context, opts GCSOptions) (*GCS, error) {
 		// A push or pull sends many requests at once (DefaultRemoteJobs
 		// in the engine): keep that many connections for reuse.
 		base := http.DefaultTransport
-		if t, ok := base.(*http.Transport); ok {
+		if opts.Transport != nil {
+			base = opts.Transport
+		} else if t, ok := base.(*http.Transport); ok {
 			t = t.Clone()
 			t.MaxIdleConnsPerHost = gcsIdleConns
 			base = t
 		}
 		g.client = &http.Client{Transport: &tokenTransport{
-			src:  oauth2.ReuseTokenSource(nil, creds.TokenSource),
-			base: base,
+			src:    oauth2.ReuseTokenSource(nil, creds.TokenSource),
+			base:   base,
+			origin: origin,
 		}}
 	}
 	// No request follows a redirect: the token is added to every request
@@ -271,13 +312,28 @@ func OpenGCS(ctx context.Context, opts GCSOptions) (*GCS, error) {
 // tokenTransport authorizes each request with a token from src. A token
 // request runs apart from the request's context (TokenSource takes
 // none), so the request stops waiting for it once its context ends; the
-// token request itself ends by its own timeout.
+// token request itself ends by its own timeout. It is pinned to origin:
+// a request anywhere else is refused before any token is asked for.
 type tokenTransport struct {
-	src  oauth2.TokenSource
-	base http.RoundTripper
+	src    oauth2.TokenSource
+	base   http.RoundTripper
+	origin *url.URL
 }
 
+// errOffEndpoint is a request the token transport refused: its URL (a
+// session's, perhaps) is never quoted.
+var errOffEndpoint = errors.New("gcs: refusing to send a token to a URL off the remote's endpoint")
+
 func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	fail := func(err error) (*http.Response, error) {
+		if req.Body != nil {
+			req.Body.Close()
+		}
+		return nil, err
+	}
+	if !sameOrigin(req.URL, t.origin) {
+		return fail(errOffEndpoint)
+	}
 	type answer struct {
 		tok *oauth2.Token
 		err error
@@ -287,12 +343,6 @@ func (t *tokenTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		tok, err := t.src.Token()
 		ch <- answer{tok, err}
 	}()
-	fail := func(err error) (*http.Response, error) {
-		if req.Body != nil {
-			req.Body.Close()
-		}
-		return nil, err
-	}
 	select {
 	case <-req.Context().Done():
 		return fail(req.Context().Err())
@@ -395,7 +445,30 @@ func (g *GCS) root() string {
 }
 
 func (g *GCS) objectURL(name string, q url.Values) string {
-	return g.endpoint + "/storage/v1/b/" + url.PathEscape(g.bucket) + "/o/" + url.PathEscape(name) + "?" + q.Encode()
+	return g.endpoint + "/storage/v1/b/" + url.PathEscape(g.bucket) + "/o/" + url.PathEscape(name) + "?" + g.query(q).Encode()
+}
+
+// mediaURL is an object's media (alt=media is added): a named endpoint
+// reads it through /download, the route regional endpoints document.
+func (g *GCS) mediaURL(name string, q url.Values) string {
+	q.Set("alt", "media")
+	if !g.download {
+		return g.objectURL(name, q)
+	}
+	return g.endpoint + "/download/storage/v1/b/" + url.PathEscape(g.bucket) + "/o/" + url.PathEscape(name) + "?" + g.query(q).Encode()
+}
+
+// uploadURL is the bucket's upload route with q.
+func (g *GCS) uploadURL(q url.Values) string {
+	return g.endpoint + "/upload/storage/v1/b/" + url.PathEscape(g.bucket) + "/o?" + g.query(q).Encode()
+}
+
+// query adds the user project, if any, to q.
+func (g *GCS) query(q url.Values) url.Values {
+	if g.project != "" {
+		q.Set("userProject", g.project)
+	}
+	return q
 }
 
 // GCSError is an HTTP error answer.
@@ -404,6 +477,9 @@ type GCSError struct {
 	Object  string
 	Status  int
 	Message string
+	// Reason is the first error's reason in GCS's answer
+	// (userProjectMissing), if it gave one.
+	Reason string
 }
 
 func (e *GCSError) Error() string {
@@ -431,11 +507,19 @@ func answerErrorScrubbed(op, object string, resp *http.Response, scrub func(stri
 	var e struct {
 		Error struct {
 			Message string `json:"message"`
+			Errors  []struct {
+				Reason string `json:"reason"`
+			} `json:"errors"`
 		} `json:"error"`
 	}
-	msg := strings.TrimSpace(string(body))
-	if json.Unmarshal(body, &e) == nil && e.Error.Message != "" {
-		msg = e.Error.Message
+	msg, reason := strings.TrimSpace(string(body)), ""
+	if json.Unmarshal(body, &e) == nil {
+		if e.Error.Message != "" {
+			msg = e.Error.Message
+		}
+		if len(e.Error.Errors) > 0 && len(e.Error.Errors[0].Reason) <= 64 {
+			reason = e.Error.Errors[0].Reason
+		}
 	}
 	if scrub != nil {
 		msg = scrub(msg)
@@ -443,7 +527,7 @@ func answerErrorScrubbed(op, object string, resp *http.Response, scrub func(stri
 	if len(msg) > 300 {
 		msg = msg[:300] + "…"
 	}
-	return &GCSError{Op: op, Object: object, Status: resp.StatusCode, Message: msg}
+	return &GCSError{Op: op, Object: object, Status: resp.StatusCode, Message: msg, Reason: reason}
 }
 
 func drain(resp *http.Response) {
@@ -616,8 +700,7 @@ func (g *GCS) PutIfAbsent(ctx context.Context, key string, r io.Reader) (bool, e
 	head := "--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + string(meta) +
 		"\r\n--" + boundary + "\r\nContent-Type: application/octet-stream\r\n\r\n"
 	tail := "\r\n--" + boundary + "--\r\n"
-	q := url.Values{"uploadType": {"multipart"}, "ifGenerationMatch": {"0"}, "fields": {"name"}}
-	u := g.endpoint + "/upload/storage/v1/b/" + url.PathEscape(g.bucket) + "/o?" + q.Encode()
+	u := g.uploadURL(url.Values{"uploadType": {"multipart"}, "ifGenerationMatch": {"0"}, "fields": {"name"}})
 	body := func() io.ReadCloser {
 		return io.NopCloser(io.MultiReader(strings.NewReader(head), io.NewSectionReader(sp.f, 0, sp.size), strings.NewReader(tail)))
 	}
@@ -809,7 +892,7 @@ func (g *GCS) Get(ctx context.Context, key string) (io.ReadCloser, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	u := g.objectURL(name, url.Values{"alt": {"media"}})
+	u := g.mediaURL(name, url.Values{})
 	rt := retrier{p: g.retry}
 	var last error
 	for {
@@ -1055,7 +1138,7 @@ func (b *getBody) reopen() error {
 		b.rt.reset()
 	}
 	b.mark = b.n
-	u := b.g.objectURL(b.name, url.Values{"alt": {"media"}, "ifGenerationMatch": {b.gen}})
+	u := b.g.mediaURL(b.name, url.Values{"ifGenerationMatch": {b.gen}})
 	for {
 		more, err := b.rt.next(b.ctx)
 		if err != nil {
@@ -1155,7 +1238,7 @@ func (g *GCS) list(ctx context.Context, p string, max int) ([]string, error) {
 		if max > 0 {
 			q.Set("maxResults", fmt.Sprint(max))
 		}
-		u := g.endpoint + "/storage/v1/b/" + url.PathEscape(g.bucket) + "/o?" + q.Encode()
+		u := g.endpoint + "/storage/v1/b/" + url.PathEscape(g.bucket) + "/o?" + g.query(q).Encode()
 		var page struct {
 			Items []struct {
 				Name string `json:"name"`

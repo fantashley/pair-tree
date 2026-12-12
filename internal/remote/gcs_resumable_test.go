@@ -273,7 +273,7 @@ func TestGCSSessionElsewhere(t *testing.T) {
 	defer elsewhere.Close()
 	s, g, data := sessionScene(t, fastRetry, smallChunks)
 	s.SessionURL = elsewhere.URL
-	if created, err := g.PutIfAbsent(context.Background(), "k", bytes.NewReader(data)); err == nil || created || !strings.Contains(err.Error(), "not the endpoint") {
+	if created, err := g.PutIfAbsent(context.Background(), "k", bytes.NewReader(data)); err == nil || created || !strings.Contains(err.Error(), "isn't on the endpoint") || strings.Contains(err.Error(), elsewhere.URL) {
 		t.Fatalf("put = %v, %v", created, err)
 	}
 	if hit.Load() != 0 {

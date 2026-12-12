@@ -2,7 +2,9 @@
 // Storage JSON API that remote.GCS uses, with injected faults, for
 // tests: multipart uploads and resumable upload sessions with
 // ifGenerationMatch, checksums and custom metadata; object metadata,
-// media (whole or ranged) and deletes; and paginated listing.
+// media (whole or ranged, on the /storage and /download routes) and
+// deletes; paginated listing; requester-pays buckets (userProject); over
+// HTTP or TLS (NewTLS), recording every request.
 package gcsfake
 
 import (
@@ -16,6 +18,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"io"
+	"log"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -119,9 +122,12 @@ type Server struct {
 	// Token, if set, is the only bearer token accepted: any other
 	// request is answered 401.
 	Token string
-	// SessionURL, if set, replaces the server's URL in a session's
-	// Location.
+	// SessionURL, if set, replaces the origin the request came to in a
+	// session's Location.
 	SessionURL string
+	// RefusePlainMedia answers a media read on /storage/v1 with 400, as
+	// a regional endpoint does: only /download/storage/v1 serves media.
+	RefusePlainMedia bool
 
 	latency  atomic.Int64 // SetLatency
 	mu       sync.Mutex
@@ -134,6 +140,18 @@ type Server struct {
 	sessions map[string]*session
 	maxChunk int64
 	ranged   int
+	payers   map[string]string // bucket → the userProject it requires
+	log      []Request
+}
+
+// Request is a request the fake received.
+type Request struct {
+	Method string
+	Host   string
+	Path   string // escaped
+	Query  url.Values
+	// Auth is the Authorization header.
+	Auth string
 }
 
 // session is a resumable upload in progress, or finished.
@@ -150,12 +168,45 @@ type session struct {
 
 // New starts a fake. It is closed when the test ends if t is given.
 func New(t interface{ Cleanup(func()) }) *Server {
-	s := &Server{buckets: map[string]map[string]*object{}, counts: map[Op]int{}, sessions: map[string]*session{}}
-	s.Server = httptest.NewServer(http.HandlerFunc(s.serve))
+	return start(t, false)
+}
+
+// NewTLS starts a fake over TLS: s.Client() trusts its certificate,
+// which is for 127.0.0.1, ::1 and example.com.
+func NewTLS(t interface{ Cleanup(func()) }) *Server {
+	return start(t, true)
+}
+
+func start(t interface{ Cleanup(func()) }, tls bool) *Server {
+	s := &Server{buckets: map[string]map[string]*object{}, counts: map[Op]int{}, sessions: map[string]*session{}, payers: map[string]string{}}
+	s.Server = httptest.NewUnstartedServer(http.HandlerFunc(s.serve))
+	if tls {
+		// Connections a closing test leaves mid-handshake aren't news.
+		s.Config.ErrorLog = log.New(io.Discard, "", 0)
+		s.StartTLS()
+	} else {
+		s.Start()
+	}
 	if t != nil {
 		t.Cleanup(s.Close)
 	}
 	return s
+}
+
+// RequesterPays makes bucket a requester-pays bucket billed to project:
+// a request on it (but a session's chunks and status queries) without
+// userProject is answered 400, and with another project 403.
+func (s *Server) RequesterPays(bucket, project string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.payers[bucket] = project
+}
+
+// Requests returns the requests received so far.
+func (s *Server) Requests() []Request {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.log)
 }
 
 // Inject adds a fault; faults are matched in the order added.
@@ -313,6 +364,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.inFlight++
 	s.maxIn = max(s.maxIn, s.inFlight)
+	s.log = append(s.log, Request{Method: r.Method, Host: r.Host, Path: r.URL.EscapedPath(), Query: r.URL.Query(), Auth: r.Header.Get("Authorization")})
 	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
@@ -339,21 +391,33 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		if b, err := url.PathUnescape(bucket); err == nil {
 			bucket = b
 		}
+		if r.Method == http.MethodPut && r.URL.Query().Get("upload_id") != "" {
+			// A session carries its start's project.
+			s.sessionPut(w, r)
+			return
+		}
+		if !s.paid(w, r, bucket) {
+			return
+		}
 		switch {
 		case r.Method == http.MethodPost && r.URL.Query().Get("uploadType") == "resumable":
 			s.startSession(w, r, bucket)
 			return
-		case r.Method == http.MethodPut && r.URL.Query().Get("upload_id") != "":
-			s.sessionPut(w, r)
-			return
 		case r.Method == http.MethodPost:
 			op = OpUpload
 		}
-	case strings.HasPrefix(path, "/storage/v1/b/"):
-		rest := strings.TrimPrefix(path, "/storage/v1/b/")
+	case strings.HasPrefix(path, "/storage/v1/b/"), strings.HasPrefix(path, "/download/storage/v1/b/"):
+		download := strings.HasPrefix(path, "/download/")
+		rest := strings.TrimPrefix(strings.TrimPrefix(path, "/download"), "/storage/v1/b/")
 		b, o, _ := strings.Cut(rest, "/")
 		bucket = b
+		media := r.Method == http.MethodGet && r.URL.Query().Get("alt") == "media"
 		switch {
+		case download && !(media && strings.HasPrefix(o, "o/")):
+			// Only media is served there.
+		case media && !download && s.RefusePlainMedia:
+			writeError(w, http.StatusBadRequest, "media is served on the /download route here")
+			return
 		case o == "o" && r.Method == http.MethodGet:
 			op = OpList
 		case strings.HasPrefix(o, "o/"):
@@ -366,10 +430,19 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.Method == http.MethodDelete:
 				op = OpDelete
-			case r.Method == http.MethodGet && r.URL.Query().Get("alt") == "media":
+			case media:
 				op = OpMedia
 			case r.Method == http.MethodGet:
 				op = OpStat
+			}
+		}
+		if op != "" {
+			ub := bucket
+			if b, err := url.PathUnescape(bucket); err == nil {
+				ub = b
+			}
+			if !s.paid(w, r, ub) {
+				return
 			}
 		}
 	}
@@ -414,6 +487,27 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// paid checks a requester-pays bucket's userProject, answering if it
+// is missing or wrong: false then.
+func (s *Server) paid(w http.ResponseWriter, r *http.Request, bucket string) bool {
+	s.mu.Lock()
+	want, ok := s.payers[bucket]
+	s.mu.Unlock()
+	switch got := r.URL.Query().Get("userProject"); {
+	case !ok || got == want:
+		return true
+	case got == "":
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": http.StatusBadRequest,
+			"message": "Bucket is a requester pays bucket but no user project provided.",
+			"errors":  []any{map[string]any{"reason": "userProjectMissing", "domain": "global"}}}})
+	default:
+		writeError(w, http.StatusForbidden, "The billing project "+got+" may not be used for this bucket.")
+	}
+	return false
 }
 
 // applyFault runs a fault's Before and Hang, and answers with its Status:
@@ -754,7 +848,11 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request, bucket str
 	}
 	base := s.SessionURL
 	if base == "" {
-		base = s.URL
+		scheme := "http"
+		if r.TLS != nil {
+			scheme = "https"
+		}
+		base = scheme + "://" + r.Host
 	}
 	w.Header().Set("Location", base+"/upload/storage/v1/b/"+url.PathEscape(bucket)+"/o?uploadType=resumable&name="+url.QueryEscape(meta.Name)+"&upload_id="+id)
 	w.WriteHeader(http.StatusOK)
