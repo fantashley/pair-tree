@@ -4873,8 +4873,8 @@ PairDB remote, the Git remotes whose refs it watches (every Git remote
 when none is given), and two independent switches: `--push` and `--pull`,
 each off unless given; setting a mapping replaces the project's previous
 one whole, and `--off` removes it. Each mapping written gets a new random **mapping
-ID**, and records the PairDB remote's kind and location as they were
-then; `remote auto` takes that remote's lock (and the previous mapping's
+ID**, and records the PairDB remote's kind and location (for a GCS
+remote also its endpoint and billing project) as they were then; `remote auto` takes that remote's lock (and the previous mapping's
 remote's), so it waits for a transfer in flight there. `--pull-all`
 makes an automatic pull a whole one, bringing in other projects' history
 too (below). A [restricted remote](#restricted-remotes) takes a mapping
@@ -4884,7 +4884,8 @@ push switch publishes: the project's whole recorded history,
 conversations and uncommitted edits included. A mapping whose PairDB
 remote is missing (removed, or never added on this machine), or whose
 remote now has another kind or location (removed and added again
-elsewhere under the same name), does nothing, and `status` says why
+elsewhere under the same name), or another endpoint or billing project,
+does nothing, and `status` says why
 (`remote auto` again sets it up for the remote as it is). The committed `.pairtree/settings.json` has no
 such setting: publishing a person's conversations is a choice each person
 makes on each machine, and a PairDB remote's name means something only
@@ -4997,8 +4998,9 @@ below), then repeats until there is nothing to do:
    * **Consent is checked in flight.** Once a push or pull holds the
      remote's lock, before it reads or writes anything there, it reads
      the project's mapping again: the request's mapping ID must still be
-     the mapping's, its direction still on, and the remote's kind and
-     location the ones the mapping recorded. Otherwise the request is
+     the mapping's, its direction still on, and the remote's kind,
+     location, endpoint and billing project the ones the mapping
+     recorded. Otherwise the request is
      stale and dropped, nothing transferred. Since `remote auto` takes
      the same lock, a transfer that passed the check finishes under the
      consent it checked, and a change to the mapping applies to every
@@ -5294,8 +5296,9 @@ library would bring in about a hundred.
   * **Start**: `POST …/o?uploadType=resumable&ifGenerationMatch=0` with
     the same metadata as a multipart upload (`crc32c`, `md5Hash`,
     `pairtree-put`) and `X-Upload-Content-Length`; its `Location` is the
-    session's URI. A `Location` whose scheme and host aren't the
-    endpoint's is refused, and no request of the backend follows a
+    session's URI. A `Location` that isn't an absolute URL on the
+    endpoint's origin (scheme, host and port), or that has user
+    information or a fragment, is refused, and no request of the backend follows a
     redirect (its client returns a `3xx` as the answer, and every `3xx`
     but a session's `308` is an error), so the token is never sent
     elsewhere. The session URI is a credential for the upload: no error
@@ -5420,9 +5423,10 @@ library would bring in about a hundred.
   application-default file, or the metadata server, with scope
   `devstorage.read_write`; a missing one is an error naming the
   variable, `gcloud auth application-default login` and
-  `--credentials`. The endpoint is fixed
-  (`https://storage.googleapis.com`); tests reach a fake through an
-  unexported engine hook, never an environment variable.
+  `--credentials`. The endpoint is `https://storage.googleapis.com`
+  unless the remote names another (Endpoint and billing project,
+  below); tests reach a fake through an unexported engine hook, never an
+  environment variable.
 * **A credentials file per remote** replaces ADC for one remote, so a
   machine whose default Google identity is another account (a work
   laptop syncing personal history) gives Pairtree alone another
@@ -5503,10 +5507,134 @@ library would bring in about a hundred.
   reading only the configuration, so they work while the file is
   missing. `remote status` shows them too, but its comparison needs
   the remote open: an unusable file fails it with the file's error, as
-  an unreachable remote does, and it prints no comparison. A quota project
-  (`x-goog-user-project`, which needs its own permission), a separate
-  impersonation option, requester-pays buckets and custom endpoints are
-  left to later work.
+  an unreachable remote does, and it prints no comparison. There is no separate impersonation option: a
+  credentials file of type `impersonated_service_account` (above)
+  already impersonates a service account for one remote, with its
+  endpoints checked, and an option would need a token client of
+  Pairtree's own.
+* **Endpoint and billing project.** A GCS remote can name the endpoint
+  it is reached through and a project billed for its requests, both in
+  `remote.json` (never credentials):
+
+  ```
+  pair-tree remote add NAME gs://BUCKET[/PREFIX] [--endpoint URL [--allow-token-to-endpoint]] [--user-project ID]
+  pair-tree remote gcs NAME [--endpoint URL [--allow-token-to-endpoint]] [--user-project ID] [--discard-intent]
+  ```
+
+  * `endpoint` (absent: `https://storage.googleapis.com`) is an origin:
+    `https://HOST` or `https://HOST:PORT`, stored canonical (host
+    lowercased, no trailing dot, port 443 dropped, an optional trailing
+    `/` dropped). A URL with another scheme (plain `http` would carry
+    the token in clear text), user information, a path, a query or a
+    fragment is refused; `https://storage.googleapis.com` itself is
+    stored as absent. TLS is verified as always.
+  * **Google's endpoints**, used with no more consent, are exactly
+    `storage.googleapis.com`, `www.googleapis.com`,
+    `storage.LOCATION.rep.googleapis.com` (regional endpoints) and
+    `storage-NAME.p.googleapis.com` (Private Service Connect), on port
+    443, `LOCATION` and `NAME` each one DNS label (letters, digits,
+    inner `-`, at most 63). Private Google Access and VPC Service
+    Controls (`private.googleapis.com`, `restricted.googleapis.com`)
+    route `storage.googleapis.com` itself by DNS, so they need no
+    endpoint. Any other origin (an IP address, another name for a PSC
+    endpoint, a proxy, another port, any other `googleapis.com` name)
+    gets this remote's OAuth tokens only if the person says so with
+    `--allow-token-to-endpoint`, in the same command that sets that
+    endpoint (refused without a non-Google `--endpoint` there). It is
+    stored as `token_endpoint_consent`, the canonical origin it was
+    given for, so consent never carries to another host: setting
+    another endpoint without the flag drops it, and an edit of
+    `endpoint` alone in `remote.json` leaves a consent that no longer
+    matches.
+  * **Checked at every open**, before any credentials are loaded:
+    `OpenGCS` (`GCSOptions.Endpoint`, `TokenEndpointConsent`)
+    canonicalizes the endpoint and refuses one that is malformed, isn't
+    Google's and isn't exactly the consented origin, so a hand-edited
+    `remote.json` gets no further than `remote gcs` would. (A caller
+    that passes its own `Client`, as tests do, authenticates its own
+    requests: no token of Pairtree's is involved, and only the URL's
+    form is checked.) The token transport is pinned to the endpoint's
+    origin: it refuses, before asking for a token, any request to
+    another scheme, host or port. No request follows a redirect, and a
+    resumable session's `Location` must be an absolute URL on the
+    endpoint's origin (scheme, host and port) with no user information
+    or fragment; another is refused with an error that doesn't quote it
+    (the session URI and `upload_id` are scrubbed as before). Chunks and
+    status queries go to the accepted session URI unchanged.
+  * **Routes**: the default endpoint keeps the routes above; a named
+    endpoint reads media (a first read and its ranged resumes) through
+    `/download/storage/v1/b/BUCKET/o/OBJECT?alt=media`, the route
+    regional endpoints document, which the global host serves too.
+    Metadata, lists and deletes stay on `/storage/v1`, uploads on
+    `/upload/storage/v1`. Whether a custom endpoint answers a
+    resumable start with a session on its own origin isn't verified
+    against GCS: one that doesn't fails the upload there, safely.
+  * `user_project` (`--user-project ID`) is the project billed for the
+    remote's Storage access, required for a requester-pays bucket and
+    applied by GCS to any bucket when given. It is sent as the
+    `userProject` query parameter on every request Pairtree makes to
+    the endpoint (the format read, list pages and `remote add`'s
+    occupancy check, metadata, media reads and their ranged resumes,
+    deletes, multipart uploads and resumable starts), never on a
+    session's chunks or status queries (GCS keeps the start's project
+    for the session) or on token requests. The principal needs
+    `serviceusage.services.use` on it. It is validated as a project ID
+    (6 to 30 characters, `[a-z][a-z0-9-]*[a-z0-9]`, optionally after a
+    `DOMAIN:` prefix). There is no separate quota-project setting
+    (`X-Goog-User-Project`): for Cloud Storage the billed project is
+    the one that matters; whether GCS also attributes quota to it for
+    raw REST calls isn't verified (the fake checks only that it is
+    sent). A credentials file's or ADC's `quota_project_id` is not
+    read, as before: sending it now could fail setups that work today.
+    A `400` answer saying the bucket is requester pays adds `pair-tree
+    remote gcs NAME --user-project ID` to its error.
+  * `remote gcs NAME` with no flag prints the endpoint (with its
+    consent) and the user project; a flag changes that setting, an
+    omitted one keeps it, and an empty value (`--endpoint ""`) clears
+    it. It checks locally, sends nothing, and writes `remote.json`
+    under the remote's lock. `remote add` uses the settings for its
+    format read, occupancy check and format marker. `remote list`,
+    `remote status` and `remote gcs` show settings that aren't the
+    defaults (`endpoint`, `token_endpoint_consent`, `user_project` in
+    JSON). Folder remotes refuse all three flags.
+  * **Identity**: the remote is still its bucket and prefix
+    (`gs://BUCKET[/PREFIX]`, its location): the endpoint and billing
+    project are how it is reached, so changing them keeps the receipt,
+    view cache and staging folder (staged objects are checked by
+    digest), and the generation and digest checks of every open still
+    apply. Unsettled work is the exception, since nothing proves that
+    another origin serves the same store: changing the endpoint is
+    refused while the remote has a live push intent (`remote push NAME`
+    or `remote pull NAME` settles it through the old endpoint first;
+    `--discard-intent` settles it as `remote projects` does, through
+    the old endpoint, before the change: an intent whose generation is
+    there byte for byte is recorded as published, one whose generation
+    isn't is removed unpublished, and an old endpoint it can't read
+    refuses the change) or while a pull's journal names
+    it (`remote pull NAME` finishes it). Changing only the user
+    project leaves both alone: it changes who pays, not the store. An
+    [automatic mapping](#automatic-push-and-pull) records the endpoint
+    and user project with the remote's kind and location, and a change
+    to either makes it do nothing until `remote auto` is run again, so
+    queued work never sends history to another origin or bills another
+    project unasked (a mapping written before these settings existed
+    has neither, which matches a remote with the defaults).
+  * **Older versions**: an older Pairtree reading `remote.json` would
+    ignore the new fields, and could send a queued automatic transfer
+    to the default endpoint without the project, or rewrite the file
+    (`remote credentials`, `remote projects`) without them. So a GCS
+    remote with any of the three settings is stored with kind `gcs2`
+    (shown and reported as `gcs`; one with none stays `gcs`, readable
+    by every version). An older version knows no kind `gcs2`: it
+    refuses to open the remote (push, pull, status, gc, delete), its
+    `remote credentials` refuses it as not a GCS remote, and its
+    automatic worker finds the remote's kind isn't the one a mapping
+    recorded and does nothing. An older `remote projects` may still
+    rewrite the file, dropping the settings but keeping kind `gcs2`;
+    this version then refuses to open a `gcs2` remote with none of the
+    settings, saying they were lost and to set them again with `remote
+    gcs`, rather than reach the default endpoint unasked. Clearing every
+    setting writes kind `gcs` again.
 * **Add**: `remote add NAME gs://BUCKET[/PREFIX]` opens a valid
   `format.json` there, or creates it when no object at all is under
   `PREFIX/` (in the whole bucket without a prefix): a raw listing of one
@@ -5555,7 +5683,13 @@ library would bring in about a hundred.
   query), cuts a download's body part way (so GCS serves the pinned
   `206`), and writes a competing object between a session's first chunk
   and its end (so GCS evaluates the precondition at finalization: created
-  false, the other object intact).
+  false, the other object intact). For endpoints and billing, the fake also runs over TLS (its
+  certificate trusted by the test's client, reached under Google's
+  names through a dialer, or at its own address as another origin),
+  can require `userProject` on a bucket (a requester-pays `400`
+  without it) and records each request's route and parameters, and can
+  refuse the plain media route as a regional endpoint would; the tests
+  open remotes through the real endpoint checks, never past them.
 
 ### Deleting on a remote
 
