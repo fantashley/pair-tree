@@ -2366,12 +2366,13 @@ Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
   reviewed change (`Closes #A`, `Closes #B`, …), but a large or risky
   issue still goes alone. After approval, push straight to `main` and put
   `Closes #N` for each issue in the commit message.
-* **CI:** after pushing, wait for the CI run on `main`
-  (`gh run watch <id> --exit-status`). It runs on Linux and macOS, and a
-  change isn't done until both pass. Fix a failure at once, in a new
-  reviewed change. A macOS job **cancelled** (or left waiting) because no
-  runner was available is not a failure: don't rerun it or wait for it;
-  Linux passing is enough. A real failure on either OS still gets fixed.
+* **CI:** after pushing, watch the CI run on `main` until its Linux
+  (`test (ubuntu-latest)`) and `nix` jobs finish: poll `gh run view <id>
+  --json jobs` (`gh run watch` waits for every job, macOS included). Once
+  both pass, the change has landed: **never wait for the macOS job**,
+  whether it is running, queued or cancelled, and never rerun a cancelled
+  one. Its result is checked later, before the next change lands; a real
+  failure on any OS is fixed at once, in a new reviewed change.
   The engine tests take minutes under `-race` on macOS (about 17 on a
   good runner, over 20 on a slow one), so CI runs `go test -race` with
   `-timeout 40m`. A common macOS trap: `t.TempDir()` is under `/var`, a
