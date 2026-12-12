@@ -215,8 +215,231 @@ remotes' lists, selections and automatic mappings name exact IDs. Pull
 reports a project it brings in whose canonical form equals a local
 project's with another ID, and `remote status` reports the remote's
 projects that do, naming both, so the person picks one with `--project`
-(and, to publish the other's history too, allows both IDs). Moving one
-project's history under the other's ID is left to later work.
+(and, to publish the other's history too, allows both IDs), or joins
+the two ([Joining two projects](#joining-two-projects)).
+
+#### Joining two projects
+
+`pair-tree project join A B` makes two projects of one repository one:
+every worktree, commit record and commit alias of one is moved under
+the other's ID, and the first project is gone from this machine. A
+project's ID still never changes: the **survivor** keeps its ID,
+identity and `project.json`; the **dropped** project's ID becomes a
+redirect to it. `pair-tree project list` shows the local projects (ID,
+identity, canonical form, worktrees), which of them are duplicates of
+one another, the redirects and an unfinished join.
+
+```
+pair-tree project join A B [--clone DIR] [--dry-run]
+pair-tree project join                 # finish an interrupted join
+pair-tree project list
+```
+
+A and B are projects: an ID, taken as written (a redirect isn't
+followed, so a dropped project that came back can be named), or a
+folder in a clone, which names the project the folder finds.
+
+**Which may be joined, and which survives.** The person never chooses
+the direction: it is computed from the pair, the same for either
+argument order and on every machine, so two machines that join the same
+duplicates can't join them opposite ways.
+
+For a first join, both projects must be identified by a remote and
+have their identity stored here: a project pulled without one (its identity named no
+network location, so it wasn't published) isn't joined until a create
+or adopt from its clone has filled it in, so that every machine that
+can join the pair reads the same two identities. The pair may then be
+joined when
+
+* their stored identities have the same canonical form (what
+  Duplicates, above, reports);
+* or `--clone DIR` names a clone that connects them: its endpoint
+  applies (made for its current origin; a stale one proves nothing),
+  the endpoint's URL is one project's canonical form, and the clone's
+  own spelling is the other's identity. This is how the project an SSH host alias made before it had an
+  endpoint is joined. What the alias stands for is this machine's
+  knowledge: it makes the pair eligible here, never decides the
+  direction, and no redirect ever leaves the machine;
+* or a redirect from one to the other already exists (the dropped
+  project came back, below): the join is repeated, the same way round.
+  A repeat needs nothing else: the redirect holds the dropped project's
+  identity, checked when it was written, so a project that came back
+  without one (it isn't published when it names no network location)
+  is joined again all the same.
+
+Nothing else is evidence: not a shared commit, a folder's name, or a
+project identified by its path. The evidence is checked again under the
+locks, before anything is written.
+
+The survivor depends only on the two projects' IDs and stored
+identities, which every machine that can join them holds alike (an ID
+is derived from its identity, and a join needs both). A project is **canonically
+identified** when its ID is the one the canonical form of its own
+stored identity gives (`ProjectID("remote", C)`): a project made since
+canonical forms, or one whose spelling was canonical already. If
+exactly one of the two is, it survives; else (neither is: two old
+spellings) the one whose ID sorts first. So with a clone's endpoint as
+the evidence, two machines whose endpoints connect the pair from
+opposite sides still pick the same survivor. An existing redirect
+between the two fixes the direction; a redirect the other way round
+refuses the join.
+
+**What a join does**, in this order, after writing its journal:
+
+1. **Commit aliases.** The survivor's `commit-aliases.jsonl` is kept as
+   it is. The dropped log's batches follow, in their order, each under a
+   new batch ID chosen in the journal, each record keeping its identity
+   (`first_batch`, as when [diverged logs are
+   combined](#diverged-commit-aliases)); a batch whose identity the
+   survivor's log already holds isn't appended again, so a repeated
+   join, and a second machine's join after it pulled the first's, add
+   nothing twice. Spans name a worktree and a record, never a project,
+   so they stay as they are, `unalias` records included. The fold is
+   unchanged (a commit's last record decides), and the result and the
+   dry run are read from it: for each commit that a batch this join
+   appends names and the survivor's log named already, the statement
+   that holds afterwards (the appended one, being last). A batch
+   skipped for its identity changes nothing and is not listed: what the
+   survivor's log said after it still holds.
+2. **The redirect**: `joined/<dropped-id>.json` (`{id, into,
+   identity_kind, identity, time, aliases}`), outside `projects/`, so
+   nothing an older version rewrites drops it. `aliases` lists the
+   batch IDs of the dropped project's alias log this machine has
+   consumed, appended or skipped, in this join and earlier ones (what
+   came back, below, is told by it). Redirects that named the dropped
+   project are rewritten to name the survivor.
+3. **Worktrees.** Every worktree whose `project` is the dropped one,
+   detached and tombstoned ones included, gets the survivor's. Worktree
+   IDs, checkouts, edits, events and sessions name no project and are
+   untouched.
+4. **Records.** An adopt intent's and a workspace record's `project`
+   naming the dropped project (a finished workspace's record stays for
+   the workspace's lifetime) is rewritten to the survivor.
+5. **The survivor's document**: if its `root` no longer exists and the
+   dropped project's does, it takes the dropped one's `root` and
+   `remotes`. Its `commits.jsonl` and `commits-index.json` are removed
+   together and rebuilt from its worktrees' logs, the moved ones
+   included, when next needed.
+6. **Restricted remotes** (`remotes/<name>/remote.json`, `projects`): a
+   list holding both projects keeps the survivor only; a list holding
+   neither is untouched. A list holding exactly one of them refuses the
+   join before anything is written, naming the remote: either answer
+   would silently widen or narrow what that remote may hold, so the
+   person first allows both or neither (`remote projects`). A list is
+   never emptied. Lists are read through the redirects already in
+   force: when a join is repeated, a list holding the survivor holds
+   the dropped project too (it leads there), so the repeat goes through
+   and the list stays as it is.
+7. **The automatic mapping.** A mapping is consent to publish one
+   project's history, and the survivor's history is now both: so the
+   join goes ahead only if neither project has a mapping, or both have
+   and they agree in everything but their IDs and baselines: the
+   remote and what it was when each was written (kind, location,
+   endpoint, billing project), the Git remotes, push, pull and other
+   projects. Then the survivor's mapping is written anew with those
+   same values, the remote's pinned ones included (a new mapping ID, so
+   the next look at the repository is its baseline), and the queued
+   requests and cursors of both are dropped. One mapping only, or two
+   that differ, refuse the join before anything is written: the person
+   first sets up the same mapping on both (`remote auto`), or turns it
+   off (`remote auto --off`) and sets it up again after the join.
+8. **The dropped project's folder** is removed, then the journal.
+
+Endpoints are kept by folder and hold a URL, not an ID: untouched. A
+remote's receipt is untouched too: keys and agreed values stay under
+the IDs they were exchanged under.
+
+**Finding the survivor.** A redirect makes the dropped ID another name
+of the survivor wherever a project is looked up or named on this
+machine:
+
+* A folder's lookup (above) applies the endpoint rule first (with an
+  endpoint, the spelling's own ID is no candidate, redirected or not),
+  then follows redirects from each ID it derives before asking whether
+  the project exists, and gives a create the survivor's stored identity.
+  So a clone whose spelling gave the dropped ID finds the survivor, and
+  a project of the dropped ID that reappears (below) is never picked
+  for a create, nor counted among the equal canonical forms.
+* `--project`, `--only-project` and `remote projects` given a dropped
+  ID use the survivor, and say so (only `project join` takes an ID as
+  written).
+* [Restricted remotes](#restricted-remotes), selections and automatic
+  consent classify by the redirected ID: a worktree's project (from
+  this machine's document or the remote's), a project's document and
+  alias log, and a list's own entries are all followed through the
+  redirects first. So a worktree the remote still holds under the
+  dropped ID is the survivor's, in scope where the survivor is, and the
+  push that publishes its new `project` goes through; `--project=S`
+  selects it, on push and on pull. Nothing is widened: the join refused
+  unless the list held both IDs or neither.
+
+**Crash safety.** The whole plan is one journal, `join-pending.json` at
+the top of PairDB, written and made durable before the first change:
+both IDs and the evidence, each worktree to move, each alias batch to
+append (its identity and its new ID), the records to rewrite, each
+remote's list before and after, the mapping to write. Every step
+compares what it finds with the plan's old and new value and does only
+what is left, so a join interrupted anywhere is rolled forward by
+running `pair-tree project join` again (with no arguments, or the same
+ones); another join refuses until then. While the journal exists
+nothing else runs: every lock set, the blob guard alone, a remote's
+lock, the automatic worker's and the automatic state's lock all refuse
+with `ErrJoinPending` (an agent's hook denies its tools with the
+advice, as for an interrupted pull). The journal is removed last, after
+the dropped folder.
+
+**Locks.** A join takes the automatic worker's lock without waiting (a
+running worker refuses the join: try again), the lock of every remote
+(by name), then the blob guard exclusive, under which no lock set is
+held anywhere: it plans, writes the journal and does steps 1 to 6.
+Every write of a remote's list (`remote add --only-project`, `remote
+projects`) holds the blob guard too, shared, from resolving its
+projects through the redirects to saving the list. So a remote added
+under a new name while a join runs either saved its list before the
+join read the lists (a list holding one of the two refuses the join),
+or resolves its projects after the join's redirect exists, or is
+refused by the journal. The join
+releases the guard for step 7, done under the automatic state's lock
+(which is never taken with the guard), still holding the others, with
+the journal keeping everyone else out; then takes the guard exclusive
+again for step 8. Before the journal is written it refuses while a
+pull's journal exists, and while a remote whose list it would change
+has an unfinished push (finish it with a push or a pull).
+
+**Remotes.** A join contacts no remote and adds nothing to a remote's
+format. What follows it is what already replicates: the next push
+publishes each moved worktree's `project` (a field one side changed)
+and the survivor's longer alias log. The dropped project's document and
+alias log stay on the remote, untouched and still under its ID; this
+machine's receipt has their agreed values, so pulls keep skipping them
+here.
+
+* **Another machine** that pulls takes the worktrees' new `project`
+  like any field (its restricted lists and automatic mappings still
+  decide for themselves: a worktree now in a project they leave out is
+  out of scope there, as always). Its own copy of the dropped project
+  stays, with whatever only it recorded there; pull and `remote status`
+  still report the duplicate, and the person runs the same join there.
+  The survivor is the same one, and alias batches are recognized by
+  identity, so the machines converge.
+* **History published later under the dropped ID** (by a machine that
+  hasn't joined, or an older version) brings the dropped project back:
+  on a pull that needs it (a worktree recorded under it), and when the
+  remote's alias log for it holds a batch the redirect's `aliases`
+  doesn't list (an alias or an `unalias` recorded elsewhere since,
+  which would otherwise stay skipped as a change to a project deleted
+  here). A whole pull, and a pull of the survivor (`--project=S`),
+  check that, and then bring back the dropped project's document and
+  its whole alias log. Pull and `remote status` report it as joined
+  into the survivor here, lookups keep following the redirect, and the
+  join is run again (`pair-tree project join D S`, by ID); it consumes
+  the log, so the same batches don't bring it back twice.
+* **A machine with no history of either** still pulls both projects
+  (the dropped one empty, or with only its alias log) and sees them as
+  duplicates. Publishing a join as such, so that a pull applies it, a
+  fresh machine gets one project, and the dropped project's objects
+  can be retired from the remote, needs a generation older versions
+  refuse; it is later work (#117).
 
 `worktree create` records a commit (`HEAD` by default) from Git's objects,
 or with `--from-working-copy` the folder as it is on disk. Either way the
@@ -476,6 +699,9 @@ $PAIRTREE_HOME/
   remotes/<name>/           a remote's configuration and receipt;
                             remotes/pull-pending.json is an unfinished
                             pull's journal (see Remotes)
+  joined/<project-id>.json  a redirect: the project a join moved this
+                            ID's history to (see Joining two projects)
+  join-pending.json         an unfinished join's journal
 ```
 
 JSON documents are always replaced whole: written to a temporary file,
@@ -4781,6 +5007,12 @@ IDs), never on the remote: another machine pushing to the same remote
 decides for itself. A remote without `projects` is unrestricted and
 behaves as every section above says; nothing below applies to it.
 
+A project ID that a [join](#joining-two-projects) made a redirect is
+read as the project it leads to, everywhere below: in a list's entries,
+in a worktree's `project` (this machine's or the remote's), and in a
+project's document and alias log. A REF naming one stores the project
+it leads to.
+
 **What belongs to a project.** A worktree belongs to its `project`; a
 project's document and alias log to it. A thread belongs to the
 projects of every worktree tied to it, which a restricted remote works
@@ -6962,6 +7194,8 @@ pair-tree adopt [DIR] [--check] [--project REF]
                                         same repository (One repository, many
                                         spellings)
 pair-tree project endpoint [DIR] [--ssh | --url URL | --remove]
+pair-tree project list
+pair-tree project join [A B] [--clone DIR] [--dry-run]
                                         the canonical URL a clone's origin
                                         stands for: --ssh resolves its SSH host
                                         alias with ssh -G, --url gives it by
