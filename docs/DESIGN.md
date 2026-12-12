@@ -409,13 +409,14 @@ again for step 8. Before the journal is written it refuses while a
 pull's journal exists, and while a remote whose list it would change
 has an unfinished push (finish it with a push or a pull).
 
-**Remotes.** A join contacts no remote and adds nothing to a remote's
-format. What follows it is what already replicates: the next push
-publishes each moved worktree's `project` (a field one side changed)
-and the survivor's longer alias log. The dropped project's document and
-alias log stay on the remote, untouched and still under its ID; this
-machine's receipt has their agreed values, so pulls keep skipping them
-here.
+**Remotes.** A join contacts no remote. What follows it by itself is
+what already replicates: the next push publishes each moved worktree's
+`project` (a field one side changed) and the survivor's longer alias
+log. The dropped project's document and alias log stay on the remote,
+untouched and still under its ID; this machine's receipt has their
+agreed values, so pulls keep skipping them here. Until the join is
+[published as such](#publishing-a-join) (`pair-tree remote
+publish-join`), that is all:
 
 * **Another machine** that pulls takes the worktrees' new `project`
   like any field (its restricted lists and automatic mappings still
@@ -439,10 +440,11 @@ here.
   the log, so the same batches don't bring it back twice.
 * **A machine with no history of either** still pulls both projects
   (the dropped one empty, or with only its alias log) and sees them as
-  duplicates. Publishing a join as such, so that a pull applies it, a
-  fresh machine gets one project, and the dropped project's objects
-  can be retired from the remote, needs a generation older versions
-  refuse; it is later work (#117).
+  duplicates.
+
+Publishing the join ends all three: the remote's state then holds the
+redirect, pulls apply it, the dropped project can't come back from
+that remote, and a fresh machine gets one project.
 
 `worktree create` records a commit (`HEAD` by default) from Git's objects,
 or with `--from-working-copy` the folder as it is on disk. Either way the
@@ -4030,6 +4032,10 @@ whose name two writers compete for:
   tombstones](#remote-tombstones)), or a compaction generation after
   the first such delete. Older versions refuse it, and a view past the
   first one is cached in `view-4.json` (the other three removed).
+* A generation of **format 5** is a published project join (`join`,
+  [Publishing a join](#publishing-a-join)), or a compaction generation
+  after the first one. Older versions refuse it, and a view past the
+  first one is cached in `view-5.json` (the other four removed).
 
 A writer uploads everything a generation names (blobs before the batches
 and start objects that name them) and then **creates** the next generation's
@@ -5025,7 +5031,9 @@ A project ID that a [join](#joining-two-projects) made a redirect is
 read as the project it leads to, everywhere below: in a list's entries,
 in a worktree's `project` (this machine's or the remote's), and in a
 project's document and alias log. A REF naming one stores the project
-it leads to.
+it leads to. A join the remote's state holds that this machine hasn't
+applied is no redirect yet: documents are read as written until a pull
+applies it ([Publishing a join](#publishing-a-join)).
 
 **What belongs to a project.** A worktree belongs to its `project`; a
 project's document and alias log to it. A thread belongs to the
@@ -6510,6 +6518,282 @@ applies a delete, and nor does a plain pull.
   with (pushed or pulled it) sees it as deleted here, and its pulls skip
   it; one that never brought it here brings it in.
 
+### Publishing a join
+
+`pair-tree remote publish-join NAME DROPPED SURVIVOR [--dry-run]
+[--jobs N]` publishes a [join](#joining-two-projects) made here to a
+remote: the remote's state then says that DROPPED is SURVIVOR, every
+machine's pull applies the same join, and the dropped project's
+document and alias log leave the remote. Until it is run, a join
+replicates only as far as "Joining two projects" says (the worktrees'
+`project` and the survivor's alias log), and other machines join for
+themselves.
+
+DROPPED and SURVIVOR are project IDs, taken as written, and this
+machine must hold the redirect from the one to the other (through any
+redirects made since: `project list` shows them). Naming the pair and
+the remote is the person's say-so, and the only one: a join whose
+evidence was a clone's endpoint (what an SSH alias stands for is one
+machine's knowledge) is published like any other, by this command and
+nothing else. No push publishes a join, and neither does the automatic
+worker. One pair is published per run. The first published join on a
+remote makes every older version of Pairtree refuse it (Older versions,
+below), which is one more reason it is a command of its own.
+
+**The generation.** A published join is one generation of **format 5**:
+
+```json
+{"format":5,"gen":51,"prev":"…","time":"…",
+ "join":{"from":"proj_D","into":"proj_S",
+         "identity_kind":"remote","identity":"…",
+         "aliases":{"batches":N,"sha256":"…"}},
+ "logs":{"p/proj_S/aliases":{"from":7,"batches":[…]}}}
+```
+
+`identity_kind` and `identity` are the dropped project's, as the
+remote's `p/proj_D` document held them (when the remote never held the
+project, as this machine's redirect holds them, and only an identity
+that [may be published](#what-replicates): a path never is); `aliases`
+is the position of the dropped project's alias log in the remote's
+state (left out when it has none). A join generation carries `join`
+and, if the survivor's alias log grows (below), that one log's
+extension: no `docs`, no `starts`, no other log. Applying it is a
+function of the generations alone, and anything else than the following
+is damage (the writer read every generation before it):
+
+* `from` is not joined already, `into` is neither joined nor `from`,
+  and the state holds `into`'s document; the state's alias log of
+  `from` is exactly at the position given;
+* `from`'s document and alias log leave the state;
+* **every worktree document in the state whose `project` is `from`
+  gets `into`**, tombstones' documents included (a tombstone keeps its
+  start, its frozen log, the generation that froze it and its missing
+  owner). The worktrees aren't listed: the rule reaches the ones the
+  publisher never saw (a [restricted](#restricted-remotes) publisher's
+  remote holds worktrees of the dropped project it may not read), so
+  none can be missed;
+* earlier joins into `from` now lead to `into`: the state's `joined`
+  map (dropped ID → `{into, identity_kind, identity, gen}`) stays
+  flat, and never loses an entry;
+* the state records the first format-5 generation (`format5`), for
+  good;
+* then the generation's log extension applies as any does.
+
+From then on the dropped ID is gone from the remote: a later
+generation naming `p/proj_D`, its alias log, or a worktree document
+whose `project` is `proj_D` is damage. No writer makes one: a writer
+reads every generation first, and can't publish anything of either
+project while it hasn't applied the join (below). Deletion records and
+their proofs stay as recorded; [applying a
+delete](#applying-a-delete-here) compares a proof's `project` with the
+copy's through this machine's redirects.
+
+**The alias log.** After a join the survivor's log must hold what the
+dropped one's held. The publisher's own log does, for what it had
+consumed; the remote may hold more (batches another machine published
+under the dropped ID since). So:
+
+* The remote's survivor log must be this machine's, batch for batch:
+  the publisher pushes the survivor first (`remote push NAME
+  --project=SURVIVOR`, which also publishes the survivor's document and
+  moves the worktrees this machine holds), and pulls first if the
+  remote's log has batches it lacks. Publishing refuses otherwise,
+  saying which. So the batches the generation adds refer only to
+  history the remote already has: each was published under the dropped
+  ID, where its spans' bindings were checked.
+* The remote's dropped log's batches that this machine's redirect
+  doesn't list as consumed are downloaded (to the remote's [staging
+  folder](#staging)). Each whose identity (`first_batch`, else its own
+  ID) the survivor's log doesn't hold is written again under a new
+  batch ID with its identity kept, as a local join does, in the
+  remote's order, uploaded under the survivor's keys, and named in the
+  generation's `logs`. The others add nothing.
+* This machine's own log isn't changed by publishing: its next pull
+  takes the new batches as a fast-forward of the survivor's log.
+
+**Steps**, under the remote's lock, never while a pull's journal
+exists; an interrupted push is settled first:
+
+1. Read the remote. If its state already joins DROPPED into SURVIVOR,
+   there is nothing to do (success, no generation). Refuse if this
+   machine has no such redirect; if the state joined DROPPED elsewhere
+   or joined SURVIVOR itself; if the state lacks SURVIVOR's document or
+   its survivor log differs from this machine's (push or pull first);
+   and, on a restricted remote, unless its list holds the survivor.
+2. Download and rewrite the dropped log's remaining batches; upload the
+   new batch objects.
+3. Save the receipt's `read`, then the push intent (the generation's
+   bytes, and the worktrees whose agreed `project` it moves: The
+   receipt, below), then create the generation. If another writer took the
+   number, start over from step 1 with what it wrote (a new tail of
+   either log included), at most eight times.
+4. Save the receipt, remove the intent.
+
+Crash safety is a push's: objects no generation names are harmless, and
+an interrupted publication's intent is settled as a push's is, by the
+next manual push, pull or publication of that remote: recorded as this
+machine's if its generation was created, created from the intent if
+the number is still free (the person's say-so was given when the
+command ran), dropped if another writer took it. An automatic push
+never settles it, as it settles no intent but its own, and an
+automatic pull none at all: both are skipped until a manual command
+has. `--dry-run` reads
+as step 1 does, without settling a push, and prints the pair, the
+worktrees the remote would move (their count: it may not read them all)
+and the alias batches it would add.
+
+**The receipt.** A join generation moves only `read`, never the
+generation pulled to: it may have put under the survivor batches this
+machine doesn't hold, and moved worktrees it never pulled. An agreed
+value changes only for a worktree that has one, whose agreed `project`
+was the dropped ID, and whose document on the remote the generation
+moved (its `project` was the dropped ID in the state the generation
+applied to): the agreed `project` becomes the survivor's, which is
+what the remote now holds and, since its own join, this machine. A
+worktree another machine had moved elsewhere meanwhile keeps its
+agreed value, so the next pull still sees both sides' changes and
+reports the conflict. No agreed value is made for a worktree this
+machine doesn't have (an object with an agreed value and no copy here
+counts as deleted here, and would be skipped for good): its next whole
+pull brings those in, under the survivor, with the alias batches.
+Which worktrees those are is decided when the generation is planned,
+from the state it applies to, and saved in the push intent with the
+generation's bytes (`moved`, their IDs): an intent's recovery changes
+exactly those agreed values, whatever it can still read (a compaction
+may have removed the generation and the state before it, leaving only
+the checkpoint's digest to say the intent won), and changing them
+twice changes nothing.
+
+**Applying a published join here.** A remote join `D→S` is **applied
+here** when this machine has a redirect for D, D and S lead to the
+same project through its redirects, and nothing is here under D: no
+project of that ID and no worktree whose `project` it is. (A machine
+that joined the same pair itself has applied it; one where D [came
+back](#joining-two-projects) from another remote since has not, until
+the join is repeated.) Otherwise it is applied by a manual pull, and
+only where the pull may write:
+
+* **Relevance.** Let A be the projects the transfer may write: every
+  project for an unrestricted whole pull or `push --all`; a restricted
+  remote's list; for a selection, the projects it names and the
+  projects of every worktree among its roots, as [Pull
+  selections](#pull-selections) and [Push
+  selections](#push-selections) compute them from both sides (the
+  worktrees it names, and those a thread it names owns or shares, here
+  or on the remote), each by this machine's document and by the
+  remote's (so a worktree the remote calls S and this machine D counts
+  for both), within the list; for an automatic transfer, its mapping's
+  project, or as a whole pull with `--pull-all`. An unapplied join is
+  **relevant** when D or S, as written or read through this machine's
+  redirects, is in A.
+* **A manual pull** that finds a relevant unapplied join, before it
+  plans anything, saves what it read (the receipt's `read`, the view),
+  releases the remote's lock, and runs the join here: the local join
+  of "Joining two projects", with the remote's state as its evidence
+  (read again from the saved view under the join's locks: no network),
+  the same consent rules, the same journal (`join-pending.json`) and
+  locks. Then it starts over. So the pull itself plans with real
+  redirects, as after any local join, and `--project=D`, `--project=S`,
+  scope and references all find the joined project.
+* **What the join does here** depends on what is here. D with a
+  redirect that already leads where S does came back: the join is
+  repeated, as "Joining two projects" says. D with no
+  redirect is joined into what S leads to here. If S isn't here, its
+  `project.json` is first made from the remote's document (identity
+  only, as a pulled project's; it takes D's `root` and `remotes` if D
+  is here). If D isn't here either, only the redirect is written (with
+  the identity the remote's state holds), so a clone whose spelling
+  gives D's ID finds S. Everything this machine recorded under D moves,
+  published or not: worktrees, alias batches (under new IDs, skipped
+  where the survivor's log holds their identity; a survivor log that
+  then differs from the remote's is [combined](#diverged-commit-aliases)
+  by the pull that follows), records, the automatic mapping.
+* **The direction is the remote's.** The applier doesn't work out the
+  survivor again: the canonical forms that decided it are code, and a
+  machine that disagreed with a generation every other machine applied
+  could never use the remote again. The publisher's redirect was made
+  by the local rules, which is where they are enforced.
+* **Chains and conflicts.** Several unapplied joins are applied until
+  nothing changes. One is **applicable** when D has no redirect here
+  (or came back, above) and what S leads to here isn't D itself; that
+  is checked first, before any journal is written. One
+  whose D already leads elsewhere here waits (this machine joined A
+  into B, the remote's state says A→C and B→C: B→C is applied, which
+  takes A's redirect along, and A→C is then found applied). A redirect
+  here that the remote lacks is no conflict (the remote says D→S, this
+  machine joined S into T: D is joined into T, and S→T can be published
+  after). What is still unapplied and not applicable at the end is a
+  conflict: this machine joined D into a project the remote keeps
+  apart from S, or joined S into D (S then leads to D here, so the
+  remote's join would join D into itself). The pull refuses, naming
+  both redirects, with nothing changed for that pair; nothing repairs
+  it automatically.
+* **Consent fails closed.** The local join's refusals stand, checked
+  with the redirects this machine already had: any remote's restricted
+  list holding exactly one of the two projects (a list holding S now
+  would silently take what the remote held under D), one automatic
+  mapping only or two that differ, a running automatic worker. Then the
+  pull refuses before anything changes, here or in its plan, naming
+  the remote or the mapping and the command that settles it (`remote
+  projects`, `remote auto`); the person accepts by listing both
+  projects, or by making the mappings the same or turning them off,
+  and pulls again. That holds for a machine with no history of D too.
+* **An irrelevant join is left alone**: nothing here moves, and no
+  project is made. The pull classifies documents as written; D and S
+  both lie outside what it may write, so a reference reaching either
+  refuses as [crossing](#pull-selections) or out of scope, as it would
+  have, and says that pulling that project applies the join. So `pull
+  --project=X` on a remote limited to X never touches D or S.
+* **`pull --dry-run`** prints the join it would apply (the local
+  join's own dry run) and stops there: what the pull would bring in
+  depends on the join, and is previewed once it is applied.
+* **A manual push** refuses while a relevant join is unapplied here
+  ("pull first"), D that came back included (it would publish under an
+  ID the remote no longer takes); a selection of other projects goes
+  on. `publish-join` refuses the same way for a join that involves
+  either of its two projects, and while anything is here under DROPPED
+  (repeat the join first: `project join DROPPED SURVIVOR`). `remote
+  delete`, `remote gc` and `remote compact` name and read no project,
+  and go on.
+* **Automatic transfers** never apply a join and never publish one. A
+  transfer with a relevant unapplied join is skipped, with the manual
+  pull as its remedy, reported once like any skipped transfer; other
+  projects' mappings go on.
+* **A fresh machine**, whose pull is whole, applies every join before
+  it plans: it gets S's project, the redirect for D, and then S's
+  worktrees and its alias log with the history of both. One project.
+
+A crash between the join here and the pull leaves a finished (or
+resumable: `project join`, or the next pull) local join and a pull to
+run again; a pull's own journal is finished before either.
+
+**Other machines that joined already** find the join applied, pull the
+worktrees' `project` as a field both sides changed alike, and take the
+survivor's longer log; the dropped project no longer comes back from
+this remote, since the remote holds nothing under its ID.
+
+**Older versions and checkpoints.** A version that doesn't know format
+5 refuses the remote at the join's generation. So that it also refuses
+once a [compaction](#compacting-the-generations) has removed that
+generation, every compaction generation and checkpoint after `format5`
+is of format 5, whatever else the state holds (a tombstoning delete
+itself stays format 4); the checkpoint's `state` carries `format5` and
+`joined`, left out when unset, so earlier checkpoints and an unfinished
+compaction finished later keep their bytes. A view past `format5` is
+cached only as `view-5.json`, the other four names removed first, so
+an older version opening this PairDB reads the generations again and
+refuses.
+
+**What leaves the remote.** The dropped project's document was part of
+generations; its alias batches (`p/proj_D/aliases/b/…`) are named by no
+generation's state once the join is applied, so [remote
+gc](#remote-garbage-collection) retires and removes them like any
+unreachable payload, with its usual grace. Their retirements stay in
+the state (forgetting them at a compaction is later work).
+
+**`remote status`** lists the remote's joins with whether each is
+applied here, and this machine's redirects the remote doesn't hold.
+
 ### Remote garbage collection
 
 `pair-tree remote gc [NAME] [--grace DUR] [--dry-run] [--jobs N]`
@@ -6647,7 +6931,8 @@ remote](#restricted-remotes) may run it.
 **The compaction generation.** A compaction takes the next number like
 any other writer, with a generation of format 3 (of format 4, like its
 checkpoint, once the remote's state records a format-4 delete: [Remote
-tombstones](#remote-tombstones), Older versions):
+tombstones](#remote-tombstones), Older versions; of format 5 once it
+records a published join: [Publishing a join](#publishing-a-join)):
 
 ```json
 {"format":3,"gen":42,"prev":"…","time":"…",
@@ -6911,6 +7196,11 @@ pair-tree remote delete [NAME] (--thread T | --worktree W)... [--tombstone] [--d
                                    remote); --tombstone keeps, frozen
                                    and ownerless, the worktrees kept
                                    history needs (Remote tombstones)
+pair-tree remote publish-join NAME DROPPED SURVIVOR [--dry-run] [--jobs N]
+                                   publishes a project join made here,
+                                   so pulls apply it and the dropped
+                                   project leaves the remote (Publishing
+                                   a join)
 pair-tree remote gc [NAME] [--grace DUR] [--dry-run] [--jobs N]
                                    removes from the remote what no
                                    generation can name any more (Remote
@@ -6952,7 +7242,9 @@ forgetting the retirements of blobs (a location for every reachable blob
 in the state), replacing the generations before a fence with stubs (a
 compare-and-replace storage operation), and running remote gc and
 compaction automatically (its own consent per machine and remote, off by
-default); and live
+default); publishing several joins in one run, publishing and applying
+joins automatically, previewing a pull over a join not applied yet, and
+forgetting the retirements of a joined project's alias batches; and live
 collaboration, which needs notifications that a generation chain alone
 doesn't give.
 
