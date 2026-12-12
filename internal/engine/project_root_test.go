@@ -324,6 +324,11 @@ func TestProjectRootInconclusive(t *testing.T) {
 			t.Fatalf("clone: %v\n%s", err, out)
 		}
 		setOrigin(t, inner, ghURL)
+		// t.TempDir is under /var on macOS, a link to /private/var: roots
+		// are stored with links resolved.
+		if inner, err = filepath.EvalSymlinks(inner); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := e.SetProjectRoot(ctx, inner); err != nil {
 			t.Fatal(err)
 		}
