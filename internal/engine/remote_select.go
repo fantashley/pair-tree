@@ -204,6 +204,8 @@ type selector struct {
 	// edges, when set, collects every reference, target first, in place
 	// of following it (leftOutOf).
 	edges map[string][]depEdge
+	// tombReach caches frozenReach per tombstone.
+	tombReach map[string]int64
 }
 
 // ProjectOfFolder returns the project of the repository around dir: its
@@ -232,8 +234,8 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 			return nil, err
 		}
 		// What the remote deleted isn't its list's any more.
-		sel.Threads = slices.DeleteFunc(sel.Threads, func(t string) bool { return view.isDeleted(threadKey(t)) })
-		sel.Worktrees = slices.DeleteFunc(sel.Worktrees, func(w string) bool { return view.isDeleted(worktreeKey(w)) })
+		sel.Threads = slices.DeleteFunc(sel.Threads, func(t string) bool { return view.isGone(threadKey(t)) })
+		sel.Worktrees = slices.DeleteFunc(sel.Worktrees, func(w string) bool { return view.isGone(worktreeKey(w)) })
 		listed = &sel
 	}
 	left, err := e.leftOutOf(db, view, scope)
@@ -268,6 +270,9 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 		if view.isDeleted(worktreeKey(w)) {
 			return nil, fmt.Errorf("worktree %s is %w: it can't be pushed there again", w, ErrDeletedOnRemote)
 		}
+		if view.isTombstoned(worktreeKey(w)) {
+			return nil, fmt.Errorf("worktree %s is %w: its history there is frozen, and work recorded in it since stays here", w, ErrTombstonedOnRemote)
+		}
 	}
 	if left != nil && listed == nil {
 		// Named outright: refuse, with the chain to what was deleted.
@@ -282,9 +287,12 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 		}
 	}
 	var skip map[string]bool
-	if len(view.Deleted) > 0 {
+	if view.anyGone() {
 		skip = map[string]bool{}
 		for k := range view.Deleted {
+			skip[k] = true
+		}
+		for k := range view.Tombstoned {
 			skip[k] = true
 		}
 	}
@@ -312,7 +320,7 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 	// The roots.
 	var roots []string
 	root := func(k string) {
-		if view.isDeleted(k) {
+		if view.isGone(k) {
 			return // never published again
 		}
 		if left != nil {
@@ -356,12 +364,22 @@ func (e *Engine) selectPush(db *localDB, view *remoteView, sel PushSelection, sc
 		}
 		mine := map[string]bool{}
 		for _, id := range slices.Sorted(mapsKeys(db.worktrees)) {
-			if w := db.worktrees[id]; db.projectOf(w.Project) == p && !w.Tombstone {
-				mine[id] = true
-				rootWorktree(id)
-				if w.Owner != "" && db.threads[w.Owner] != nil {
-					root(threadKey(w.Owner))
+			w := db.worktrees[id]
+			if db.projectOf(w.Project) != p {
+				continue
+			}
+			if w.Tombstone {
+				// A tombstone the remote keeps too is never a root, but
+				// the kept conversations that owned it are the project's.
+				if view.isTombstoned(worktreeKey(id)) {
+					mine[id] = true
 				}
+				continue
+			}
+			mine[id] = true
+			rootWorktree(id)
+			if w.Owner != "" && db.threads[w.Owner] != nil {
+				root(threadKey(w.Owner))
 			}
 		}
 		// Threads whose events recorded one of them as owned: the
@@ -614,6 +632,29 @@ func (s *selector) refer(from, k string, pos int64, kind refKind, desc string) e
 	if s.pub.objs[k] {
 		return nil
 	}
+	if s.view.isTombstoned(k) {
+		// Tombstoned on the remote: frozen. Its history satisfies what
+		// it covers; anything else can't be published (docs/DESIGN.md,
+		// "Remote tombstones").
+		if !s.db.has(k) {
+			if kind == refReplay {
+				s.ref.Missing = append(s.ref.Missing, fmt.Sprintf("%s (%s, gone here)", k, desc))
+			}
+			return nil
+		}
+		if s.scope != nil {
+			same := func() (bool, error) { return s.tombCovers(k, pos, kind) }
+			if ok, err := scopeRefer(s.scope, s.pub, s.ref, s.crossed, from, k, kind, desc, same); err != nil || !ok {
+				return err
+			}
+		}
+		ok, err := s.tombCovers(k, pos, kind)
+		if err != nil || ok {
+			return err
+		}
+		s.ref.DeletedRemote = append(s.ref.DeletedRemote, fmt.Sprintf("%s (%s ← %s; it is tombstoned on the remote, its history there frozen)", k, desc, s.pub.chain(from)))
+		return nil
+	}
 	if s.view.isDeleted(k) {
 		// Deleted on the remote: never published again. What stays an
 		// ID for any object the push leaves out stays one; anything
@@ -833,7 +874,7 @@ func (s *selector) followThread(k, id string) error {
 	if err != nil {
 		return err
 	}
-	if (changed || s.scope != nil) && t.Parent != nil {
+	if (changed || s.scope != nil) && t.Parent != nil && !s.sameDeletedParent(k, t.Parent) {
 		if err := s.refer(k, threadKey(t.Parent.Thread), t.Parent.Event, refParent, "the parent of "+k); err != nil {
 			return err
 		}
@@ -1032,4 +1073,22 @@ func (s *selector) revertEvent(t, w string, seq int64) (int64, error) {
 		}
 	}
 	return tr.last, nil
+}
+
+// sameDeletedParent reports whether the remote deleted thread k's parent
+// p while holding k with that very parent: k was a fork there before the
+// delete, and its parent stays an ID. A fork the remote never held this
+// way would bring the deleted conversation back in its copied events
+// (docs/DESIGN.md, "Remote tombstones").
+func (s *selector) sameDeletedParent(k string, p *ThreadParent) bool {
+	if !s.view.isDeleted(threadKey(p.Thread)) {
+		return false
+	}
+	var rp *ThreadParent
+	if raw, ok := s.view.Docs[k]["parent"]; ok && !isNull(raw) {
+		if err := json.Unmarshal(raw, &rp); err != nil {
+			return false
+		}
+	}
+	return rp != nil && rp.Thread == p.Thread && rp.Event == p.Event
 }

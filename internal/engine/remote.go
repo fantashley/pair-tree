@@ -61,6 +61,8 @@ const (
 	remoteView2File = "view-2.json"
 	// remoteView3File caches a view past a fence (format 3).
 	remoteView3File = "view-3.json"
+	// remoteView4File caches a view past the first format-4 generation.
+	remoteView4File = "view-4.json"
 )
 
 // Errors of remote commands.
@@ -104,16 +106,20 @@ type RemoteRefusal struct {
 	// DeletedRemote are objects deleted on the remote that what the push
 	// would publish needs, each with the reference and its chain.
 	DeletedRemote []string `json:"deleted_remote,omitempty"`
+	// Tombstoned are the remote's tombstones a pull needs at a position
+	// that a copy here doesn't hold as the remote does, each with what
+	// names it (docs/DESIGN.md, "Remote tombstones").
+	Tombstoned []string `json:"tombstoned,omitempty"`
 }
 
 func (r *RemoteRefusal) empty() bool {
-	return len(r.Diverged)+len(r.Conflicts)+len(r.Busy)+len(r.Missing)+len(r.Damaged)+len(r.Crossing)+len(r.OutOfScope)+len(r.DeletedRemote) == 0
+	return len(r.Diverged)+len(r.Conflicts)+len(r.Busy)+len(r.Missing)+len(r.Damaged)+len(r.Crossing)+len(r.OutOfScope)+len(r.DeletedRemote)+len(r.Tombstoned) == 0
 }
 
 // onlyBusy reports whether the refusal is for busy objects alone, which
 // a later try may not meet.
 func (r *RemoteRefusal) onlyBusy() bool {
-	return len(r.Busy) > 0 && len(r.Diverged)+len(r.Conflicts)+len(r.Missing)+len(r.Damaged)+len(r.Crossing)+len(r.OutOfScope)+len(r.DeletedRemote) == 0
+	return len(r.Busy) > 0 && len(r.Diverged)+len(r.Conflicts)+len(r.Missing)+len(r.Damaged)+len(r.Crossing)+len(r.OutOfScope)+len(r.DeletedRemote)+len(r.Tombstoned) == 0
 }
 
 func (r *RemoteRefusal) Error() string {
@@ -131,6 +137,7 @@ func (r *RemoteRefusal) Error() string {
 	add("other projects' worktrees", r.Crossing)
 	add("outside the remote's projects", r.OutOfScope)
 	add("deleted on the remote", r.DeletedRemote)
+	add("tombstoned on the remote, and the copy here doesn't hold the history needed (thread delete its owner here, or thread create --worktree it and delete that thread; then pull)", r.Tombstoned)
 	return fmt.Sprintf("remote %s %s; %s", r.Op, ErrRemoteRefused, strings.Join(parts, "; "))
 }
 
@@ -263,6 +270,13 @@ type remoteView struct {
 	// up to it is ever removed (docs/DESIGN.md, "Compacting the
 	// generations").
 	Fence int64 `json:"fence,omitempty"`
+	// Format4 is the remote's first format-4 generation: from it on,
+	// compaction generations and checkpoints are of format 4
+	// (docs/DESIGN.md, "Remote tombstones").
+	Format4 int64 `json:"format4,omitempty"`
+	// Tombstoned are the worktrees generations tombstoned: frozen,
+	// ownerless, and in none of Logs, Docs and Starts.
+	Tombstoned map[string]*viewTombstone `json:"tombstoned,omitempty"`
 }
 
 func newView() *remoteView {
@@ -270,7 +284,7 @@ func newView() *remoteView {
 }
 
 func (v *remoteView) clone() *remoteView {
-	c := &remoteView{Gen: v.Gen, Digest: v.Digest, Fence: v.Fence, Logs: map[string][]viewBatch{}, Docs: map[string]doc{}, Starts: map[string]string{}}
+	c := &remoteView{Gen: v.Gen, Digest: v.Digest, Fence: v.Fence, Format4: v.Format4, Tombstoned: maps.Clone(v.Tombstoned), Logs: map[string][]viewBatch{}, Docs: map[string]doc{}, Starts: map[string]string{}}
 	for k, b := range v.Logs {
 		c.Logs[k] = slices.Clone(b)
 	}
@@ -306,6 +320,9 @@ type generation struct {
 	// the locations it retires.
 	Deleted map[string]deletedObject `json:"deleted,omitempty"`
 	Retire  []string                 `json:"retire,omitempty"`
+	// Tombstoned is format 4's: the worktrees a delete freezes instead
+	// of deleting.
+	Tombstoned map[string]genTombstone `json:"tombstoned,omitempty"`
 	// Compact is format 3's: a compaction generation carries it and
 	// nothing else.
 	Compact *genCompact `json:"compact,omitempty"`
@@ -320,16 +337,26 @@ type genLog struct {
 func (v *remoteView) apply(g *generation, digest string) error {
 	switch g.Format {
 	case RemoteFormat:
-		if len(g.Deleted) > 0 || len(g.Retire) > 0 || g.Compact != nil {
+		if len(g.Deleted) > 0 || len(g.Retire) > 0 || g.Compact != nil || len(g.Tombstoned) > 0 {
 			return fmt.Errorf("%w: generation %d of format %d deletes, retires or compacts", ErrRemoteChanged, g.Gen, g.Format)
 		}
 	case RemoteFormat2:
-		if g.Compact != nil {
-			return fmt.Errorf("%w: generation %d of format %d compacts", ErrRemoteChanged, g.Gen, g.Format)
+		if g.Compact != nil || len(g.Tombstoned) > 0 {
+			return fmt.Errorf("%w: generation %d of format %d compacts or tombstones", ErrRemoteChanged, g.Gen, g.Format)
 		}
-	case RemoteFormat3:
-		if g.Compact == nil || !validSHA(g.Compact.Checkpoint) || len(g.Logs)+len(g.Docs)+len(g.Starts)+len(g.Deleted)+len(g.Retire) > 0 {
+	case RemoteFormat3, RemoteFormat4:
+		payload := len(g.Logs) + len(g.Docs) + len(g.Starts) + len(g.Retire)
+		switch {
+		case g.Compact != nil:
+			// A compaction generation: of format 4 exactly when the
+			// state has seen a format-4 delete.
+			if !validSHA(g.Compact.Checkpoint) || payload+len(g.Deleted)+len(g.Tombstoned) > 0 || (g.Format == RemoteFormat4) != (v.Format4 > 0) {
+				return fmt.Errorf("%w: generation %d of format %d isn't a compaction generation", ErrRemoteChanged, g.Gen, g.Format)
+			}
+		case g.Format == RemoteFormat3:
 			return fmt.Errorf("%w: generation %d of format %d isn't a compaction generation", ErrRemoteChanged, g.Gen, g.Format)
+		case payload > 0 || len(g.Deleted)+len(g.Tombstoned) == 0:
+			return fmt.Errorf("%w: generation %d of format %d isn't a delete", ErrRemoteChanged, g.Gen, g.Format)
 		}
 	default:
 		return fmt.Errorf("%w: generation %d has format %d, which this version doesn't read", ErrRemoteChanged, g.Gen, g.Format)
@@ -346,8 +373,8 @@ func (v *remoteView) apply(g *generation, digest string) error {
 				return fmt.Errorf("%w: generation %d names batch %q", ErrRemoteChanged, g.Gen, b.ID)
 			}
 		}
-		if v.isDeleted(objectOfLog(k)) {
-			continue // a deleted object stays deleted
+		if v.isGone(objectOfLog(k)) {
+			continue // a deleted object stays deleted, a tombstone frozen
 		}
 		if len(v.Logs[k]) != l.From {
 			return fmt.Errorf("%w: generation %d extends %s from batch %d, but it has %d", ErrRemoteChanged, g.Gen, k, l.From, len(v.Logs[k]))
@@ -358,7 +385,7 @@ func (v *remoteView) apply(g *generation, digest string) error {
 		if _, _, err := parseObjectKey(k); err != nil {
 			return fmt.Errorf("%w: generation %d: %v", ErrRemoteChanged, g.Gen, err)
 		}
-		if v.isDeleted(k) {
+		if v.isGone(k) {
 			continue
 		}
 		v.Docs[k] = d
@@ -367,7 +394,7 @@ func (v *remoteView) apply(g *generation, digest string) error {
 		if !store.HasPrefix(wt, store.PrefixWorktree) || store.CheckObjectID(wt) != nil || !validSHA(sha) {
 			return fmt.Errorf("%w: generation %d names start %q", ErrRemoteChanged, g.Gen, wt)
 		}
-		if v.isDeleted(worktreeKey(wt)) {
+		if v.isGone(worktreeKey(wt)) {
 			continue
 		}
 		if old, ok := v.Starts[wt]; ok && old != sha {
@@ -375,8 +402,14 @@ func (v *remoteView) apply(g *generation, digest string) error {
 		}
 		v.Starts[wt] = sha
 	}
+	if err := v.applyTombstoned(g); err != nil {
+		return err
+	}
 	if err := v.applyDeleted(g); err != nil {
 		return err
+	}
+	if g.Format == RemoteFormat4 && v.Format4 == 0 {
+		v.Format4 = g.Gen
 	}
 	if err := v.applyRetire(g); err != nil {
 		return err
@@ -1157,11 +1190,14 @@ func (e *Engine) saveReceipt(name string, r *receipt) error {
 // removed, so an older version finds no cache it could use past the
 // first format-2 generation. A view past a fence goes to view-3.json,
 // and the other two are removed first: an older version then replays
-// the generations from the first, and refuses at the fence.
+// the generations from the first, and refuses at the fence. A view past
+// a format-4 generation goes to view-4.json the same way.
 func (e *Engine) saveView(name string, v *remoteView) {
-	files := []string{remoteViewFile, remoteView2File, remoteView3File}
+	files := []string{remoteViewFile, remoteView2File, remoteView3File, remoteView4File}
 	file := remoteViewFile
 	switch {
+	case v.Format4 > 0:
+		file = remoteView4File
 	case v.Fence > 0:
 		file = remoteView3File
 	case v.format2():
@@ -1182,7 +1218,7 @@ func (e *Engine) saveView(name string, v *remoteView) {
 		}
 		return true
 	}
-	if v.Fence > 0 && !remove() {
+	if (v.Fence > 0 || v.Format4 > 0) && !remove() {
 		return
 	}
 	p, err := e.remoteFile(name, file)
@@ -1316,7 +1352,7 @@ func (e *Engine) loadView(ctx context.Context, name string, r remote.Remote, rec
 // cachedView returns the cached view of the remote at generation gen
 // with that digest, or nil without one.
 func (e *Engine) cachedView(name string, gen int64, digest string) (*remoteView, error) {
-	for _, file := range []string{remoteView3File, remoteView2File, remoteViewFile} {
+	for _, file := range []string{remoteView4File, remoteView3File, remoteView2File, remoteViewFile} {
 		p, err := e.remoteFile(name, file)
 		if err != nil {
 			return nil, err

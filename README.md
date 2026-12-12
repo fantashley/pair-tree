@@ -830,7 +830,18 @@ After a delete, no machine pushes those objects there again (`remote
 status` shows a copy as `deleted on the remote`), and pull ignores
 them. Delete refuses while what the remote keeps needs what it would
 delete (a fork of the thread, a merge from its worktree): it names each,
-so you can add them or leave the thread. gc runs while other machines
+so you can add them or leave the thread; or pass `--tombstone`, which
+deletes the conversation and keeps each worktree that kept history
+still needs as a tombstone on the remote: whole, without an owner, and
+frozen, so forks and merges still replay and blame still works, while
+the messages are gone. It lists the kept forks of what it deletes:
+a fork holds its own copies of its parent's messages up to the point it
+forked at, so delete those threads too to remove them. No machine
+pushes a tombstoned worktree again (`remote status` shows a copy as
+`tombstoned on the remote`); a new machine gets it only with what needs
+it; and a later `remote delete` removes it once nothing kept does. From
+the first `--tombstone` delete on, a version of Pairtree without
+tombstones refuses the remote. gc runs while other machines
 push and pull: it first retires what it will remove, with a new
 generation, then removes it once `--grace` (24 hours by default) has
 passed, so a pull that read the remote just before still finds what it

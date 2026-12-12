@@ -144,7 +144,7 @@ func (v *remoteView) isDeleted(k string) bool {
 
 // format2 reports whether the view holds state only format 2 has.
 func (v *remoteView) format2() bool {
-	return len(v.Deleted)+len(v.Retired) > 0
+	return len(v.Deleted)+len(v.Retired)+len(v.Tombstoned) > 0
 }
 
 // retiredBy returns the generation that retired the location loc of
@@ -185,6 +185,8 @@ func (v *remoteView) applyDeleted(g *generation) error {
 		if v.isDeleted(k) {
 			continue
 		}
+		// A tombstone nothing needs any more goes like any object.
+		v.revive(k)
 		if v.Deleted == nil {
 			v.Deleted = map[string]deletedObject{}
 		}
@@ -360,7 +362,7 @@ func (e *Engine) newRemoteReader(name string, r remote.Remote, view *remoteView,
 func (rr *remoteReader) fetch(ctx context.Context, logs []string, starts []string) error {
 	need := &pullNeed{batches: map[string]string{}, starts: map[string]string{}, blobs: map[string]bool{}}
 	for _, lk := range logs {
-		for _, b := range rr.view.Logs[lk] {
+		for _, b := range rr.view.heldLog(lk) {
 			if lb, ok := rr.local[lk][b.ID]; ok && lb.SHA == b.SHA {
 				continue
 			}
@@ -368,7 +370,7 @@ func (rr *remoteReader) fetch(ctx context.Context, logs []string, starts []strin
 		}
 	}
 	for _, wt := range starts {
-		d := rr.view.Starts[wt]
+		d := rr.view.heldStart(wt)
 		if data, err := rr.localStart(wt); err == nil && sha(data) == d {
 			continue
 		}
@@ -395,7 +397,7 @@ func (rr *remoteReader) localStart(wt string) ([]byte, error) {
 // each calls fn with every record of the remote's log lk, in order.
 // fetch must have staged what PairDB lacks.
 func (rr *remoteReader) each(lk string, fn func(json.RawMessage) error) error {
-	for _, b := range rr.view.Logs[lk] {
+	for _, b := range rr.view.heldLog(lk) {
 		var recs []json.RawMessage
 		if lb, ok := rr.local[lk][b.ID]; ok && lb.SHA == b.SHA {
 			if err := readBatches([]localBatch{lb}, func(_ int, rs []json.RawMessage) error {
@@ -421,7 +423,7 @@ func (rr *remoteReader) each(lk string, fn func(json.RawMessage) error) error {
 
 // start returns the remote's start object of wt.
 func (rr *remoteReader) start(wt string) ([]byte, error) {
-	d := rr.view.Starts[wt]
+	d := rr.view.heldStart(wt)
 	if data, err := rr.localStart(wt); err == nil && sha(data) == d {
 		return data, nil
 	}
@@ -432,11 +434,16 @@ func (rr *remoteReader) start(wt string) ([]byte, error) {
 type RemoteDeleteOptions struct {
 	Threads   []string
 	Worktrees []string
+	// Tombstone keeps, frozen and ownerless, the worktrees of the set
+	// that kept history needs, and lets a kept thread's parent go
+	// (docs/DESIGN.md, "Remote tombstones").
+	Tombstone bool
 	DryRun    bool
 	Jobs      int
 }
 
-// RemoteDeleted is an object a remote delete removes from the remote.
+// RemoteDeleted is an object a remote delete removes from the remote,
+// or tombstones there.
 type RemoteDeleted struct {
 	Key string `json:"key"`
 	// Batches counts each of its logs' batches on the remote.
@@ -445,6 +452,18 @@ type RemoteDeleted struct {
 	// remote's history, "more" with history the remote doesn't have
 	// (which stays here), "other" with another history.
 	Here string `json:"here,omitempty"`
+	// WasTombstone marks an earlier tombstone nothing kept needs any
+	// more.
+	WasTombstone bool `json:"was_tombstone,omitempty"`
+}
+
+// RemoteDescendant is a kept thread that descends from a deleted one:
+// it may hold copies of its messages up to the first fork point on the
+// chain.
+type RemoteDescendant struct {
+	Key string `json:"key"`
+	// Chain lists its ancestors from its parent to the deleted thread.
+	Chain []string `json:"chain"`
 }
 
 // RemoteDeleteResult is what RemoteDelete did, or with DryRun would do.
@@ -455,6 +474,11 @@ type RemoteDeleteResult struct {
 	Gen    int64           `json:"gen,omitempty"`
 	DryRun bool            `json:"dry_run,omitempty"`
 	Objs   []RemoteDeleted `json:"deleted"`
+	// Tombstoned are the worktrees it keeps as tombstones.
+	Tombstoned []RemoteDeleted `json:"tombstoned,omitempty"`
+	// Descendants are the kept threads that descend from a deleted
+	// thread.
+	Descendants []RemoteDescendant `json:"descendants,omitempty"`
 	// PushPending says a dry run found an interrupted push it didn't
 	// settle.
 	PushPending bool `json:"push_pending,omitempty"`
@@ -464,10 +488,16 @@ type RemoteDeleteResult struct {
 // would need what it deletes.
 type RemoteDeleteRefusal struct {
 	Needed []string `json:"needed"`
+	// Tombstone says --tombstone would let some of it through.
+	Tombstone bool `json:"tombstone,omitempty"`
 }
 
 func (r *RemoteDeleteRefusal) Error() string {
-	return fmt.Sprintf("remote delete %s: what the remote keeps needs what it would delete: %s", ErrRemoteRefused, strings.Join(r.Needed, "; "))
+	hint := ""
+	if r.Tombstone {
+		hint = " (--tombstone keeps the worktrees kept history needs, and lets a kept fork's parent go)"
+	}
+	return fmt.Sprintf("remote delete %s: what the remote keeps needs what it would delete: %s%s", ErrRemoteRefused, strings.Join(r.Needed, "; "), hint)
 }
 
 func (r *RemoteDeleteRefusal) Unwrap() error { return ErrRemoteRefused }
@@ -548,6 +578,9 @@ func (e *Engine) remoteDelete(ctx context.Context, name string, r remote.Remote,
 		if view.isDeleted(k) {
 			return fmt.Errorf("%s is %w already", what, ErrDeletedOnRemote)
 		}
+		if view.isTombstoned(k) {
+			return fmt.Errorf("%s is %w: it goes with a remote delete once nothing the remote keeps needs it", what, ErrTombstonedOnRemote)
+		}
 		if _, ok := view.Docs[k]; !ok {
 			return fmt.Errorf("%w: %s isn't on the remote", ErrNotFound, what)
 		}
@@ -570,56 +603,160 @@ func (e *Engine) remoteDelete(ctx context.Context, name string, r remote.Remote,
 			set[k] = true
 		}
 	}
-	// Read every log of the remote: what's kept refers to the set, and
-	// what's deleted to what's kept.
+	// Read every log of the remote, tombstones' included: what's kept
+	// refers to the set, and what's deleted to what's kept.
 	rr, err := e.newRemoteReader(name, r, view, opts.Jobs)
 	if err != nil {
 		return nil, err
 	}
-	logs := slices.Sorted(mapsKeys(view.Logs))
-	var readLogs []string
-	for _, lk := range logs {
-		if kind, _, _ := parseLogKey(lk); kind != objProject {
-			readLogs = append(readLogs, lk)
-		}
-	}
+	readLogs := view.heldLogs()
 	if err := rr.fetch(ctx, readLogs, nil); err != nil {
 		return nil, err
 	}
-	refuse := &RemoteDeleteRefusal{}
-	need := func(format string, args ...any) {
-		refuse.Needed = append(refuse.Needed, fmt.Sprintf(format, args...))
+	type edge struct {
+		from, to string
+		kind     needKind
+		why      string
 	}
-	// Kept history may not need what the delete removes.
-	emit := func(from, to, why string) {
-		if !set[from] && set[to] {
-			need("%s", why)
-		}
+	var edges []edge
+	emit := func(from, to string, kind needKind, why string) {
+		edges = append(edges, edge{from, to, kind, why})
 	}
 	for _, k := range slices.Sorted(mapsKeys(view.Docs)) {
 		docNeeds(k, view.Docs[k], emit)
 	}
+	for _, k := range slices.Sorted(mapsKeys(view.Tombstoned)) {
+		docNeeds(k, view.Tombstoned[k].Doc, emit)
+	}
 	for _, lk := range readLogs {
-		if kind, _, _ := parseLogKey(lk); kind == objWorktree && set[lk] {
-			continue // what a deleted worktree's records name doesn't matter
-		}
 		err := logNeeds(lk, func(fn func(json.RawMessage) error) error { return rr.each(lk, fn) }, emit)
 		if err != nil {
 			return nil, err
 		}
+	}
+	// The closure: from what the remote keeps live, the worktrees of
+	// the set (with --tombstone) and the earlier tombstones that kept
+	// history needs for replay or names, through tombstones' own replay
+	// needs (docs/DESIGN.md, "Remote tombstones").
+	live := func(k string) bool {
+		_, ok := view.Docs[k]
+		return ok && !set[k]
+	}
+	candidate := func(k string) bool {
+		if kind, _, _ := parseObjectKey(k); kind != objWorktree {
+			return false
+		}
+		return view.isTombstoned(k) || opts.Tombstone && set[k]
+	}
+	reached := map[string]bool{}
+	var queue []string
+	reach := func(k string) {
+		if candidate(k) && !reached[k] {
+			reached[k] = true
+			queue = append(queue, k)
+		}
+	}
+	for _, ed := range edges {
+		if !live(ed.from) {
+			continue
+		}
+		// A share published since keeps an earlier tombstone; it never
+		// makes one (it refuses, below).
+		if ed.kind == needReplay || ed.kind == needName || ed.kind == needShare && view.isTombstoned(ed.to) {
+			reach(ed.to)
+		}
+	}
+	replayFrom := map[string][]string{}
+	for _, ed := range edges {
+		if ed.kind == needReplay {
+			replayFrom[ed.from] = append(replayFrom[ed.from], ed.to)
+		}
+	}
+	for len(queue) > 0 {
+		k := queue[0]
+		queue = queue[1:]
+		for _, to := range replayFrom[k] {
+			reach(to)
+		}
+	}
+	// A tombstone nothing reaches any more goes with this delete.
+	for k := range view.Tombstoned {
+		if !reached[k] {
+			set[k] = true
+		}
+	}
+	kept := func(k string) bool { return live(k) || reached[k] }
+	refuse := &RemoteDeleteRefusal{}
+	for _, ed := range edges {
+		if !set[ed.to] || !kept(ed.from) {
+			continue
+		}
+		switch ed.kind {
+		case needReplay, needName:
+			if reached[ed.to] {
+				continue // kept as a tombstone
+			}
+			if kind, _, _ := parseObjectKey(ed.to); kind == objWorktree && !opts.Tombstone {
+				refuse.Tombstone = true
+			}
+		case needParent:
+			if opts.Tombstone {
+				continue // it stays an ID
+			}
+			refuse.Tombstone = true
+		case needOwnership, needRevert:
+			if reached[ed.from] {
+				continue // a tombstone needs no event of the owner it lost
+			}
+		}
+		refuse.Needed = append(refuse.Needed, ed.why)
 	}
 	if len(refuse.Needed) > 0 {
 		slices.Sort(refuse.Needed)
 		refuse.Needed = slices.Compact(refuse.Needed)
 		return nil, refuse
 	}
+	// The kept threads that descend from a deleted one, through kept
+	// threads and threads deleted earlier.
+	parentOf := func(k string) string {
+		d, ok := view.Docs[k]
+		if !ok {
+			if del, gone := view.Deleted[k]; gone && del.Proof != nil {
+				d = del.Proof.Doc
+			}
+		}
+		var p *ThreadParent
+		if raw, ok := d["parent"]; ok && !isNull(raw) {
+			if err := json.Unmarshal(raw, &p); err == nil && p != nil && p.Thread != "" {
+				return threadKey(p.Thread)
+			}
+		}
+		return ""
+	}
+	orphans := false
+	for _, k := range slices.Sorted(mapsKeys(view.Docs)) {
+		if kind, _, _ := parseObjectKey(k); kind != objThread || set[k] {
+			continue
+		}
+		var chain []string
+		seen := map[string]bool{k: true}
+		for p := parentOf(k); p != "" && !seen[p]; p = parentOf(p) {
+			seen[p] = true
+			chain = append(chain, p)
+			if set[p] {
+				res.Descendants = append(res.Descendants, RemoteDescendant{Key: k, Chain: slices.Clone(chain)})
+				orphans = orphans || len(chain) == 1
+				break
+			}
+		}
+	}
 	// The generation: each object at its position.
 	g := &generation{Format: RemoteFormat2, Gen: view.Gen + 1, Prev: view.Digest, Time: e.now(), Deleted: map[string]deletedObject{}}
 	for _, k := range slices.Sorted(mapsKeys(set)) {
 		d := deletedObject{Logs: map[string]logPos{}}
-		o := RemoteDeleted{Key: k, Batches: map[string]int{}}
+		o := RemoteDeleted{Key: k, Batches: map[string]int{}, WasTombstone: view.isTombstoned(k)}
 		for _, lk := range logsOf(k) {
-			bs := view.Logs[lk]
+			bs := view.heldLog(lk)
 			p := logPos{Batches: len(bs)}
 			if len(bs) > 0 {
 				p.SHA = bs[len(bs)-1].SHA
@@ -629,12 +766,12 @@ func (e *Engine) remoteDelete(ctx context.Context, name string, r remote.Remote,
 		}
 		kind, id, _ := parseObjectKey(k)
 		if kind == objWorktree {
-			d.Start = view.Starts[id]
+			d.Start = view.heldStart(id)
 		}
 		if rr.db.has(k) {
 			o.Here = "same"
 			for _, lk := range logsOf(k) {
-				l, rl := rr.db.logs[lk], view.Logs[lk]
+				l, rl := rr.db.logs[lk], view.heldLog(lk)
 				switch {
 				case !batchPrefix(rl, l):
 					o.Here = "other"
@@ -643,8 +780,19 @@ func (e *Engine) remoteDelete(ctx context.Context, name string, r remote.Remote,
 				}
 			}
 		}
+		if reached[k] && !view.isTombstoned(k) {
+			if g.Tombstoned == nil {
+				g.Tombstoned = map[string]genTombstone{}
+			}
+			g.Tombstoned[k] = genTombstone{Logs: d.Logs, Start: d.Start}
+			res.Tombstoned = append(res.Tombstoned, o)
+			continue
+		}
 		g.Deleted[k] = d
 		res.Objs = append(res.Objs, o)
+	}
+	if len(g.Tombstoned) > 0 || orphans {
+		g.Format = RemoteFormat4
 	}
 	if opts.DryRun {
 		return res, nil
@@ -902,7 +1050,20 @@ func (e *Engine) remoteReachable(ctx context.Context, name string, r remote.Remo
 			wlogs = append(wlogs, lk)
 		}
 	}
-	starts := slices.Sorted(mapsKeys(view.Starts))
+	starts := slices.Collect(mapsKeys(view.Starts))
+	// A tombstone's history is held like any object's.
+	for k, t := range view.Tombstoned {
+		_, id, _ := parseObjectKey(k)
+		starts = append(starts, id)
+		for lk, bs := range t.Logs {
+			for _, b := range bs {
+				reach[view.loc(batchKey(lk, b.ID))] = true
+			}
+			wlogs = append(wlogs, lk)
+		}
+	}
+	slices.Sort(wlogs)
+	slices.Sort(starts)
 	for _, wt := range starts {
 		reach[view.loc(startKey(wt))] = true
 	}
@@ -950,27 +1111,40 @@ func (e *Engine) remoteReachable(ctx context.Context, name string, r remote.Remo
 	return reach, nil
 }
 
+// needKind is how one object needs another (docNeeds, logNeeds).
+type needKind int
+
+const (
+	needReplay    needKind = iota // a fork origin, a merge source or base
+	needName                      // a thread's event names a worktree
+	needShare                     // a thread shares a worktree
+	needOwner                     // a thread owns a worktree
+	needParent                    // a thread's parent
+	needOwnership                 // a worktree's ownership change or restore, in a thread's event
+	needRevert                    // a worktree's revert edit, of a thread
+)
+
 // docNeeds emits what an object's portable fields make it need, and
 // what needs it: emit(from, to, why) says from needs to (docs/DESIGN.md,
 // "Deleting on a remote", step 3).
-func docNeeds(k string, d doc, emit func(from, to, why string)) {
+func docNeeds(k string, d doc, emit func(from, to string, kind needKind, why string)) {
 	kind, _, _ := parseObjectKey(k)
 	switch kind {
 	case objWorktree:
 		if owner := docString(d, "owner"); owner != "" {
-			emit(threadKey(owner), k, fmt.Sprintf("%s is owned by %s", k, threadKey(owner)))
+			emit(threadKey(owner), k, needOwner, fmt.Sprintf("%s is owned by %s", k, threadKey(owner)))
 		}
 		var fo *StateRef
 		if raw, ok := d["fork_origin"]; ok && !isNull(raw) {
 			if err := json.Unmarshal(raw, &fo); err == nil && fo != nil && fo.Worktree != "" {
-				emit(k, worktreeKey(fo.Worktree), fmt.Sprintf("%s is forked from %s", k, worktreeKey(fo.Worktree)))
+				emit(k, worktreeKey(fo.Worktree), needReplay, fmt.Sprintf("%s is forked from %s", k, worktreeKey(fo.Worktree)))
 			}
 		}
 	case objThread:
 		var p *ThreadParent
 		if raw, ok := d["parent"]; ok && !isNull(raw) {
 			if err := json.Unmarshal(raw, &p); err == nil && p != nil && p.Thread != "" {
-				emit(k, threadKey(p.Thread), fmt.Sprintf("%s is a fork of %s", k, threadKey(p.Thread)))
+				emit(k, threadKey(p.Thread), needParent, fmt.Sprintf("%s is a fork of %s", k, threadKey(p.Thread)))
 			}
 		}
 		var shares []string
@@ -979,7 +1153,7 @@ func docNeeds(k string, d doc, emit func(from, to, why string)) {
 		}
 		for _, w := range shares {
 			if w != "" {
-				emit(k, worktreeKey(w), fmt.Sprintf("%s shares %s", k, worktreeKey(w)))
+				emit(k, worktreeKey(w), needShare, fmt.Sprintf("%s shares %s", k, worktreeKey(w)))
 			}
 		}
 	}
@@ -987,7 +1161,7 @@ func docNeeds(k string, d doc, emit func(from, to, why string)) {
 
 // logNeeds emits, as docNeeds does, what a worktree's or thread's log
 // (its records, through each) makes it need, and what needs it.
-func logNeeds(lk string, each func(func(json.RawMessage) error) error, emit func(from, to, why string)) error {
+func logNeeds(lk string, each func(func(json.RawMessage) error) error, emit func(from, to string, kind needKind, why string)) error {
 	kind, id, err := parseLogKey(lk)
 	if err != nil {
 		return err
@@ -1007,13 +1181,13 @@ func logNeeds(lk string, each func(func(json.RawMessage) error) error, emit func
 				return fmt.Errorf("%s: %w", lk, err)
 			}
 			if rec.Src != nil && rec.Src.Worktree != "" && rec.Src.Worktree != id {
-				emit(lk, worktreeKey(rec.Src.Worktree), fmt.Sprintf("%s seq %d takes from %s", lk, rec.Seq, worktreeKey(rec.Src.Worktree)))
+				emit(lk, worktreeKey(rec.Src.Worktree), needReplay, fmt.Sprintf("%s seq %d takes from %s", lk, rec.Seq, worktreeKey(rec.Src.Worktree)))
 			}
 			if rec.Base != nil && rec.Base.State != nil && rec.Base.State.Worktree != "" {
-				emit(lk, worktreeKey(rec.Base.State.Worktree), fmt.Sprintf("%s seq %d merged with a base in %s", lk, rec.Seq, worktreeKey(rec.Base.State.Worktree)))
+				emit(lk, worktreeKey(rec.Base.State.Worktree), needReplay, fmt.Sprintf("%s seq %d merged with a base in %s", lk, rec.Seq, worktreeKey(rec.Base.State.Worktree)))
 			}
 			if rec.Origin == OriginRevert && len(rec.Undo) == 0 && rec.Thread != "" {
-				emit(lk, threadKey(rec.Thread), fmt.Sprintf("%s seq %d was restored by a revert of %s", lk, rec.Seq, threadKey(rec.Thread)))
+				emit(lk, threadKey(rec.Thread), needRevert, fmt.Sprintf("%s seq %d was restored by a revert of %s", lk, rec.Seq, threadKey(rec.Thread)))
 			}
 			return nil
 		})
@@ -1037,9 +1211,9 @@ func logNeeds(lk string, each func(func(json.RawMessage) error) error, emit func
 				}
 				wk := worktreeKey(w)
 				if ev.Heads != nil && hasKey(ev.Heads, w) || w == ev.Worktree && ev.Head != nil || slices.Contains(ev.Detached, w) {
-					emit(wk, lk, fmt.Sprintf("%s, which the delete removes, changed the ownership of %s", at, wk))
+					emit(wk, lk, needOwnership, fmt.Sprintf("%s, which the delete removes, changed the ownership of %s", at, wk))
 				}
-				emit(lk, wk, fmt.Sprintf("%s names %s", at, wk))
+				emit(lk, wk, needName, fmt.Sprintf("%s names %s", at, wk))
 			}
 			return nil
 		})

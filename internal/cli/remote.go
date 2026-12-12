@@ -556,6 +556,9 @@ the remote.`,
 			for _, k := range res.DeletedRemote {
 				fmt.Fprintf(a.stdout, "left out, deleted on the remote: %s\n", k)
 			}
+			for _, k := range res.TombstonedRemote {
+				fmt.Fprintf(a.stdout, "left out, tombstoned on the remote: %s\n", k)
+			}
 			for _, l := range res.LeftOut {
 				fmt.Fprintf(a.stdout, "left out, needs history deleted on the remote: %s: needs %s\n", l.Key, l.Why)
 			}
@@ -898,6 +901,13 @@ remote and writes nothing.`,
 				if o.MatchesDeleted {
 					line += " (the copy here is what was deleted: remote pull --apply-deletes may remove it)"
 				}
+				if o.Frozen != nil {
+					line += fmt.Sprintf(" (its history there is frozen at %d %s", *o.Frozen, plural(*o.Frozen, "batch", "batches"))
+					if o.LocalMore {
+						line += "; the copy here holds history past it, which stays here"
+					}
+					line += ")"
+				}
 				fmt.Fprintln(a.stdout, line)
 			}
 			a.printDuplicates(res.Duplicates)
@@ -924,7 +934,7 @@ func (a *app) remoteError(err error) error {
 	for _, g := range []struct {
 		what  string
 		items []string
-	}{{"diverged", ref.Diverged}, {"conflicting field", ref.Conflicts}, {"busy", ref.Busy}, {"missing", ref.Missing}, {"damaged", ref.Damaged}, {"another project's worktree", ref.Crossing}, {"out of the remote's projects", ref.OutOfScope}, {"deleted on the remote", ref.DeletedRemote}} {
+	}{{"diverged", ref.Diverged}, {"conflicting field", ref.Conflicts}, {"busy", ref.Busy}, {"missing", ref.Missing}, {"damaged", ref.Damaged}, {"another project's worktree", ref.Crossing}, {"out of the remote's projects", ref.OutOfScope}, {"deleted on the remote", ref.DeletedRemote}, {"tombstoned on the remote", ref.Tombstoned}} {
 		for _, it := range slices.Compact(slices.Sorted(slices.Values(g.items))) {
 			a.diag("  %s: %s", g.what, it)
 		}
@@ -938,6 +948,9 @@ func (a *app) remoteError(err error) error {
 	}
 	if len(ref.OutOfScope) > 0 {
 		a.diag("the remote is limited to its projects (pair-tree remote projects NAME): leave these out of the selection, or change the list")
+	}
+	if len(ref.Tombstoned) > 0 {
+		a.diag("the copy here of a worktree the remote tombstoned doesn't hold the history needed, and a pull never changes a live copy: pair-tree thread delete its owner here (a worktree no thread owns: pair-tree thread create --worktree W, then delete that thread), which leaves its checkouts' folders; then pull again")
 	}
 	if ref.Op == "pull" && len(ref.Diverged) > 0 {
 		a.diag("pair-tree remote pull --fork keeps both lines: this machine's becomes forks")
@@ -971,7 +984,7 @@ func (a *app) printWithheld(ws []engine.PushInclusion) {
 func (a *app) remoteDeleteCommand() *cobra.Command {
 	var opts engine.RemoteDeleteOptions
 	cmd := &cobra.Command{
-		Use:   "delete [NAME] (--thread T | --worktree W)... [--dry-run]",
+		Use:   "delete [NAME] (--thread T | --worktree W)... [--tombstone] [--dry-run]",
 		Short: "Delete threads and worktrees from a remote, not from this machine",
 		Long: `Delete threads, with the worktrees the remote says they own, and
 worktrees from the remote NAME (the only remote if there is one), so a
@@ -987,6 +1000,17 @@ Delete refuses, naming each reference, while anything the remote keeps
 would need what it deletes: a fork of it, a merge from it, a worktree
 its threads owned or restored, a thread whose events name its
 worktrees. Add those to what it deletes, or leave the object.
+
+--tombstone deletes a thread whose worktrees kept history still needs
+(a fork's origin, a merge's source): the thread's conversation goes,
+and each such worktree stays on the remote as a tombstone, whole,
+ownerless and frozen, so what refers to it still replays. A kept fork
+keeps its parent's ID, and its own copies of the parent's messages up
+to its fork point (they are listed: delete those threads too to remove
+them). A tombstone goes with a later remote delete once nothing the
+remote keeps needs it. Once a remote holds a tombstone, versions of
+Pairtree without them refuse the remote. See docs/DESIGN.md, "Remote
+tombstones".
 
 --dry-run lists what would go and whether this machine holds history of
 it the remote doesn't, writing nothing. Delete reads every project's
@@ -1018,6 +1042,9 @@ projects. See docs/DESIGN.md, "Deleting on a remote".`,
 					a.diag("  %s", n)
 				}
 				a.diag("add those to what it deletes, or leave them")
+				if ref.Tombstone && !opts.Tombstone {
+					a.diag("or pass --tombstone: the worktrees kept history needs stay as tombstones, and a kept fork keeps its parent's ID")
+				}
 				return quietError{err}
 			}
 			if err != nil {
@@ -1043,7 +1070,20 @@ projects. See docs/DESIGN.md, "Deleting on a remote".`,
 				case "other":
 					here = "; kept here, with another history"
 				}
+				if o.WasTombstone {
+					here += "; a tombstone nothing the remote keeps needs any more"
+				}
 				fmt.Fprintf(a.stdout, "%s %s (%s%s)\n", verb, o.Key, countBatches(o.Batches), here)
+			}
+			tverb := "tombstoned"
+			if res.DryRun {
+				tverb = "would tombstone"
+			}
+			for _, o := range res.Tombstoned {
+				fmt.Fprintf(a.stdout, "%s %s (%s kept, frozen, without an owner: what the remote keeps needs its history)\n", tverb, o.Key, countBatches(o.Batches))
+			}
+			for _, d := range res.Descendants {
+				fmt.Fprintf(a.stdout, "kept: %s descends from %s (through %s) and may hold copies of its messages up to its fork point; delete it too to remove them\n", d.Key, d.Chain[len(d.Chain)-1], strings.Join(d.Chain, " ← "))
 			}
 			if !res.DryRun {
 				fmt.Fprintf(a.stdout, "generation %d of %s deletes them; pair-tree remote gc removes their history\n", res.Gen, name)
@@ -1053,6 +1093,7 @@ projects. See docs/DESIGN.md, "Deleting on a remote".`,
 	}
 	cmd.Flags().StringArrayVar(&opts.Threads, "thread", nil, "delete a thread and the worktrees it owns on the remote")
 	cmd.Flags().StringArrayVar(&opts.Worktrees, "worktree", nil, "delete a worktree")
+	cmd.Flags().BoolVar(&opts.Tombstone, "tombstone", false, "keep, as frozen tombstones, the worktrees that kept history needs")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "report what would be deleted, writing nothing")
 	cmd.Flags().IntVar(&opts.Jobs, "jobs", engine.DefaultRemoteJobs, "how many objects to download at once")
 	return cmd

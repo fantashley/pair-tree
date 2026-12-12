@@ -147,9 +147,16 @@ func (e *Engine) planDelete(thread string) (*DeletePlan, []store.LockKey, error)
 
 // handedOverBy returns the worktrees that threads other than the one
 // being deleted handed over: named by a handover's detach event in their
-// logs, or by a committed handover not yet finished.
+// logs, or by a committed handover not yet finished; and the tombstones
+// their events name at a head.
 func (e *Engine) handedOverBy(deleting string, all []Worktree) ([]string, error) {
 	var out []string
+	tomb := map[string]bool{}
+	for _, w := range all {
+		if w.Tombstone {
+			tomb[w.ID] = true
+		}
+	}
 	for _, w := range all {
 		if h := w.Handover; h != nil && h.From != deleting {
 			if _, err := e.Thread(h.From); err == nil {
@@ -173,6 +180,17 @@ func (e *Engine) handedOverBy(deleting string, all []Worktree) ([]string, error)
 		}
 		for _, ev := range evs {
 			if ev.Kind == EventDetach && ev.To != "" && ev.Worktree != "" {
+				out = append(out, ev.Worktree)
+			}
+			// A tombstone a surviving thread's events name at a head
+			// (one a pull brought in for them) stays while the thread
+			// does: fork --at and revert read that state.
+			for w := range ev.Heads {
+				if tomb[w] {
+					out = append(out, w)
+				}
+			}
+			if ev.Worktree != "" && ev.Head != nil && tomb[ev.Worktree] {
 				out = append(out, ev.Worktree)
 			}
 		}

@@ -296,7 +296,7 @@ type pullRoots struct {
 
 // remoteField returns a string field of the remote's document of k.
 func remoteField(nv *remoteView, k, f string) string {
-	d, ok := nv.Docs[k]
+	d, ok := nv.heldDoc(k)
 	if !ok {
 		return ""
 	}
@@ -388,6 +388,19 @@ func selectRoots(db *localDB, nv *remoteView, idx *ownerIndex, sel PushSelection
 				}
 			}
 		}
+		// The project's tombstones on the remote are never roots, but
+		// the kept conversations that owned them are the project's.
+		if idx != nil {
+			for _, tk := range slices.Sorted(mapsKeys(nv.Tombstoned)) {
+				_, id, _ := parseObjectKey(tk)
+				if db.projectOf(remoteField(nv, tk, "project")) != p {
+					continue
+				}
+				for _, t := range idx.names(id) {
+					root(threadKey(t))
+				}
+			}
+		}
 		for _, t := range slices.Sorted(mapsKeys(db.threads)) {
 			k := threadKey(t)
 			err := eachRecord(db.logs[k], func(raw json.RawMessage) error {
@@ -440,6 +453,9 @@ func selectRoots(db *localDB, nv *remoteView, idx *ownerIndex, sel PushSelection
 		}
 	}
 	for _, id := range sel.Worktrees {
+		if nv.isTombstoned(worktreeKey(id)) {
+			return nil, fmt.Errorf("worktree %s is %w: it comes in with what needs it, never by name", id, ErrTombstonedOnRemote)
+		}
 		if !exists(worktreeKey(id)) {
 			return nil, fmt.Errorf("%w: worktree %s", ErrNotFound, id)
 		}
@@ -469,6 +485,10 @@ type pullSelector struct {
 	reach   map[string]int64
 	starts  map[string]bool
 	crossed map[string]bool // objects already refused as out of scope
+	// frozen is the remote's view with every tombstone still one; nv is
+	// the plan's, where takes revives the tombstones the pull brings in.
+	frozen *remoteView
+	takes  func(k string) (bool, error)
 }
 
 // selectPull computes the pull set of sel, with extra objects joining
@@ -476,7 +496,7 @@ type pullSelector struct {
 // set (objs), the projects whose alias logs come (aliases) and why each
 // came. If need isn't empty afterwards the set isn't complete: download
 // it and select again.
-func (e *Engine) selectPull(db *localDB, nv *remoteView, rec *receipt, idx *ownerIndex, dl *pullStage, need *pullNeed, opts PullOptions, extra map[string]string) (*publication, map[string]bool, error) {
+func (e *Engine) selectPull(db *localDB, nv, frozen *remoteView, takes func(string) (bool, error), rec *receipt, idx *ownerIndex, dl *pullStage, need *pullNeed, opts PullOptions, extra map[string]string) (*publication, map[string]bool, error) {
 	sel, allow := opts.Select, opts.Allow
 	rs, err := selectRoots(db, nv, idx, sel)
 	if err != nil {
@@ -560,6 +580,7 @@ func (e *Engine) selectPull(db *localDB, nv *remoteView, rec *receipt, idx *owne
 	pub.aliases = rs.aliases
 	s := &pullSelector{
 		e: e, db: db, nv: nv, rec: rec, idx: idx, dl: dl, need: need,
+		frozen: frozen, takes: takes,
 		pub:     pub,
 		ref:     &RemoteRefusal{Op: "pull"},
 		allowed: rs.allowed,
@@ -776,6 +797,9 @@ func (s *pullSelector) refer(from, k string, pos int64, kind refKind, desc strin
 	if k == "" || s.pub.objs[k] {
 		return nil
 	}
+	if s.frozen.isTombstoned(k) {
+		return s.referTomb(from, k, pos, kind, desc)
+	}
 	if _, onRemote := s.nv.Docs[k]; !onRemote {
 		if kind == refReplay && !s.db.has(k) {
 			s.ref.Missing = append(s.ref.Missing, fmt.Sprintf("%s (%s)", k, desc))
@@ -837,6 +861,40 @@ func (s *pullSelector) refer(from, k string, pos int64, kind refKind, desc strin
 	return nil
 }
 
+// referTomb follows a reference to a worktree the remote keeps as a
+// tombstone. A replay or head reference brings it in when it isn't here
+// (or extends a tombstone here that is a prefix of it), with what it
+// refers to in turn; a copy that stays as it is is checked against the
+// position by the plan. Anything else names it without needing it.
+func (s *pullSelector) referTomb(from, k string, pos int64, kind refKind, desc string) error {
+	if s.pub.scope != nil {
+		// Its project is checked before its history serves anything.
+		ok, err := scopeRefer(s.pub.scope, s.pub, s.ref, s.crossed, from, k, kind, desc, func() (bool, error) { return false, nil })
+		if err != nil || !ok {
+			return err
+		}
+	}
+	if kind != refReplay && kind != refHead || pos == atRemoteEnd {
+		return nil
+	}
+	_, id, _ := parseObjectKey(k)
+	if p := projectOfWorktree(s.db, s.frozen, id); !s.allowed[p] {
+		if !s.crossed[k] {
+			s.crossed[k] = true
+			s.ref.Crossing = append(s.ref.Crossing, fmt.Sprintf("%s (a tombstone of project %s) ← %s ← %s", k, p, desc, s.pub.chain(from)))
+		}
+		return nil
+	}
+	take, err := s.takes(k)
+	if err != nil || !take {
+		return err
+	}
+	s.pub.objs[k] = true
+	s.pub.why[k] = pubWhy{from: from, ref: desc}
+	s.queue = append(s.queue, k)
+	return nil
+}
+
 func (s *pullSelector) follow(k string) error {
 	kind, id, err := parseObjectKey(k)
 	if err != nil {
@@ -852,8 +910,9 @@ func (s *pullSelector) follow(k string) error {
 }
 
 func (s *pullSelector) followWorktree(k, id string) error {
-	// The remote's ownership changes travel with the worktree.
-	if s.idx != nil {
+	// The remote's ownership changes travel with the worktree (a
+	// tombstone has no owner, and needs none of them).
+	if s.idx != nil && !s.frozen.isTombstoned(k) {
 		for _, t := range s.idx.unpulled(id, s.db, s.nv, s.rec) {
 			if err := s.refer(k, threadKey(t), 0, refOwnership, "an ownership change of "+k); err != nil {
 				return err

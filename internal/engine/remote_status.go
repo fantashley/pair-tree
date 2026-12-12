@@ -16,7 +16,11 @@ const (
 	// RemoteDeletedRemote is an object a remote delete removed from the
 	// remote that this machine still holds.
 	RemoteDeletedRemote = "deleted on the remote"
-	RemoteLocalOnly     = "local only" // the remote has never held it: push (or keep it private)
+	// RemoteTombstonedRemote is a worktree the remote keeps only as a
+	// tombstone: its history there is frozen, and a copy here is never
+	// pushed again.
+	RemoteTombstonedRemote = "tombstoned on the remote"
+	RemoteLocalOnly        = "local only" // the remote has never held it: push (or keep it private)
 )
 
 // RemoteObjectStatus is one thread, worktree or project compared with a
@@ -36,6 +40,11 @@ type RemoteObjectStatus struct {
 	// exactly what was deleted: `remote pull --apply-deletes` may remove
 	// it (docs/DESIGN.md, "Applying a delete here").
 	MatchesDeleted bool `json:"matches_deleted,omitempty"`
+	// Frozen counts, for a worktree tombstoned on the remote, the
+	// batches of its frozen log there; LocalMore says the copy here
+	// holds history past it or beside it, which stays here.
+	Frozen    *int `json:"frozen,omitempty"`
+	LocalMore bool `json:"local_more,omitempty"`
 }
 
 // RemoteStatusResult compares PairDB with a remote.
@@ -166,6 +175,12 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 		local := db.has(k)
 		var ahead, behind bool
 		switch {
+		case view.isTombstoned(k):
+			o.State = RemoteTombstonedRemote
+			t := view.Tombstoned[k]
+			n := len(t.Logs[k])
+			o.Frozen = &n
+			o.LocalMore = local && len(db.logs[k]) > commonPrefix(db.logs[k], t.Logs[k])
 		case !onRemote && view.isDeleted(k):
 			o.State = RemoteDeletedRemote
 			if kind, id, _ := parseObjectKey(k); kind != objProject && local && !(kind == objWorktree && db.worktrees[id].Tombstone) {
@@ -227,7 +242,7 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 				o.State = RemoteInSync
 			}
 		}
-		if left != nil && !view.isDeleted(k) {
+		if left != nil && !view.isGone(k) {
 			if why, ok := left.objs[k]; ok {
 				o.LeftOut = why
 			} else if kind, id, _ := parseObjectKey(k); kind == objProject && left.aliases[id] != "" {

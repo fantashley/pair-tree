@@ -983,8 +983,61 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 	if err != nil {
 		return nil, nil, err
 	}
+	// The remote's tombstones come in only as what the pull brings in
+	// needs them: the plan revives those in its own copy of the view,
+	// and frozen keeps them all (docs/DESIGN.md, "Remote tombstones").
+	frozen := nv
+	if len(nv.Tombstoned) > 0 {
+		nv = nv.clone()
+	}
+	tombs := map[string]bool{}
 	var sp *split
 	orig := db // with a split, db becomes its view; alias spans map against this one
+	// reachOf is how far this machine's copy of a tombstone holds its
+	// frozen history, read once per plan.
+	reaches := map[string]int64{}
+	reachOf := func(k string) (int64, error) {
+		if r, ok := reaches[k]; ok {
+			return r, nil
+		}
+		r, err := e.frozenReach(orig, frozen, k)
+		if err != nil {
+			return 0, err
+		}
+		reaches[k] = r
+		return r, nil
+	}
+	// takes says whether the pull brings the remote's tombstone k in:
+	// it isn't here, or a tombstone here is a shorter prefix of it. Then
+	// it is revived in the plan's view, and planned like any object.
+	stays := map[string]bool{} // tombstones the pull leaves as they are here
+	takes := func(k string) (bool, error) {
+		if tombs[k] {
+			return true, nil
+		}
+		t := frozen.Tombstoned[k]
+		if t == nil || stays[k] {
+			return false, nil
+		}
+		_, id, _ := parseObjectKey(k)
+		if w := orig.worktrees[id]; w != nil {
+			take := false
+			if w.Tombstone && len(orig.logs[k]) < len(t.Logs[k]) {
+				r, err := reachOf(k)
+				if err != nil {
+					return false, err
+				}
+				take = r >= 0 && localPrefix(orig.logs[k], t.Logs[k])
+			}
+			if !take {
+				stays[k] = true
+				return false, nil
+			}
+		}
+		tombs[k] = true
+		nv.revive(k)
+		return true, nil
+	}
 	// A selection's pull set, closed over its references and, with a
 	// split, over what the split requires: whatever joins is treated as
 	// selected, and the split planned again, until nothing more joins.
@@ -996,7 +1049,7 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 			return nil, nil, fmt.Errorf("pulling from %s: the selection kept growing", name)
 		}
 		if !whole {
-			if pub, allowed, err = e.selectPull(orig, nv, rec, idx, dl, need, opts, extra); err != nil {
+			if pub, allowed, err = e.selectPull(orig, nv, frozen, takes, rec, idx, dl, need, opts, extra); err != nil {
 				return nil, nil, err
 			}
 			if !need.empty() {
@@ -1115,7 +1168,58 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 	// Per log, the batches it gains: staged ones are read one at a time
 	// when their records are needed.
 	newBatches := map[string][]journalBatch{}
-	refer := func(from, k string) {
+	var tombErr error
+	// referTomb follows a reference to the remote's tombstone k at pos:
+	// imported when it isn't here, appended to a tombstone here that is
+	// a prefix of it, else a copy here must agree with it through pos.
+	tombRefused := map[string]bool{}
+	referTomb := func(from, k string, pos int64) {
+		if tombs[k] || tombRefused[k] {
+			return // planned like any object: the selection took it, or an earlier reference
+		}
+		_, id, _ := parseObjectKey(k)
+		if pub != nil {
+			// A selection reaches a tombstone only in the projects it
+			// allows, whether or not a copy here would serve.
+			if p := projectOfWorktree(orig, frozen, id); !allowed[p] {
+				tombRefused[k] = true
+				if pub.scope != nil {
+					ref.OutOfScope = append(ref.OutOfScope, fmt.Sprintf("%s (a tombstone of project %s) ← named by %s", k, p, from))
+				} else {
+					ref.Crossing = append(ref.Crossing, fmt.Sprintf("%s (a tombstone of project %s) ← named by %s", k, p, from))
+				}
+				return
+			}
+		}
+		take, err := takes(k)
+		if err == nil && take {
+			needed[k] = true
+			queue = append(queue, k)
+			return
+		}
+		var r int64
+		if err == nil {
+			r, err = reachOf(k)
+		}
+		if err != nil {
+			if tombErr == nil {
+				tombErr = err
+			}
+			return
+		}
+		if r < pos {
+			what := "a live copy"
+			if orig.worktrees[id].Tombstone {
+				what = "a tombstone"
+			}
+			ref.Tombstoned = append(ref.Tombstoned, fmt.Sprintf("%s at %d (named by %s; %s here doesn't hold that history)", k, pos, from, what))
+		}
+	}
+	refer := func(from, k string, pos int64) {
+		if k != "" && frozen.isTombstoned(k) {
+			referTomb(from, k, pos)
+			return
+		}
 		if k == "" || mode[k] != "" || db.has(k) {
 			return
 		}
@@ -1229,14 +1333,20 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 					return nil, nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
 				}
 				if w.Owner != "" && !keepsLocalOwner(k) {
-					refer(k, threadKey(w.Owner))
+					refer(k, threadKey(w.Owner), 0)
 				}
-				if w.ForkOrigin != nil {
-					refer(k, worktreeKey(w.ForkOrigin.Worktree))
+				// A fork origin is new to this machine with the
+				// worktree, or when the remote's fields are.
+				known := false
+				if lw := db.worktrees[id]; mode[k] == modeUpdate && lw != nil && lw.ForkOrigin != nil && w.ForkOrigin != nil {
+					known = *lw.ForkOrigin == *w.ForkOrigin
+				}
+				if w.ForkOrigin != nil && !known {
+					refer(k, worktreeKey(w.ForkOrigin.Worktree), w.ForkOrigin.Seq)
 				}
 				if w.Project != "" {
 					if pk := db.refersProject(k, w.Project); pk != "" {
-						refer(k, pk)
+						refer(k, pk, 0)
 					}
 				}
 			}
@@ -1245,9 +1355,36 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 				return nil, nil, fmt.Errorf("%s: %w", k, err)
 			}
 			for _, s := range srcs {
-				refer(k, worktreeKey(s.Worktree))
+				if s.Worktree != id {
+					refer(k, worktreeKey(s.Worktree), s.Seq)
+				}
 			}
 		}
+		// A thread's new events' numbered heads of tombstones.
+		if kind == objThread && len(frozen.Tombstoned) > 0 {
+			err := dl.eachRecord(newBatches[k], func(raw json.RawMessage) error {
+				var ev Event
+				if err := json.Unmarshal(raw, &ev); err != nil {
+					return fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
+				}
+				at := fmt.Sprintf("%s event %d", k, ev.Seq)
+				for _, w := range slices.Sorted(mapsKeys(ev.Heads)) {
+					if wk := worktreeKey(w); frozen.isTombstoned(wk) {
+						refer(at, wk, ev.Heads[w])
+					}
+				}
+				if wk := worktreeKey(ev.Worktree); ev.Worktree != "" && ev.Head != nil && frozen.isTombstoned(wk) {
+					refer(at, wk, *ev.Head)
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+	if tombErr != nil {
+		return nil, nil, tombErr
 	}
 	if !ref.empty() {
 		return nil, nil, ref
@@ -1302,6 +1439,9 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 		rem, onRemote := nv.Docs[k]
 		if mode[k] == modeImport {
 			out, err := newObject(kind, id, rem, e.now())
+			if err == nil && tombs[k] {
+				out, err = asTombstone(out)
+			}
 			if err != nil {
 				ref.Damaged = append(ref.Damaged, fmt.Sprintf("%s (%v)", k, err))
 				continue
@@ -1784,4 +1924,15 @@ func (e *Engine) checkPullBusy(db *localDB, nv *remoteView, j *pullJournal, ref 
 		}
 	}
 	return nil
+}
+
+// asTombstone marks a new worktree's document as a tombstone: what a
+// pull imports of a worktree the remote keeps only as one.
+func asTombstone(raw json.RawMessage) (json.RawMessage, error) {
+	var w Worktree
+	if err := json.Unmarshal(raw, &w); err != nil {
+		return nil, err
+	}
+	w.Tombstone, w.Owner = true, ""
+	return json.Marshal(&w)
 }

@@ -55,6 +55,9 @@ type PushResult struct {
 	// the remote: never published again (docs/DESIGN.md, "Deleting on a
 	// remote").
 	DeletedRemote []string `json:"deleted_remote,omitempty"`
+	// TombstonedRemote are worktrees here that the remote keeps only as
+	// tombstones: never published again.
+	TombstonedRemote []string `json:"tombstoned_remote,omitempty"`
 	// LeftOut are objects here (and projects' alias logs) the push left
 	// out because they need history the remote deleted, each with the
 	// chain of references to it (docs/DESIGN.md, "Left out of a push").
@@ -188,7 +191,11 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 	}
 	res.Included, res.Withheld, res.LeftOut = pub.inclusions(), pub.withheldList(), pub.leftOutList()
 	for _, k := range slices.Sorted(mapsKeys(pub.skip)) {
-		if db.has(k) {
+		switch {
+		case !db.has(k):
+		case view.isTombstoned(k):
+			res.TombstonedRemote = append(res.TombstonedRemote, k)
+		default:
 			res.DeletedRemote = append(res.DeletedRemote, k)
 		}
 	}

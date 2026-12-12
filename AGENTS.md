@@ -89,8 +89,12 @@ and automatic pushes leave out local history that needs what a remote
 deleted, listing it, instead of refusing (#108, done), and a manual
 whole pull can remove this machine's copies of what a remote deleted
 where each is exactly what was deleted and nothing kept needs it
-(`remote pull --apply-deletes`, #107, done; remote tombstones for
-history kept objects refer to #110), and a remote's generations are
+(`remote pull --apply-deletes`, #107, done), and a thread whose
+worktrees kept history needs is deleted from a remote with those
+worktrees kept as frozen tombstones (`remote delete --tombstone`, #110,
+done; trimming a tombstone's log #118, `--apply-deletes` making local
+tombstones #119, placing a deleted parent's forks on a restricted
+remote #120), and a remote's generations are
 compacted behind a checkpoint (`remote compact`, #109, done; running gc
 and compaction automatically #115, forgetting blob retirements and
 replacing the generations before a fence #116), and two projects of
@@ -98,7 +102,7 @@ one repository are joined on one machine (`project join`, #106, done;
 it contacts no remote: publishing a join as such is #117). **Never run `remote
 delete`, `remote gc` or `remote compact` against the lead's real
 remotes** (the first compaction of a remote makes every older binary
-refuse it). The rest are
+refuse it, and so does the first `--tombstone` delete). The rest are
 follow-up issues: other backends #84,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
 the default `$PAIRTREE_HOME`** while trying remotes: use temporary
@@ -2462,6 +2466,80 @@ Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
   unreproducible pin, a stale read, a wrong or lost checkpoint under a
   cached view, a checkpoint read across a compaction (`getHook`),
   skipped objects across a checkpoint), `TestRemoteCompactCLI`.
+
+* Remote tombstones (#110), `internal/engine/remote_tombstone.go`
+  (the rest in `remote_gc.go`, `remote.go`, `remote_pull.go`,
+  `remote_select.go`, `remote_leftout.go`); CLI `remote delete …
+  --tombstone`; DESIGN.md, "Remote tombstones":
+  `RemoteDeleteOptions.Tombstone`; `RemoteDeleteResult.Tombstoned`,
+  `Descendants` (`RemoteDescendant{Key, Chain}`: kept threads whose
+  parent chain reaches a deleted thread, through kept threads and
+  earlier deletions' `Proof.Doc`), `RemoteDeleted.WasTombstone` (an
+  earlier tombstone nothing reaches any more, deleted outright by any
+  later delete), `RemoteDeleteRefusal.Tombstone` (the flag would let it
+  through). `docNeeds`/`logNeeds` emit a `needKind` (`needReplay`,
+  `needName`, `needShare`, `needOwner`, `needParent`, `needOwnership`,
+  `needRevert`); `remoteDelete` closes over them (`reached`: set
+  worktrees, with the flag, and existing tombstones that live kept
+  objects need by replay or name, then by tombstones' own replay; a
+  share keeps only an existing tombstone). Format 4 (`RemoteFormat4`):
+  `generation.Tombstoned` (`genTombstone{Logs, Start}`: the position
+  the view must hold), written when a delete tombstones or leaves a
+  kept direct child's parent deleted. **In the view a tombstone lives
+  only in `remoteView.Tombstoned`** (`viewTombstone{Doc (owner ""),
+  Gen, Logs, Start}`), out of `Logs`/`Docs`/`Starts`, so code that asks
+  those sees it as absent, and later generations naming it change
+  nothing: `applyTombstoned`, `isTombstoned`, `isGone` (deleted or
+  tombstoned), `anyGone`, `heldLog`/`heldStart`/`heldDoc`/`heldLogs`
+  (live or tombstoned), `revive(k)` (back into the live maps: a full
+  delete's `applyDeleted`, and `planPull`'s private clone of the view
+  for a tombstone it imports or fast-forwards). `remoteView.Format4`
+  (the first format-4 generation, for good): every later compaction
+  generation and checkpoint is format 4 (`ckptFormat`; `ckptState`
+  gains `format4` and `tombstoned`, `ckptTomb`, both left out when
+  unset so `TestCheckpointEncoding`'s bytes stand;
+  `TestCheckpointEncodingFormat4` pins the new ones), and the view is
+  cached only as `view-4.json` (`remoteView4File`). gc's
+  `remoteReachable` and `remoteReader` read tombstones; compaction
+  forgets none of their retirements. Push: roots and `skip` leave a
+  tombstone out (`PushResult.TombstonedRemote`), naming it is
+  `ErrTombstonedOnRemote`, `selector.refer` asks `tombCovers(k, pos,
+  kind)` (credits, handovers, alias spans and ties: yes; ownership: no;
+  else `e.frozenReach(db, view, k)` ≥ pos: the same start and the
+  common prefix's last sequence), else `RemoteRefusal.DeletedRemote`
+  or, unnamed, the left-out set (`leftOutOf` starts from `anyGone`);
+  `followThread` skips a parent `sameDeletedParent` (the remote's
+  document of that thread already names it), so a kept fork publishes
+  and a new fork of a deleted thread stays left out. Pull: `planPull`'s
+  `refer(from, k, pos)` → `referTomb` for fork origins (unless the
+  local worktree already has that origin), edit and merge sources and
+  bases, and new thread events' numbered heads: absent here → imported
+  through `asTombstone` (a local tombstone, no owner); a local
+  tombstone that is a prefix → fast-forwarded; any other copy must
+  satisfy the position (`frozenReach`) else `RemoteRefusal.Tombstoned`
+  before any journal; a selection checks the tombstone's project
+  (`Crossing`, `OutOfScope`); `selectRoots` refuses a named tombstone
+  and roots, for a project, the threads the owner index says owned its
+  tombstones; `planPull`'s `takes(k)` (absent here, or a shorter
+  prefix tombstone: revive in the plan's view, once) is shared with
+  the selection (`selectPull(db, nv, frozen, takes, …)`,
+  `pullSelector.referTomb`: a replay or head reference takes it into
+  the pull set and follows its own references; others name it only),
+  and `reachOf` caches `frozenReach` per plan. Push's project roots
+  count a local tombstone the remote keeps too when finding the
+  project's earlier conversations. Local `thread delete` keeps a
+  tombstone a surviving thread's events name at a head
+  (`handedOverBy`).
+  Scope: a thread the remote holds whose parent it deleted is out of
+  scope (`threadIn`). Status: `RemoteTombstonedRemote`,
+  `RemoteObjectStatus.Frozen` / `LocalMore`; `mismatch` says a unit's
+  worktree is tombstoned, not deleted. Tests:
+  `remote_tombstone_test.go` (`tombScene`, `isLocalTombstone`; folder
+  and GCS fake; the view's rules, refusals, heads, live, detached and
+  diverged copies, each delete and pull step interrupted, gc and each
+  compaction step with a tombstone's start at a rehomed location, a
+  stale writer, restricted remotes, descendants),
+  `TestRemoteTombstoneCLI`.
 
 ## How to work
 

@@ -275,7 +275,7 @@ func (e *Engine) planApply(view *remoteView, changing map[string]bool) (applied,
 	// a fixed point.
 	type edge struct{ from, to, why string }
 	var edges []edge
-	emit := func(from, to, why string) {
+	emit := func(from, to string, _ needKind, why string) {
 		if unitOf[to] != nil && from != to {
 			edges = append(edges, edge{from, to, why})
 		}
@@ -383,6 +383,9 @@ func (e *Engine) checkMatch(view *remoteView, k string, th map[string]*Thread, w
 func (e *Engine) mismatch(view *remoteView, k string, th map[string]*Thread, wt map[string]*Worktree) (string, error) {
 	d, ok := view.Deleted[k]
 	if !ok {
+		if view.isTombstoned(k) {
+			return "is tombstoned on the remote, not deleted (thread delete its owner here)", nil
+		}
 		return "isn't deleted on the remote", nil
 	}
 	if d.Proof == nil || !d.Proof.OK {

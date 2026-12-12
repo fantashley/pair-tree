@@ -3746,6 +3746,12 @@ nothing references any more (see [Garbage collection](#garbage-collection)).
   thread's history: deleting the thread that owns it now tombstones it
   instead of deleting it, so the old thread can still be forked from
   before its handover.
+* A tombstone that a surviving thread's events name at a head (a
+  `heads` entry, or `worktree` with `head`) stays while that thread
+  does: a pull brings in a [remote tombstone](#remote-tombstones) for
+  exactly those events, and a fork `--at` or a revert reads that state.
+  (A worktree the deleted thread owns is still judged by the rules
+  above: this keeps tombstones, it doesn't make them.)
 * The thread's guest edits in other threads' worktrees stay there (see
   [Guest checkouts](#guest-checkouts)). It refuses while a guest window
   of another session is open on a checkout of a worktree it deletes.
@@ -6183,7 +6189,9 @@ isn't a tombstone):
   the closure no longer reaches (their referrers are in its set, or
   went before), listing them; the deletion records its positions and
   the proof as for any delete. A tombstone can't be named: it stays
-  while something kept reaches it.
+  while something kept reaches it (a share of it published since
+  included: that keeps it, where a share of a worktree of the set
+  refuses).
 
 **The generation.** A delete that tombstones a worktree, or that lets a
 kept thread's `parent` go, is of **format 4**:
@@ -6243,6 +6251,16 @@ is one no earlier version made. A view past `format4` is cached only as
   A copy here **satisfies** a position when it has the tombstone's
   start (the same digest) and its log agrees with the frozen one, batch
   for batch, through that position. Then:
+  A selected pull reaches a tombstone only in the projects it allows
+  (another project's refuses as crossing, or as out of scope on a
+  restricted remote), whatever copy is here; and a project's roots
+  include the kept threads that owned its tombstones (a project's
+  push roots too, for a tombstone here that the remote keeps), so a
+  conversation whose worktree was handed to a thread since deleted
+  still comes and goes with its project. A tombstone a selection
+  brings in is followed like any worktree it selects: what the
+  tombstone's own fork origin and sources need comes too, at their
+  positions, through the same project and scope checks.
   * **No copy here:** the tombstone is imported whole as a local
     tombstone (hidden, no owner), with what it refers to in turn.
   * **A copy tombstoned here** whose log is a prefix of the frozen one
@@ -6271,10 +6289,15 @@ is one no earlier version made. A view past `format4` is cached only as
   tombstone by the apply is issue #119).
 * **[Restricted remotes](#restricted-remotes).** Delete stays for
   unrestricted configurations. A tombstone's project is checked before
-  its history satisfies a reference. A thread whose parent the remote
-  deleted is out of scope there, as any thread with an unknown parent
-  is, even where a copy of the parent is still here (recording a
-  deleted thread's projects is issue #120).
+  its history satisfies a reference. A thread the remote keeps whose
+  parent it deleted is out of scope there, as any thread with an
+  unknown parent is, even where a copy of the parent is still here
+  (recording a deleted thread's projects is issue #120; a fork the
+  remote never held is placed as before, and left out of pushes). Since a project's
+  worktrees bring their owners, a restricted remote's pulls and pushes
+  of a project refuse, naming the fork, while the remote keeps a fork
+  of a deleted thread owning one of its worktrees: use an unrestricted
+  configuration for that project, or delete the fork too.
 * **`remote status`** shows a copy here as **tombstoned on the
   remote**, with the frozen log's batches and whether the copy holds
   history past it (which stays here).

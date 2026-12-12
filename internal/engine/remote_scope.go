@@ -169,6 +169,14 @@ func (s *remoteScope) threadIn(id string, stack map[string]bool) (scopeVerdict, 
 	v := scopeVerdict{complete: complete}
 	if why == "" {
 		for _, p := range s.parentsOf(id) {
+			if _, held := s.nv.Docs[threadKey(id)]; held && s.nv.isDeleted(threadKey(p)) {
+				// A fork the remote keeps of a thread it deleted: what
+				// the parent was tied to went with it, so fail closed,
+				// even with a copy of it here. (A fork the remote never
+				// held is placed as before, and left out of pushes.)
+				why = fmt.Sprintf("its parent %s is deleted on the remote", threadKey(p))
+				break
+			}
 			pv, pp, err := s.threadIn(p, stack)
 			if err != nil {
 				return scopeVerdict{}, nil, err

@@ -69,11 +69,21 @@ type ckptState struct {
 	Deleted     map[string]ckptDeleted `json:"deleted,omitempty"`
 	Docs        map[string]ckptDoc     `json:"docs"`
 	Fence       int64                  `json:"fence,omitempty"`
+	Format4     int64                  `json:"format4,omitempty"`
 	Gen         int64                  `json:"gen"`
 	Logs        map[string][]viewBatch `json:"logs"`
 	RetireTimes map[string]time.Time   `json:"retire_times,omitempty"`
 	Retired     map[string][]int64     `json:"retired,omitempty"`
 	Starts      map[string]string      `json:"starts"`
+	Tombstoned  map[string]ckptTomb    `json:"tombstoned,omitempty"`
+}
+
+// ckptTomb is a tombstoned worktree in a format-4 checkpoint.
+type ckptTomb struct {
+	Doc   ckptDoc                `json:"doc"`
+	Gen   int64                  `json:"gen"`
+	Logs  map[string][]viewBatch `json:"logs"`
+	Start string                 `json:"start"`
 }
 
 type ckptDoc map[string]json.RawMessage
@@ -127,7 +137,7 @@ func ckptBytes(v *remoteView, history []string) ([]byte, error) {
 	if int64(len(history)) != v.Gen-1 {
 		return nil, fmt.Errorf("a checkpoint at generation %d needs %d digests, not %d", v.Gen, v.Gen-1, len(history))
 	}
-	st := &ckptState{Gen: v.Gen, Fence: v.Fence, Docs: map[string]ckptDoc{}, Logs: nonEmptyLogs(v.Logs), Starts: map[string]string{}, Retired: v.Retired}
+	st := &ckptState{Gen: v.Gen, Fence: v.Fence, Format4: v.Format4, Docs: map[string]ckptDoc{}, Logs: nonEmptyLogs(v.Logs), Starts: map[string]string{}, Retired: v.Retired}
 	for k, d := range v.Docs {
 		st.Docs[k] = ckptDocOf(d)
 		if st.Docs[k] == nil {
@@ -166,16 +176,35 @@ func ckptBytes(v *remoteView, history []string) ([]byte, error) {
 			st.Deleted[k] = cd
 		}
 	}
+	if len(v.Tombstoned) > 0 {
+		st.Tombstoned = map[string]ckptTomb{}
+		for k, t := range v.Tombstoned {
+			ct := ckptTomb{Doc: ckptDocOf(t.Doc), Gen: t.Gen, Logs: nonEmptyLogs(t.Logs), Start: t.Start}
+			if ct.Doc == nil {
+				ct.Doc = ckptDoc{}
+			}
+			st.Tombstoned[k] = ct
+		}
+	}
 	if history == nil {
 		history = []string{}
 	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(&ckptObject{Format: RemoteFormat3, Gen: v.Gen, History: history, State: st}); err != nil {
+	if err := enc.Encode(&ckptObject{Format: v.ckptFormat(), Gen: v.Gen, History: history, State: st}); err != nil {
 		return nil, err
 	}
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
+// ckptFormat is the format of a compaction generation applied to v, and
+// of its checkpoint: 4 once the state has seen a format-4 delete.
+func (v *remoteView) ckptFormat() int {
+	if v.Format4 > 0 {
+		return RemoteFormat4
+	}
+	return RemoteFormat3
 }
 
 // checkpoint is a checkpoint read from the remote and checked against
@@ -257,7 +286,7 @@ func loadCheckpoint(ctx context.Context, r remote.Remote, k int64) (*checkpoint,
 // generation k, and returns it.
 func parseCheckpoint(k int64, data, gdata []byte) (*checkpoint, error) {
 	var g generation
-	if err := json.Unmarshal(gdata, &g); err != nil || g.Format != RemoteFormat3 || g.Gen != k || g.Compact == nil {
+	if err := json.Unmarshal(gdata, &g); err != nil || g.Format != RemoteFormat3 && g.Format != RemoteFormat4 || g.Gen != k || g.Compact == nil {
 		return nil, fmt.Errorf("%w: generation %d isn't the compaction generation of checkpoint %d", ErrRemoteChanged, k, k)
 	}
 	if sha(data) != g.Compact.Checkpoint {
@@ -272,7 +301,8 @@ func parseCheckpoint(k int64, data, gdata []byte) (*checkpoint, error) {
 	if err := json.Unmarshal(data, &o); err != nil {
 		return nil, fmt.Errorf("%w: checkpoint %d: %v", ErrRemoteChanged, k, err)
 	}
-	if o.Format != RemoteFormat3 || o.Gen != k || o.State == nil || o.State.Gen != k || int64(len(o.History)) != k-1 || o.State.Fence < 1 || o.State.Fence > k {
+	if o.Format != g.Format || o.Gen != k || o.State == nil || o.State.Gen != k || int64(len(o.History)) != k-1 || o.State.Fence < 1 || o.State.Fence > k ||
+		o.State.ckptFormat() != o.Format || o.State.Format4 >= k || o.State.Format4 == 0 && len(o.State.Tombstoned) > 0 {
 		return nil, fmt.Errorf("%w: checkpoint %d is malformed", ErrRemoteChanged, k)
 	}
 	for _, h := range o.History {
@@ -583,7 +613,7 @@ func (e *Engine) remoteCompact(ctx context.Context, name string, r remote.Remote
 	case rp.open > 0 && rp.ckpt != nil:
 		res.Checkpoint, ckpt = rp.open, rp.ckpt
 	case view.Gen > rp.newest:
-		g := &generation{Format: RemoteFormat3, Gen: view.Gen + 1, Prev: view.Digest, Time: e.now().UTC(),
+		g := &generation{Format: view.ckptFormat(), Gen: view.Gen + 1, Prev: view.Digest, Time: e.now().UTC(),
 			Compact: &genCompact{ForgetBefore: e.now().Add(-opts.Grace).UTC()}}
 		next := view.clone()
 		retired := len(next.Retired)

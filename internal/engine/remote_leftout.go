@@ -46,9 +46,10 @@ func stayID(kind refKind) bool {
 
 // leftOutOf computes the left-out set of a push to the remote of view: the
 // fixed point of the selector's references, from the remote's deleted
-// objects back. It returns nil when the remote deleted nothing.
+// objects and tombstones back. It returns nil when the remote deleted
+// and tombstoned nothing.
 func (e *Engine) leftOutOf(db *localDB, view *remoteView, scope *remoteScope) (*leftOut, error) {
-	if len(view.Deleted) == 0 {
+	if !view.anyGone() {
 		return nil, nil
 	}
 	s := &selector{
@@ -78,7 +79,7 @@ func (e *Engine) leftOutOf(db *localDB, view *remoteView, scope *remoteScope) (*
 	}
 	slices.Sort(keys)
 	for _, k := range keys {
-		if view.isDeleted(k) {
+		if view.isGone(k) {
 			continue
 		}
 		if err := s.follow(k); err != nil {
@@ -91,11 +92,14 @@ func (e *Engine) leftOutOf(db *localDB, view *remoteView, scope *remoteScope) (*
 	// a shortest one.
 	var queue []string
 	for _, k := range slices.Sorted(mapsKeys(s.edges)) {
-		if view.isDeleted(k) {
+		if view.isGone(k) {
 			queue = append(queue, k)
 		}
 	}
 	tail := func(k string) string {
+		if view.isTombstoned(k) {
+			return "tombstoned on the remote"
+		}
 		if view.isDeleted(k) {
 			return "deleted on the remote"
 		}
@@ -106,7 +110,7 @@ func (e *Engine) leftOutOf(db *localDB, view *remoteView, scope *remoteScope) (*
 		k := queue[0]
 		queue = queue[1:]
 		for _, ed := range s.edges[k] {
-			if _, out := lo.objs[ed.from]; out || view.isDeleted(ed.from) {
+			if _, out := lo.objs[ed.from]; out || view.isGone(ed.from) {
 				continue
 			}
 			join, withheld, err := s.leftOutEdge(lo, ed)
@@ -151,6 +155,12 @@ func (e *Engine) leftOutOf(db *localDB, view *remoteView, scope *remoteScope) (*
 // span: its project's alias log), or else stays an ID that leaves its
 // target withheld.
 func (s *selector) leftOutEdge(lo *leftOut, ed depEdge) (join, withheld bool, err error) {
+	if s.view.isTombstoned(ed.k) {
+		// Its frozen history satisfies what it covers; nothing else of
+		// it is ever published.
+		ok, err := s.tombCovers(ed.k, ed.pos, ed.kind)
+		return !ok, false, err
+	}
 	if s.view.isDeleted(ed.k) {
 		return !stayID(ed.kind), false, nil // recorded only when it doesn't stay one
 	}
@@ -192,7 +202,7 @@ func (s *selector) divergedOn(lo *leftOut, k string) (bool, error) {
 
 // record keeps a reference for leftOutOf, in place of following it.
 func (s *selector) record(from, k string, pos int64, kind refKind, desc string) {
-	if s.view.isDeleted(k) {
+	if s.view.isGone(k) {
 		if stayID(kind) {
 			return
 		}
@@ -246,4 +256,31 @@ func (s *selector) referLeft(from, k string, pos int64, kind refKind, desc, why 
 	}
 	s.ref.DeletedRemote = append(s.ref.DeletedRemote, fmt.Sprintf("%s (%s ← %s; it needs %s)", k, desc, s.pub.chain(from), why))
 	return nil
+}
+
+// tombCovers reports whether a reference of kind to the tombstone k at
+// pos needs nothing published: an ID stays one, a tie is placed by the
+// tombstone's document, and a replay or head reference is proved by its
+// frozen history when this machine's copy agrees with it through pos.
+// An ownership change of it never is (docs/DESIGN.md, "Remote
+// tombstones").
+func (s *selector) tombCovers(k string, pos int64, kind refKind) (bool, error) {
+	switch kind {
+	case refCredit, refHandover, refAlias, refTie:
+		return true, nil
+	case refOwnership:
+		return false, nil
+	}
+	r, ok := s.tombReach[k]
+	if !ok {
+		var err error
+		if r, err = s.e.frozenReach(s.db, s.view, k); err != nil {
+			return false, err
+		}
+		if s.tombReach == nil {
+			s.tombReach = map[string]int64{}
+		}
+		s.tombReach[k] = r
+	}
+	return r >= 0 && r >= pos, nil
 }

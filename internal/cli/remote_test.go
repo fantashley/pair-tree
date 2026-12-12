@@ -528,3 +528,65 @@ func TestRemoteCompactCLI(t *testing.T) {
 		t.Fatalf("status:\n%s", out)
 	}
 }
+
+// TestRemoteTombstoneCLI: remote delete --tombstone of a forked thread,
+// its listing, status, and a new machine's pull.
+func TestRemoteTombstoneCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	r.Git("remote", "add", "origin", "https://example.com/team/proj.git")
+	shared := filepath.Join(t.TempDir(), "shared")
+	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "a"))
+	out, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt := strings.TrimSpace(out)
+	out, _ = mustRun(t, "thread", "create", "--title", "to delete", "--worktree", wt)
+	thread := strings.TrimSpace(out)
+	out, _ = mustRun(t, "thread", "fork", thread)
+	fork := strings.Fields(out)[0]
+	mustRun(t, "remote", "add", "shared", shared)
+	mustRun(t, "remote", "push", "--all")
+
+	mustFail(t, "forked from w/"+wt, "remote", "delete", "--thread", thread)
+	mustFail(t, "or pass --tombstone", "remote", "delete", "--thread", thread)
+	out, _ = mustRun(t, "remote", "delete", "--thread", thread, "--tombstone", "--dry-run")
+	if !strings.Contains(out, "would delete t/"+thread) || !strings.Contains(out, "would tombstone w/"+wt) || !strings.Contains(out, "kept: t/"+fork+" descends from t/"+thread) {
+		t.Fatalf("dry run:\n%s", out)
+	}
+	out, _ = mustRun(t, "--json", "remote", "delete", "--thread", thread, "--tombstone")
+	var res engine.RemoteDeleteResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil || len(res.Objs) != 1 || len(res.Tombstoned) != 1 || res.Tombstoned[0].Key != "w/"+wt || len(res.Descendants) != 1 {
+		t.Fatalf("delete: %s (%v)", out, err)
+	}
+	out, _ = mustRun(t, "remote", "status")
+	if !strings.Contains(out, "tombstoned on the remote w/"+wt+" (its history there is frozen at") || !strings.Contains(out, "deleted on the remote") {
+		t.Fatalf("status:\n%s", out)
+	}
+	mustFail(t, "tombstoned on the remote", "remote", "push", "--worktree", wt)
+	mustFail(t, "tombstoned on the remote", "remote", "delete", "--worktree", wt)
+	out, _ = mustRun(t, "remote", "push", "--all")
+	if !strings.Contains(out, "left out, tombstoned on the remote: w/"+wt) || strings.Contains(out, "needs history") {
+		t.Fatalf("push:\n%s", out)
+	}
+	mustRun(t, "remote", "gc", "--grace", "0s")
+
+	// A new machine gets the fork and the tombstone.
+	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "b"))
+	mustRun(t, "remote", "add", "shared", shared)
+	mustRun(t, "remote", "pull")
+	out, _ = mustRun(t, "thread", "list")
+	if strings.Contains(out, "to delete") && !strings.Contains(out, fork) {
+		t.Fatalf("threads there:\n%s", out)
+	}
+	mustFail(t, "", "thread", "show", thread)
+	mustRun(t, "thread", "show", fork)
+	out, _ = mustRun(t, "remote", "status", "-v")
+	if !strings.Contains(out, "tombstoned on the remote w/"+wt) {
+		t.Fatalf("status there:\n%s", out)
+	}
+
+	// The fork deleted too: the tombstone goes with it.
+	out, _ = mustRun(t, "remote", "delete", "--thread", fork)
+	if !strings.Contains(out, "deleted w/"+wt) || !strings.Contains(out, "a tombstone nothing the remote keeps needs any more") {
+		t.Fatalf("second delete:\n%s", out)
+	}
+}
