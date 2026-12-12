@@ -4019,6 +4019,11 @@ whose name two writers compete for:
   one on a remote is its **fence**: no generation up to it is ever
   removed, so an older version always finds it. A view that has passed a
   fence is cached in `view-3.json` (the other two files are removed).
+* A generation of **format 4** is a delete that tombstones a worktree
+  or leaves a kept thread's parent deleted (`tombstoned`, [Remote
+  tombstones](#remote-tombstones)), or a compaction generation after
+  the first such delete. Older versions refuse it, and a view past the
+  first one is cached in `view-4.json` (the other three removed).
 
 A writer uploads everything a generation names (blobs before the batches
 and start objects that name them) and then **creates** the next generation's
@@ -6036,10 +6041,11 @@ library would bring in about a hundred.
 
 ### Deleting on a remote
 
-`pair-tree remote delete [NAME] (--thread T | --worktree W)... [--dry-run]`
+`pair-tree remote delete [NAME] (--thread T | --worktree W)... [--tombstone] [--dry-run]`
 removes threads and worktrees from the remote, so a later [remote
 gc](#remote-garbage-collection) can reclaim their history. It changes
-nothing in this PairDB, and other machines keep their copies:
+nothing in this PairDB, and other machines keep their copies
+(`--tombstone` is [Remote tombstones](#remote-tombstones), below):
 
 1. Under the remote's lock: refuse while a pull's journal exists (`remote
    pull` finishes it first), settle an interrupted push's intent (Push),
@@ -6119,6 +6125,170 @@ version's, or damaged) changes nothing for that object.
   `thread delete`, or `remote pull --apply-deletes` ([Applying a delete
   here](#applying-a-delete-here), below), which deletes the copies that
   are exactly what was deleted and that nothing kept here needs.
+
+#### Remote tombstones
+
+`remote delete … --tombstone` deletes a thread whose worktrees kept
+history still needs: the thread's conversation (its events log and
+document) goes from the remote as in any delete, and each such worktree
+is **tombstoned** instead of deleted: kept whole, ownerless and frozen,
+so what refers to it still replays. Without the flag nothing changes:
+the delete refuses as above, and says so when the flag would let it
+through.
+
+**What a tombstone keeps.** The worktree's start, its complete log as
+the remote holds it (every batch: no cut at the last referenced
+position, so positions, digests, blame and merge bases mean what they
+did; trimming it is issue #118) and its document, with `owner` cleared.
+It is **frozen**: a later generation's `logs`, `docs` or `starts` naming
+it change nothing, as for a deleted object. Its edits still credit the
+deleted thread's events by ID, as any credit to a deleted thread does;
+the messages themselves are gone.
+
+**Which worktrees.** With the flag, step 3 becomes a closure from what
+the remote keeps live (every thread and worktree outside the set that
+isn't a tombstone):
+
+* A worktree of the set is tombstoned when a live kept object needs it
+  for replay or names it: a worktree's `fork_origin`, an edit's or merge
+  record's `src`, a merge `base`, or a kept thread's event naming it
+  (`worktree`, a `heads` key, a revert's `detached` or `left`: a
+  handover's old thread, and what places a thread on a [restricted
+  remote](#restricted-remotes), which the tombstone's document still
+  does). A tombstoned worktree needs its own `fork_origin`, `src` and
+  `base` worktrees the same way, so the closure runs through tombstones
+  (delete reads the set's worktree logs too, for that), earlier ones
+  included.
+* A kept thread's `parent` naming a thread of the set no longer
+  refuses: it stays an ID, as after a local `thread delete`. The fork
+  **keeps its copies** of the parent's events up to its fork point:
+  they are the fork's conversation, and a fork of that fork copied them
+  again. So the dry run and the result list every kept thread that
+  descends from a thread of the set: those whose `parent` chain reaches
+  one, followed through kept threads and through threads deleted
+  earlier (whose `parent` the state keeps with their deletion). Each
+  may hold the deleted thread's messages up to the first fork point on
+  that chain; deleting it too removes them.
+* **Still refused**, flag or not: a kept thread's `shares` naming a
+  worktree of the set; a worktree of the set owned on the remote by a
+  kept thread; a thread of the set that changed the ownership of, or
+  restored, a *live* kept worktree; a *live* kept worktree holding a
+  revert edit (without `undo`) of a thread of the set. A tombstone is
+  exempt from the last two, in this delete and in later ones: nobody
+  works in it again, and its replay, merge bases and blame read its
+  edits alone (a revert's write carries its `src`), so it needs no
+  event of the owner it lost.
+* **A tombstone goes when nothing needs it.** Every `remote delete`,
+  with or without the flag, also deletes outright the earlier tombstones
+  the closure no longer reaches (their referrers are in its set, or
+  went before), listing them; the deletion records its positions and
+  the proof as for any delete. A tombstone can't be named: it stays
+  while something kept reaches it.
+
+**The generation.** A delete that tombstones a worktree, or that lets a
+kept thread's `parent` go, is of **format 4**:
+
+```json
+{"format":4,"gen":43,"prev":"…","time":"…",
+ "deleted":{"t/thread_…":{…}},
+ "tombstoned":{"w/wt_…":{"logs":{"w/wt_…":{"batches":N,"sha256":"…"}},"start":"<start digest>"}}}
+```
+
+`deleted` is unchanged, for what goes entirely. Applying a `tombstoned`
+entry checks that the state holds that worktree, neither deleted nor
+tombstoned, with exactly that start and log position (anything else is
+damage: the writer read every generation before it), records it in the
+state (`tombstoned`, with the generation), and clears the document's
+`owner`. The state also records the first format-4 generation
+(`format4`), for good.
+
+**Older versions.** A version that doesn't know format 4 refuses the
+remote at that generation. So that it also refuses once a
+[compaction](#compacting-the-generations) has removed that generation,
+every compaction generation and checkpoint after `format4` is of format
+4 (the checkpoint's `state` carries `format4` and `tombstoned`, left
+out when unset, so earlier checkpoints, and an unfinished format-3
+compaction finished later, keep their bytes), even after the last
+tombstone is gone: a state with a kept thread whose parent was deleted
+is one no earlier version made. A view past `format4` is cached only as
+`view-4.json`, the other three names removed first.
+
+**After a tombstoning delete**, on every machine:
+
+* **Push** never publishes a tombstoned worktree again: `--all` and a
+  project's roots leave it out (listed as tombstoned on the remote),
+  `--worktree` naming it refuses, and the behind check skips it. A
+  reference to it from what a push publishes is satisfied where the
+  frozen history proves it: a replay or head reference (a fork origin,
+  a merge source or base, an event's head) when this machine's copy has
+  the tombstone's start and its log agrees with the frozen one through
+  that position; a tie (an event naming it, a share) by the tombstone's
+  document, whose project places it. An ownership change of it, and a
+  position past the frozen end or on another history, can never be
+  published: the referrer is refused when named, and otherwise joins
+  the [left-out set](#left-out-of-a-push), whose discovery starts from
+  tombstones as well as deleted objects. What stays an ID for a deleted
+  object stays one. **A new fork of the deleted thread stays left out**,
+  even when its worktree's origin is covered: its `parent` is satisfied
+  only when the remote's document of that same thread already names
+  that parent at that event (so a kept fork still publishes a rename or
+  new events), and a machine that still holds the deleted thread can't
+  bring its messages back inside a fork made since.
+* **Pull** brings a tombstone in only as a dependency, never for
+  itself (it is never behind). The references are those of [Pull
+  selections](#pull-selections), in a whole pull too: an object the
+  pull brings in names it as a worktree's fork origin, an edit's or
+  merge record's source, a merge base, or a new thread event's numbered
+  head (a `heads` entry, or `worktree` at `head`), each at a position.
+  A copy here **satisfies** a position when it has the tombstone's
+  start (the same digest) and its log agrees with the frozen one, batch
+  for batch, through that position. Then:
+  * **No copy here:** the tombstone is imported whole as a local
+    tombstone (hidden, no owner), with what it refers to in turn.
+  * **A copy tombstoned here** whose log is a prefix of the frozen one
+    takes the batches after its own, and stays a tombstone. One that is
+    longer or on another history (two machines recorded in the
+    worktree, and each tombstoned its own) is left as it is: it serves
+    the positions it satisfies.
+  * **A live copy here** (owned, or detached) is never changed: no
+    batch appended, no detach, its checkouts kept. It serves the
+    positions it satisfies.
+  * **A position no copy here satisfies refuses the pull**, before its
+    journal is written, naming the tombstone, the position and what
+    refers to it. The copy has to go first, which is a local delete's
+    work: `thread delete` its owner here (a detached worktree is
+    attached to a thread first, `thread create --worktree W`, and that
+    thread deleted); the delete unregisters the copy's checkouts and
+    leaves their folders, and removes the copy or keeps it as a
+    tombstone, by what here still needs it. A copy that stays (a
+    tombstone on another history that local worktrees still need) keeps
+    refusing: what needs the frozen history is then left unpulled, by a
+    selection that leaves it out.
+* **`remote pull --apply-deletes`** is unchanged for what was deleted:
+  the deletion records, their positions and proofs mean what they did.
+  A unit owning a worktree the remote tombstoned stays, reported with
+  that reason (`thread delete` it here; turning a matching copy into a
+  tombstone by the apply is issue #119).
+* **[Restricted remotes](#restricted-remotes).** Delete stays for
+  unrestricted configurations. A tombstone's project is checked before
+  its history satisfies a reference. A thread whose parent the remote
+  deleted is out of scope there, as any thread with an unknown parent
+  is, even where a copy of the parent is still here (recording a
+  deleted thread's projects is issue #120).
+* **`remote status`** shows a copy here as **tombstoned on the
+  remote**, with the frozen log's batches and whether the copy holds
+  history past it (which stays here).
+* **[Remote gc](#remote-garbage-collection)** reaches a tombstone's
+  batches, start and blobs at their locations like any held object's;
+  the deleted thread's event batches are unreachable and go under the
+  usual grace, and so does a tombstone's history once a later delete
+  removed it. A compaction forgets no retirement of a tombstone's keys
+  (it isn't in `deleted`).
+
+**Crash safety.** As any delete, a tombstoning one is a single
+create-if-absent generation: nothing else is written on the remote, and
+losing the number means reviewing the set again. Importing a tombstone
+is part of a pull's journal.
 
 #### Left out of a push
 
@@ -6425,9 +6595,11 @@ run's do). `--json` prints the same.
 **Retention.** History an object the remote holds is kept whole: what
 goes is what nothing can name. The generations themselves, and the
 retirements of deleted objects' keys, go with `remote compact`
-([Compacting the generations](#compacting-the-generations)). Deleting
-history kept objects still refer to (remote tombstones, issue #110),
-running gc and compaction automatically (issue #115) and forgetting the
+([Compacting the generations](#compacting-the-generations)). A thread
+whose worktrees kept history refers to is deleted with `remote delete
+--tombstone` ([Remote tombstones](#remote-tombstones)), which keeps
+those worktrees' history; trimming it to what is referred to (issue
+#118), running gc and compaction automatically (issue #115) and forgetting the
 retirements of blobs (issue #116) are left to later work.
 
 **Backends.** Deleting needs the storage interface's `Delete`; on GCS
@@ -6450,7 +6622,9 @@ delete and collect meanwhile. It reads no payload, so a [restricted
 remote](#restricted-remotes) may run it.
 
 **The compaction generation.** A compaction takes the next number like
-any other writer, with a generation of format 3:
+any other writer, with a generation of format 3 (of format 4, like its
+checkpoint, once the remote's state records a format-4 delete: [Remote
+tombstones](#remote-tombstones), Older versions):
 
 ```json
 {"format":3,"gen":42,"prev":"…","time":"…",
@@ -6707,11 +6881,13 @@ pair-tree remote pull [NAME] [--all | (--project[=REF] | --thread T | --worktree
                                          --apply-deletes deletes the copies
                                          here of what the remote deleted
                                          (Applying a delete here)
-pair-tree remote delete [NAME] (--thread T | --worktree W)... [--dry-run]
+pair-tree remote delete [NAME] (--thread T | --worktree W)... [--tombstone] [--dry-run]
                                    deletes threads (with the worktrees
                                    they own) and worktrees from the
                                    remote, not here (Deleting on a
-                                   remote)
+                                   remote); --tombstone keeps, frozen
+                                   and ownerless, the worktrees kept
+                                   history needs (Remote tombstones)
 pair-tree remote gc [NAME] [--grace DUR] [--dry-run] [--jobs N]
                                    removes from the remote what no
                                    generation can name any more (Remote
@@ -6728,7 +6904,8 @@ pair-tree remote auto [NAME] [--project[=REF]] [--git-remote R]... [--push] [--p
 pair-tree remote status [NAME]     per thread, worktree and project: in sync,
                                    ahead (to push), behind (to pull), local
                                    only (never pushed), deleted here,
-                                   deleted on the remote or diverged; and a staging folder an
+                                   deleted or tombstoned on the remote,
+                                   or diverged; and a staging folder an
                                    unfinished pull left (Staging); reads
                                    the remote, writes nothing
 ```
@@ -6746,7 +6923,8 @@ shared remote needn't refuse other projects' history); sharing threads with othe
 audience, so a generation chain never names what its readers can't read,
 with the backend's own access control); claims that stop two people writing
 one worktree before they diverge; applying a remote delete to the copies
-other machines hold, deleting history that kept objects still refer to,
+other machines hold, trimming a remote tombstone's history to what kept
+objects refer to,
 forgetting the retirements of blobs (a location for every reachable blob
 in the state), replacing the generations before a fence with stubs (a
 compare-and-replace storage operation), and running remote gc and
@@ -7302,7 +7480,7 @@ pair-tree remote auto [NAME] [--project[=REF]] [--git-remote R]... [--push] [--p
                                         push and pull a project's history when
                                         its code is pushed and fetched (see
                                         Automatic push and pull)
-pair-tree remote delete [NAME] (--thread T | --worktree W)... [--dry-run]
+pair-tree remote delete [NAME] (--thread T | --worktree W)... [--tombstone] [--dry-run]
                                         delete history from the remote (see
                                         Deleting on a remote)
 pair-tree remote gc [NAME] [--grace DUR] [--dry-run] [--jobs N]
