@@ -459,6 +459,7 @@ at any point of the conversation are known.
 | `thread list [--archived]` | List threads, most recently updated first, with their checkouts' folders (`--json` and `thread show` name the worktrees). A thread with no title yet shows its folder's name, as `(greeter)`. |
 | `thread show [T] [--format transcript\|messages\|prose\|json] [--messages A-B] [--all]` | Show the conversation; `--all` includes events a revert hid. |
 | `thread append [T] --role user\|agent [TEXT]` | Add a message (a `user` message syncs first). |
+| `thread note [T] [--kind LABEL] [--ref REF] [TEXT]` | Record something from outside Pairtree that shaped the work (below). |
 | `thread rename`, `thread archive`, `thread unarchive` | Retitle a thread, or hide it from list and search. |
 | `thread search QUERY` | Find threads (below). |
 | `thread delete [T] [--force]` | Delete a thread and its worktrees; without `--force`, print what would go. |
@@ -466,6 +467,21 @@ at any point of the conversation are known.
 
 `T` defaults to `$PAIRTREE_THREAD`, else the owner of the checkout you are
 in.
+
+`thread note` records what the conversation doesn't say: a review's
+verdict, a failed CI run, a ticket, a decision made elsewhere.
+
+```console
+$ pair-tree thread note --kind review --ref https://example.com/r/12 \
+    "changes requested: the cache must be bounded"
+noted #6 in thread_qtbp5xngbksg
+```
+
+The label (`--kind`) and the reference are your own words: Pairtree
+knows no review tool, CI system or tracker, and gives a note no meaning.
+It shows in `thread show`, on the web UI's conversation page, and under
+`blame --why` for the lines the turn wrote after it; `thread search`
+finds its text.
 
 `thread search` matches words against titles and messages, and takes
 qualifiers: `title:`, `body:`, `model:`, `repo:`, `is:archived`, `after:DATE`,
@@ -542,7 +558,8 @@ a sync has seen that commit.
 
 `--why` shows the lines in runs, each under who wrote it and why: the
 start of the prompt that opened the turn (with the command that shows
-the rest), or the commit's subject.
+the rest) and the thread's notes from that turn, or the commit's
+subject.
 
 ```console
 $ pair-tree blame greet.py --why -L 4,5

@@ -9,7 +9,7 @@
 {{define "message"}}
 {{if .Hidden}}<details class="hidden-msg"><summary><span class="label">{{.Label}}</span> {{template "who" .Who}} <span class="badge warn">hidden by a revert</span></summary>{{end}}
 <div class="msg k-{{.Who.Kind}}{{if .Hidden}} reverted{{end}}">
-  <div class="msg-head"><span class="label">{{.Label}}</span> {{template "who" .Who}} {{template "when" .When}}</div>
+  <div class="msg-head"><span class="label">{{.Label}}</span> {{template "who" .Who}} {{template "when" .When}}{{if .Ref}} <span class="ref">{{if .RefURL}}<a href="{{.RefURL}}" rel="noopener noreferrer">{{.Ref}}</a>{{else}}{{.Ref}}{{end}}</span>{{end}}</div>
   <div class="msg-text">{{.Text}}{{if .More}}<span class="muted">…</span>{{end}}</div>
   {{if .More}}<div class="more">{{if .MoreURL}}<a href="{{.MoreURL}}">Show the whole message</a> {{end}}<span class="muted">({{.More}} more characters)</span></div>{{end}}
 </div>

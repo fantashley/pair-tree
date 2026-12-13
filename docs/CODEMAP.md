@@ -2753,3 +2753,39 @@ DESIGN.md, "Browsing the history":
   command's own exit status, printing nothing.**
 * Tests: `TestExportState`, `TestExportStateReadOnly` (engine),
   `TestWorktreeExportExec`, `TestWorktreeExecTerminated` (cli).
+
+## Thread notes
+
+Thread notes (#138), `internal/engine/note.go`; CLI `thread note`
+(`internal/cli/thread.go`); DESIGN.md, "Thread notes":
+
+* **A note is a `system` message with `Event.Label` (and `Event.Ref`)
+  and `opens_turn: false`, not an event kind of its own**, so older
+  versions and every reader of messages treat it as a notification
+  that opened no turn. `Event.IsNote()` tells. `e.AddNote(ctx, thread,
+  NoteOptions{Label, Ref, Text, Author})` → `*Event` goes through
+  `AppendMessage` (`MessageOptions.Label`, `.Ref`): the thread's locks,
+  heads as they are, no sync. `checkNote` holds the shape and the
+  limits (`MaxNoteLabel` 64 characters, `MaxNoteRef` 2048 bytes,
+  `MaxNoteText` 64 KiB, `DefaultNoteLabel`), and `appendEvents` calls
+  it for every message with a label or a reference. **A note's text
+  starts with `noteHeader` (`[LABEL] REF` and a clause saying it is a
+  note from outside the conversation), quotes what the note says line
+  by line (`noteQuote`) and holds no control characters but line ends
+  and tabs, so it is complete, safe and plain about its origin
+  without its fields (an older version drops them from copies it
+  writes); `Event.NoteBody()` is what the note says: readers of notes
+  use it, not `Text`.**
+* **Nothing derives state from a note's label, reference or text, and
+  Pairtree names no tool a note may come from: keep both.**
+* Shown by `thread show` in every format (`noteHead`, `noteBody`:
+  control characters escaped, tabs kept), the web thread page
+  (`pages.go`: a `message` with `Ref`/`RefURL`, linked only for
+  http(s), not cut), and `blame --why` (`blameRuns`' `notes`: from the
+  turn's prompt to its reply, up to the run's latest edit, the last
+  `whyNotes`). The CLI reads a text from stdin through a limit and
+  refuses one past it before trimming. `hooks.transcriptWith` quotes a
+  note as outside material, with its label, author and reference.
+* Tests: `TestThreadNote` (engine), `TestThreadNoteCLI`,
+  `TestBlameWhyCLI` (cli), `TestThreadNotePage` (web),
+  `TestWorkspaceForkSession` (hooks).

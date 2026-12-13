@@ -293,6 +293,10 @@ to set it up.
      from any folder of the project; commits are matched to edits by the
      sync that first sees them, so sync after `jj describe` / `jj new`
      as stage 1 says.
+   * `"$PT" thread note --kind review --ref THREAD-OR-URL "…"` when
+     something outside the conversation changes what you do (a
+     review's verdict, a failed CI run): one line on what it asked
+     for, so `blame --why` shows it under the lines it caused.
    * `"$PT" thread revert T --to EVENT` to undo an agent's turn (find
      EVENT with `thread show T`) instead of `jj restore` or `jj undo`:
      it restores the files and hides the turn, and blame credits restored
@@ -346,7 +350,8 @@ forks; Shared worktrees; New conversations; PairDB remotes, first slice of
 #11; Remote divergence; Checked-out commits; GCS backend; Push selections;
 Parallel transfers; Automatic push and pull; Pull selections; Staged pulls;
 On-demand local history; Restricted remotes; Project spellings; Project
-names and roots; Remote deletes and remote gc; Web UI; Exports.
+names and roots; Remote deletes and remote gc; Web UI; Exports; Thread
+notes.
 
 ## How to work
 

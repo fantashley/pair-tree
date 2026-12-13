@@ -54,7 +54,7 @@ $PAIRTREE_THREAD, else to the owner thread of the checkout that contains
 the current folder.`,
 	}
 	cmd.AddCommand(a.threadCreateCommand(), a.threadListCommand(), a.threadShowCommand(),
-		a.threadAppendCommand(), a.threadSearchCommand(), a.threadRevertCommand(), a.threadForkCommand(), a.threadClaimCommand(), a.threadUndoCommand(),
+		a.threadAppendCommand(), a.threadNoteCommand(), a.threadSearchCommand(), a.threadRevertCommand(), a.threadForkCommand(), a.threadClaimCommand(), a.threadUndoCommand(),
 		a.threadRenameCommand(), a.threadArchiveCommand(true), a.threadArchiveCommand(false), a.threadDeleteCommand())
 	return cmd
 }
@@ -311,11 +311,20 @@ as hidden.`,
 					if i > 0 {
 						b.WriteString("\n")
 					}
+					if s.IsNote() {
+						fmt.Fprintf(&b, "#%d %s%s\n", s.Seq, noteHead(&s.Event), hidden)
+						b.WriteString(noteBody(&s.Event, ""))
+						break
+					}
 					fmt.Fprintf(&b, "#%d %s%s%s%s\n", s.Seq, s.Role, byAuthor(s.Author, s.Model), subagentOf(s.Event), hidden)
 					b.WriteString(withNewline(s.Text))
 				case formatProse:
 					if i > 0 {
 						b.WriteString("\n")
+					}
+					if s.IsNote() {
+						fmt.Fprintf(&b, "N%s%s:\n%s", noteHead(&s.Event)[1:], hidden, noteBody(&s.Event, ""))
+						break
 					}
 					role := strings.ToUpper(s.Role[:1]) + s.Role[1:]
 					fmt.Fprintf(&b, "%s%s%s%s: %s", role, byAuthor(s.Author, s.Model), subagentOf(s.Event), hidden, withNewline(s.Text))
@@ -380,6 +389,38 @@ func subagentOf(ev engine.Event) string {
 	return fmt.Sprintf(" (subagent %s, launched in turn #%d)", ev.Subagent, ev.Turn)
 }
 
+// noteHead is a note's one-line header: its label, author and
+// reference. What a note says came from outside the conversation, and
+// maybe from another machine: control characters are escaped.
+func noteHead(ev *engine.Event) string {
+	head := fmt.Sprintf("note (%s) by %s", printable(ev.Label), printable(ev.Author))
+	if ev.Ref != "" {
+		head += " · " + printable(ev.Ref)
+	}
+	return head
+}
+
+// noteBody is a note's text, each line after indent, with control
+// characters other than tabs escaped; "" for a note without text.
+func noteBody(ev *engine.Event, indent string) string {
+	text := ev.NoteBody()
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	var b strings.Builder
+	for line := range strings.SplitSeq(strings.TrimRight(text, "\r\n"), "\n") {
+		b.WriteString(indent)
+		for i, part := range strings.Split(strings.TrimSuffix(line, "\r"), "\t") {
+			if i > 0 {
+				b.WriteByte('\t')
+			}
+			b.WriteString(printable(part))
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 func writeTranscriptEvent(b *strings.Builder, ev engine.Event, hidden string) {
 	when := ev.Time.Local().Format(time.DateTime)
 	head := func() string {
@@ -387,6 +428,12 @@ func writeTranscriptEvent(b *strings.Builder, ev engine.Event, hidden string) {
 			return ""
 		}
 		return fmt.Sprintf(" at seq %d", *ev.Head)
+	}
+	switch {
+	case ev.IsNote():
+		fmt.Fprintf(b, "#%d %s · %s · heads %s%s\n", ev.Seq, noteHead(&ev), when, formatHeads(ev.Heads), hidden)
+		b.WriteString(noteBody(&ev, "    "))
+		return
 	}
 	switch ev.Kind {
 	case engine.EventMessage:
@@ -512,6 +559,83 @@ A thread with an unfinished revert refuses new messages.`,
 	}
 	cmd.Flags().StringVar(&opts.Role, "role", "", "user or agent")
 	cmd.Flags().StringVar(&opts.Author, "author", "", "who wrote it (default for user: Git's user.name)")
+	return cmd
+}
+
+func (a *app) threadNoteCommand() *cobra.Command {
+	var opts engine.NoteOptions
+	cmd := &cobra.Command{
+		Use:   "note [T] [--kind LABEL] [--ref REF] [--author NAME] [TEXT]",
+		Short: "Record something from outside Pairtree in a thread",
+		Long: `Add a note to thread T: a record of something that happened outside
+Pairtree and shaped the work, where it happened in the conversation. A
+review's verdict, a failed CI run, a ticket, a decision made in a call.
+
+  pair-tree thread note --kind review --ref https://example.com/r/12 \
+      "changes requested: the cache must be bounded"
+
+--kind is a label in your own words (default "note"; one line of at most
+64 characters), --ref names the thing itself (a URL, an ID, a commit: one
+line of at most 2048 bytes), and TEXT says what matters about it (at most
+64 KiB, without control characters other than line ends and tabs; read
+from stdin when it is omitted and there is no --ref). A note
+needs a text, a reference or both. --author says who or what wrote it
+(default: Git's user.name).
+
+Pairtree gives a note no meaning and knows no tool it may come from. A
+note is recorded as a system message that opens no turn, with the heads
+of the thread's worktrees as they are (nothing is synced), and changes
+no file. thread show, the web UI's conversation and blame --why show it
+where it falls, and search finds its text. With a single
+argument, it is T if it is a thread ID, else TEXT.
+
+A thread with an unfinished revert refuses notes, as it does messages.`,
+		Args: cobra.MaximumNArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			arg, text, hasText := "", "", false
+			switch {
+			case len(args) == 2:
+				arg, text, hasText = args[0], args[1], true
+			case len(args) == 1 && store.HasPrefix(args[0], store.PrefixThread):
+				arg = args[0]
+			case len(args) == 1:
+				text, hasText = args[0], true
+			}
+			id, err := a.threadFor(arg, "give a thread T")
+			if err != nil {
+				return err
+			}
+			if !hasText && opts.Ref == "" {
+				// One byte past the limit shows a text too long without
+				// reading whatever is piped in to its end. Checked on
+				// what was read, before anything is trimmed: nothing
+				// that wasn't read is taken for the text's end.
+				data, err := io.ReadAll(io.LimitReader(cmd.InOrStdin(), engine.MaxNoteText+1))
+				if err != nil {
+					return fmt.Errorf("reading the note from stdin: %w", err)
+				}
+				if len(data) > engine.MaxNoteText {
+					return fmt.Errorf("a note's text has at most %d bytes: put the rest where the reference leads", engine.MaxNoteText)
+				}
+				text = strings.TrimRight(string(data), "\r\n")
+			}
+			// Line ends as they are written here: a note holds no
+			// carriage returns.
+			opts.Text = strings.ReplaceAll(text, "\r\n", "\n")
+			ev, err := a.eng.AddNote(cmd.Context(), id, opts)
+			if err != nil {
+				return err
+			}
+			if a.json {
+				return a.printJSON(ev)
+			}
+			_, err = fmt.Fprintf(a.stdout, "noted #%d in %s\n", ev.Seq, id)
+			return err
+		},
+	}
+	cmd.Flags().StringVar(&opts.Label, "kind", "", `what kind of thing the note is about, in your words (default "note")`)
+	cmd.Flags().StringVar(&opts.Ref, "ref", "", "the thing itself: a URL, an ID, a commit")
+	cmd.Flags().StringVar(&opts.Author, "author", "", "who or what wrote it (default: Git's user.name)")
 	return cmd
 }
 

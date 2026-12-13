@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -1086,6 +1087,9 @@ type message struct {
 	Seq     int64
 	// Hidden: a revert hid this message, and not the turn it is in.
 	Hidden bool
+	// Ref is a note's reference, and RefURL the same when it is a web
+	// address to link to.
+	Ref, RefURL string
 }
 
 func (s *Server) message(ev *engine.Event, label string, limit int, more string) message {
@@ -1446,6 +1450,19 @@ func (rq *request) thread(id string) {
 		}
 		ev := it.Event
 		ti.Seq, ti.When = ev.Seq, s.when(ev.Time)
+		if ev.IsNote() {
+			// A note reads as a message from outside: its label, who
+			// wrote it, what it refers to and what it says, whole (a
+			// note's text is limited when it is written).
+			m := s.message(ev, "Note: "+ev.Label, 0, "")
+			m.Text, m.Ref = ev.NoteBody(), ev.Ref
+			if u, err := url.Parse(ev.Ref); err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Host != "" {
+				m.RefURL = ev.Ref
+			}
+			ti.Event = &m
+			body.Items = append(body.Items, ti)
+			continue
+		}
 		switch ev.Kind {
 		case engine.EventMessage:
 			label := "System"

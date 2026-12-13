@@ -126,6 +126,17 @@ type Event struct {
 	// event, and all those recorded before the field existed (see
 	// ThreadHistory).
 	OpensTurn *bool `json:"opens_turn,omitempty"`
+	// Label and Ref make a system message a note (note.go): what kind
+	// of thing outside Pairtree it is about, in its writer's words, and
+	// the thing itself (a URL, an ID). A note always has a label.
+	Label string `json:"label,omitempty"`
+	Ref   string `json:"ref,omitempty"`
+}
+
+// IsNote reports whether the event is a note: a system message with a
+// label (docs/DESIGN.md, "Thread notes").
+func (ev *Event) IsNote() bool {
+	return ev.Kind == EventMessage && ev.Role == RoleSystem && ev.Label != ""
 }
 
 func (e *Engine) threadPath(id, name string) (string, error) {
@@ -383,6 +394,11 @@ func (e *Engine) appendEvents(held *store.Locks, thread string, mustExist bool, 
 			case RoleUser, RoleAgent, RoleSystem:
 			default:
 				return fmt.Errorf("a message's role is user, agent or system, not %q", ev.Role)
+			}
+			if ev.Label != "" || ev.Ref != "" {
+				if err := checkNote(ev); err != nil {
+					return err
+				}
 			}
 		case EventAttach, EventDetach, EventRevert:
 		default:
@@ -910,6 +926,9 @@ type MessageOptions struct {
 	// OpensTurn says whether the caller opens a turn on the message
 	// (Event.OpensTurn); nil records nothing.
 	OpensTurn *bool
+	// Label and Ref make the message a note (Event.Label, Event.Ref):
+	// see AddNote.
+	Label, Ref string
 }
 
 // Appended is the result of AppendMessage.
@@ -1031,7 +1050,8 @@ func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, threa
 		return nil, errors.New("only an agent message is a subagent's report, naming the subagent and, if it can be told, the turn that launched it")
 	}
 	res.Event = Event{Kind: EventMessage, Role: opts.Role, Author: author, Text: opts.Text, Heads: heads,
-		Subagent: opts.Subagent, Turn: opts.Turn, Batch: opts.Batch, Model: opts.Model, PromptID: opts.PromptID, OpensTurn: opts.OpensTurn}
+		Subagent: opts.Subagent, Turn: opts.Turn, Batch: opts.Batch, Model: opts.Model, PromptID: opts.PromptID, OpensTurn: opts.OpensTurn,
+		Label: opts.Label, Ref: opts.Ref}
 	evs := []*Event{&res.Event}
 	if len(res.Failed) > 0 {
 		// In the message's batch, so the warning can't be lost.

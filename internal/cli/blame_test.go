@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fantashley/pair-tree/internal/engine"
 	"github.com/fantashley/pair-tree/internal/gittest"
@@ -328,9 +329,15 @@ func TestBlameWhyCLI(t *testing.T) {
 	prompt := "Add three and four to the list.\n\n\tThey are missing.\n" + long + "\nAnd a fifth line of the prompt.\n"
 	hook("SessionStart", map[string]any{"source": "startup"})
 	hook("UserPromptSubmit", map[string]any{"prompt": prompt})
+	// Something from outside arrives in the turn before the edit, and
+	// something else after it.
+	mustRun(t, "thread", "note", "--kind", "review", "--ref", "https://example.com/r/1", "--author", "reviewer",
+		"changes requested: the list stops at two\nand more detail")
 	hook("PreToolUse", map[string]any{"tool_use_id": "toolu_1", "tool_name": "Write", "tool_input": map[string]any{}})
 	r.Write("f.txt", "one\ntwo\nthree\nfour\n", 0o644)
 	hook("PostToolUse", map[string]any{"tool_use_id": "toolu_1", "tool_name": "Write", "tool_response": map[string]any{}})
+	time.Sleep(10 * time.Millisecond)
+	mustRun(t, "thread", "note", "--kind", "ci", "--ref", "run 77", "--author", "ci", "passed")
 	hook("Stop", nil)
 	// The person's line, outside any turn, and one not recorded yet.
 	r.Write("f.txt", "one\ntwo\nthree\nfour\nfive\n", 0o644)
@@ -351,6 +358,10 @@ func TestBlameWhyCLI(t *testing.T) {
 		turn.Why[2] != strings.Repeat("x", 99)+"…" {
 		t.Errorf("the turn's run: %+v", turn)
 	}
+	if len(turn.Notes) != 1 || turn.Earlier != 0 || turn.Notes[0] != (blameNote{Event: *turn.Event + 1, Label: "review", Ref: "https://example.com/r/1",
+		Author: "reviewer", Text: "changes requested: the list stops at two"}) {
+		t.Errorf("the turn's notes: %+v", turn.Notes)
+	}
 	if c := res.Runs[0]; c.First != 1 || c.Last != 2 || c.Commit != base || len(c.Why) != 1 || c.Why[0] != "Start the list" || c.More {
 		t.Errorf("the commit's run: %+v", c)
 	}
@@ -368,7 +379,8 @@ func TestBlameWhyCLI(t *testing.T) {
 		"  lines 1-2\n  > Start the list\n1) one\n2) two\n\n",
 		"claude-code  " + where + "  ",
 		"  lines 3-4\n  > Add three and four to the list.\n  > They are missing.\n  > " + strings.Repeat("x", 99) + "…\n" +
-			"  > … (pair-tree thread show " + turn.Thread + fmt.Sprintf(" --messages %d-%d --all)\n3) three\n4) four\n\n", *turn.Event, *turn.Event),
+			"  > … (pair-tree thread show " + turn.Thread + fmt.Sprintf(" --messages %d-%d --all)\n", *turn.Event, *turn.Event) +
+			fmt.Sprintf("  + note #%d (review) by reviewer · https://example.com/r/1: changes requested: the list stops at two\n3) three\n4) four\n\n", *turn.Event+1),
 		fmt.Sprintf("Ann  %s@%d  ", wt, res.Runs[2].Seq),
 		"  line 5\n  (outside any turn)\n5) five\n\n",
 		"unrecorded  line 6\n  (not recorded yet: the next sync records it)\n6) six\n",
@@ -417,6 +429,53 @@ func TestBlameWhyCLI(t *testing.T) {
 		!strings.Contains(text, `bot\x1b[2J`) || !strings.Contains(text, `> clear\x1b[2Jthe screen`) ||
 		!strings.Contains(text, `Eve\a`) || !strings.Contains(text, strings.Repeat("s", 150)+`\x1b[31m`) {
 		t.Errorf("controls in --why's output:\n%q", text)
+	}
+
+	// A turn's notes end at its reply: an edit a background task made
+	// later is still the turn's, but a note recorded after the reply
+	// wasn't recorded in the turn. A subagent's report is no reply.
+	t0 := time.Date(2026, 12, 13, 12, 0, 0, 0, time.UTC)
+	at := func(m int) time.Time { return t0.Add(time.Duration(m) * time.Minute) }
+	no := false
+	note := func(seq int64, m int, label string) engine.Event {
+		return engine.Event{Seq: seq, Time: at(m), Kind: engine.EventMessage, Role: engine.RoleSystem, Author: "bot", OpensTurn: &no, Label: label, Text: label + " says"}
+	}
+	late := &engine.BlameEdit{Worktree: wt, Seq: 9, Origin: engine.OriginSync, Author: engine.Author{Kind: "agent", Name: "bot"},
+		Thread: "thread_000000000000", Event: &seven, Time: at(60)}
+	early := *late
+	early.Seq, early.Time = 4, at(3)
+	bg := &engine.BlameResult{Lines: []engine.BlameLine{
+		{Line: 1, Text: "a", Status: engine.BlameRecorded, Edit: late},
+		{Line: 2, Text: "b", Status: engine.BlameRecorded, Edit: &early},
+	}}
+	bgEvents := []engine.Event{
+		{Seq: 7, Time: at(0), Kind: engine.EventMessage, Role: engine.RoleUser, Text: "go"},
+		note(8, 1, "first"),
+		{Seq: 9, Time: at(2), Kind: engine.EventMessage, Role: engine.RoleAgent, Subagent: "sub", Turn: 7, Text: "report"},
+		note(10, 4, "second"),
+		{Seq: 11, Time: at(5), Kind: engine.EventMessage, Role: engine.RoleAgent, Text: "done"},
+		note(12, 6, "after the reply"),
+		{Seq: 13, Time: at(7), Kind: engine.EventMessage, Role: engine.RoleUser, Text: "next"},
+		note(14, 8, "in the next turn"),
+	}
+	for name, lines := range map[string][]engine.BlameLine{"both": bg.Lines, "late": bg.Lines[:1], "early": bg.Lines[1:]} {
+		got := blameRuns(context.Background(), &engine.BlameResult{Lines: lines}, func(context.Context, string) ([]engine.Event, error) {
+			return bgEvents, nil
+		})
+		var labels []string
+		for _, r := range got {
+			for _, n := range r.Notes {
+				labels = append(labels, n.Label)
+			}
+		}
+		// The early edit alone was made before the second note.
+		want := "first,second"
+		if name == "early" {
+			want = "first"
+		}
+		if len(got) != 1 || strings.Join(labels, ",") != want {
+			t.Errorf("%s: notes %q in %d runs, want %q", name, labels, len(got), want)
+		}
 	}
 
 	// A turn a revert hid is still what wrote a guest's lines elsewhere,

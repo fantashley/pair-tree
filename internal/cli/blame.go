@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
@@ -193,10 +194,31 @@ type blameRun struct {
 	Why  []string `json:"why,omitempty"`
 	More bool     `json:"more,omitempty"`
 	Note string   `json:"note,omitempty"`
+	// Notes are the thread's notes recorded in the turn before the
+	// run's last edit: what from outside the conversation may have
+	// shaped the lines. The last whyNotes of them, with Earlier saying
+	// how many came before.
+	Notes   []blameNote `json:"notes,omitempty"`
+	Earlier int         `json:"earlier_notes,omitempty"`
 
 	when  string
 	where string
+	// until is the time of the run's latest edit.
+	until time.Time
 }
+
+// blameNote is a thread note in a run's header.
+type blameNote struct {
+	Event  int64  `json:"event"`
+	Label  string `json:"label"`
+	Ref    string `json:"ref,omitempty"`
+	Author string `json:"author"`
+	// Text is the first line of the note's text, cut to whyWidth.
+	Text string `json:"text,omitempty"`
+}
+
+// whyNotes is the most notes a run's header shows.
+const whyNotes = 5
 
 // blameRuns groups a blame's lines into runs and finds what each
 // run's header says, once per run. events reads a thread's events, and
@@ -204,7 +226,9 @@ type blameRun struct {
 func blameRuns(ctx context.Context, res *engine.BlameResult, events func(context.Context, string) ([]engine.Event, error)) []blameRun {
 	type thread struct {
 		events map[int64]*engine.Event
-		note   string
+		// list is the events in order, for a turn's notes.
+		list []engine.Event
+		note string
 	}
 	threads := map[string]*thread{}
 	load := func(id string) *thread {
@@ -223,7 +247,39 @@ func blameRuns(ctx context.Context, res *engine.BlameResult, events func(context
 		for i := range evs {
 			t.events[evs[i].Seq] = &evs[i]
 		}
+		t.list = evs
 		return t
+	}
+	// notes fills in a turn's run with the notes recorded after the
+	// turn opened, before it was answered or the next one opened, and
+	// no later than the run's last edit.
+	notes := func(r *blameRun) {
+		if r.Thread == "" || r.Event == nil {
+			return
+		}
+		var all []blameNote
+		for _, ev := range load(r.Thread).list {
+			if ev.Seq <= *r.Event {
+				continue
+			}
+			// The turn is over at its reply (a subagent's report isn't
+			// one) and at whatever opens the next: edits a background
+			// task makes later are still the turn's, but a note
+			// recorded by then wasn't recorded in it.
+			if ev.Kind == engine.EventMessage && (ev.Role == engine.RoleUser || ev.OpensTurn != nil && *ev.OpensTurn ||
+				ev.Role == engine.RoleAgent && ev.Subagent == "") || ev.Kind == engine.EventRevert {
+				break
+			}
+			if !ev.IsNote() || ev.Time.After(r.until) {
+				continue
+			}
+			text, _ := excerptLine(ev.NoteBody())
+			all = append(all, blameNote{Event: ev.Seq, Label: ev.Label, Ref: ev.Ref, Author: ev.Author, Text: text})
+		}
+		if n := len(all) - whyNotes; n > 0 {
+			all, r.Earlier = all[n:], n
+		}
+		r.Notes = all
 	}
 	who := func(ed *engine.BlameEdit) string {
 		w := ed.Author.String()
@@ -258,7 +314,7 @@ func blameRuns(ctx context.Context, res *engine.BlameResult, events func(context
 		case l.Edit != nil:
 			ed := l.Edit
 			r.Who = who(ed)
-			r.when = ed.Time.Local().Format("2006-01-02 15:04")
+			r.when, r.until = ed.Time.Local().Format("2006-01-02 15:04"), ed.Time
 			if ed.Thread == "" || ed.Event == nil {
 				r.Worktree, r.Seq = ed.Worktree, ed.Seq
 				r.where = fmt.Sprintf("%s@%d", ed.Worktree, ed.Seq)
@@ -298,11 +354,27 @@ func blameRuns(ctx context.Context, res *engine.BlameResult, events func(context
 		k := key(l)
 		if n := len(runs); n > 0 && k == last {
 			runs[n-1].Last = l.Line
+			if l.Edit != nil && l.Edit.Time.After(runs[n-1].until) {
+				runs[n-1].until = l.Edit.Time
+			}
 			continue
 		}
 		runs, last = append(runs, start(l)), k
 	}
+	for i := range runs {
+		notes(&runs[i])
+	}
 	return runs
+}
+
+// excerptLine returns the first line of text that isn't blank, cut to
+// whyWidth characters, and whether anything was left out.
+func excerptLine(text string) (string, bool) {
+	lines, more := excerpt(text)
+	if len(lines) == 0 {
+		return "", false
+	}
+	return lines[0], more || len(lines) > 1
 }
 
 // excerpt returns the first whyLines lines of text that aren't blank,
@@ -358,6 +430,19 @@ func writeBlameWhy(a *app, res *engine.BlameResult, runs []blameRun) error {
 			fmt.Fprintf(&b, "  > … (pair-tree thread show %s --messages %d-%d --all)\n", printable(r.Thread), *r.Event, *r.Event)
 		case r.Note != "":
 			fmt.Fprintf(&b, "  (%s)\n", printable(r.Note))
+		}
+		if r.Earlier > 0 {
+			fmt.Fprintf(&b, "  + %d earlier %s\n", r.Earlier, map[bool]string{true: "note", false: "notes"}[r.Earlier == 1])
+		}
+		for _, n := range r.Notes {
+			line := "note #" + strconv.FormatInt(n.Event, 10) + " (" + n.Label + ") by " + n.Author
+			if n.Ref != "" {
+				line += " · " + n.Ref
+			}
+			if n.Text != "" {
+				line += ": " + n.Text
+			}
+			fmt.Fprintf(&b, "  + %s\n", printable(line))
 		}
 		for ; i < len(res.Lines) && res.Lines[i].Line <= r.Last; i++ {
 			fmt.Fprintf(&b, "%*d) %s\n", wn, res.Lines[i].Line, res.Lines[i].Text)
