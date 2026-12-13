@@ -557,6 +557,68 @@ func TestLogEnd(t *testing.T) {
 	}
 }
 
+// TestLogTailID: the last batch's ID from the log's end alone, within
+// a window: found past a torn append, not found when the window holds
+// no closing line.
+func TestLogTailID(t *testing.T) {
+	_, l, held := newLog(t)
+	tail := func(window int64) string {
+		t.Helper()
+		id, found, err := l.TailID(window)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !found {
+			return "?"
+		}
+		return id
+	}
+	if got := tail(1 << 10); got != "" {
+		t.Fatalf("a missing log: %q", got)
+	}
+	appendN(t, l, held, "b_1", 2, "x")
+	if got := tail(1 << 10); got != "b_1" {
+		t.Fatalf("one batch: %q", got)
+	}
+	// A record that says "batch_end" in its text isn't a closing line.
+	appendN(t, l, held, "b_2", 3, `the "batch_end" line `+strings.Repeat("y", 3000))
+	if got := tail(64 << 10); got != "b_2" {
+		t.Fatalf("two batches: %q", got)
+	}
+	// The closing line is the log's end: a small window finds it,
+	// however large the batch.
+	if got := tail(256); got != "b_2" {
+		t.Fatalf("a window smaller than the batch: %q", got)
+	}
+	// A torn append after it: still the last complete batch, while the
+	// window reaches its closing line.
+	f, err := os.OpenFile(l.Path(), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"batch":"b_3","seq":1,"text":"` + strings.Repeat("z", 1000)); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if got := tail(64 << 10); got != "b_2" {
+		t.Fatalf("a torn append: %q", got)
+	}
+	if got := tail(512); got != "?" {
+		t.Fatalf("a torn append larger than the window: %q", got)
+	}
+	// An empty batch has a closing line too.
+	if _, err := l.Append(held, "b_4", nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := tail(1 << 10); got != "b_4" {
+		t.Fatalf("an empty batch: %q", got)
+	}
+	// It agrees with Last.
+	if b, err := l.Last(); err != nil || b.ID != tail(64<<10) {
+		t.Fatalf("Last says %+v, %v", b, err)
+	}
+}
+
 func TestLogLast(t *testing.T) {
 	_, l, held := newLog(t)
 	if b, err := l.Last(); err != nil || b != nil {

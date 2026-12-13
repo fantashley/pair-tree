@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fantashley/pair-tree/internal/gittest"
 	"github.com/fantashley/pair-tree/internal/store"
@@ -542,6 +544,92 @@ func TestHistoryViewDocument(t *testing.T) {
 	}
 	if lg := v.logs[wt]; len(lg.recs) != len(old.recs) || &lg.recs[0] != &old.recs[0] {
 		t.Error("the log was read again for a changed document")
+	}
+}
+
+// TestHistoryViewStat: a log whose file is what it was (the same file,
+// size and time, written long enough ago) isn't read again, however
+// large its last batch; one that changed is.
+func TestHistoryViewStat(t *testing.T) {
+	racy := HistoryRacy
+	HistoryRacy = 0
+	t.Cleanup(func() { HistoryRacy = racy })
+	e := newEngine(t)
+	r := gittest.Init(t)
+	r.Write("f.txt", "one\n", 0o644)
+	r.Commit("first")
+	_, wt, dir := threadWith(t, e, r.Dir)
+	write(t, dir, "f.txt", "one\ntwo\n", 0o644)
+	doSync(t, e, dir, SyncOptions{Author: "Bob"})
+	ctx := context.Background()
+	h := readOnly(t, e).NewHistory()
+	v, err := h.View(ctx)
+	if err != nil || len(v.Warnings) > 0 {
+		t.Fatal(err, v.Warnings)
+	}
+	first := v.logs[wt]
+	if first.stat == nil {
+		t.Fatal("the log's stat wasn't kept")
+	}
+	// An append is seen: the size changed.
+	write(t, dir, "f.txt", "one\ntwo\nthree\n", 0o644)
+	doSync(t, e, dir, SyncOptions{Author: "Bob"})
+	if v, err = h.View(ctx); err != nil || len(v.Warnings) > 0 {
+		t.Fatal(err, v.Warnings)
+	}
+	second := v.logs[wt]
+	if len(second.recs) != len(first.recs)+1 {
+		t.Fatalf("%d records after an append to %d", len(second.recs), len(first.recs))
+	}
+	// The file as it was: nothing of it is read. To show that, its
+	// bytes are replaced in place, with its size and time kept.
+	log, err := e.s.WorktreeLog(wt, EditsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(log.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(log.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(log.Path(), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(bytes.Repeat([]byte("x"), len(data))); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if err := os.Chtimes(log.Path(), st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if v, err = h.View(ctx); err != nil || len(v.Warnings) > 0 {
+		t.Fatal(err, v.Warnings)
+	}
+	if v.logs[wt] != second {
+		t.Error("an unchanged log file was read again")
+	}
+	// A file written since is read: here, found to hold no batch.
+	later := st.ModTime().Add(time.Second)
+	if err := os.Chtimes(log.Path(), later, later); err != nil {
+		t.Fatal(err)
+	}
+	if v, err = h.View(ctx); err != nil || v.logs[wt] == second || v.logs[wt] != nil && len(v.logs[wt].recs) > 0 {
+		t.Fatalf("a changed log wasn't read again: %v, warnings %q", err, v.Warnings)
+	}
+	// A file written too recently to trust is checked every time.
+	if err := os.WriteFile(log.Path(), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	HistoryRacy = time.Hour
+	if v, err = h.View(ctx); err != nil || len(v.Warnings) > 0 || v.logs[wt] == nil || len(v.logs[wt].recs) != len(second.recs) {
+		t.Fatal(err, v.Warnings)
+	}
+	if v.logs[wt].stat != nil {
+		t.Error("the stat of a log just written was kept")
 	}
 }
 

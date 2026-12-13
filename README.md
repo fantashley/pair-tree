@@ -730,6 +730,15 @@ worktree and a file:
   turns. Nothing is merged or stored.
 * File and folder pages name one recorded state (`seq` in the URL), so a
   link keeps showing what it showed while agents carry on working.
+  Pages that show history as it is now (a thread, a turn, a worktree's
+  history, a project) say "New history was recorded since this page
+  was made" with a reload link when an agent or a person has recorded
+  more.
+* Code is shown with its syntax coloured (comments, strings, numbers,
+  keywords), in files and in diffs, in light and dark, for the common
+  languages (Go, JavaScript and TypeScript, Python, Rust, C and C++,
+  Java and its relatives, shell, Nix, JSON, YAML, TOML, CSS, HTML, SQL,
+  Ruby, Lua, Makefiles, Dockerfiles, Markdown).
 * **The search box** at the top of every page (press `/`) searches
   three things at once:
   * conversations, as `pair-tree thread search` does (`retry backoff`,
@@ -752,8 +761,7 @@ it, takes no lock an agent's hooks wait for, and makes no request to
 anywhere else. It listens on 127.0.0.1 only, on a free port (`--addr
 127.0.0.1:PORT` picks one), and every page needs the random token in the
 URL, which lasts until the server stops: treat the URL as a password
-while it runs. Not there yet: search of older states, and syntax
-highlighting.
+while it runs. Not there yet: search of older states.
 
 ## Carrying history between machines: remotes
 

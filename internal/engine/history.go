@@ -2,9 +2,14 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"sync"
@@ -37,11 +42,18 @@ type historyLog struct {
 	end                int64
 	last               string
 	lastStart, lastEnd int64
+	// stat is the log file as it was before it was last checked, set
+	// only once it is old enough to trust (see History.refresh).
+	stat os.FileInfo
 	// byThread lists, per thread, the sequences of its edits.
 	byThread map[string][]int64
 	// commits lists, per commit, the sequences of its commit records.
 	commits map[string][]int64
 }
+
+// HistoryRacy is how long ago a log must have been written for the
+// index to trust its stat (a var for tests).
+var HistoryRacy = RacyMargin
 
 // NewHistory returns an empty index.
 func (e *Engine) NewHistory() *History {
@@ -100,6 +112,25 @@ func (h *History) refresh(have *historyLog, w Worktree) (*historyLog, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A log file that is the file it was (the same file, size and
+	// modification time) holds what it held: nothing of it is read, so
+	// an idle worktree costs one stat however large its last batch.
+	// The stat is taken before the log is read and kept only if the
+	// file was last written more than HistoryRacy before, so a write
+	// in the same clock tick as the read can't hide behind it.
+	st, _ := os.Lstat(log.Path())
+	if have != nil && have.stat != nil && st != nil && os.SameFile(have.stat, st) &&
+		st.Size() == have.stat.Size() && st.ModTime().Equal(have.stat.ModTime()) {
+		if !reflect.DeepEqual(have.w, w) {
+			cp := *have
+			cp.w = w
+			return &cp, nil
+		}
+		return have, nil
+	}
+	if st != nil && time.Since(st.ModTime()) <= HistoryRacy {
+		st = nil
+	}
 	end, err := log.End()
 	if err != nil {
 		return nil, err
@@ -108,15 +139,15 @@ func (h *History) refresh(have *historyLog, w Worktree) (*historyLog, error) {
 		if end == have.end {
 			// The document can change with the log as it was (an owner,
 			// a checkout, a project join's move): the records are kept.
-			if !reflect.DeepEqual(have.w, w) {
+			if !reflect.DeepEqual(have.w, w) || have.stat != st {
 				cp := *have
-				cp.w = w
+				cp.w, cp.stat = w, st
 				return &cp, nil
 			}
 			return have, nil
 		}
 		cp := *have
-		cp.w = w
+		cp.w, cp.stat = w, st
 		cp.byThread = make(map[string][]int64, len(have.byThread))
 		for t, seqs := range have.byThread {
 			cp.byThread[t] = seqs
@@ -132,7 +163,7 @@ func (h *History) refresh(have *historyLog, w Worktree) (*historyLog, error) {
 		}
 		// The tail didn't follow: read it all again.
 	}
-	lg := &historyLog{w: w, byThread: map[string][]int64{}, commits: map[string][]int64{}}
+	lg := &historyLog{w: w, stat: st, byThread: map[string][]int64{}, commits: map[string][]int64{}}
 	if err := lg.read(log, 0); err != nil {
 		return nil, err
 	}
@@ -220,6 +251,90 @@ func (v *HistoryView) Head(wt string) (int64, bool) {
 		return 0, false
 	}
 	return int64(len(lg.recs)), true
+}
+
+// LastBatch returns the ID of the last batch of the worktree's log as
+// the view read it ("" for an empty log or a worktree it doesn't have).
+func (v *HistoryView) LastBatch(wt string) string {
+	if lg, ok := v.logs[wt]; ok {
+		return lg.last
+	}
+	return ""
+}
+
+// ThreadEdits returns how many edits the view's logs credit to the
+// thread, in every worktree: what ThreadHistory spreads over the
+// thread's turns, Outside and Orphans.
+func (v *HistoryView) ThreadEdits(thread string) int {
+	n := 0
+	for _, lg := range v.logs {
+		for _, seq := range lg.byThread[thread] {
+			if seq <= int64(len(lg.recs)) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// ThreadWorktrees returns the IDs of the worktrees whose logs hold an
+// edit credited to the thread, sorted.
+func (v *HistoryView) ThreadWorktrees(thread string) []string {
+	var out []string
+	for id, lg := range v.logs {
+		if len(lg.byThread[thread]) > 0 {
+			out = append(out, id)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// EventsTail is how much of a thread's events log LastEventBatch reads.
+const EventsTail = 64 << 10
+
+// LastEventBatch returns the ID of the last batch of the thread's
+// events log ("" for none), from the log's last EventsTail bytes alone
+// (store.Log.TailID); ok is false when they don't hold it. It takes no
+// lock and reads no event.
+func (e *Engine) LastEventBatch(thread string) (id string, ok bool, err error) {
+	if err := CheckThreadID(thread); err != nil {
+		return "", false, err
+	}
+	l, err := e.s.ThreadLog(thread, EventsLog)
+	if err != nil {
+		return "", false, err
+	}
+	return l.TailID(EventsTail)
+}
+
+// HistorySignature is a digest of the names, sizes and modification times of
+// every worktree's document and log: stats only, nothing read. While it
+// stays what it was before a View was made, that view is still what
+// View would return. A worktree's log only grows or is replaced, and
+// its document is replaced whole, so a change to either changes it.
+func (e *Engine) HistorySignature() (string, error) {
+	dir := filepath.Join(e.s.Root(), "worktrees")
+	ents, err := os.ReadDir(dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "", err
+	}
+	h := sha256.New()
+	for _, ent := range ents {
+		if !ent.IsDir() || !store.HasPrefix(ent.Name(), store.PrefixWorktree) {
+			continue
+		}
+		fmt.Fprintf(h, "%s", ent.Name())
+		for _, name := range []string{WorktreeFile, EditsLog} {
+			if st, err := os.Lstat(filepath.Join(dir, ent.Name(), name)); err == nil {
+				fmt.Fprintf(h, " %d %d", st.Size(), st.ModTime().UnixNano())
+			} else {
+				fmt.Fprint(h, " -")
+			}
+		}
+		fmt.Fprintln(h)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // BatchOf returns the ID of the batch holding record seq of the

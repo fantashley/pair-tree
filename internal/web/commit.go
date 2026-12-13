@@ -445,5 +445,8 @@ func (rq *request) commitFile(project, commit string) {
 		rq.failErr(err)
 		return
 	}
+	if body.Target == "" {
+		highlightFile(at, body.Lines, body.Runs)
+	}
 	rq.render(http.StatusOK, "cfile", path.Base(at)+" · commit "+short(commit), rq.commitCrumbs(p, commit, at, true), warnings, body)
 }

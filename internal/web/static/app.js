@@ -53,6 +53,36 @@
     });
   }
 
+  // New history: a page made from logs that have grown since offers a
+  // reload. It asks only while it is the tab in front, and stops once
+  // it has offered.
+  var grown = document.getElementById("grown");
+  if (grown && grown.dataset.watch) {
+    var timer = null;
+    var asking = false;
+    var check = function () {
+      // One question at a time: a slow answer isn't asked for again.
+      if (asking || document.visibilityState !== "visible") { return; }
+      asking = true;
+      fetch(grown.dataset.watch, { credentials: "same-origin", redirect: "error", cache: "no-store" })
+        .then(function (res) { return res.ok ? res.text() : null; })
+        .then(function (mark) {
+          asking = false;
+          if (mark === null || mark === grown.dataset.mark) { return; }
+          grown.hidden = false;
+          clearInterval(timer);
+          document.removeEventListener("visibilitychange", check);
+        })
+        .catch(function () { asking = false; });
+    };
+    timer = setInterval(check, 15000);
+    document.addEventListener("visibilitychange", check);
+    grown.querySelector("a").addEventListener("click", function (ev) {
+      ev.preventDefault();
+      location.reload();
+    });
+  }
+
   // The blame gutter: a run's turn opens in the panel.
   var panel = document.getElementById("panel");
   var body = document.getElementById("panel-body");

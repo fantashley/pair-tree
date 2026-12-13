@@ -17,6 +17,7 @@ import (
 
 	"github.com/fantashley/pair-tree/internal/difftext"
 	"github.com/fantashley/pair-tree/internal/engine"
+	"github.com/fantashley/pair-tree/internal/highlight"
 )
 
 // view returns the history index, checked against PairDB.
@@ -359,6 +360,7 @@ func (rq *request) project(id string) {
 		return len(body.Worktrees[i].Checkouts) > 0 && len(body.Worktrees[j].Checkouts) == 0
 	})
 	body.Threads = s.threadRows(sums, nonNil(projectThreads(v)[id]), 0)
+	rq.watchProject(v, id)
 	rq.render(http.StatusOK, "project", body.Name, []link{{Text: body.Name}}, v.Warnings, body)
 }
 
@@ -550,6 +552,9 @@ func (rq *request) tree(wt string) {
 type codeLine struct {
 	N    int
 	Text string
+	// Toks are the line's text in pieces, with its syntax marked; nil
+	// when it isn't highlighted.
+	Toks []highlight.Token
 }
 
 // run is a run of a file's lines with one origin.
@@ -662,6 +667,9 @@ func (rq *request) file(wt string) {
 		rq.failErr(err)
 		return
 	}
+	if body.Target == "" {
+		highlightFile(p, body.Lines, body.Runs)
+	}
 	rq.render(http.StatusOK, "file", path.Base(p)+" · "+wt, rq.stateCrumbs(v, w, seq, p, true), warnings, body)
 }
 
@@ -768,6 +776,7 @@ type diffLine struct {
 	Old, New  string
 	Op        string
 	Text      string
+	Toks      []highlight.Token
 	NoNewline bool
 	// Kind is who wrote an added line (a run's kind), and Run its run,
 	// set on the first of the run's adjacent added lines: a
@@ -841,6 +850,7 @@ func diffFiles(fds []engine.FileDiff) []diffFile {
 		case len(fd.Hunks) == 0:
 			df.Note = "No lines changed (an empty file, or its mode or type changed)."
 		}
+		highlightDiff(&df)
 		out = append(out, df)
 	}
 	return out
@@ -1206,6 +1216,7 @@ func (rq *request) turn(thread, rawEvent string) {
 		rq.failErr(err)
 		return
 	}
+	rq.watchThread(v, th)
 	rq.render(http.StatusOK, "turn", fmt.Sprintf("Turn %d · %s", t.Opening.Seq, title),
 		[]link{{Text: title, URL: rq.s.u("t/" + thread)}, {Text: fmt.Sprintf("turn %d", t.Opening.Seq)}}, v.Warnings, tb)
 }
@@ -1388,5 +1399,6 @@ func (rq *request) thread(id string) {
 	body.Outside = rq.editGroups(v.SingleEdits(th.Outside), v, nil)
 	body.Orphans = rq.editGroups(v.SingleEdits(th.Orphans), v, nil)
 	body.Empty = len(body.Items) == 0 && !body.Missing
+	rq.watchThread(v, th)
 	rq.render(http.StatusOK, "thread", title, []link{{Text: "Threads", URL: s.u("threads")}, {Text: title}}, v.Warnings, body)
 }

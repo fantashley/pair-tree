@@ -2734,7 +2734,7 @@ DESIGN.md, "Browsing the history":
   `MaxBlames`, `MaxBlameBytes`, `MaxLines`, `MaxMessage`. Handlers are
   `request` methods in `pages.go` (`projects`, `project`, `threads`,
   `tree`, `file`, `edit`, `turn`, `turnDiff`, `thread`; `search` in
-  `search.go`, `timeline` in `timeline.go`); pages that read
+  `search.go`, `timeline` in `timeline.go`, `mark` in `watch.go`); pages that read
   blobs run inside `withGuard`, and `tree` and `file` wholly inside it
   (`guarded`: the link's batch check and the state's read under one
   hold); `render` buffers, and `?fragment=1`
@@ -2753,6 +2753,41 @@ DESIGN.md, "Browsing the history":
 * To look at it: build a demo PairDB under a temporary `PAIRTREE_HOME`
   (never the default) and run `pair-tree serve` there; against the
   default PairDB it only reads.
+* Syntax highlighting and noticing new history (#130);
+  DESIGN.md, "Syntax highlighting" and "Noticing new history".
+  `internal/highlight`: `highlight.For(name)` → `*Lang` (nil: none; by
+  extension or whole name, tables in `langs.go`), `lang.Line(State,
+  line)` → `[]Token{Class, Text}` (classes `Comment`, `String`,
+  `Number`, `Keyword`; "" plain) and the state after, `lang.Lines`;
+  `MaxLine` (4096: longer lines plain). A table-driven scanner, linear
+  time (`TestBounds`); **a new language is an entry in `langs`, a case
+  in `TestLanguages`**. web: `highlightFile(name, lines, runs)` (file
+  and commit-file pages) and `highlightDiff(*diffFile)` (in
+  `diffFiles`: per hunk, old and new sides apart) fill
+  `codeLine.Toks` / `diffLine.Toks`, rendered by `{{template "src"}}`
+  as `<span class="t-c|s|n|k">`; `MaxHighlightBytes` (512 KiB, a var).
+  Tests that look for code in a page compare after `code(body)` strips
+  the spans (`sc.page` does). Watching (`watch.go`): `rq.watchThread(th)`,
+  `rq.watchWorktree(v, wt)`, `rq.watchProject(v, project)` set
+  `request.watch` (`watch{URL, Mark}`), which `render` puts in the
+  layout's hidden `#grown` bar on a 200 page that isn't a fragment.
+  Marks: `threadMark(v, thread, last event batch)` (plus the count of
+  the thread's edits in every worktree, guest edits too,
+  `HistoryView.ThreadEdits`, and the last batch of each of
+  `HistoryView.ThreadWorktrees`: commit records), `worktreeMark` (`HistoryView.LastBatch`),
+  `projectMark` (its worktrees and their last batches). `/mark?t=T |
+  w=W | p=P` (`request.mark`, no lock): `Server.polled` runs one poll
+  at a time and makes a new view only when
+  `e.HistorySignature()` (stats of every worktree's document and log)
+  changed since the last poll's (`History.refresh` skips a log whose
+  file is the one it read: `historyLog.stat`, trusted once older than
+  `HistoryRacy`; `TestHistoryViewStat`); a thread's last event batch comes
+  from `e.LastEventBatch` → `store.Log.TailID(window)` (the last
+  closing line in the log's last `EventsTail` 64 KiB, nothing
+  validated). `app.js` polls every 15 s while visible, one request at
+  a time. Tests: `highlight_test.go` (both packages), `watch_test.go`
+  (`watched(page)`, `sc.poll`; under gc and a pull journal; a guest
+  edit; a new worktree of a project), `TestLogTailID`.
 * Search (#129), `internal/web/search.go`, `templates/search.html`;
   DESIGN.md, "Search": `/search?q=…[&p=PROJECT|&w=WT][&kind=threads|
   files|code][&i=1]` (`request.search` → `searchPage`, wholly inside

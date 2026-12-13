@@ -56,7 +56,7 @@ func generatedTitle(text string) (title, label string) {
 	// from its opening tag to its closing one (more than one block).
 	// Anything else that starts with a tag is a person's prompt.
 	t := strings.TrimSpace(text)
-	if m := handbackTag.FindStringSubmatch(t); m != nil && (m[0] == t || strings.HasSuffix(t, "\n</agent-message>")) {
+	if m := handbackTag.FindStringSubmatch(t); m != nil && (m[0] == t || strings.HasPrefix(t, m[0]+"\n") && strings.HasSuffix(t, "\n</agent-message>")) {
 		return handbackTitle(m[1], ""), labelHandback
 	}
 	if t == notificationTag || strings.HasPrefix(t, notificationTag+"\n") && strings.HasSuffix(t, "\n</task-notification>") {

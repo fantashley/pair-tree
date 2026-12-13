@@ -4,6 +4,7 @@
   --link: #0969da; --agent: #8250df; --agent-bg: #f3ecff; --human: #1a7f37; --human-bg: #e6f6ea;
   --unknown: #8c959f; --git: #afb8c1; --warn: #9a6700; --warn-bg: #fff8c5;
   --add-bg: #e6ffec; --del-bg: #ffebe9; --sel: #fff8c5; --hunk: #ddf4ff;
+  --tok-c: #6e7781; --tok-s: #0a3069; --tok-n: #0550ae; --tok-k: #cf222e;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
 }
@@ -13,6 +14,7 @@
     --link: #4493f8; --agent: #b083f0; --agent-bg: #271a45; --human: #3fb950; --human-bg: #12261a;
     --unknown: #6e7681; --git: #484f58; --warn: #d29922; --warn-bg: #2e2a12;
     --add-bg: #12261e; --del-bg: #2d1417; --sel: #3a3112; --hunk: #121d2f;
+    --tok-c: #8b949e; --tok-s: #a5d6ff; --tok-n: #79c0ff; --tok-k: #ff7b72;
   }
 }
 * { box-sizing: border-box; }
@@ -223,3 +225,13 @@ table.credited tr.k-unknown td.g { border-left-color: var(--unknown); }
 table.credited tr.k-unrecorded td.g { border-left-color: var(--warn); }
 .compare-links { margin-top: 1rem; }
 .turn-title { font-weight: 600; margin-bottom: 0.4rem; overflow-wrap: anywhere; }
+
+/* Syntax: comments, strings, numbers, keywords. */
+.t-c { color: var(--tok-c); font-style: italic; }
+.t-s { color: var(--tok-s); }
+.t-n { color: var(--tok-n); }
+.t-k { color: var(--tok-k); }
+
+/* New history since the page was made. */
+.grown { padding: 0.5rem 1.2rem; background: var(--hunk); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 6; }
+.grown a { font-weight: 600; margin-left: 0.6rem; }

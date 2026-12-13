@@ -755,6 +755,55 @@ func (l *Log) Last() (*Batch, error) {
 	return &b, nil
 }
 
+// TailID looks for the log's last batch in at most its last window
+// bytes, without validating anything before it: the ID on the last
+// closing line there. found is false when the window holds no closing
+// line (a batch larger than the window, or a torn append that is); a
+// log with no bytes, or none at all, is found with no ID. It is what a
+// poll for new batches costs, whatever the log holds: readers of
+// records use Last and End, which check what they return.
+func (l *Log) TailID(window int64) (id string, found bool, err error) {
+	f, err := os.Open(l.path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", true, nil
+		}
+		return "", false, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", false, err
+	}
+	size := st.Size()
+	if size == 0 {
+		return "", true, nil
+	}
+	from := max(0, size-window)
+	buf := make([]byte, size-from)
+	if _, err := io.ReadFull(io.NewSectionReader(f, from, size-from), buf); err != nil {
+		return "", false, err
+	}
+	// Whole lines only, from the last: what follows the last newline is
+	// a torn append, and a window that doesn't start the file starts
+	// inside a line.
+	end := bytes.LastIndexByte(buf, '\n')
+	marker := []byte(`"` + KindBatchEnd + `"`)
+	for end > 0 {
+		start := bytes.LastIndexByte(buf[:end], '\n') + 1
+		if start == 0 && from > 0 {
+			break
+		}
+		if line := buf[start:end]; bytes.Contains(line, marker) {
+			if h, ok := parseLine(line); ok && isEnd(h) {
+				return h.Batch, true, nil
+			}
+		}
+		end = start - 1
+	}
+	return "", false, nil
+}
+
 // Truncate cuts the log back to end, the offset just past one of its
 // complete batches (0 removes every batch), and fsyncs it. The caller
 // must hold the log's lock in held. Whatever followed end, complete

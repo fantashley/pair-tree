@@ -51,6 +51,7 @@ func TestPromptTitle(t *testing.T) {
 		{handback("a1", "x") + "\nand then some", `<agent-message from="a1">`},
 		{"<task-notification> is the tag we need to rename", "<task-notification> is the tag we need to rename"},
 		{"<agent-message from=\"a1\"> is how it starts\nsee?", `<agent-message from="a1"> is how it starts`},
+		{"<agent-message from=\"a1\"> is how it starts\n</agent-message>", `<agent-message from="a1"> is how it starts`},
 		// A person quoting one isn't one.
 		{"look at this: " + handback("a1", "x"), "look at this: <agent-message from=\"a1\">"},
 		{handback("a1", long), "Report from subagent a1: " + strings.Repeat("x", 95) + "…"},

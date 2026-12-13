@@ -274,6 +274,11 @@ func (rq *request) timeline(wt string) {
 		rq.failErr(err)
 		return
 	}
+	if rq.q.Get("to") == "" {
+		// The history as it is now; a page that starts at an older
+		// record names it, and stays as it is.
+		rq.watchWorktree(v, wt)
+	}
 	rq.render(http.StatusOK, "history", "History · "+wt, append(rq.stateCrumbs(v, w, head, "", false), link{Text: "history"}), append(v.Warnings, warnings...), body)
 }
 

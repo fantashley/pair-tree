@@ -54,6 +54,12 @@ type Server struct {
 	addr   string
 	pages  map[string]*template.Template
 	blames chan struct{}
+	// polls lets one poll for new history at a time read the index;
+	// its holder owns pollSig and pollView, the last poll's view and
+	// the signature PairDB had before it was made (see polled).
+	polls    chan struct{}
+	pollSig  string
+	pollView *engine.HistoryView
 	// checked, in tests, runs after a state's link was checked against
 	// the history and before the state is read.
 	checked func()
@@ -98,7 +104,7 @@ func New(eng *engine.Engine, addr net.Addr, token string) (*Server, error) {
 		return nil, fmt.Errorf("the web UI listens on a loopback IPv4 address only, not %v", addr)
 	}
 	s := &Server{eng: eng, hist: eng.NewHistory(), token: token, addr: tcp.String(), hosts: map[string]bool{tcp.String(): true},
-		blames: make(chan struct{}, MaxBlames), Now: time.Now}
+		blames: make(chan struct{}, MaxBlames), polls: make(chan struct{}, 1), Now: time.Now}
 	if tcp.IP.Equal(net.IPv4(127, 0, 0, 1)) {
 		s.hosts["localhost:"+strconv.Itoa(tcp.Port)] = true
 	}
@@ -184,6 +190,8 @@ type request struct {
 	// scope is where the page's search box starts a search: the
 	// handler sets it.
 	scope scope
+	// watch, if set, is what the page's script polls for new history.
+	watch *watch
 }
 
 func (s *Server) route(rq *request, path string) {
@@ -196,6 +204,8 @@ func (s *Server) route(rq *request, path string) {
 		rq.threads()
 	case path == "search":
 		rq.search()
+	case path == "mark":
+		rq.mark()
 	case n == 2 && parts[0] == "static":
 		rq.static(parts[1])
 	case n == 2 && parts[0] == "p":
@@ -340,7 +350,9 @@ type page struct {
 	Warnings []string
 	// Search is the header's search box; the search page has its own.
 	Search *searchBox
-	Body   any
+	// Watch is what the script polls for new history (nil: nothing).
+	Watch *watch
+	Body  any
 }
 
 type link struct {
@@ -359,6 +371,9 @@ func (rq *request) render(status int, name, title string, crumbs []link, warning
 		err = s.pages[name].ExecuteTemplate(&buf, "fragment", body)
 	} else {
 		p := page{Title: title, Crumbs: crumbs, Home: s.u(""), Threads: s.u("threads"), CSS: s.u("static/app.css"), JS: s.u("static/app.js"), Warnings: warnings, Body: body}
+		if status == http.StatusOK {
+			p.Watch = rq.watch
+		}
 		if name != "search" {
 			p.Search = s.searchBox(rq.scope)
 		}

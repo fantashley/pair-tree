@@ -238,8 +238,9 @@ func (sc *scene) page(u string, want ...string) string {
 		if res.StatusCode != http.StatusOK {
 			sc.t.Fatalf("GET %s: %d\n%s", u, res.StatusCode, body)
 		}
+		plain := code(string(body))
 		for _, w := range want {
-			if !strings.Contains(string(body), w) {
+			if !strings.Contains(string(body), w) && !strings.Contains(plain, w) {
 				sc.t.Errorf("GET %s: no %q in\n%s", u, w, body)
 			}
 		}
@@ -248,6 +249,12 @@ func (sc *scene) page(u string, want ...string) string {
 	sc.t.Fatalf("GET %s: too many redirects", u)
 	return ""
 }
+
+var tokenRE = regexp.MustCompile(`<span class="t-[a-z]">([^<]*)</span>`)
+
+// code returns a page with its code as it was before its syntax was
+// marked: each token's text without the span around it.
+func code(body string) string { return tokenRE.ReplaceAllString(body, "$1") }
 
 var hrefRE = regexp.MustCompile(`(?:href|data-src|src)="([^"]+)"`)
 
@@ -406,7 +413,7 @@ func TestPagesRender(t *testing.T) {
 		}
 	}
 	for _, want := range []string{"println(greet())", `class="d-add"`, "@@ -1,4 &#43;1,5 @@"} {
-		if !strings.Contains(diff, want) {
+		if !strings.Contains(code(diff), want) {
 			t.Errorf("main.go's diff has no %q:\n%s", want, diff)
 		}
 	}

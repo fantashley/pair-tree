@@ -1,3 +1,5 @@
+{{define "src"}}{{if .Toks}}{{range .Toks}}{{if .Class}}<span class="t-{{.Class}}">{{.Text}}</span>{{else}}{{.Text}}{{end}}{{end}}{{else}}{{.Text}}{{end}}{{end}}
+
 {{define "who"}}<span class="who k-{{.Kind}}">{{.Name}}</span>{{if .Model}} <span class="model">{{.Model}}</span>{{end}}{{end}}
 
 {{define "when"}}{{if .Ago}}<time title="{{.Full}}">{{.Ago}}</time>{{end}}{{end}}
@@ -73,7 +75,7 @@
   <table class="code diff-lines{{if .Credited}} credited{{end}}">
   {{range .Hunks}}
     <tr class="hunk">{{if $f.Credited}}<td class="g"></td>{{end}}<td class="n"></td><td class="n"></td><td class="src">{{.Header}}</td></tr>
-    {{range .Lines}}<tr class="d-{{.Op}}{{if .Kind}} k-{{.Kind}}{{end}}">{{if $f.Credited}}<td class="g">{{with .Run}}{{if .URL}}<a class="run-link" href="{{.URL}}">{{template "runlabel" .}}</a>{{else}}<span class="run-link">{{template "runlabel" .}}</span>{{end}}{{end}}</td>{{end}}<td class="n">{{.Old}}</td><td class="n">{{.New}}</td><td class="src">{{.Text}}{{if .NoNewline}}<span class="muted"> (no newline at the end)</span>{{end}}</td></tr>
+    {{range .Lines}}<tr class="d-{{.Op}}{{if .Kind}} k-{{.Kind}}{{end}}">{{if $f.Credited}}<td class="g">{{with .Run}}{{if .URL}}<a class="run-link" href="{{.URL}}">{{template "runlabel" .}}</a>{{else}}<span class="run-link">{{template "runlabel" .}}</span>{{end}}{{end}}</td>{{end}}<td class="n">{{.Old}}</td><td class="n">{{.New}}</td><td class="src">{{template "src" .}}{{if .NoNewline}}<span class="muted"> (no newline at the end)</span>{{end}}</td></tr>
     {{end}}
   {{end}}
   </table>
@@ -118,7 +120,7 @@
 {{range .Runs}}
 <tbody class="run k-{{.Kind}}" data-key="{{.Key}}">
 {{$r := .}}
-{{range $i, $l := .Lines}}<tr id="L{{$l.N}}">{{if eq $i 0}}<td class="g">{{if $r.URL}}<a class="run-link" href="{{$r.URL}}"{{if $r.Panel}} data-panel="1"{{end}}>{{template "runlabel" $r}}</a>{{else}}<span class="run-link">{{template "runlabel" $r}}</span>{{end}}</td>{{else}}<td class="g"></td>{{end}}<td class="n"><a href="#L{{$l.N}}">{{$l.N}}</a></td><td class="src">{{$l.Text}}</td></tr>
+{{range $i, $l := .Lines}}<tr id="L{{$l.N}}">{{if eq $i 0}}<td class="g">{{if $r.URL}}<a class="run-link" href="{{$r.URL}}"{{if $r.Panel}} data-panel="1"{{end}}>{{template "runlabel" $r}}</a>{{else}}<span class="run-link">{{template "runlabel" $r}}</span>{{end}}</td>{{else}}<td class="g"></td>{{end}}<td class="n"><a href="#L{{$l.N}}">{{$l.N}}</a></td><td class="src">{{template "src" $l}}</td></tr>
 {{end}}
 </tbody>
 {{end}}
@@ -132,7 +134,7 @@
 {{else if eq .Kind "plain"}}
 <div class="code-wrap">
 <table class="code">
-{{range .Lines}}<tr id="L{{.N}}"><td class="n">{{.N}}</td><td class="src">{{.Text}}</td></tr>
+{{range .Lines}}<tr id="L{{.N}}"><td class="n">{{.N}}</td><td class="src">{{template "src" .}}</td></tr>
 {{end}}
 </table>
 </div>

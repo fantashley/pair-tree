@@ -21,6 +21,7 @@
   <a class="all-threads" href="{{.Threads}}">Threads</a>
 </header>
 {{if .Warnings}}<ul class="warnings">{{range .Warnings}}<li>{{.}}</li>{{end}}</ul>{{end}}
+{{with .Watch}}<div id="grown" class="grown" data-watch="{{.URL}}" data-mark="{{.Mark}}" hidden>New history was recorded since this page was made. <a href="">Reload</a></div>{{end}}
 <main>
 {{template "body" .Body}}
 </main>

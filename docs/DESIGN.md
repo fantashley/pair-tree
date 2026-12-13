@@ -7780,8 +7780,9 @@ on the server with `html/template`, and one style sheet and one small
 script are embedded in the binary. There is no build step, no JSON API
 (the commands' `--json` serves scripts), and every page works without
 JavaScript: the script only loads a page's fragment into a panel beside
-the code instead of following the link, and puts the cursor in the
-search box when `/` is pressed.
+the code instead of following the link, puts the cursor in the
+search box when `/` is pressed, and offers a reload when the history a
+page shows has grown ([Noticing new history](#noticing-new-history)).
 
 ```
 pair-tree serve [--addr 127.0.0.1:0] [--open]
@@ -7887,10 +7888,11 @@ Every path is below `/<token>/`.
 * `/search?q=QUERY` searches conversations, file names and code (see
   [Search](#search)); every page's header has its box.
 
-Not in this version: search of states other than the heads, regular
-expressions, syntax highlighting, and refreshing a page when history
-grows. There is
-nothing to change history with.
+* `/mark?t=THREAD`, `?w=WORKTREE` or `?p=PROJECT` answers a page's
+  poll for new history, as plain text ([Noticing new history](#noticing-new-history)).
+
+Not in this version: search of states other than the heads, and regular
+expressions. There is nothing to change history with.
 
 ### Search
 
@@ -8316,6 +8318,111 @@ path between them, and both have the same author (so an agent's ten
 writes to a file read as one change); anything else starts a new diff.
 A change holding a version over 1 MiB isn't diffed: the page says so.
 
+### Syntax highlighting
+
+Code is shown with its comments, strings, numbers and keywords marked:
+a file's lines (a state's and a commit's, blamed or not) and the lines
+of every diff. It is done on the server, by a scanner in the binary
+(`internal/highlight`), and written as spans with a class each
+(`t-c`, `t-s`, `t-n`, `t-k`), which the style sheet colours for light
+and dark: no inline style, no script, nothing fetched, so the page's
+policy ([Access](#access)) is unchanged, and the text inside a span is
+escaped like any other recorded text.
+
+The scanner is not a parser. A language is a table: what starts a
+comment to the line's end, the pairs around a comment that may span
+lines, the kinds of string (their delimiters, whether a backslash
+escapes, whether they may span lines), and a keyword list; a file's
+language is told by its name's extension (or its whole name:
+`Makefile`, `Dockerfile`), and a file with none here is shown plain.
+It reads a line at a time, carrying from one line to the next only
+whether it is inside a comment or a string that spans lines. That
+makes its cost linear in the text, with no backtracking and no regular
+expression, whatever the text holds: an opener that never closes
+colours the rest and costs nothing more. Two more bounds: a line over
+4096 bytes (minified code, data) isn't scanned and is shown plain, the
+state carried past it; and a file, or one file's diff, with more than
+512 KiB of text shown isn't highlighted at all.
+
+It is approximate where a table can't know better: a quote character
+with another use (a lifetime's `'` in Rust) is a string only around one
+character or an escape; a string that may not span lines ends with its
+line when it isn't closed. In a diff each hunk starts afresh, since the
+lines between two hunks aren't there, and its two sides are scanned
+apart (a deleted line continues the old side, an added line the new, a
+line of context both): a hunk that starts inside a comment or string
+spanning lines shows those lines as code up to the closing delimiter.
+A search's code hits are single lines out of their files, with the
+match marked, and aren't highlighted.
+
+### Noticing new history
+
+Agents carry on recording while a page is open. A page that shows
+history as it is now says so when there is more: the conversation and
+a turn's page, a worktree's timeline from its newest record, and a
+project's page. A page that names a state (a folder, a file, a
+comparison, a record, a timeline that starts at an older record, a
+commit) shows what it named and watches nothing, and neither do the
+lists of projects and threads.
+
+Such a page carries the URL to ask and a mark, a hash of what it was
+made from:
+
+* a thread's pages: the ID of the last batch of the thread's events;
+  how many edits are credited to the thread in every worktree of
+  PairDB; and, for each worktree holding one, the ID of its log's last
+  batch. The count is what covers an edit the thread's agent made as
+  a guest in another project's checkout, which changes neither the
+  thread's events nor a worktree it owns, in a worktree the page may
+  never have shown. The worktrees' last batches cover what is recorded
+  about the thread's edits without adding one: a commit of them, which
+  a turn's page links;
+* a timeline: the ID of the last batch of the worktree's log;
+* a project's page: its worktrees' IDs, each with the ID of its log's
+  last batch, so a worktree made, forked or pulled since changes it
+  as an edit does.
+
+The mark is of exactly what the page shows: it is made from the events
+the page read and the index the request held. The script asks
+`/mark?t=THREAD`, `/mark?w=WORKTREE` or `/mark?p=PROJECT` every 15
+seconds while the page is the tab in front, one question at a time
+(none while an answer is awaited), and the answer is the same hash
+made from what there is now. When it differs, a bar at the top says
+new history was recorded and offers a reload; the script then stops
+asking. Nothing is replaced under the reader, and without JavaScript
+nothing is asked.
+
+The poll is cheap, and bounded whatever the logs hold. The server
+answers one poll at a time. It first takes a signature of PairDB's
+worktrees: the name, size and modification time of each one's document
+and log, by `stat` alone. While that is what it was at the last poll,
+the index made then still stands and no file is read; when it has
+changed, the index is brought up to date as for any page, within the
+request's time. Bringing the index up to date, for a poll or a page,
+reads only the logs whose files changed: the index keeps each log
+file's identity, size and modification time from before it last read
+it (once the file was last written more than two seconds before, so a
+write in the same clock tick can't hide), and a log whose file is
+still that one is not opened, however large its last batch. So an
+agent recording in one worktree costs a poll that worktree's new
+batches, and nothing for the others. A thread's
+events aren't indexed: the poll reads the last 64 KiB of the events
+log and takes the ID on the last closing line there, without
+validating the batch before it. A closing line is the log's last line
+unless an append was torn, so it is found however large the last
+batch is; if a torn append of more than 64 KiB hides it, the answer is
+a mark no page has, and the page offers a reload it didn't need until
+the next append removes the torn tail.
+
+The poll takes no lock, not even the blob guard, and reads no blob, so
+it answers while a gc or a pull holds PairDB and never waits; history
+caught mid-change gives a mark that differs, which is right. A thread,
+worktree or project that isn't there has a mark like any other (of
+nothing); only a thread's ID names a file, and it is checked as an ID
+first. It is a `GET` below the token like any page, with the same
+checks and headers, and tells its caller nothing but whether what it
+named is as it was.
+
 ### Reading without writing
 
 The server only reads, and what it reads may be changing under it:
@@ -8338,6 +8445,10 @@ The server only reads, and what it reads may be changing under it:
   rendered into a buffer). It takes no object lock, so it never stands
   between an agent's hook and its sync; a hook's own lock sets take the
   guard shared too, so they don't wait for the server.
+* The poll for new history ([Noticing new history](#noticing-new-history))
+  takes no lock at all: it reads file metadata, the end of one
+  events log, and the worktrees' logs as the index does, so it neither
+  waits for the guard nor is refused under a journal.
 * Blame of a state (`BlameState`: a worktree, a sequence and a path,
   with no checkout or file on disk; the state's conflicts in their disk
   form) never touches the project's commit index, which a command's
