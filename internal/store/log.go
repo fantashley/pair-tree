@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -377,7 +378,15 @@ func (l *Log) ReadBatches(fn func(Batch) error) error {
 // end of the log, or one that isn't where a batch starts, is reported as
 // ErrLogCorrupt.
 func (l *Log) ReadBatchesFrom(from int64, fn func(Batch) error) error {
-	return l.readBatches(from, -1, fn)
+	return l.readBatches(from, -1, nil, fn)
+}
+
+// ReadBatchesFromContext is ReadBatchesFrom for a reader with a
+// deadline: it stops with ctx's error before reading the log's next
+// line, so no batch is read, parsed or handed to fn once ctx is done,
+// and a long batch is given up part-way.
+func (l *Log) ReadBatchesFromContext(ctx context.Context, from int64, fn func(Batch) error) error {
+	return l.readBatches(from, -1, ctx.Err, fn)
 }
 
 // ReadRange calls fn with each complete batch from offset from to offset
@@ -388,12 +397,13 @@ func (l *Log) ReadRange(from, to int64, fn func(Batch) error) error {
 	if to < from {
 		return fmt.Errorf("%w: %s: range %d to %d", ErrLogCorrupt, l.path, from, to)
 	}
-	return l.readBatches(from, to, fn)
+	return l.readBatches(from, to, nil, fn)
 }
 
 // readBatches reads the batches from offset from to offset to, or to the
-// end of the log when to is negative.
-func (l *Log) readBatches(from, to int64, fn func(Batch) error) error {
+// end of the log when to is negative. With check, it asks it before
+// reading each line and stops with its error.
+func (l *Log) readBatches(from, to int64, check func() error, fn func(Batch) error) error {
 	if from < 0 {
 		return fmt.Errorf("%w: %s: negative offset %d", ErrLogCorrupt, l.path, from)
 	}
@@ -436,6 +446,11 @@ func (l *Log) readBatches(from, to int64, fn func(Batch) error) error {
 	var cur Batch
 	off := from
 	for off < end {
+		if check != nil {
+			if err := check(); err != nil {
+				return err
+			}
+		}
 		line, err := r.ReadBytes('\n')
 		if err != nil {
 			return fmt.Errorf("%w: %s at offset %d: %v", ErrLogCorrupt, l.path, off, err)

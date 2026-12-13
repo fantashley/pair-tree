@@ -2928,6 +2928,38 @@ DESIGN.md, "Browsing the history":
   compare_test.go` (`newCompared`: a rename, a binary file, a fork
   with edits on both sides, a conflict), `internal/engine/
   state_diff_test.go`.
+* Long files (large-file pages); DESIGN.md, "Reading without
+  writing" (kept blames) and "Turns and their edits" (the index's
+  count): `internal/web/kept.go`: `rq.blameState(v, ref, path)` is
+  how a page blames a state's file (**never `BlameState` directly**):
+  from `Server.kept` (`kept.get` / `put` / `expire`; `KeepBlames` 16,
+  `KeepBlameBytes` 64 MiB by `blameSize` (text + `blameLineBytes` a
+  line), `KeepBlameFor` 5m, vars) when the same `(worktree, seq,
+  path)` was blamed while `HistoryView.Replaced()` hasn't moved, else
+  made in a blame slot and kept, tagged by a view made **after** the
+  blame (`keepable`: not when either view has warnings, the count
+  moved meanwhile, or that view lacks a log the blame read,
+  `BlameResult.Read`). **Its caller must be inside `rq.guarded`** (the
+  argument is in its comment). The result is shared: read it, never
+  change it. `Server.blamed` (tests) runs before a blame is made.
+  engine: `History.replaced` / `historyLog.origin` (a new one
+  whenever a log is read from its start); `History.View` stops with
+  `ctx` inside a log too (`store.Log.ReadBatchesFromContext`: asked
+  before each line; `expiring` in `history_test.go` and `doneAfter`
+  in `log_test.go` are contexts done after N checks).
+  `blamer.prefetch(lg, ahead)` reads the next `prefetchWindow` (32)
+  versions of the walk, in its order, up to `prefetchWorkers` (8) at
+  a time into `b.lines`, for a chain of `prefetchMin` (8) or more,
+  reporting nothing (`content` fails as before); `fileOf(path,
+  ent)`. `difftext.Diff` numbers only the
+  lines between the common start and end of the two files (the
+  others on demand, for `slideRuns`, which takes a `line(i)`
+  function), and `store.getBlob` starts its buffer from the stored
+  size. Tests: `internal/web/large_test.go` (`largeScene(tb, lines,
+  edits)`, `serveHome`, `fetch`; `BenchmarkLargeFile` and
+  `BenchmarkLargeFileKept`: 9,000 lines, 600 edits),
+  `TestBlameStateLongHistory`, `TestBlamePrefetchWindow`,
+  `TestHistoryViewStops`, `TestLogReadContext`.
 
 ## How to work
 

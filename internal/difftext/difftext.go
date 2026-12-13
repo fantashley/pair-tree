@@ -35,7 +35,14 @@ func IsBinary(data []byte) bool {
 // Lines splits data into lines, each with its "\n"; the last one lacks it
 // if data doesn't end with one. Empty data has no lines.
 func Lines(data []byte) []string {
-	var out []string
+	if len(data) == 0 {
+		return nil
+	}
+	n := bytes.Count(data, []byte{'\n'})
+	if data[len(data)-1] != '\n' {
+		n++
+	}
+	out := make([]string, 0, n)
 	s := string(data)
 	for len(s) > 0 {
 		i := strings.IndexByte(s, '\n')
@@ -60,32 +67,63 @@ type Change struct {
 // Diff returns the changes that turn the lines a into the lines b, in
 // order. Lines compare exactly, newline included.
 func Diff(a, b []string) []Change {
-	// Compare small integers rather than strings.
+	// The lines both files start with and end with are never part of
+	// the search (walk would step over them first), so they are found
+	// by comparing the strings, and only the lines between them are
+	// numbered: two versions of a long file that differ in one place
+	// cost little more than that place.
+	n, m := len(a), len(b)
+	pre := 0
+	for pre < n && pre < m && a[pre] == b[pre] {
+		pre++
+	}
+	suf := 0
+	for suf < n-pre && suf < m-pre && a[n-1-suf] == b[m-1-suf] {
+		suf++
+	}
+	// Compare small integers rather than strings. A line outside the
+	// middle gets its number only if sliding a run asks for it.
 	ids := map[string]int{}
+	id := func(l string) int {
+		id, ok := ids[l]
+		if !ok {
+			id = len(ids)
+			ids[l] = id
+		}
+		return id
+	}
 	num := func(lines []string) []int {
 		out := make([]int, len(lines))
-		for i, l := range lines {
-			id, ok := ids[l]
-			if !ok {
-				id = len(ids)
-				ids[l] = id
+		for i := range lines {
+			if i >= pre && i < len(lines)-suf {
+				out[i] = id(lines[i])
+			} else {
+				out[i] = -1
 			}
-			out[i] = id
 		}
 		return out
 	}
 	s := &search{a: num(a), b: num(b)}
-	s.delA = make([]bool, len(a))
-	s.delB = make([]bool, len(b))
-	n, m := len(a), len(b)
-	s.fwd = make([]int, 2*(n+m)+3)
-	s.bwd = make([]int, 2*(n+m)+3)
-	s.zero = n + m + 1
+	s.delA = make([]bool, n)
+	s.delB = make([]bool, m)
+	// The search stays in the middle box: its diagonals x - y run from
+	// pre-(m-suf)-1 to (n-suf)-pre+1.
+	s.fwd = make([]int, (n-pre-suf)+(m-pre-suf)+3)
+	s.bwd = make([]int, len(s.fwd))
+	s.zero = (m - pre - suf) + 1
 	s.limit = costLimit(n + m)
-	s.walk(0, n, 0, m)
+	s.walk(pre, n-suf, pre, m-suf)
 	pairs := matched(s.delA, s.delB)
-	slideRuns(pairs, s.a, true)
-	slideRuns(pairs, s.b, false)
+	lazy := func(nums []int, lines []string) func(i int) int {
+		return func(i int) int {
+			if nums[i] < 0 {
+				nums[i] = id(lines[i])
+			}
+			return nums[i]
+		}
+	}
+	slideRuns(pairs, lazy(s.a, a), true)
+	slideRuns(pairs, lazy(s.b, b), false)
 	return changes(pairs)
 }
 
@@ -263,7 +301,8 @@ type pair struct{ a, b int }
 // the last. Between consecutive pairs lies a gap: the changed lines of
 // each file there (either run may be empty).
 func matched(delA, delB []bool) []pair {
-	out := []pair{{-1, -1}}
+	out := make([]pair, 1, min(len(delA), len(delB))+2)
+	out[0] = pair{-1, -1}
 	i, j := 0, 0
 	for {
 		for i < len(delA) && delA[i] {
@@ -283,7 +322,8 @@ func matched(delA, delB []bool) []pair {
 }
 
 // slideRuns places each run of changed lines of one file (a if inA, else
-// b; lines are the file's lines) as Git's default diff does. A run can
+// b; line gives the number of one of the file's lines) as Git's default
+// diff does. A run can
 // move down a line when the line after it equals its first line (and up
 // when the line before it equals its last): the files and the number of
 // changes stay the same. It moves up as far as it can, then down as far
@@ -297,7 +337,7 @@ func matched(delA, delB []bool) []pair {
 // pair t+1 becomes that line, and the run is now in the gap after pair
 // t+1 (with the next run of the file, if any). Sliding up is the same
 // backwards.
-func slideRuns(pairs []pair, lines []int, inA bool) {
+func slideRuns(pairs []pair, line func(i int) int, inA bool) {
 	at := func(p pair) int {
 		if inA {
 			return p.a
@@ -325,7 +365,7 @@ func slideRuns(pairs []pair, lines []int, inA bool) {
 			return false
 		}
 		start, next := at(pairs[t])+1, at(pairs[t+1])
-		if lines[start] != lines[next] {
+		if line(start) != line(next) {
 			return false
 		}
 		set(t+1, start)
@@ -336,7 +376,7 @@ func slideRuns(pairs []pair, lines []int, inA bool) {
 			return false
 		}
 		prev, end := at(pairs[t]), at(pairs[t+1])-1
-		if lines[prev] != lines[end] {
+		if line(prev) != line(end) {
 			return false
 		}
 		set(t, end)

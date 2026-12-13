@@ -7,8 +7,11 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fantashley/pair-tree/internal/difftext"
@@ -53,6 +56,11 @@ type BlameResult struct {
 	Revision string      `json:"revision,omitempty"`
 	Lines    []BlameLine `json:"lines"`
 	Warnings []string    `json:"warnings,omitempty"`
+	// Read is, for BlameState, every worktree whose log the blame
+	// read, with the number of records it had then: what a reader
+	// that keeps the result must still find (the web UI's kept
+	// blames).
+	Read map[string]int64 `json:"-"`
 }
 
 // BlameLine is one line of a blamed file.
@@ -232,20 +240,30 @@ func (b *blamer) log(wt string) (*worktreeLog, error) {
 	return lg, nil
 }
 
-// content returns the lines of a file as a checkout shows the entry at
-// path: a conflict in its disk form.
-func (b *blamer) content(path string, ent *Entry) (string, []string, error) {
+// fileOf returns the file a checkout shows for the entry at path (a
+// conflict's disk form there), or nil if it shows none with lines.
+func fileOf(path string, ent *Entry) *Entry {
 	if ent == nil {
-		return "", nil, nil
+		return nil
 	}
 	if ent.Type == TypeConflict {
 		f, ok := DiskForm(path, *ent).Files[path]
 		if !ok {
-			return "", nil, nil
+			return nil
 		}
 		ent = &f
 	}
 	if ent.Type != TypeFile && ent.Type != TypeSymlink {
+		return nil
+	}
+	return ent
+}
+
+// content returns the lines of a file as a checkout shows the entry at
+// path: a conflict in its disk form.
+func (b *blamer) content(path string, ent *Entry) (string, []string, error) {
+	ent = fileOf(path, ent)
+	if ent == nil {
 		return "", nil, nil
 	}
 	if l, ok := b.lines[ent.Hash]; ok {
@@ -258,6 +276,74 @@ func (b *blamer) content(path string, ent *Entry) (string, []string, error) {
 	l := difftext.Lines(data)
 	b.lines[ent.Hash] = l
 	return ent.Hash, l, nil
+}
+
+// prefetchMin is the fewest versions of a history worth reading ahead;
+// prefetchWorkers the most read at once; prefetchWindow how many
+// versions ahead of the one being applied are read.
+const (
+	prefetchMin     = 8
+	prefetchWorkers = 8
+	prefetchWindow  = 32
+)
+
+// prefetch reads the versions the records ahead (of lg, in the order
+// they will be applied) wrote, several at a time, so that content
+// finds them read: a file's history is walked one version after
+// another, and reading them (inflating, checking the hash, splitting
+// lines) is most of a long one's time. The caller hands it a window
+// of the walk at a time (prefetchWindow), so a version the walk fails
+// on is at most that far from the last one read. It reads nothing
+// content wouldn't, and reports nothing: a version it can't read is
+// left for content, which fails as it would have, and after the first
+// failure it starts no other.
+func (b *blamer) prefetch(lg *worktreeLog, ahead []int64) {
+	var hashes []string
+	seen := map[string]bool{}
+	for _, seq := range ahead {
+		ed := lg.recs[seq-1].edit
+		f := fileOf(ed.Path, ed.After)
+		if f == nil || seen[f.Hash] {
+			continue
+		}
+		if _, ok := b.lines[f.Hash]; ok {
+			continue
+		}
+		seen[f.Hash] = true
+		hashes = append(hashes, f.Hash)
+	}
+	if len(hashes) < 2 {
+		return
+	}
+	out := make([][]string, len(hashes))
+	read := make([]bool, len(hashes))
+	var next atomic.Int64
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	for range min(prefetchWorkers, runtime.GOMAXPROCS(0), len(hashes)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !failed.Load() {
+				i := int(next.Add(1)) - 1
+				if i >= len(hashes) {
+					return
+				}
+				data, err := b.blob(hashes[i])
+				if err != nil {
+					failed.Store(true)
+					return
+				}
+				out[i], read[i] = difftext.Lines(data), true
+			}
+		}()
+	}
+	wg.Wait()
+	for i, h := range hashes {
+		if read[i] {
+			b.lines[h] = out[i]
+		}
+	}
 }
 
 // blob reads a recorded version: within maxBlob when that is set, and
@@ -402,7 +488,17 @@ func (b *blamer) at(wt string, seq int64, path string) (*fileBlame, error) {
 	if fb == nil {
 		fb = &fileBlame{}
 	}
+	// chain is newest first and applied oldest first: the versions are
+	// read ahead a window of the walk at a time, in that order.
+	var ahead []int64
 	for j := len(chain) - 1; j >= 0; j-- {
+		if n := len(chain) - 1 - j; len(chain) >= prefetchMin && n%prefetchWindow == 0 {
+			ahead = ahead[:0]
+			for k := j; k >= 0 && k > j-prefetchWindow; k-- {
+				ahead = append(ahead, chain[k])
+			}
+			b.prefetch(lg, ahead)
+		}
 		if fb, err = b.apply(lg, chain[j], fb); err != nil {
 			return nil, err
 		}

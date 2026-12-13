@@ -638,13 +638,7 @@ func (rq *request) file(wt string) {
 			}
 			return nil
 		}
-		select {
-		case s.blames <- struct{}{}:
-			defer func() { <-s.blames }()
-		case <-rq.ctx.Done():
-			return rq.ctx.Err()
-		}
-		res, err := s.eng.BlameState(rq.ctx, ref, p, MaxBlameBytes)
+		res, err := rq.blameState(v, ref, p)
 		if errors.Is(err, engine.ErrTooLarge) && rq.ctx.Err() == nil {
 			// Git would read more than the budget for a commit the
 			// file's lines came from: the file is shown without blame.

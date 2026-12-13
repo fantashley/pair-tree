@@ -28,6 +28,9 @@ type History struct {
 	e    *Engine
 	mu   sync.Mutex
 	logs map[string]*historyLog
+	// replaced counts the times the index gave up records it had read:
+	// a log cut or replaced, a worktree gone or unreadable.
+	replaced int64
 }
 
 // historyLog is one worktree's records as the index read them. It is
@@ -45,6 +48,9 @@ type historyLog struct {
 	// stat is the log file as it was before it was last checked, set
 	// only once it is old enough to trust (see History.refresh).
 	stat os.FileInfo
+	// origin is made when a log is read from its start and kept by
+	// the historyLogs that extend that reading.
+	origin *int
 	// byThread lists, per thread, the sequences of its edits.
 	byThread map[string][]int64
 	// commits lists, per commit, the sequences of its commit records.
@@ -65,6 +71,8 @@ func (e *Engine) NewHistory() *History {
 type HistoryView struct {
 	e    *Engine
 	logs map[string]*historyLog
+	// replaced is History.replaced as this view found it.
+	replaced int64
 	// Warnings name the logs that couldn't be read.
 	Warnings []string
 	// What one request derives and reuses: threads' events, per thread
@@ -81,6 +89,8 @@ type HistoryView struct {
 // whose last indexed batch is still where it was is extended with the
 // batches after it; any other log (cut, replaced, even by one as long)
 // is read again from its start. It takes no lock and writes nothing.
+// It stops with ctx's error between worktrees and before each line of
+// a log it reads, keeping what it had before.
 func (h *History) View(ctx context.Context) (*HistoryView, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -90,24 +100,52 @@ func (h *History) View(ctx context.Context) (*HistoryView, error) {
 	}
 	v := &HistoryView{e: h.e, logs: make(map[string]*historyLog, len(wts))}
 	next := make(map[string]*historyLog, len(wts))
+	var replaced int64
 	for _, w := range wts {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		lg, err := h.refresh(h.logs[w.ID], w)
+		have := h.logs[w.ID]
+		lg, err := h.refresh(ctx, have, w)
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
 		if err != nil {
 			v.Warnings = append(v.Warnings, fmt.Sprintf("worktree %s: %v", w.ID, err))
 			continue
 		}
+		if have != nil && !lg.extends(have) {
+			replaced++
+		}
 		next[w.ID] = lg
 		v.logs[w.ID] = lg
 	}
+	for id := range h.logs {
+		if next[id] == nil {
+			replaced++
+		}
+	}
 	h.logs = next
+	h.replaced += replaced
+	v.replaced = h.replaced
 	return v, nil
 }
 
+// extends says whether lg holds everything have held: the same
+// records, and maybe more after them.
+func (lg *historyLog) extends(have *historyLog) bool {
+	return lg.origin == have.origin
+}
+
+// Replaced counts the times the index, up to this view, gave up
+// records it had read: a log cut or replaced (a pull's split), a
+// worktree gone or unreadable. While it stands still, every record a
+// reader found in an earlier view of the same History is the record
+// there now; what was appended since doesn't count.
+func (v *HistoryView) Replaced() int64 { return v.replaced }
+
 // refresh returns have brought up to date, or the log read afresh.
-func (h *History) refresh(have *historyLog, w Worktree) (*historyLog, error) {
+func (h *History) refresh(ctx context.Context, have *historyLog, w Worktree) (*historyLog, error) {
 	log, err := h.e.s.WorktreeLog(w.ID, EditsLog)
 	if err != nil {
 		return nil, err
@@ -158,13 +196,17 @@ func (h *History) refresh(have *historyLog, w Worktree) (*historyLog, error) {
 		}
 		// Appending may write into the arrays have's slices share, but
 		// only past their lengths, which no holder of have reads.
-		if err := cp.read(log, have.end); err == nil {
+		err := cp.read(ctx, log, have.end)
+		if err == nil {
 			return &cp, nil
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
 		}
 		// The tail didn't follow: read it all again.
 	}
-	lg := &historyLog{w: w, stat: st, byThread: map[string][]int64{}, commits: map[string][]int64{}}
-	if err := lg.read(log, 0); err != nil {
+	lg := &historyLog{w: w, stat: st, origin: new(int), byThread: map[string][]int64{}, commits: map[string][]int64{}}
+	if err := lg.read(ctx, log, 0); err != nil {
 		return nil, err
 	}
 	return lg, nil
@@ -184,9 +226,10 @@ func (h *History) sameTail(log *store.Log, have *historyLog) bool {
 	return same && (err == nil || errors.Is(err, errStop))
 }
 
-// read adds the log's complete batches from offset from.
-func (lg *historyLog) read(log *store.Log, from int64) error {
-	return log.ReadBatchesFrom(from, func(b store.Batch) error {
+// read adds the log's complete batches from offset from, stopping
+// with ctx's error before the log's next line is read.
+func (lg *historyLog) read(ctx context.Context, log *store.Log, from int64) error {
+	return log.ReadBatchesFromContext(ctx, from, func(b store.Batch) error {
 		for _, raw := range b.Records {
 			var hd RecordHead
 			if err := json.Unmarshal(raw, &hd); err != nil {

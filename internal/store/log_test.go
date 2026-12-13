@@ -793,3 +793,68 @@ func TestLogTruncate(t *testing.T) {
 		t.Errorf("without the lock: %v", err)
 	}
 }
+
+// doneAfter is a context that is done once its Err was asked n times.
+type doneAfter struct {
+	context.Context
+	n int
+}
+
+func (c *doneAfter) Err() error {
+	if c.n <= 0 {
+		return context.DeadlineExceeded
+	}
+	c.n--
+	return nil
+}
+
+// TestLogReadContext: a reader with a deadline is handed no batch, and
+// reads no line, once its context is done: one done while a batch is
+// handled stops before the next batch is read.
+func TestLogReadContext(t *testing.T) {
+	_, l, held := newLog(t)
+	appendN(t, l, held, "b_1", 2, "x")
+	b2 := appendN(t, l, held, "b_2", 3, "y")
+	appendN(t, l, held, "b_3", 1, "z")
+	// Done while the first batch is handled: the second is never read
+	// (it would be asked for once more, at least, before its first
+	// line).
+	ctx, cancel := context.WithCancel(context.Background())
+	var got []string
+	err := l.ReadBatchesFromContext(ctx, 0, func(b Batch) error {
+		got = append(got, b.ID)
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) || strings.Join(got, " ") != "b_1" {
+		t.Errorf("done while handling the first batch: %v, %v", got, err)
+	}
+	// The context is asked before every line: the log has 3 + 4 + 2
+	// lines, and a context done after n checks lets through only the
+	// batches whose lines were all read before.
+	for n, want := range []string{"", "", "", "b_1", "b_1", "b_1", "b_1", "b_1 b_2", "b_1 b_2"} {
+		got = nil
+		err := l.ReadBatchesFromContext(&doneAfter{Context: context.Background(), n: n}, 0, func(b Batch) error {
+			got = append(got, b.ID)
+			return nil
+		})
+		if !errors.Is(err, context.DeadlineExceeded) || strings.Join(got, " ") != want {
+			t.Errorf("done after %d checks: %v, %v; want %q", n, got, err, want)
+		}
+	}
+	got = nil
+	if err := l.ReadBatchesFromContext(&doneAfter{Context: context.Background(), n: 9}, 0, func(b Batch) error {
+		got = append(got, b.ID)
+		return nil
+	}); err != nil || strings.Join(got, " ") != "b_1 b_2 b_3" {
+		t.Errorf("a context that lasts: %v, %v", got, err)
+	}
+	// From an offset, as an index that extends what it read.
+	got = nil
+	if err := l.ReadBatchesFromContext(context.Background(), b2.End, func(b Batch) error {
+		got = append(got, b.ID)
+		return nil
+	}); err != nil || strings.Join(got, " ") != "b_3" {
+		t.Errorf("from the second batch's end: %v, %v", got, err)
+	}
+}

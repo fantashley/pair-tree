@@ -266,6 +266,13 @@ func (s *Store) GetBlobMax(hash string, max int) ([]byte, error) {
 	return s.getBlob(hash, max)
 }
 
+// A blob's buffer starts at blobGuessRatio times its stored size, at
+// most blobGuessMax.
+const (
+	blobGuessRatio = 4
+	blobGuessMax   = 8 << 20
+)
+
 func (s *Store) getBlob(hash string, max int) ([]byte, error) {
 	p, err := s.blobPath(hash)
 	if err != nil {
@@ -288,9 +295,26 @@ func (s *Store) getBlob(hash string, max int) ([]byte, error) {
 	if max >= 0 {
 		r = io.LimitReader(zr, int64(max)+1)
 	}
-	data, err := io.ReadAll(r)
-	if err != nil {
+	// Text is stored at a few times less than its size: starting from
+	// a guess by the file's size saves most of the copying a buffer
+	// grown from nothing does. The guess bounds nothing: a blob is as
+	// long as it is.
+	var buf bytes.Buffer
+	if fi, err := f.Stat(); err == nil {
+		guess := min(fi.Size(), blobGuessMax/blobGuessRatio) * blobGuessRatio
+		if max >= 0 {
+			guess = min(guess, int64(max)+1)
+		}
+		buf.Grow(int(guess) + bytes.MinRead)
+	}
+	if _, err := buf.ReadFrom(r); err != nil {
 		return nil, fmt.Errorf("%w: %s: %v", ErrBlobCorrupt, hash, err)
+	}
+	data := buf.Bytes()
+	if cap(data) > 2*len(data)+bytes.MinRead {
+		// Guessed far too much (what is stored hardly compressed):
+		// the caller keeps only what the blob needs.
+		data = bytes.Clone(data)
 	}
 	if max >= 0 && len(data) > max {
 		return nil, fmt.Errorf("%w: %s is over %d bytes", ErrBlobTooLarge, hash, max)

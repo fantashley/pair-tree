@@ -78,6 +78,15 @@ var corpus = []struct{ name, a, b string }{
 	{"binary", "a\x00b", "a\x00c"},
 	{"binary to text", "a\x00b", "text\n"},
 	{"interleaved", "a\nb\nc\nd\ne\nf\ng\n", "b\na\nd\nc\nf\ne\ng\n"},
+	// The lines both files start and end with aren't searched; a run
+	// may still slide among them.
+	{"one more of the same line", "x\nx\nx\n", "x\nx\nx\nx\n"},
+	{"one fewer of the same line", "x\nx\nx\nx\n", "x\nx\nx\n"},
+	{"a repeated pair added after its like", "x\ny\nx\ny\nz\n", "x\ny\nx\ny\nx\ny\nz\n"},
+	{"a repeated pair removed before its like", "h\nx\ny\nx\ny\nx\ny\n", "h\nx\ny\nx\ny\n"},
+	{"a block added between two like it", "a\n}\n\nb\n}\n\nc\n}\n", "a\n}\n\nb\n}\n\nnew\n}\n\nc\n}\n"},
+	{"only the last line added, without newline", "a\nb\n", "a\nb\nc"},
+	{"all but the ends rewritten", "top\n1\n2\n3\nend\n", "top\nx\ny\nend\n"},
 }
 
 func TestUnifiedMatchesGit(t *testing.T) {

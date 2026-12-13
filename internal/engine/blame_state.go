@@ -122,6 +122,10 @@ func (e *Engine) BlameState(ctx context.Context, ref StateRef, path string, maxB
 		return nil, tooLarge(err)
 	}
 	res.Warnings = append(res.Warnings, b.warnings...)
+	res.Read = make(map[string]int64, len(b.logs))
+	for id, lg := range b.logs {
+		res.Read[id] = int64(len(lg.recs))
+	}
 	return res, nil
 }
 

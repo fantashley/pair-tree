@@ -287,7 +287,6 @@ func (rq *request) compareFile(wt string) {
 // (a merge's result: the paths taken whole from the source). A blame
 // that can't be made leaves the diff as it is, with a note.
 func (rq *request) credit(v *engine.HistoryView, project string, ref engine.StateRef, fds []engine.FileDiff, out []diffFile, only engine.Manifest) {
-	s := rq.s
 	for i, fd := range fds {
 		if i >= len(out) || fd.New == nil || fd.Binary || out[i].Added == 0 {
 			continue
@@ -301,13 +300,7 @@ func (rq *request) credit(v *engine.HistoryView, project string, ref engine.Stat
 				continue
 			}
 		}
-		select {
-		case s.blames <- struct{}{}:
-		case <-rq.ctx.Done():
-			return
-		}
-		res, err := s.eng.BlameState(rq.ctx, ref, fd.Path, MaxBlameBytes)
-		<-s.blames
+		res, err := rq.blameState(v, ref, fd.Path)
 		if err != nil {
 			if rq.ctx.Err() != nil {
 				return

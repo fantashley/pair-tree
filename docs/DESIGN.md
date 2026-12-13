@@ -8304,9 +8304,13 @@ same place and the same end: the log is unchanged. The same batch, a
 later end: the batches after it are added. Anything else (the batch
 gone or another in its place, as after a split's cut, even one that
 left the log as long as it was; a shorter log) drops the worktree's
-edits and reads its log again from the start. Nothing else is kept
-between requests: the in-memory commit index and the aliases a blame
-follows are made for that request.
+edits and reads its log again from the start. The index counts the
+times it gave up records it had read this way (a log read again from
+its start, a worktree gone or unreadable); records appended don't
+count. Besides the index only the blames last made are kept between
+requests, for a few minutes ([Reading without
+writing](#reading-without-writing)): the in-memory commit index and the
+aliases a blame follows are made for the request that makes the blame.
 
 A turn's diff is never the difference between the heads at its prompt
 and at its reply: that would credit it with another writer's edits and
@@ -8397,8 +8401,12 @@ answers one poll at a time. It first takes a signature of PairDB's
 worktrees: the name, size and modification time of each one's document
 and log, by `stat` alone. While that is what it was at the last poll,
 the index made then still stands and no file is read; when it has
-changed, the index is brought up to date as for any page, within the
-request's time. Bringing the index up to date, for a poll or a page,
+changed, the index is brought up to date as for any page. That stops
+when the request's time is up, checked between worktrees and before
+each line of a log being read (so no batch is read or decoded once the
+time is up, and a long batch is given up part-way), and the index is
+then left as it was. Bringing the index up to date, for a poll or a
+page,
 reads only the logs whose files changed: the index keeps each log
 file's identity, size and modification time from before it last read
 it (once the file was last written more than two seconds before, so a
@@ -8490,7 +8498,47 @@ The server only reads, and what it reads may be changing under it:
   (its message alone is too large) is treated the same way, never as
   a commit the repository lacks. The recorded versions a blame walks
   through are bounded the same way: one over 1 MiB isn't read, and
-  the file is shown without blame, with the note.
+  the file is shown without blame, with the note. A long history's
+  versions are read up to eight at a time (inflating a version and
+  checking its hash is most of a long file's blame), each within that
+  limit, in the order the walk applies them and at most thirty-two
+  ahead of it: a version the walk can't have (missing, or over the
+  limit) fails it with that version's error, no more than those
+  thirty-two read past it. A blame holds the versions it walked
+  through until it is done; nothing bounds their total but the
+  request's time.
+* The blames of states' files are kept in memory once made, so that
+  going back to a long file, or opening a comparison's diffs of it,
+  doesn't walk its history again: the sixteen used last, 64 MiB at
+  most (a blame is counted as its text plus 512 bytes a line, for the
+  credit each line holds; one counted over 64 MiB isn't kept), each
+  for five minutes; every use of the kept blames drops the ones whose
+  time is up. One is served only for the same worktree, record and
+  path, and only while the index has given up no record since
+  ([Turns and their edits](#turns-and-their-edits)). That is enough
+  because a state's request holds the guard from before its view of
+  the index is made until its blame is done, so no record is replaced
+  meanwhile (replacing takes the guard exclusive), while records may
+  be appended, and a blame may read those (a commit recorded a moment
+  ago, through which a checked-out commit's lines are followed). So a
+  blame is kept with the count of a view of the index made after it,
+  still under the guard: that view has read every log at least as far
+  as the blame did, and a log later cut below any record the blame
+  read is cut below what the index holds, which its next view counts.
+  If that view can't be made whole, or counts more than the request's
+  own did (a worktree deleted while the blame ran), or doesn't hold
+  every log the blame read as far as it read it (a worktree made and
+  deleted between the two views is in neither, and no later view
+  would miss it), the blame isn't kept. Records appended after it change no earlier state's lines or
+  the edits that wrote them. What the index doesn't watch is bounded
+  by the five minutes: an alias made or removed, a commit recorded
+  since through which a checked-out commit's lines would be followed
+  to other edits, a repository that came or went (which commits Git's
+  own lines are from). The page around a kept blame is made anew
+  every time: the conversations' titles, a deleted thread, the links'
+  batches. A request that finds its blame kept still takes the guard,
+  and is refused like any other while it can't have it; it takes no
+  blame slot. Nothing kept is written anywhere.
 * A comparison's list of changed paths
   ([Comparing states](#comparing-states)) is made in time that grows
   with the two states' paths (renames are paired through an index by
@@ -8505,8 +8553,8 @@ The server only reads, and what it reads may be changing under it:
   attribute, no driver applies to them). When the base is a Git
   commit, its tree and files are read with `ls-tree` and `cat-file`,
   within the budget.
-* A request has 30 seconds, and at most four blames or merge previews
-  run at once; a search reads files for at most five of them
+* A request has 30 seconds, and at most four blames (ones being made,
+  not ones served from those kept) or merge previews run at once; a search reads files for at most five of them
   ([Search](#search)).
 
 ### Access

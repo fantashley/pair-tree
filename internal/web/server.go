@@ -54,6 +54,10 @@ type Server struct {
 	addr   string
 	pages  map[string]*template.Template
 	blames chan struct{}
+	// kept holds the blames last made (see kept).
+	kept kept
+	// blamed, in tests, runs before a state's blame is made.
+	blamed func()
 	// polls lets one poll for new history at a time read the index;
 	// its holder owns pollSig and pollView, the last poll's view and
 	// the signature PairDB had before it was made (see polled).

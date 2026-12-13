@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
 	"path"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"github.com/fantashley/pair-tree/internal/gittest"
+	"github.com/fantashley/pair-tree/internal/store"
 )
 
 // TestDiffStates: two recorded states are compared by their entries
@@ -324,5 +327,127 @@ func TestChangedFilesRenames(t *testing.T) {
 	cancel()
 	if _, err := changedFiles(cctx, a, b); !errors.Is(err, context.Canceled) {
 		t.Errorf("a cancelled scan: %v", err)
+	}
+}
+
+// TestBlameStateLongHistory: a file with enough versions to be read
+// ahead, several at a time (blamer.prefetch), is blamed as one read
+// version by version: every line by the edit that wrote it, a version
+// over the size limit anywhere in the history still refuses, and a
+// context that is done still stops it.
+func TestBlameStateLongHistory(t *testing.T) {
+	e := newEngine(t)
+	ctx := context.Background()
+	r := gittest.Init(t)
+	r.Write("f.txt", "start\n", 0o644)
+	r.Commit("first")
+	_, wt, dir := threadWith(t, e, r.Dir)
+	const versions = 3 * prefetchMin
+	var text strings.Builder
+	text.WriteString("start\n")
+	for i := range versions {
+		fmt.Fprintf(&text, "line %d\n", i)
+		write(t, dir, "f.txt", text.String(), 0o644)
+		doSync(t, e, dir, SyncOptions{Agent: "claude-code"})
+	}
+	ro := readOnly(t, e)
+	ref := StateRef{Worktree: wt, Seq: lastSeq(t, e, wt)}
+	res, err := ro.BlameState(ctx, ref, "f.txt", 1<<20)
+	if err != nil || len(res.Lines) != versions+1 {
+		t.Fatalf("blame: %+v, %v", res, err)
+	}
+	for i, l := range res.Lines[1:] {
+		if l.Edit == nil || l.Edit.Seq != int64(i)+1 || l.Text != fmt.Sprintf("line %d", i) {
+			t.Fatalf("line %d: %q by %+v", i+2, l.Text, l.Edit)
+		}
+	}
+	if res.Lines[0].Status != BlameGitOnly {
+		t.Errorf("the first line: %+v", res.Lines[0])
+	}
+	// Every limit below the largest version refuses, wherever the
+	// first version over it is in the history.
+	for _, limit := range []int{len("start\nline 0\n"), text.Len() / 2, text.Len() - 1} {
+		if _, err := ro.BlameState(ctx, ref, "f.txt", limit); !errors.Is(err, ErrTooLarge) {
+			t.Errorf("a version over %d bytes: %v", limit, err)
+		}
+	}
+	done, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := ro.BlameState(done, ref, "f.txt", 1<<20); !errors.Is(err, context.Canceled) {
+		t.Errorf("a context that is done: %v", err)
+	}
+	// A version that can't be read is the error it was.
+	st, err := e.StateAt(wt, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := st.Manifest["f.txt"].Hash
+	if err := os.Remove(filepath.Join(e.s.Root(), "blobs", h[:2], h[2:])); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ro.BlameState(ctx, ref, "f.txt", 1<<20); !errors.Is(err, store.ErrBlobNotFound) {
+		t.Errorf("a missing version: %v", err)
+	}
+}
+
+// TestBlamePrefetchWindow: versions are read ahead of the walk a window
+// at a time, in the walk's order: a version the walk can't have near
+// the start of a long history fails it with that version's error,
+// having read no more than a window of the versions after it.
+func TestBlamePrefetchWindow(t *testing.T) {
+	e := newEngine(t)
+	ctx := context.Background()
+	r := gittest.Init(t)
+	r.Write("f.txt", "start\n", 0o644)
+	r.Commit("first")
+	_, wt, dir := threadWith(t, e, r.Dir)
+	const versions = 3*prefetchWindow + 5
+	var text strings.Builder
+	text.WriteString("start\n")
+	for i := range versions {
+		fmt.Fprintf(&text, "line %d\n", i)
+		write(t, dir, "f.txt", text.String(), 0o644)
+		doSync(t, e, dir, SyncOptions{Agent: "claude-code"})
+	}
+	head := lastSeq(t, e, wt)
+	// Whole: every version read, the lines credited.
+	b := e.newBlamer(ctx)
+	fb, err := b.at(wt, head, "f.txt")
+	if err != nil || len(fb.lines) != versions+1 || len(b.lines) != versions+1 {
+		t.Fatalf("the whole history: %v, %d versions read", err, len(b.lines))
+	}
+	for i, a := range fb.attrs[1:] {
+		if a.o.edit == nil || a.o.edit.Seq != int64(i)+1 {
+			t.Fatalf("line %d: %+v", i+2, a.o)
+		}
+	}
+	// The third version is over the limit.
+	st, err := e.StateAt(wt, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	third := st.Manifest["f.txt"].Hash
+	data, err := e.s.GetBlob(third)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b = e.newBlamer(ctx)
+	b.maxBlob = len(data) - 1
+	if _, err := b.at(wt, head, "f.txt"); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("a version over the limit: %v", err)
+	}
+	if n := len(b.lines); n > prefetchWindow {
+		t.Errorf("%d versions were read before the walk failed on the third", n)
+	}
+	// It is missing.
+	if err := os.Remove(filepath.Join(e.s.Root(), "blobs", third[:2], third[2:])); err != nil {
+		t.Fatal(err)
+	}
+	b = e.newBlamer(ctx)
+	if _, err := b.at(wt, head, "f.txt"); !errors.Is(err, store.ErrBlobNotFound) {
+		t.Errorf("a missing version: %v", err)
+	}
+	if n := len(b.lines); n > prefetchWindow {
+		t.Errorf("%d versions were read before the walk failed on the third", n)
 	}
 }

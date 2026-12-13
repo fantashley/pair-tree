@@ -137,12 +137,18 @@ func TestHistoryView(t *testing.T) {
 	if view().logs[wt] != old {
 		t.Error("an unchanged log was read again")
 	}
+	if n := v.Replaced(); n != 0 {
+		t.Errorf("nothing was replaced yet: %d", n)
+	}
 	// It grows.
 	write(t, dir, "g.txt", "g\n", 0o644)
 	doSync(t, e, dir, SyncOptions{Author: "Bob"})
 	v = view()
 	if head, _ := v.Head(wt); head != 4 || v.BatchOf(wt, 3) != b3 {
 		t.Fatalf("after an append: head %d", head)
+	}
+	if n := v.Replaced(); n != 0 {
+		t.Errorf("an append replaced nothing: %d", n)
 	}
 	if rec, ok := v.Record(wt, 4); !ok || rec.Edit == nil || rec.Edit.Path != "g.txt" || rec.Edit.Author.Name != "Bob" {
 		t.Errorf("record 4: %+v", rec)
@@ -188,12 +194,90 @@ func TestHistoryView(t *testing.T) {
 	if rec, ok := v.Record(wt, 4); !ok || rec.Edit.Author.Name != "Eve" || rec.Batch != nb || v.BatchOf(wt, 3) != b3 {
 		t.Errorf("after a replaced tail: %+v", rec)
 	}
+	if n := v.Replaced(); n != 1 {
+		t.Errorf("a replaced tail counts once: %d", n)
+	}
+	if n := view().Replaced(); n != 1 {
+		t.Errorf("and not again: %d", n)
+	}
 	// A worktree that is gone.
 	if _, err := e.DeleteThread(ctx, thread, true); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := view().Worktree(wt); ok {
+	v = view()
+	if _, ok := v.Worktree(wt); ok {
 		t.Error("a deleted worktree is still indexed")
+	}
+	if n := v.Replaced(); n != 2 {
+		t.Errorf("a worktree gone counts: %d", n)
+	}
+}
+
+// expiring is a context that is done after its Err was asked a number
+// of times: a deadline that passes in the middle of some work.
+type expiring struct {
+	context.Context
+	left int
+}
+
+func (c *expiring) Err() error {
+	if c.left <= 0 {
+		return context.DeadlineExceeded
+	}
+	c.left--
+	return nil
+}
+
+// TestHistoryViewStops: bringing the index up to date stops with the
+// context inside a log (before each of its lines is read), not only
+// between worktrees, and the next view has everything.
+func TestHistoryViewStops(t *testing.T) {
+	e := newEngine(t)
+	r := gittest.Init(t)
+	r.Write("f.txt", "one\n", 0o644)
+	r.Commit("first")
+	_, wt, dir := threadWith(t, e, r.Dir)
+	for i := range 6 {
+		write(t, dir, "f.txt", fmt.Sprintf("one\n%d\n", i), 0o644)
+		doSync(t, e, dir, SyncOptions{Agent: "claude-code"})
+	}
+	h := readOnly(t, e).NewHistory()
+	// One worktree: were the context asked only between worktrees, a
+	// few checks would do. It is asked before each line of the log
+	// too: six batches of two lines.
+	var v *HistoryView
+	checks := 0
+	for ; ; checks++ {
+		if checks > 50 {
+			t.Fatal("the view is never made")
+		}
+		got, err := h.View(&expiring{Context: context.Background(), left: checks})
+		if err == nil {
+			v = got
+			break
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a context done after %d checks: %v", checks, err)
+		}
+	}
+	if checks < 12 {
+		t.Errorf("the context was asked %d times for a log of twelve lines", checks)
+	}
+	// A log that grew is read from where the index was, and stops the
+	// same way.
+	for i := range 3 {
+		write(t, dir, "f.txt", fmt.Sprintf("two\n%d\n", i), 0o644)
+		doSync(t, e, dir, SyncOptions{Agent: "claude-code"})
+	}
+	if _, err := h.View(&expiring{Context: context.Background(), left: 2}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("an extension under a context done: %v", err)
+	}
+	v, err := h.View(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if head, _ := v.Head(wt); head != 9 || v.Replaced() != 0 {
+		t.Errorf("after the extension: head %d, replaced %d", head, v.Replaced())
 	}
 }
 
