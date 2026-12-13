@@ -14,10 +14,11 @@ import (
 func (a *app) worktreeCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "worktree",
-		Short: "Create, mount, list, attach, diff and merge Pairtree worktrees",
+		Short: "Create, mount, list, attach, diff, merge and export Pairtree worktrees",
 	}
 	cmd.AddCommand(a.worktreeCreateCommand(), a.worktreeMountCommand(), a.worktreeListCommand(),
-		a.worktreeOwnerCommand(true), a.worktreeOwnerCommand(false), a.worktreeDiffCommand(), a.worktreeMergeCommand())
+		a.worktreeOwnerCommand(true), a.worktreeOwnerCommand(false), a.worktreeDiffCommand(), a.worktreeMergeCommand(),
+		a.worktreeExportCommand(), a.worktreeExecCommand())
 	return cmd
 }
 

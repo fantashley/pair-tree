@@ -2826,6 +2826,113 @@ either way.
   fail instead; macOS CI (APFS) sets it, and `PAIRTREE_TEST_COW_DIR`
   points it at a folder on a reflink file system elsewhere.
 
+### Exports: a state's files without a checkout
+
+A checkout is for working in: Pairtree remembers it, syncs it and holds
+its worktree's history to what happens there. Sometimes only a state's
+files are wanted, for a command to read: a test run that takes a
+quarter of an hour must test one state, the one a review saw, while the
+checkout goes on changing (found while dog-fooding, #136: the agent
+either waited for the run or restarted it after editing).
+
+`pair-tree worktree export DIR [--worktree REF] [--at SEQ]` makes the
+folder DIR and writes into it the files of the worktree's state after
+record SEQ (default: its head, what the last sync recorded). The
+worktree is REF, or the current folder's checkout's. The files are what
+a checkout shows: plain files and symbolic links with their modes, a
+conflict in its disk form (its other side isn't written; a warning names
+each), a submodule as an empty folder (a warning names each). The
+folder is **not a checkout**: it has no repository, nothing is linked
+or prepared, PairDB keeps no record of it and nothing there is ever
+recorded. Removing it is its user's business. It is made for its owner
+only (mode 0700 whatever the umask, before any file is written; a
+umask that denies even the owner makes the export fail, leaving
+nothing): a
+checkout's files may be anyone's to read where the checkout is, but an
+export often sits in a shared temporary folder.
+
+* **It only ever makes the folder.** DIR must not exist, not even
+  empty, and the folder it is made in must: the export creates no
+  other folder and writes into none it didn't make, so there is nothing
+  of anyone else's for it, or for a failure's clean-up, to touch.
+* **Complete or absent.** The files are written into a sibling,
+  `.NAME.exporting-RANDOM`, made exclusively, which is renamed to DIR
+  at the end by a rename that replaces nothing (if something took the
+  name meanwhile, the export fails and leaves it). A failure removes
+  the sibling. An export that was killed leaves only the sibling, which
+  nothing takes for an export and which doesn't stop the next one. The
+  sibling is followed by what it is (a handle held open on it), not by
+  its name, and so is the folder it is made in: files are written, the
+  sibling renamed and a failure cleaned up through those handles. When
+  something else is at the sibling's name at the moment it is to be
+  renamed or removed, or the folder it is made in was moved and
+  another put at its path, the export fails and touches nothing of the
+  other; an export whose path no longer names it is taken away again
+  rather than reported. A
+  file system that can't rename a folder without replacing is refused
+  (no fallback that checks and then renames).
+* **Where.** The place is judged with symbolic links resolved (and
+  that path is the one written to and printed). It is refused inside
+  PairDB (by the folders' identity, since two spellings are one folder
+  where the file system ignores case); inside a checkout, whose next
+  sync would record the files as changes; and inside any Git
+  repository (a working tree, a bare repository, a Git directory) or jj
+  repository, checkout or not, which a command run in DIR would find
+  around it (its version lookups would describe that repository, and
+  its writes change it).
+* **PairDB is only read.** The commands open it as `serve` does, and
+  the engine refuses to export through a handle that can write: a
+  PairDB that isn't there isn't made, and the blob guard is taken
+  through the read-only handle. A read-only handle never finishes an
+  interrupted pull, an automatic one included (it would write, and
+  make the remote's lock folder): while a journal exists the export
+  refuses, as every reader that takes the guard does.
+
+`pair-tree worktree exec [--worktree REF] [--at SEQ] [--dir DIR]
+[--keep] -- COMMAND [ARG...]` exports the state into a new folder under
+the system's temporary folder (or DIR, under the same rules), runs
+COMMAND there with pair-tree's own input, output and environment, plus
+`PAIRTREE_EXEC_WORKTREE` and `PAIRTREE_EXEC_SEQ` and minus the
+variables that point Git at a repository or an index (`GIT_DIR` and the
+like, as for a prepare script), and removes the folder (unless
+`--keep`). Flags after the first word that isn't one are
+the command's.
+
+* **The command's group.** The command runs in a process group of its
+  own, so that it and what it starts can be signalled together; when
+  pair-tree is the terminal's foreground group, the command's group is
+  made that instead (it can read the terminal, and the terminal's
+  interrupt goes to it), and pair-tree takes the terminal back
+  afterwards, also when the command couldn't be started. When pair-tree itself is interrupted or terminated, the
+  group is sent SIGTERM, and SIGKILL ten seconds later. When the
+  command ends, whatever is left of its group is killed before the
+  folder is removed: nothing goes on running in a folder that is gone.
+* **Exit status.** The command's own; for a command a signal ended,
+  128 plus the signal's number, as a shell reports it, whether or not
+  pair-tree sent the signal. pair-tree adds no message.
+* **Removing the folder.** Only while it is still the folder made,
+  which pair-tree holds open until then (so a folder made later at the
+  path is never taken for it, whatever the file system reuses): a command that moved it away and put something else at
+  the path finds that left, with a warning. A command that can't be
+  started leaves no folder, `--keep` or not, since nothing ran in it.
+
+What it leaves out, and why:
+
+* **No repository.** A command that needs `.git` (a build that asks Git
+  for a version) doesn't find one. Making one would mean choosing what
+  its HEAD and index say for a state that is no commit; a checkout
+  (`worktree mount` of a fork) is the tool for that.
+* **No commit.** A commit's files come from Git or jj already (`git
+  worktree add`, `git archive`); the export is for states only Pairtree
+  has.
+* **No linked files, no prepare.** Both are for folders people work
+  in, and prepare may be slow or change the files. The command gets
+  the recorded files only; ignored files (dependencies fetched into
+  the checkout, build output) aren't a state's.
+* **Caches.** A tool that keys its cache by path builds from nothing in
+  a new temporary folder; `--dir` with a fixed path keeps such caches
+  useful between runs.
+
 ### jj checkouts
 
 When the project is a jj repository colocated with its Git repository, a
@@ -8712,6 +8819,13 @@ pair-tree worktree attach|detach REF [--thread T]
 pair-tree worktree diff REF [--merge SRC | --since SEQ]
                                         REF's head against its base commit's tree,
                                         its state after SEQ, or a merge of SRC
+pair-tree worktree export DIR [--worktree REF] [--at SEQ]
+                                        make DIR, which is not a checkout, with
+                                        a recorded state's files (Exports)
+pair-tree worktree exec [--worktree REF] [--at SEQ] [--dir DIR] [--keep] -- COMMAND [ARG...]
+                                        run COMMAND on a recorded state's files
+                                        in a folder of its own, removed
+                                        afterwards; exits with its status
 pair-tree worktree merge SRC --into DEST [--author NAME | --agent NAME]
 
 pair-tree status [DIR]                  checkout, owner thread, turn, tool windows,

@@ -302,6 +302,13 @@ to set it up.
      DEST` to bring it back; `worktree diff REF [--since SEQ]` shows what
      a worktree changed.
    * jj stays the tool for commits, bookmarks and pushing.
+   * `"$PT" worktree exec -- COMMAND` for a long run that must test one
+     state (the race suite on the head a review approved): it runs on a
+     copy of what was recorded when it started, so you can go on
+     editing; `--dir DIR` (a folder that doesn't exist yet, outside
+     every repository) keeps Go's build cache useful when DIR is the
+     same each time. It has no `.git`: tests here make their own
+     repositories.
    * `"$PT" workspace add NAME` / `workspace remove NAME` for a parallel
      agent (stage 2 above), not `jj workspace add` by hand.
    * Editing another adopted repository from a session (your dotfiles,
@@ -338,7 +345,7 @@ forks; Shared worktrees; New conversations; PairDB remotes, first slice of
 #11; Remote divergence; Checked-out commits; GCS backend; Push selections;
 Parallel transfers; Automatic push and pull; Pull selections; Staged pulls;
 On-demand local history; Restricted remotes; Project spellings; Project
-names and roots; Remote deletes and remote gc; Web UI.
+names and roots; Remote deletes and remote gc; Web UI; Exports.
 
 ## How to work
 

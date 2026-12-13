@@ -2699,3 +2699,46 @@ DESIGN.md, "Browsing the history":
   previews (one costs 0.14 s on real data), a total bound on a
   blame's history. Tests: `TestFileGone`, `TestMergeCreditExact`, `TestCompareStates`,
   `TestMergePreview`, `TestCompareCreditLimit`.
+
+## Exports
+
+`pair-tree worktree export` and `worktree exec` (#136; DESIGN.md,
+"Exports: a state's files without a checkout").
+
+* `internal/engine/export.go`: `Engine.ExportState(ctx,
+  ExportOptions{Worktree, Seq *int64, Dir})` → `*Exported{Worktree,
+  Seq, Path, Files, Symlinks, Conflicts, Submodules}`: the state's
+  `diskFiles` through `materialize` (no cloner), under the blob guard,
+  `PeekHead` for the head. **Only through a read-only handle
+  (`ErrExportWritable`).** **It only makes the folder: Dir must not
+  exist and its parent must; the files go into a sibling
+  `.NAME.exporting-RANDOM` made, chmodded 0700 and opened through an
+  `os.Root` on the parent (`exportOpen`), written by `materializeIn`
+  (materialize into an open root), then `renameNoReplace` on the
+  parent's descriptor (step `export-rename`; no fallback); the sibling
+  is renamed or removed (`root.RemoveAll`) only while it is still at
+  its name (`at`), and the result's path must still name it.**
+  **An `*Exported` holds its folder open until `Close`; `Is(path)`
+  says whether a path still names it, which exec asks before
+  removing: close every export.** `exportPlace` refuses (`ErrExportDir`),
+  with symbolic links resolved, a place inside PairDB (`os.SameFile`
+  up the ancestors), a checkout (`FindCheckout`), a Git repository
+  (`gitx.GitDir`: working tree, bare, Git directory) or a jj one
+  (`.jj/repo` above). It writes nothing in PairDB and registers
+  nothing. **`engine.New` installs automatic pull recovery only on a
+  writable store**: a read-only handle's locks refuse a journal.
+* `internal/cli/export.go`: `worktreeExportCommand`,
+  `worktreeExecCommand` (`stateFlags`: `--worktree`, `--at`;
+  `SetInterspersed(false)` so the command's flags are its own). **Both
+  open PairDB read-only** (`a.openReadOnly`, `opensStore`). `execIn`:
+  the command in its own process group (`Setpgid`; `Foreground` when
+  pair-tree is the terminal's foreground group, handed back after,
+  a failed start included; `gitx.Env()` for its environment),
+  SIGTERM to the group on the context's end, SIGKILL after `execGrace`
+  (10 s), the group killed when the command ends, the folder removed
+  only if `os.SameFile` with the one made, and at once when the
+  command can't start. The exit status is `ProcessState`'s, 128+signal
+  for a signalled one. **`exitError{code}` makes `Execute` return a
+  command's own exit status, printing nothing.**
+* Tests: `TestExportState`, `TestExportStateReadOnly` (engine),
+  `TestWorktreeExportExec`, `TestWorktreeExecTerminated` (cli).

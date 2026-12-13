@@ -275,10 +275,17 @@ func (t *tree) cloneEntry(p string, ent Entry, cl *cloner) (bool, error) {
 // from other checkouts instead, except the paths in written (conflicts'
 // disk forms); cloned counts them.
 func (e *Engine) materialize(ctx context.Context, top string, m Manifest, written map[string]DiskEntry, cl *cloner) (files, symlinks, cloned int, err error) {
-	t, err := newTree(top)
+	r, err := os.OpenRoot(top)
 	if err != nil {
 		return 0, 0, 0, err
 	}
+	return e.materializeIn(ctx, r, m, written, cl)
+}
+
+// materializeIn is materialize into the folder top is open on, whatever
+// its path is by now. It closes top.
+func (e *Engine) materializeIn(ctx context.Context, top *os.Root, m Manifest, written map[string]DiskEntry, cl *cloner) (files, symlinks, cloned int, err error) {
+	t := &tree{roots: map[string]*os.Root{"": top}, dirty: map[string]bool{}, made: map[string]bool{}}
 	defer func() {
 		if cerr := t.close(); err == nil && cerr != nil {
 			err = cerr

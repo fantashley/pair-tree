@@ -31,6 +31,11 @@ func Execute(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if err == nil {
 		return 0
 	}
+	var ex exitError
+	if errors.As(err, &ex) {
+		// A command pair-tree ran failed, and said why itself.
+		return ex.code
+	}
 	var q quietError
 	if !errors.As(err, &q) {
 		fmt.Fprintf(stderr, "pair-tree: %v\n", err)

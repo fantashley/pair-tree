@@ -676,6 +676,31 @@ merged wt_hv9t9dygjotz (seq 1) into wt_ql6ed2i3mb5j at seq 6, base wt_ql6ed2i3mb
 M greet.py
 ```
 
+### Run a command on a recorded state
+
+`pair-tree worktree exec -- COMMAND` writes the files the worktree's
+last sync recorded into a folder of its own, runs the command there, and
+removes the folder. Its exit status is the command's. The checkout isn't
+touched and can go on changing meanwhile, so a long test run tests
+exactly one recorded state:
+
+```console
+$ pair-tree worktree exec -- go test ./...
+$ pair-tree worktree exec --at 41 --dir /tmp/at41 -- make check
+```
+
+`--at SEQ` picks an earlier record, `--worktree REF` another worktree
+(the default is the current folder's checkout's), `--dir DIR` a folder
+of your choosing (a fixed one lets build tools reuse caches they key by
+path) and `--keep` leaves it in place. DIR must not exist yet, and must
+be outside PairDB, every checkout and every Git or jj repository. The
+folder is not a checkout or a repository: there is no `.git`, and
+nothing the command writes there is recorded. The command runs in a
+process group of its own: interrupting pair-tree ends the command and
+whatever it started before the folder is removed, and a command ended
+by a signal exits 128 plus the signal's number. `pair-tree worktree
+export DIR` only makes the folder, for you to use and remove.
+
 ## Browsing the history
 
 `pair-tree serve` shows the history in your browser: a project's files

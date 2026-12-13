@@ -318,6 +318,28 @@ func Open(ctx context.Context, dir string) (*Repo, error) {
 	return &Repo{Dir: real}, nil
 }
 
+// GitDir returns the Git directory of the repository dir is in: a
+// working tree's, a bare repository's, or the one dir is inside of. It
+// returns an error wrapping ErrNotRepo when dir is in none.
+func GitDir(ctx context.Context, dir string) (string, error) {
+	real, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", err
+	}
+	out, err := run(ctx, real, "rev-parse", "--absolute-git-dir")
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	var gerr *Error
+	if errors.As(err, &gerr) && strings.Contains(gerr.Stderr, "not a git repository") {
+		return "", fmt.Errorf("%s: %w", dir, ErrNotRepo)
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(string(out), "\n"), nil
+}
+
 // TopLevel returns the top level of the working tree dir is in, with
 // symbolic links resolved, or an error wrapping ErrNotRepo.
 func TopLevel(ctx context.Context, dir string) (string, error) {
