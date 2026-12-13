@@ -2960,6 +2960,29 @@ DESIGN.md, "Browsing the history":
   `BenchmarkLargeFileKept`: 9,000 lines, 600 edits),
   `TestBlameStateLongHistory`, `TestBlamePrefetchWindow`,
   `TestHistoryViewStops`, `TestLogReadContext`.
+* Comparison follow-ups (#134): `rq.credit(v, project, from, to,
+  fds, out, only)` credits added lines from the blame of `to` and
+  removed lines from the blame of `from` (the old name for a rename),
+  each through `rq.creditLines(v, project, ref, path, df, op,
+  lineOf)` (`op` "add" or "del"; returns the note when it can't);
+  in a merge preview a file merged from both sides goes through
+  `rq.creditMerged` (the merged file rebuilt from the destination's
+  blob and the engine's hunks, checked line by line; its added lines
+  credited where a `difftext.Diff` of exact lines against the
+  source's file matches them; in a conflict, lines that read as
+  markers, `conflictMarker`, take no part); a preview's file is the
+  source's when its type and hash are (not `Equal`: the mode may be
+  the destination's).
+  `rq.noFile(v, wt, seq, path)` is the page for a path a state lacks
+  (`errNoFile`): for each earlier record of the path or a folder
+  above it, latest first, `StateFilesContext` of the state before it
+  (`goneChecks` 16 at most, under `rq.withGuard`), the first that
+  shows the file naming the record that took it away, with links; `was` / `wb` (set by a
+  file page's `stateInfo.LatestURL`, kept by `rq.state`'s redirect)
+  add the comparison. Not done, with reasons in #134: keeping merge
+  previews (one costs 0.14 s on real data), a total bound on a
+  blame's history. Tests: `TestFileGone`, `TestMergeCreditExact`, `TestCompareStates`,
+  `TestMergePreview`, `TestCompareCreditLimit`.
 
 ## How to work
 

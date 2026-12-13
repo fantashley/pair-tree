@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/fantashley/pair-tree/internal/engine"
+	"github.com/fantashley/pair-tree/internal/gittest"
+	"github.com/fantashley/pair-tree/internal/store"
 )
 
 // compared is a scene for the comparison pages: on top of the open
@@ -143,19 +146,26 @@ func TestCompareStates(t *testing.T) {
 	if n := strings.Count(file, `class="run-link"`); n != 3 {
 		t.Errorf("%d runs named in greet.go's diff, want 3:\n%s", n, file)
 	}
-	// main.go, modified by the first turn: only the added line is
-	// credited.
+	// main.go, modified by the first turn: the added line is the
+	// turn's, the line it replaced (an empty function's closing brace
+	// stays) is from before recording began, and unchanged lines name
+	// no one.
 	file = sc.page(c.diff(sc.wt, 0, head, "file", "main.go"), "println(greet())", "Add a greeting function &lt;script&gt;", `class="d-ctx"`, "<!doctype html>", "The comparison")
 	if strings.Contains(file, "<script>alert") {
 		t.Error("a prompt's text was written unescaped")
 	}
-	if n := strings.Count(file, `class="run-link"`); n != 1 {
-		t.Errorf("%d runs named in main.go's diff, want 1:\n%s", n, file)
+	if n := strings.Count(file, `class="run-link"`); n != 1 || strings.Contains(file, `class="d-del`) {
+		t.Errorf("%d runs named in main.go's diff, want 1 (it removes nothing):\n%s", n, file)
 	}
 	// A person's lines, outside any turn.
 	sc.page(c.diff(sc.wt, 0, head, "file", "docs/todo.txt"), "remember the tests", `class="d-add k-human"`, `class="who k-human">Ashley<`, "outside any turn")
 	sc.page(c.diff(sc.wt, 0, head, "file", "logo.bin"), "A binary file")
-	sc.page(c.diff(sc.wt, 0, head, "file", "docs/notes.txt"), "deleted", `class="d-del"`)
+	// A deleted file's lines are credited as the earlier state credits
+	// them: here to the commit the worktree was recorded from.
+	file = sc.page(c.diff(sc.wt, 0, head, "file", "docs/notes.txt"), "deleted", `class="d-del k-git"`, "Git commit")
+	if n := strings.Count(file, `class="run-link"`); n != 1 {
+		t.Errorf("%d runs named in the deleted file's diff, want 1:\n%s", n, file)
+	}
 
 	// From before the rename: the file is renamed, with nothing else.
 	page = sc.page(c.diff(sc.wt, c.renamed, head, "", ""), "renamed", "docs/notes.txt", "docs/todo.txt", "README.md", "logo.bin")
@@ -165,7 +175,14 @@ func TestCompareStates(t *testing.T) {
 	sc.page(c.diff(sc.wt, c.renamed, head, "file", "docs/todo.txt"), "Renamed with the same contents.")
 	// Backwards: what going back would change.
 	sc.page(c.diff(sc.wt, head, c.renamed, "", ""), "docs/notes.txt", "README.md")
-	sc.page(c.diff(sc.wt, head, c.renamed, "file", "README.md"), `class="d-del"`, "It greets by name.")
+	// The lines going back would remove are the fourth turn's.
+	sc.page(c.diff(sc.wt, head, c.renamed, "file", "README.md"), `class="d-del k-agent"`, "It greets by name.", prompt4[:12])
+	// A file renamed and changed between the two: its removed lines
+	// are credited under the name it had.
+	file = sc.page(c.diff(sc.wt, 1, head, "file", "docs/todo.txt"), "remember the tests")
+	if strings.Contains(file, "can&#39;t be shown") {
+		t.Errorf("a renamed file's diff:\n%s", file)
+	}
 	// A state against itself.
 	sc.page(c.diff(sc.wt, head, head, "", ""), "The two states hold the same files.")
 
@@ -321,13 +338,24 @@ func TestMergePreview(t *testing.T) {
 	// A file the merge takes whole from the fork: its lines are
 	// credited as the fork's state credits them.
 	sc.page(c.merge(sc.wt, c.forked, "file", "alt.txt"), "an alternative", `class="d-add k-agent"`, `class="who k-agent">codex<`, "The merge preview")
-	// One both sides changed, merged: both changes, no one credited.
-	file := sc.page(strings.Replace(back, "/merge?", "/merge/file?", 1)+"&path=README.md&fragment=1", "# demo, forked", `class="d-ctx"`, "merged from both sides")
-	if strings.Contains(file, `class="run-link"`) || strings.Contains(file, "<!doctype") {
-		t.Errorf("a merged file's diff:\n%s", file)
+	// One both sides changed, merged: the line the merge takes from
+	// the fork is the fork's agent's, the line it replaces is credited
+	// as the destination credits it, and the destination's own change
+	// (the last line) isn't part of the diff.
+	file := sc.page(strings.Replace(back, "/merge?", "/merge/file?", 1)+"&path=README.md&fragment=1", "# demo, forked", `class="d-ctx"`, "merged from both sides",
+		`class="d-add k-agent"`, `class="who k-agent">codex<`, `class="d-del k-git"`)
+	if n := strings.Count(file, `class="run-link"`); n != 2 || strings.Contains(file, "<!doctype") {
+		t.Errorf("a merged file's diff names %d runs, want 2:\n%s", n, file)
 	}
-	// The conflict, in its disk form.
-	sc.page(c.merge(sc.wt, c.forked, "file", "greet.go"), "&lt;&lt;&lt;&lt;&lt;&lt;&lt; ", "&gt;&gt;&gt;&gt;&gt;&gt;&gt; ", "return &#34;hi&#34;", "rewritten")
+	// The conflict, in its disk form: the fork's side is the fork's
+	// agent's, the markers nobody's.
+	file = sc.page(c.merge(sc.wt, c.forked, "file", "greet.go"), "&lt;&lt;&lt;&lt;&lt;&lt;&lt; ", "&gt;&gt;&gt;&gt;&gt;&gt;&gt; ", "return &#34;hi&#34;", "rewritten",
+		`class="d-add k-agent"`, `class="who k-agent">codex<`, "merged from both sides")
+	for _, l := range strings.Split(file, "\n") {
+		if (strings.Contains(l, "&lt;&lt;&lt;&lt;&lt;&lt;&lt; ") || strings.Contains(l, "&gt;&gt;&gt;&gt;&gt;&gt;&gt; ") || strings.Contains(l, ">=======<")) && !strings.Contains(l, `<tr class="d-add">`) {
+			t.Errorf("a conflict marker is credited: %s", l)
+		}
+	}
 
 	// The other way round, and a state the destination already holds.
 	sc.page(c.merge(c.forked, sc.wt, "", ""), "Merge preview", "logo.bin", "docs/todo.txt", "greet.go", "text conflict")
@@ -512,10 +540,279 @@ func TestCompareCreditLimit(t *testing.T) {
 	old := MaxBlameBytes
 	t.Cleanup(func() { MaxBlameBytes = old })
 	MaxBlameBytes = 4096
-	page := sc.page(c.diff(sc.wt, from, c.head(sc.wt), "file", "main.go"), "greet()", "Who wrote the added lines can", `class="d-add`)
-	if strings.Contains(page, `class="run-link"`) {
+	// The removed lines are the earlier state's, whose history is all
+	// small: they are credited.
+	page := sc.page(c.diff(sc.wt, from, c.head(sc.wt), "file", "main.go"), "greet()", "Who wrote the added lines can", `class="d-add"`, `class="d-del k-agent"`)
+	if strings.Contains(page, `class="d-add k-`) {
 		t.Errorf("lines are credited through a version over the limit:\n%s", page)
+	}
+	// Backwards, it is the removed lines that can't be.
+	page = sc.page(c.diff(sc.wt, c.head(sc.wt), from, "file", "main.go"), "greet()", "Who wrote the removed lines can", `class="d-del"`, `class="d-add k-agent"`)
+	if strings.Contains(page, `class="d-del k-`) || strings.Contains(page, "the added lines can") {
+		t.Errorf("removed lines are credited through a version over the limit:\n%s", page)
 	}
 	// The file's own page falls back the same way.
 	sc.page(sc.srv.u("w/"+sc.wt+"/file", "path", "main.go"), "greet()", "can&#39;t be shown here")
+}
+
+// TestFileGone: the page of a file the state no longer has says what
+// became of it (deleted, or renamed away), and leads to the edit, to
+// the file as it last was and, from a file page's "go to the latest",
+// to the comparison with the state the reader came from.
+func TestFileGone(t *testing.T) {
+	c := newCompared(t)
+	sc := c.scene
+	if err := os.Remove(filepath.Join(sc.repo.Dir, "logo.bin")); err != nil {
+		t.Fatal(err)
+	}
+	sc.sync("Ashley")
+	sc.serve()
+	head := c.head(sc.wt)
+	// docs/notes.txt was renamed after record c.renamed. Its page
+	// there links to the latest, saying where it comes from.
+	old := sc.page(sc.srv.u("w/"+sc.wt+"/file", "seq", strconv.FormatInt(c.renamed, 10), "path", "docs/notes.txt"), "remember the tests", "go to the latest")
+	var latest string
+	for _, l := range links(old) {
+		if strings.Contains(l, "was=") {
+			latest = l
+		}
+	}
+	if latest == "" || !strings.Contains(latest, "wb=") || strings.Contains(latest, "seq=") {
+		t.Fatalf("the file page's link to the latest: %q in\n%s", latest, old)
+	}
+	res := sc.do(http.MethodGet, latest, nil)
+	res.Body.Close()
+	loc := res.Header.Get("Location")
+	if res.StatusCode != http.StatusFound || !strings.Contains(loc, "seq="+strconv.FormatInt(head, 10)) || !strings.Contains(loc, "was="+strconv.FormatInt(c.renamed, 10)) || !strings.Contains(loc, "wb=") {
+		t.Fatalf("the latest of a file: %d, to %q", res.StatusCode, loc)
+	}
+	status, gone := sc.get(loc)
+	if status != http.StatusNotFound {
+		t.Fatalf("a renamed file's old name at the head: %d\n%s", status, gone)
+	}
+	for _, want := range []string{"has no file docs/notes.txt at record " + strconv.FormatInt(head, 10), "It was renamed to docs/todo.txt at record",
+		"The edit that renamed it", "docs/todo.txt after the rename", "The file as it last was, at record " + strconv.FormatInt(c.renamed, 10),
+		fmt.Sprintf("What changed between record %d and record %d", c.renamed, head), "files at record"} {
+		if !strings.Contains(gone, want) {
+			t.Errorf("no %q in\n%s", want, gone)
+		}
+	}
+	// Every link leads somewhere: the comparison lists the rename.
+	c.follow(gone)
+	for _, l := range links(gone) {
+		if strings.Contains(l, "/diff?") {
+			sc.page(l, "renamed", "docs/todo.txt", fmt.Sprintf("record %d", c.renamed))
+		}
+		if strings.Contains(l, "/file?") && strings.Contains(l, "notes.txt") {
+			sc.page(l, "remember the tests")
+		}
+	}
+	// A deleted file, asked for without saying where from: no
+	// comparison is offered.
+	status, gone = sc.get(sc.srv.u("w/"+sc.wt+"/file", "seq", strconv.FormatInt(head, 10), "path", "logo.bin"))
+	if status != http.StatusNotFound || !strings.Contains(gone, fmt.Sprintf("It was deleted at record %d.", head)) || !strings.Contains(gone, "The edit that deleted it") ||
+		!strings.Contains(gone, fmt.Sprintf("The file as it last was, at record %d", head-1)) || strings.Contains(gone, "What changed between") {
+		t.Errorf("a deleted file at the head: %d\n%s", status, gone)
+	}
+	c.follow(gone)
+	// A state from other history (its batch isn't the record's), one
+	// past the head, or this very state: no comparison either.
+	for _, extra := range []string{"&was=1&wb=b_nosuch", "&was=9999", "&was=" + strconv.FormatInt(head, 10), "&was=x"} {
+		status, gone = sc.get(sc.srv.u("w/"+sc.wt+"/file", "seq", strconv.FormatInt(head, 10), "path", "logo.bin") + extra)
+		if status != http.StatusNotFound || strings.Contains(gone, "What changed between") || !strings.Contains(gone, "It was deleted") {
+			t.Errorf("with %s: %d\n%s", extra, status, gone)
+		}
+	}
+	// A path the worktree never had says only that.
+	status, gone = sc.get(sc.srv.u("w/"+sc.wt+"/file", "seq", strconv.FormatInt(head, 10), "path", "never/was.txt"))
+	if status != http.StatusNotFound || !strings.Contains(gone, "has no file never/was.txt") || strings.Contains(gone, "It was") {
+		t.Errorf("a path never there: %d\n%s", status, gone)
+	}
+	// A folder's "go to the latest" is as it was.
+	tree := sc.page(sc.srv.u("w/"+sc.wt+"/tree", "seq", "1"), "go to the latest")
+	for _, l := range links(tree) {
+		if strings.Contains(l, "was=") {
+			t.Errorf("a folder's page links with was: %s", l)
+		}
+	}
+}
+
+// TestMergeCreditExact: a both-sides merged file's added lines are
+// credited by exact lines (a last line without a newline isn't the
+// line with one), a line that reads as a conflict's marker names no
+// one whoever wrote it, a file whose contents are the source's is the
+// source's even under the destination's mode, and a file a resolved
+// conflict above it took away is found by looking at the states.
+func TestMergeCreditExact(t *testing.T) {
+	sc := &scene{t: t, home: gittest.Setup(t)}
+	sc.repo = gittest.Init(t)
+	sc.repo.Write("sep.txt", "Title\n=======\n\nbody one\n", 0o644)
+	sc.repo.Write("nonl.txt", "one\ntwo\n", 0o644)
+	sc.repo.Write("mode.txt", "plain one\n", 0o644)
+	sc.repo.Write("dir/file", "inside\n", 0o644)
+	sc.repo.Commit("one")
+	s, err := store.Open(sc.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc.eng = engine.New(s)
+	ctx := context.Background()
+	c, err := sc.eng.CreateWorktree(ctx, engine.CreateOptions{Repo: sc.repo.Dir, FromWorkingCopy: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc.wt = c.Worktree.ID
+	if _, err := sc.eng.Mount(ctx, engine.MountOptions{Worktree: sc.wt, Dir: sc.repo.Dir, Existing: true}); err != nil {
+		t.Fatal(err)
+	}
+	th, err := sc.eng.CreateThread(ctx, engine.ThreadOptions{Title: "exact", Prompt: "Go on.", Author: "Ashley", Worktree: sc.wt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fork, err := sc.eng.ForkThread(ctx, th.Thread.ID, engine.ForkOptions{Name: "another way"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := fork.Worktrees[0].Worktree
+	m, err := sc.eng.Mount(ctx, engine.MountOptions{Worktree: src, Dir: filepath.Join(t.TempDir(), "fork")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The destination's changes.
+	sc.repo.Write("sep.txt", "Title\n=======\n\nbody dest\n", 0o644)
+	sc.repo.Write("nonl.txt", "one\nDEST\n", 0o644)
+	if err := os.Chmod(sc.repo.Path("mode.txt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sc.repo.Write("dir/file", "inside, changed\n", 0o644)
+	sc.sync("Ashley")
+	// The source's.
+	if err := os.RemoveAll(filepath.Join(m.Path, "dir")); err != nil {
+		t.Fatal(err)
+	}
+	for p, data := range map[string]string{
+		"sep.txt":  "Title\n=======\n\nSub\n=======\nbody src\n",
+		"nonl.txt": "one\nsource",
+		"mode.txt": "plain two\n",
+		"dir":      "a file now\n",
+	} {
+		if err := os.WriteFile(filepath.Join(m.Path, p), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := sc.eng.Sync(ctx, m.Path, engine.SyncOptions{Agent: "codex"}); err != nil {
+		t.Fatal(err)
+	}
+	sc.serve()
+	merge := func(p string) string {
+		return sc.srv.u("w/"+sc.wt+"/merge/file", "src", src, "path", p, "fragment", "1")
+	}
+	// row is the table row of the diff's line with the text.
+	row := func(page, text string) string {
+		t.Helper()
+		var found string
+		for _, tr := range strings.Split(page, "<tr ")[1:] {
+			if strings.Contains(tr, ">"+text+"<") {
+				if found != "" {
+					t.Fatalf("two rows read %q", text)
+				}
+				found = tr
+			}
+		}
+		if found == "" {
+			t.Fatalf("no row reads %q in\n%s", text, page)
+		}
+		return found
+	}
+	// The source's own "=======" isn't told from the conflict's: none
+	// is named, and the source's other lines are.
+	page := sc.page(merge("sep.txt"), "merged from both sides", "reads as a conflict", "body src")
+	for _, tr := range strings.Split(page, "<tr ")[1:] {
+		marker := strings.Contains(tr, ">=======<") || strings.Contains(tr, "&lt;&lt;&lt;&lt;&lt;&lt;&lt; ") || strings.Contains(tr, "&gt;&gt;&gt;&gt;&gt;&gt;&gt; ")
+		if marker && strings.Contains(tr, `class="d-add k-`) {
+			t.Errorf("a line that reads as a marker is named: %s", tr)
+		}
+	}
+	for _, text := range []string{"Sub", "body src"} {
+		if tr := row(page, text); !strings.HasPrefix(tr, `class="d-add k-agent"`) {
+			t.Errorf("the source's line %q: %s", text, tr)
+		}
+	}
+	if tr := row(page, "body dest"); !strings.HasPrefix(tr, `class="d-ctx"`) {
+		t.Errorf("the destination's line: %s", tr)
+	}
+	// The source's last line has no newline; the merged file's has
+	// one: not the same line, as blame would say after the merge.
+	page = sc.page(merge("nonl.txt"), "merged from both sides")
+	if tr := row(page, "source"); !strings.HasPrefix(tr, `class="d-add"`) {
+		t.Errorf("the source's last line, given a newline by the merge: %s", tr)
+	}
+	// The source's contents under the destination's mode: the
+	// source's file, credited as its state credits it.
+	page = sc.page(merge("mode.txt"), "plain two")
+	if tr := row(page, "plain two"); !strings.HasPrefix(tr, `class="d-add k-agent"`) || strings.Contains(page, "merged from both sides") {
+		t.Errorf("a file with the source's contents: %s", page)
+	}
+
+	// Merged for real, the type conflict at dir still shows dir/file
+	// (the destination's side); resolved to the source's, it doesn't.
+	// No record of dir/file itself says so: the page finds the record
+	// by the states.
+	if _, err := sc.eng.MergeWorktrees(ctx, src, sc.wt, engine.MergeOptions{Author: "Ashley"}); err != nil && !errors.Is(err, engine.ErrMergeConflicted) {
+		t.Fatal(err)
+	}
+	head := func() int64 {
+		h, err := sc.eng.Head(sc.wt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h.Seq
+	}
+	conflicted := head()
+	sc.page(sc.srv.u("w/"+sc.wt+"/file", "seq", strconv.FormatInt(conflicted, 10), "path", "dir/file"), "inside, changed")
+	if _, err := sc.eng.Resolve(ctx, sc.repo.Dir, map[string]string{"dir": engine.ResolveTheirs}, engine.SyncOptions{Author: "Ashley"}); err != nil {
+		t.Fatal(err)
+	}
+	resolved := head()
+	if resolved != conflicted+1 {
+		t.Fatalf("the resolution is records %d to %d", conflicted+1, resolved)
+	}
+	status, gone := sc.get(sc.srv.u("w/"+sc.wt+"/file", "seq", strconv.FormatInt(resolved, 10), "path", "dir/file"))
+	want := fmt.Sprintf("It was last there at record %d: record %d, an edit of dir, took it away.", conflicted, resolved)
+	if status != http.StatusNotFound || !strings.Contains(gone, want) || !strings.Contains(gone, fmt.Sprintf("The file as it last was, at record %d", conflicted)) {
+		t.Fatalf("a file a resolved conflict took away: %d, want %q in\n%s", status, want, gone)
+	}
+	for _, l := range links(gone) {
+		if strings.Contains(l, "/file?") {
+			sc.page(l, "inside, changed")
+		} else {
+			sc.page(l)
+		}
+	}
+	// A file that came and went many times: the last record that
+	// took it away is the one named. A path below it was never a
+	// file: every one of those records bears on it, only so many
+	// states are looked at, and the page says no more.
+	sc.repo.Write("flip.txt", "x\n", 0o644)
+	sc.sync("Ashley")
+	for range goneChecks + 1 {
+		if err := os.Remove(sc.repo.Path("flip.txt")); err != nil {
+			t.Fatal(err)
+		}
+		sc.sync("Ashley")
+		sc.repo.Write("flip.txt", "x\n", 0o644)
+		sc.sync("Ashley")
+	}
+	if err := os.Remove(sc.repo.Path("flip.txt")); err != nil {
+		t.Fatal(err)
+	}
+	sc.sync("Ashley")
+	status, gone = sc.get(sc.srv.u("w/"+sc.wt+"/file", "path", "flip.txt", "seq", strconv.FormatInt(head(), 10)))
+	if status != http.StatusNotFound || !strings.Contains(gone, fmt.Sprintf("It was deleted at record %d.", head())) {
+		t.Errorf("a file deleted last: %d\n%s", status, gone)
+	}
+	status, gone = sc.get(sc.srv.u("w/"+sc.wt+"/file", "path", "flip.txt/below", "seq", strconv.FormatInt(head(), 10)))
+	if status != http.StatusNotFound || !strings.Contains(gone, "has no file flip.txt/below") || strings.Contains(gone, "It was") {
+		t.Errorf("a path never there, below one often changed: %d\n%s", status, gone)
+	}
 }

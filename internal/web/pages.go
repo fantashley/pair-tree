@@ -401,7 +401,10 @@ func (rq *request) state(wt, kind string) (v *engine.HistoryView, w *engine.Work
 		if kind == "file" {
 			key = "path"
 		}
-		http.Redirect(rq.w, rq.r, s.stateURL(v, kind, wt, head, key, rq.q.Get(key)), http.StatusFound)
+		// A file's "go to the latest" says which state it came from
+		// (was, wb), for the page of a file the head no longer has.
+		http.Redirect(rq.w, rq.r, s.u("w/"+wt+"/"+kind, "seq", strconv.FormatInt(head, 10), key, rq.q.Get(key), "b", v.BatchOf(wt, head),
+			"was", rq.q.Get("was"), "wb", rq.q.Get("wb")), http.StatusFound)
 		return nil, nil, 0, false
 	}
 	seq, err = strconv.ParseInt(raw, 10, 64)
@@ -480,6 +483,9 @@ func (rq *request) stateInfo(v *engine.HistoryView, w *engine.Worktree, seq int6
 	}
 	if !si.IsHead {
 		si.LatestURL = s.u("w/"+w.ID+"/"+kind, key, val)
+		if kind == "file" {
+			si.LatestURL = s.u("w/"+w.ID+"/"+kind, key, val, "was", strconv.FormatInt(seq, 10), "wb", v.BatchOf(w.ID, seq))
+		}
 	}
 	if r, ok := v.Record(w.ID, seq); ok {
 		si.When = s.when(r.Time())
@@ -611,7 +617,7 @@ func (rq *request) file(wt string) {
 		}
 		ent, ok := files[p]
 		if !ok {
-			return fmt.Errorf("%s has no file %s at record %d: %w", wt, p, seq, engine.ErrNotFound)
+			return errNoFile
 		}
 		if ent.Type == engine.TypeGitlink {
 			body.Kind, body.Note = "submodule", "A submodule at commit "+ent.OID+"."
@@ -657,6 +663,10 @@ func (rq *request) file(wt string) {
 		body.Runs, body.Shares = rq.runs(v, res, w.Project)
 		return nil
 	})
+	if errors.Is(err, errNoFile) {
+		rq.noFile(v, wt, seq, p)
+		return
+	}
 	if err != nil {
 		rq.failErr(err)
 		return
@@ -665,6 +675,92 @@ func (rq *request) file(wt string) {
 		highlightFile(p, body.Lines, body.Runs)
 	}
 	rq.render(http.StatusOK, "file", path.Base(p)+" · "+wt, rq.stateCrumbs(v, w, seq, p, true), warnings, body)
+}
+
+// errNoFile is a state without the file asked for.
+var errNoFile = errors.New("the state has no such file")
+
+// goneChecks is how many earlier states a "not found" page looks at
+// to say what became of a file.
+const goneChecks = 16
+
+// noFile is the page for a path the state doesn't have. When the
+// worktree showed a file there before, it says which record took it
+// away (a delete, a rename away, or an edit of a path above it: a
+// conflict made or resolved there, whose disk form held the file),
+// with links to that edit, to the file as it last was and, for a
+// rename, to the file under its new name; and when the request says
+// which state its reader came from (was, wb: a file page's "go to the
+// latest"), to the comparison of that state with this one.
+//
+// What a state shows isn't in its path's edits alone (a conflict's
+// disk form shows its own side's subtree; the other side's files,
+// kept apart, are no state's files), so the record is found by
+// looking: for each
+// record before the state that may bear on the path, latest first,
+// whether the state before it shows the file. goneChecks states are
+// looked at, at most; past that the page says only that the file
+// isn't there.
+func (rq *request) noFile(v *engine.HistoryView, wt string, seq int64, p string) {
+	s := rq.s
+	text := fmt.Sprintf("%s has no file %s at record %d.", wt, p, seq)
+	var links []link
+	// The paths whose edits may show or hide p: p and the folders
+	// above it.
+	bears := func(q string) bool {
+		return q != "" && (q == p || strings.HasPrefix(p, q+"/"))
+	}
+	var gone *engine.Edit
+	var at int64
+	err := rq.withGuard(func() error {
+		checks := 0
+		for i := seq; i >= 1 && checks < goneChecks; i-- {
+			if (seq-i)%4096 == 0 && rq.ctx.Err() != nil {
+				return rq.ctx.Err()
+			}
+			rec, _ := v.Record(wt, i)
+			ed := rec.Edit
+			if ed == nil || (!bears(ed.Path) && !bears(ed.From)) {
+				continue
+			}
+			checks++
+			files, _, err := s.eng.StateFilesContext(rq.ctx, engine.StateRef{Worktree: wt, Seq: i - 1})
+			if err != nil {
+				return err
+			}
+			if _, ok := files[p]; ok {
+				gone, at = ed, i
+				return nil
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		rq.failErr(err)
+		return
+	}
+	if gone != nil {
+		switch {
+		case gone.Op == engine.OpRename && gone.From == p:
+			text += fmt.Sprintf(" It was renamed to %s at record %d.", gone.Path, at)
+			links = append(links, link{Text: "The edit that renamed it", URL: s.editURL(v, wt, at)},
+				link{Text: gone.Path + " after the rename", URL: s.stateURL(v, "file", wt, at, "path", gone.Path)})
+		case gone.Op == engine.OpDelete && gone.Path == p:
+			text += fmt.Sprintf(" It was deleted at record %d.", at)
+			links = append(links, link{Text: "The edit that deleted it", URL: s.editURL(v, wt, at)})
+		default:
+			text += fmt.Sprintf(" It was last there at record %d: record %d, an edit of %s, took it away.", at-1, at, gone.Path)
+			links = append(links, link{Text: "The edit that took it away", URL: s.editURL(v, wt, at)})
+		}
+		links = append(links, link{Text: fmt.Sprintf("The file as it last was, at record %d", at-1), URL: s.stateURL(v, "file", wt, at-1, "path", p)})
+	}
+	if was, ok, err := rq.seqParam("was"); err == nil && ok && was != seq {
+		if head, _ := v.Head(wt); was <= head && (rq.q.Get("wb") == "" || v.BatchOf(wt, was) == rq.q.Get("wb")) {
+			links = append(links, link{Text: fmt.Sprintf("What changed between record %d and record %d", was, seq), URL: s.compareURL(v, wt, was, seq, "", "")})
+		}
+	}
+	links = append(links, link{Text: "The worktree's files at record " + strconv.FormatInt(seq, 10), URL: s.stateURL(v, "tree", wt, seq, "", "")})
+	rq.fail(http.StatusNotFound, "Not found", text, links...)
 }
 
 // runs groups a blamed file's lines: adjacent lines of the same turn

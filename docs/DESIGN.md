@@ -7846,7 +7846,21 @@ Every path is below `/<token>/`.
   its title would be, marked "conversation deleted", and the edit page
   says the same, with the event number the edit recorded. A symbolic link is shown as its
   target, a binary file and a submodule as what they are, a conflict in
-  its disk form; a file over 1 MiB is shown without blame.
+  its disk form; a file over 1 MiB is shown without blame. A path the
+  state doesn't have is a "not found" page that says what became of
+  the file when the worktree showed it before: the record that took it
+  away, which deleted it, renamed it away (the new name is said), or
+  edited a path above it (a conflict made or resolved there: a
+  conflict's disk form shows its own side's files), with links to that
+  edit and to the file as it last was (the state before that record).
+  The record is found by looking, not from the path's edits alone: for
+  each earlier record of the path or of a folder above it, latest
+  first, whether the state before it shows the file, sixteen states
+  at most, under the guard; past that the page says only that the
+  file isn't there. A file page's "go to the latest" says which state it
+  comes from (`was`, `wb`: the record and its batch, kept across the
+  redirect to the head), and the page of a file the head no longer has
+  then also links to the comparison of that state with the head.
 * `/t/THREAD/turn/EVENT` is one turn (see [Turns and their
   edits](#turns-and-their-edits)): its opening message, looked up by
   its number among all the thread's events, so a turn a revert hid is
@@ -8085,17 +8099,22 @@ diff is loaded when its row is opened
 turn's diffs, with the same limits (a version over 1 MiB isn't
 diffed, a long diff is cut).
 
-**Who wrote the added lines.** A path's diff names, beside each line
+**Who wrote the changed lines.** A path's diff names, beside each line
 the later state added, the run it belongs to in that state's blame
 (`BlameState` of the path at `to`): the author, the model, the turn's
 prompt, linked to the turn (or the edit, or the commit) as in a file's
-margin, the name shown once per run of adjacent added lines. The blame
-takes a blame slot, reads Git within the budget, and reads no recorded
+margin, the name shown once per run of adjacent added lines. Beside
+each line it removes it names, the same way, the run the line belongs
+to in the earlier state's blame (the path at `from`, under the name
+the file had there if the diff is a rename): whose lines a change took
+away, and a deleted file's lines all have their authors. Lines the two
+states share name no one. Each blame is one of those the server keeps
+([Reading without writing](#reading-without-writing)), or takes a
+blame slot, reads Git within the budget, and reads no recorded
 version of the file over 1 MiB, the versions between the two states
 included (two small versions may have a large one between them); when
-it can't be made, the diff is shown without it, and says so. Removed
-lines aren't
-credited: the file page of the earlier state shows who wrote them.
+one can't be made, the diff is shown without those names, and says
+which (the added lines', the removed lines').
 
 **A merge preview.** `/w/DEST/merge?src=SRC` shows what merging the
 worktree SRC into DEST would change, as `worktree diff DEST --merge
@@ -8129,11 +8148,26 @@ shows the preview, when
   to merge against.
 
 A path's diff (`/w/DEST/merge/file?…&path=PATH`) makes the preview
-again and diffs that path; nothing is kept between requests. A preview
-takes a blame slot, so four run at once at most. Where the merge takes
-a file whole from SRC (only SRC changed it), its added lines are
-credited as SRC's state credits them; a file merged from both sides
-has no state to blame, and its diff says so.
+again and diffs that path; no preview is kept between requests. A
+preview takes a blame slot, so four run at once at most. The lines the
+diff removes are DEST's, credited as DEST's state credits them. Where
+the merged file's contents are SRC's (only SRC changed them; the mode
+may be DEST's), its added lines are credited as SRC's state credits
+them. A file merged from both sides (a conflict's disk form too) is in
+no recorded state, so its added lines, which are the merged file's
+lines that DEST doesn't have, are credited where SRC's file has them:
+by a line diff of SRC's file against the merged one, as blame credits
+a merge's lines to its source once the merge is made, lines compared
+with their ends (SRC's last line without a newline isn't the line the
+merge gave one). The merged file is rebuilt for that from DEST's file
+as its state holds it (DEST's history isn't read) and the diff's
+hunks, each line the hunks keep or remove checked against DEST's, and
+kept nowhere. An added line SRC's file doesn't have names no one. In a
+conflict, a line that reads as one of its markers (`<<<<<<< `,
+`=======`, `>>>>>>> `, `||||||| `) takes no part in the line diff on
+either side: a marker is never named, and neither is a line of SRC's
+that reads as one, since the two can't be told apart by their text.
+The diff says how its names were found.
 
 Text is merged by `git merge-file`, as in the command: it runs outside
 any repository, on three private temporary files in the system's

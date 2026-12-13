@@ -168,6 +168,10 @@ func (rq *request) blameState(v *engine.HistoryView, ref engine.StateRef, p stri
 		return nil, err
 	}
 	if after, err := s.hist.View(rq.ctx); err == nil && keepable(v, after, res) {
+		// What the blame read was for this check alone: a kept blame
+		// doesn't hold it (a project's every worktree, when a
+		// checked-out commit was followed).
+		res.Read = nil
 		s.kept.put(key, res, after.Replaced(), s.Now())
 	}
 	return res, nil
