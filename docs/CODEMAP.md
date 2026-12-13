@@ -608,6 +608,17 @@ Fork, diff and merge (issue 8), `internal/difftext`,
 Blame and commit tracking (issue 9), `internal/engine/blame.go`,
 `commits.go`; `internal/gitx/history.go`; CLI `internal/cli/blame.go`:
 
+* CLI `blame --why` (#137, `internal/cli/blame.go`): `blameRuns(ctx,
+  res, events)` groups a result's adjacent lines by turn and author (or
+  edit outside a turn, or commit) into `blameRun{First, Last, Who,
+  Status, Thread, Event, Worktree, Seq, Commit, Why, More, Note}`,
+  reading each thread's events once and a prompt once per run (the
+  command's `events` asks `e.Thread` first: a deleted thread's log
+  reads as empty, without an error); text output goes through
+  `printable`; `excerpt` cuts a prompt to
+  `whyLines` (3) lines of `whyWidth` (100); `writeBlameWhy` prints
+  them; `--json` adds `runs`. The engine's blame is untouched. Test:
+  `TestBlameWhyCLI` (a turn recorded through the hooks).
 * `e.Blame(ctx, file, BlameOptions{Revision, Start, End})` →
   `BlameResult{Path, Dir, Checkout, Worktree, Seq, Revision, Lines,
   Warnings}`; `BlameLine{Line, Text, Status, Edit, Commit}` with

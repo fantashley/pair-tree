@@ -7472,6 +7472,33 @@ doesn't give.
 and time of the edit that last wrote it, by replaying the file's history with
 a line diff (`internal/difftext`).
 
+`--why` answers the question blame is usually asked for in one step. It
+shows the same lines in runs: adjacent lines of one turn by one author
+(or of one edit made outside a turn, or of one commit, for lines no
+edit is known for), each under a header with the author, the turn or
+record or commit, the time and the lines, and below it the reason:
+
+* for a turn, the start of the message that opened it: its first three
+  lines that aren't blank, each cut to 100 characters, and when that
+  left something out, the command that shows the whole message
+  (`pair-tree thread show THREAD --messages EVENT-EVENT --all`; `--all`
+  because the turn may be one a revert hid, whose guest edits in
+  another worktree stay). Three lines
+  are enough to recognise a request, and a whole prompt (a pasted log,
+  a hand-back's report) would bury the lines being blamed. The agent's
+  reply isn't shown: it says what was done, which the lines show;
+* for a commit, its subject, whole;
+* for an edit made outside any turn, a line not recorded yet, or a turn
+  whose conversation was deleted or doesn't hold it: a note saying so,
+  since nothing recorded says why.
+
+`--json` adds the runs (`runs`: first and last line, author, thread and
+event or worktree and record or commit, the excerpt and whether it was
+cut) to the usual result. The grouping is the command's presentation:
+the blame itself is unchanged. In the text form, what people and other
+machines wrote (authors, prompts, subjects) is printed with control
+characters escaped; `--json` has it as it is.
+
 * The file is the one on disk in a checkout. Its recorded history is the
   checkout's worktree at the checkout's last sync (`synced.seq`), and the
   version that sync left on disk (its view: conflicts in their disk form)
@@ -8866,7 +8893,7 @@ pair-tree session join [DIR] [--adopt] [--session ID]
                                         DIR's checkout too, as a guest
 pair-tree session leave [DIR] [--session ID]
 
-pair-tree blame FILE [-L A,B] [--revision REV] [--json]
+pair-tree blame FILE [-L A,B] [--revision REV] [--why] [--json]
 pair-tree commit alias --from RANGE --to REV
                                         REV rewrites RANGE's commits (A^..A, or A):
                                         blame --revision credits REV's lines that

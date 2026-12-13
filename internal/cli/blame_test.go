@@ -1,10 +1,13 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -298,4 +301,147 @@ func TestCommitAliasGitHubCLI(t *testing.T) {
 	}
 	t.Setenv("PATH", onlyGit)
 	refuse("the GitHub CLI, gh, isn't on PATH", "--github", "7")
+}
+
+// TestBlameWhyCLI: --why shows a file's lines in runs, each under who
+// wrote it and the prompt or commit behind it.
+func TestBlameWhyCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	r.Git("config", "user.name", "Ann")
+	r.Write("f.txt", "one\ntwo\n", 0o644)
+	base := r.Commit("Start the list")
+	t.Chdir(r.Dir)
+	out, _ := mustRun(t, "worktree", "create", "--from-working-copy")
+	wt := strings.TrimSpace(out)
+	mustRun(t, "worktree", "mount", wt, ".", "--existing-checkout")
+	t.Setenv("PAIRTREE_AGENT_PID", strconv.Itoa(os.Getpid()))
+	hook := func(name string, more map[string]any) {
+		t.Helper()
+		fields := map[string]any{"hook_event_name": name, "session_id": "sess-1", "cwd": r.Dir}
+		for k, v := range more {
+			fields[k] = v
+		}
+		hookIn(t, fields)
+	}
+	long := strings.Repeat("x", 150)
+	prompt := "Add three and four to the list.\n\n\tThey are missing.\n" + long + "\nAnd a fifth line of the prompt.\n"
+	hook("SessionStart", map[string]any{"source": "startup"})
+	hook("UserPromptSubmit", map[string]any{"prompt": prompt})
+	hook("PreToolUse", map[string]any{"tool_use_id": "toolu_1", "tool_name": "Write", "tool_input": map[string]any{}})
+	r.Write("f.txt", "one\ntwo\nthree\nfour\n", 0o644)
+	hook("PostToolUse", map[string]any{"tool_use_id": "toolu_1", "tool_name": "Write", "tool_response": map[string]any{}})
+	hook("Stop", nil)
+	// The person's line, outside any turn, and one not recorded yet.
+	r.Write("f.txt", "one\ntwo\nthree\nfour\nfive\n", 0o644)
+	mustRun(t, "sync")
+	r.Write("f.txt", "one\ntwo\nthree\nfour\nfive\nsix\n", 0o644)
+
+	out, _ = mustRun(t, "blame", "f.txt", "--why", "--json")
+	var res struct {
+		engine.BlameResult
+		Runs []blameRun
+	}
+	if err := json.Unmarshal([]byte(out), &res); err != nil || len(res.Lines) != 6 || len(res.Runs) != 4 {
+		t.Fatalf("--why --json: %v\n%s", err, out)
+	}
+	turn := res.Runs[1]
+	if turn.First != 3 || turn.Last != 4 || turn.Who != "claude-code" || turn.Thread == "" || turn.Event == nil || !turn.More ||
+		len(turn.Why) != 3 || turn.Why[0] != "Add three and four to the list." || turn.Why[1] != "They are missing." ||
+		turn.Why[2] != strings.Repeat("x", 99)+"…" {
+		t.Errorf("the turn's run: %+v", turn)
+	}
+	if c := res.Runs[0]; c.First != 1 || c.Last != 2 || c.Commit != base || len(c.Why) != 1 || c.Why[0] != "Start the list" || c.More {
+		t.Errorf("the commit's run: %+v", c)
+	}
+	if p := res.Runs[2]; p.First != 5 || p.Last != 5 || p.Who != "Ann" || p.Worktree != wt || p.Seq == 0 || p.Note != "outside any turn" || len(p.Why) != 0 {
+		t.Errorf("the person's run: %+v", p)
+	}
+	if u := res.Runs[3]; u.First != 6 || u.Status != engine.BlameUnrecorded || u.Who != "" {
+		t.Errorf("the unrecorded run: %+v", u)
+	}
+
+	out, _ = mustRun(t, "blame", "f.txt", "--why")
+	where := fmt.Sprintf("%s#%d", turn.Thread, *turn.Event)
+	for _, want := range []string{
+		"Test Author  git " + base[:12] + "  ",
+		"  lines 1-2\n  > Start the list\n1) one\n2) two\n\n",
+		"claude-code  " + where + "  ",
+		"  lines 3-4\n  > Add three and four to the list.\n  > They are missing.\n  > " + strings.Repeat("x", 99) + "…\n" +
+			"  > … (pair-tree thread show " + turn.Thread + fmt.Sprintf(" --messages %d-%d --all)\n3) three\n4) four\n\n", *turn.Event, *turn.Event),
+		fmt.Sprintf("Ann  %s@%d  ", wt, res.Runs[2].Seq),
+		"  line 5\n  (outside any turn)\n5) five\n\n",
+		"unrecorded  line 6\n  (not recorded yet: the next sync records it)\n6) six\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("--why doesn't have %q:\n%s", want, out)
+		}
+	}
+	// The command it names shows the prompt.
+	msg, _ := mustRun(t, "thread", "show", turn.Thread, "--messages", fmt.Sprintf("%d-%d", *turn.Event, *turn.Event))
+	if !strings.Contains(msg, "And a fifth line of the prompt.") {
+		t.Errorf("thread show: %s", msg)
+	}
+	// -L cuts runs too.
+	out, _ = mustRun(t, "blame", "f.txt", "--why", "-L", "4,5")
+	if !strings.Contains(out, "  line 4\n") || !strings.Contains(out, "  line 5\n") || strings.Contains(out, "3) three") {
+		t.Errorf("--why -L 4,5:\n%s", out)
+	}
+	// A turn whose conversation is gone says so.
+	// A prompt, an author and a subject with terminal controls in them
+	// are printed escaped; a subject is whole however long; and a
+	// prompt is read once for a run however many lines it has.
+	seven := int64(7)
+	ed := &engine.BlameEdit{Worktree: wt, Seq: 3, Origin: engine.OriginSync, Author: engine.Author{Kind: "agent", Name: "bot\x1b[2J"},
+		Thread: "thread_000000000000", Event: &seven}
+	subject := strings.Repeat("s", 150) + "\x1b[31m"
+	fake := &engine.BlameResult{}
+	for i := 1; i <= 50; i++ {
+		fake.Lines = append(fake.Lines, engine.BlameLine{Line: i, Text: "x", Status: engine.BlameRecorded, Edit: ed})
+	}
+	fake.Lines = append(fake.Lines, engine.BlameLine{Line: 51, Text: "y", Status: engine.BlameGitOnly,
+		Commit: &engine.BlameCommit{Commit: base, Author: "Eve\x07", Summary: subject}})
+	reads := 0
+	runs := blameRuns(context.Background(), fake, func(context.Context, string) ([]engine.Event, error) {
+		reads++
+		return []engine.Event{{Seq: 7, Text: "clear\x1b[2Jthe screen\n"}}, nil
+	})
+	if len(runs) != 2 || reads != 1 || runs[0].Last != 50 || len(runs[1].Why) != 1 || runs[1].Why[0] != subject || runs[1].More {
+		t.Fatalf("runs %+v after %d reads", runs, reads)
+	}
+	var sout, serr strings.Builder
+	if err := writeBlameWhy(&app{stdout: &sout, stderr: &serr}, fake, runs); err != nil {
+		t.Fatal(err)
+	}
+	if text := sout.String(); strings.ContainsAny(text, "\x1b\x07") ||
+		!strings.Contains(text, `bot\x1b[2J`) || !strings.Contains(text, `> clear\x1b[2Jthe screen`) ||
+		!strings.Contains(text, `Eve\a`) || !strings.Contains(text, strings.Repeat("s", 150)+`\x1b[31m`) {
+		t.Errorf("controls in --why's output:\n%q", text)
+	}
+
+	// A turn a revert hid is still what wrote a guest's lines elsewhere,
+	// and the command printed shows it: checked here on the turn itself.
+	msg, _ = mustRun(t, "thread", "show", turn.Thread, "--messages", fmt.Sprintf("%d-%d", *turn.Event, *turn.Event), "--all")
+	if !strings.Contains(msg, "And a fifth line of the prompt.") {
+		t.Errorf("thread show --all: %s", msg)
+	}
+
+	// The conversation deleted, its lines living on in a fork: the run
+	// says so.
+	hook("SessionEnd", map[string]any{"reason": "exit"})
+	mustRun(t, "sync")
+	out, _ = mustRun(t, "thread", "fork", turn.Thread)
+	fork := strings.Fields(out)[0]
+	list, _ := mustRun(t, "worktree", "list", "--thread", fork, "--json")
+	var wts []engine.Worktree
+	if err := json.Unmarshal([]byte(list), &wts); err != nil || len(wts) != 1 {
+		t.Fatalf("the fork's worktrees %s: %v", list, err)
+	}
+	other := filepath.Join(t.TempDir(), "fork")
+	mustRun(t, "worktree", "mount", wts[0].ID, other)
+	mustRun(t, "thread", "delete", turn.Thread, "--force")
+	out, _ = mustRun(t, "blame", filepath.Join(other, "f.txt"), "--why", "-L", "3,4")
+	if !strings.Contains(out, "claude-code  "+where+"  ") || !strings.Contains(out, "  lines 3-4\n  (the conversation was deleted)\n3) three\n") {
+		t.Errorf("--why after the conversation was deleted:\n%s", out)
+	}
 }

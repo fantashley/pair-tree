@@ -285,10 +285,11 @@ to set it up.
    2026-12-09). Use Pairtree's history in real work instead of jj
    equivalents where they fit, and report what gets in the way as a
    `dogfood` issue:
-   * `"$PT" blame FILE [-L A,B]` before changing code you didn't write:
-     it says which agent or person wrote each line, in which thread and
-     turn (`thread show T --messages E-E` shows the message), so you can
-     read why. `--revision REV` blames a commit (`main`, a jj commit id)
+   * `"$PT" blame FILE [-L A,B] --why` before changing code you didn't
+     write: it shows the lines in runs, each under the agent or person
+     who wrote it and the start of the prompt that asked for it
+     (`thread show T --messages E-E` shows the whole message), so you
+     can read why. `--revision REV` blames a commit (`main`, a jj commit id)
      from any folder of the project; commits are matched to edits by the
      sync that first sees them, so sync after `jj describe` / `jj new`
      as stage 1 says.

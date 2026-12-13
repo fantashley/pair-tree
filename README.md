@@ -540,6 +540,21 @@ are followed back to the edit that first wrote a line.
 of the project: each line's commit leads to the edit that wrote it, once
 a sync has seen that commit.
 
+`--why` shows the lines in runs, each under who wrote it and why: the
+start of the prompt that opened the turn (with the command that shows
+the rest), or the commit's subject.
+
+```console
+$ pair-tree blame greet.py --why -L 4,5
+claude-code  thread_qtbp5xngbksg#2  2026-12-09 07:18  line 4
+  > Add a goodbye function next to greet.
+4) def goodbye(name):
+
+Ashley  wt_ql6ed2i3mb5j@7  2026-12-09 07:19  line 5
+  (outside any turn)
+5)     return f"Bye, {name}."
+```
+
 ```console
 $ git add greet.py && git commit -qm "Add goodbye" && pair-tree sync
 recorded 1 new commit, matching 1 committed file to edits
