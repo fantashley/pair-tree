@@ -699,7 +699,10 @@ worktree and a file:
   to a line (`…#L42`) opens the turn behind that line.
 * **A thread** is the conversation: each turn's prompt, reply and edits,
   the edits made outside any turn, reverts and what they hid, forks and
-  handovers.
+  handovers. A turn an agent started itself is named by what started
+  it: "Report from subagent a5d07610f838: …" for a subagent handing its
+  report back, "Background task finished: …" for a background task's
+  notification.
 * **A worktree's history** (the "history" link beside a worktree, or
   on any file or folder page) lists what was recorded in it, newest
   first: each turn's edits as one entry (who, which model, the prompt,

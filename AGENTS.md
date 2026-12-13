@@ -2704,9 +2704,29 @@ DESIGN.md, "Browsing the history":
   `v.ThreadHistory(id)` → `ThreadHistory{Thread (nil: deleted), Events,
   Items []ThreadItem{Turn, Event, Unmatched, Hidden}, Outside, Orphans}`
   with `Turn(seq)`, `OrphanTurn(seq)`, `HiddenEvent(seq)`; `ThreadTurn{Opening, Replies,
-  Reports, Hidden, Edits}`. A `system` message opens a turn only on
-  evidence (`prompt_id`, an edit's `event`, a report's `turn`); #125
-  would mark openings.
+  Reports, Hidden, Edits}`. Openings are marked (#125):
+  `Event.OpensTurn` (`opens_turn`, a `*bool`: absent in old logs and
+  on every event the hooks record for no prompt; `ev.Opens()`,
+  `engine.OpensTurn(b)`), set through `MessageOptions.OpensTurn`: true
+  by the hooks' `prompt` (prompts and turn-opening notifications) and
+  by `finishHandover`'s prompt message, false by the hooks'
+  `notification` (one that opens no turn). `ThreadHistory`: true opens
+  a turn; false opens none and ends none; an agent's `system` message
+  that says nothing opens a turn only on evidence (`prompt_id`, an
+  edit's `event`, a report's `turn`) and otherwise ends the turn (a
+  reply after it is `Unmatched`), wherever it is in the log
+  (`TestThreadHistoryMarkedOpenings`,
+  `internal/hooks/opens_turn_test.go`). **A new hook path that records
+  an agent's `system` message must say which it is.**
+* Turn titles, `internal/web/titles.go`: `promptTitle(text, n)` names
+  a turn everywhere one is named (a file's gutter, `turnLink`, a
+  `wrote:` hit, `threadTitle`): the first line, or for a hand-back or
+  task notification (`generatedTitle`: `hooks.ParseHandback`,
+  `hooks.ParseTaskNotification`, by text whatever the role; a bare
+  opening tag, or text from the opening tag to the closing one, too) "Report from subagent ID: …" / "Background task
+  finished: SUMMARY"; `turnBody.Title` shows it above the message
+  (`turn-title`), `openingLabel` labels the message
+  (`TestPromptTitle`, `TestGeneratedTurnTitles`).
 * web: `web.Listen(addr)` (loopback IPv4 only), `web.NewToken()`,
   `web.New(eng, addr, token)` (needs a read-only store) → `*Server`
   (`URL()`, `HTTPServer()`, `ServeHTTP`: headers, method, Host, Origin,

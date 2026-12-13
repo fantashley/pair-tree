@@ -480,7 +480,7 @@ func (e *Engine) finishHandover(held *store.Locks, w *Worktree) error {
 			heads = Heads{w.ID: head}
 		}
 		msg := Event{Kind: EventMessage, Role: RoleUser, Author: h.Prompt.Author, Text: h.Prompt.Text,
-			Heads: heads, Time: h.Prompt.Time, Batch: h.Prompt.Batch, Model: h.Prompt.Model, PromptID: h.Prompt.PromptID}
+			Heads: heads, Time: h.Prompt.Time, Batch: h.Prompt.Batch, Model: h.Prompt.Model, PromptID: h.Prompt.PromptID, OpensTurn: OpensTurn(true)}
 		if err := e.appendOnce(held, h.To, false, &msg); err != nil {
 			return err
 		}

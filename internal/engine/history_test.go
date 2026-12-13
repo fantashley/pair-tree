@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -323,6 +324,111 @@ func TestThreadHistoryOpenings(t *testing.T) {
 	gone, err := v.ThreadHistory(thread)
 	if err != nil || gone.Thread != nil || len(gone.Orphans) != 1 || len(gone.OrphanTurn(opened.Event.Seq)) != 1 {
 		t.Errorf("a deleted thread: %+v %v", gone, err)
+	}
+}
+
+// TestThreadHistoryMarkedOpenings: a message that says it opened a turn
+// did, with no other evidence, and a reply after a notification that
+// says it opened none answers the turn before it. A notification that
+// says nothing is read as before the field existed, wherever it is in
+// the log: an older version may have appended it after marked events.
+func TestThreadHistoryMarkedOpenings(t *testing.T) {
+	e := newEngine(t)
+	r := gittest.Init(t)
+	r.Write("f.txt", "one\n", 0o644)
+	r.Commit("first")
+	thread, _, _ := threadWith(t, e, r.Dir)
+	yes, no := OpensTurn(true), OpensTurn(false)
+	// A turn opened before the field existed; a quiet notification
+	// recorded since leaves its reply the turn's.
+	first := appendMsg(t, e, thread, MessageOptions{Role: RoleUser, Author: "Ann", Text: "go", Sync: true})
+	appendMsg(t, e, thread, MessageOptions{Role: RoleSystem, Author: "pi", Text: "a monitor said something", OpensTurn: no})
+	appendMsg(t, e, thread, MessageOptions{Role: RoleAgent, Author: "pi", Text: "first done"})
+	p := appendMsg(t, e, thread, MessageOptions{Role: RoleUser, Author: "Ann", Text: "again", Sync: true, OpensTurn: yes})
+	appendMsg(t, e, thread, MessageOptions{Role: RoleAgent, Author: "pi", Text: "working"})
+	quiet := appendMsg(t, e, thread, MessageOptions{Role: RoleSystem, Author: "pi", Text: "a monitor said more", OpensTurn: no})
+	appendMsg(t, e, thread, MessageOptions{Role: RoleAgent, Author: "pi", Text: "done"})
+	opened := appendMsg(t, e, thread, MessageOptions{Role: RoleSystem, Author: "pi", Text: "a task finished", OpensTurn: yes})
+	appendMsg(t, e, thread, MessageOptions{Role: RoleAgent, Author: "pi", Text: "handled it"})
+	// An older version's notification, after the marked events: it may
+	// have opened a turn, so the reply after it is matched to nothing.
+	appendMsg(t, e, thread, MessageOptions{Role: RoleSystem, Author: "pi", Text: "an old version's task finished"})
+	old := appendMsg(t, e, thread, MessageOptions{Role: RoleAgent, Author: "pi", Text: "which prompt?"})
+
+	evs, err := e.Events(thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	said := map[string]int{}
+	for _, ev := range evs {
+		switch {
+		case ev.OpensTurn == nil:
+			said["nothing"]++
+		case ev.Opens():
+			said["yes"]++
+		default:
+			said["no"]++
+		}
+		if ev.Opens() != (ev.Seq == p.Event.Seq || ev.Seq == opened.Event.Seq) {
+			t.Errorf("event %d: opens %v", ev.Seq, ev.Opens())
+		}
+	}
+	if said["yes"] != 2 || said["no"] != 2 {
+		t.Errorf("events said %v", said)
+	}
+	v, err := readOnly(t, e).NewHistory().View(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	th, err := v.ThreadHistory(thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if t1, ok := th.Turn(first.Event.Seq); !ok || len(t1.Replies) != 1 || t1.Replies[0].Text != "first done" {
+		t.Errorf("the unmarked prompt's turn: %+v", t1)
+	}
+	second, ok := th.Turn(p.Event.Seq)
+	if !ok || len(second.Replies) != 2 || second.Replies[1].Text != "done" {
+		t.Errorf("the marked prompt's turn: %+v", second)
+	}
+	if _, ok := th.Turn(quiet.Event.Seq); ok {
+		t.Error("a notification that says it opened no turn opened one")
+	}
+	third, ok := th.Turn(opened.Event.Seq)
+	if !ok || len(third.Replies) != 1 || third.Replies[0].Text != "handled it" {
+		t.Errorf("the marked notification's turn: %+v", third)
+	}
+	var unmatched []int64
+	for _, it := range th.Items {
+		if it.Unmatched {
+			unmatched = append(unmatched, it.Event.Seq)
+		}
+	}
+	if !reflect.DeepEqual(unmatched, []int64{old.Event.Seq}) {
+		t.Errorf("unmatched %v, want only %d (after the notification that says nothing)", unmatched, old.Event.Seq)
+	}
+}
+
+// TestEventOpensTurnJSON: an event written before the field reads as
+// saying nothing and is written back without it; true and false read
+// back as they were written.
+func TestEventOpensTurnJSON(t *testing.T) {
+	var old Event
+	if err := json.Unmarshal([]byte(`{"seq":3,"kind":"message","role":"user","text":"hi"}`), &old); err != nil || old.OpensTurn != nil || old.Opens() {
+		t.Fatalf("an old event: %+v %v", old, err)
+	}
+	out, err := json.Marshal(old)
+	if err != nil || strings.Contains(string(out), "opens_turn") {
+		t.Fatalf("an old event gained the field: %s %v", out, err)
+	}
+	for _, want := range []bool{true, false} {
+		old.OpensTurn = OpensTurn(want)
+		out, _ = json.Marshal(old)
+		var back Event
+		if err := json.Unmarshal(out, &back); err != nil || back.OpensTurn == nil || back.Opens() != want ||
+			!strings.Contains(string(out), fmt.Sprintf(`"opens_turn":%v`, want)) {
+			t.Fatalf("an event that says %v: %s %+v %v", want, out, back, err)
+		}
 	}
 }
 

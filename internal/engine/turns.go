@@ -107,11 +107,14 @@ func (v *HistoryView) ThreadHistoryContext(ctx context.Context, id string) (*Thr
 	for i := range evs {
 		bySeq[evs[i].Seq] = i
 	}
-	// A system message opens a turn only on evidence: its own prompt
-	// ID, or an edit or a subagent's report naming it.
+	// A message says whether it opened a turn (Event.OpensTurn). One
+	// that says nothing was recorded before that field (or by an older
+	// version, or copied by one), wherever it is in the log: such a
+	// system message opens a turn only on evidence: its own prompt ID,
+	// or an edit or a subagent's report naming it.
 	opens := map[int64]bool{}
 	mark := func(seq int64) {
-		if i, ok := bySeq[seq]; ok && evs[i].Kind == EventMessage && evs[i].Role == RoleSystem {
+		if i, ok := bySeq[seq]; ok && evs[i].Kind == EventMessage && evs[i].Role == RoleSystem && evs[i].OpensTurn == nil {
 			opens[seq] = true
 		}
 	}
@@ -120,7 +123,7 @@ func (v *HistoryView) ThreadHistoryContext(ctx context.Context, id string) (*Thr
 		if ev.Kind != EventMessage {
 			continue
 		}
-		if ev.Role == RoleSystem && ev.PromptID != "" {
+		if ev.Opens() || ev.OpensTurn == nil && ev.Role == RoleSystem && ev.PromptID != "" {
 			opens[ev.Seq] = true
 		}
 		if ev.Role == RoleAgent && ev.Subagent != "" && ev.Turn > 0 {
@@ -171,8 +174,14 @@ func (v *HistoryView) ThreadHistoryContext(ctx context.Context, id string) (*Thr
 			}
 			th.Items = append(th.Items, ThreadItem{Event: ev, Unmatched: true, Hidden: hidden})
 			continue
-		case ev.Kind == EventRevert, agentSystem(ev):
-			// A reply after either can't be matched to a prompt.
+		case ev.Kind == EventRevert:
+			// A reply after it can't be matched to a prompt.
+			cur = nil
+		case agentSystem(ev) && ev.OpensTurn == nil:
+			// It doesn't say whether it opened a turn, and nothing
+			// shows it did: it may have, so a reply after it can't be
+			// matched to a prompt either. One that says it opened none
+			// ends nothing: a reply after it answers the turn before.
 			cur = nil
 		}
 		th.Items = append(th.Items, ThreadItem{Event: ev, Hidden: hidden})

@@ -120,7 +120,7 @@ func (rq *request) threadInfo(cache map[string]*threadInfo, id string) *threadIn
 }
 
 func threadTitle(title, id string) string {
-	if t := firstLine(title, 90); t != "" {
+	if t := promptTitle(title, 90); t != "" {
 		return t
 	}
 	return id
@@ -701,7 +701,7 @@ func (rq *request) runs(v *engine.HistoryView, res *engine.BlameResult, project 
 					ev := ti.events[*ed.Event]
 					r.Key = fmt.Sprintf("t/%s/%d", ed.Thread, *ed.Event)
 					r.URL, r.Panel = s.turnURL(ed.Thread, ev), true
-					if p := firstLine(ev.Text, 120); p != "" {
+					if p := promptTitle(ev.Text, 120); p != "" {
 						r.Title = p
 					}
 				case ed.Event != nil && *ed.Event != 0:
@@ -1023,6 +1023,8 @@ type turnBody struct {
 	Worktrees []worktreeEdits
 	NoEdits   bool
 	Summary   string
+	// Title names a turn whose opening isn't a person's prompt.
+	Title string
 	// Commits are the Git commits that hold the turn's edits.
 	Commits     []link
 	MoreCommits int
@@ -1033,12 +1035,12 @@ func (rq *request) turnBody(v *engine.HistoryView, th *engine.ThreadHistory, tit
 	s := rq.s
 	url := s.turnURL(th.ID, &t.Opening)
 	tb := turnBody{Thread: link{Text: title, URL: s.u("t/"+th.ID) + "#e" + strconv.FormatInt(t.Opening.Seq, 10)}, Event: t.Opening.Seq, URL: url, Hidden: t.Hidden,
-		Summary: firstLine(t.Opening.Text, 100)}
-	label := "Prompt"
-	if t.Opening.Role != engine.RoleUser {
-		label = "Notification"
-	}
-	op := s.message(&t.Opening, label, limit, url)
+		Summary: promptTitle(t.Opening.Text, 100)}
+	// A turn an agent's own prompt opened (a hand-back, a task
+	// notification) gets a title: its text starts with a frame.
+	tb.Title, _ = generatedTitle(t.Opening.Text)
+	tb.Title = firstLine(tb.Title, 200)
+	op := s.message(&t.Opening, openingLabel(t.Opening.Role, t.Opening.Text), limit, url)
 	tb.Opening = &op
 	// A revert can hide a turn's reply or a late report and leave its
 	// prompt.
@@ -1354,7 +1356,7 @@ func (rq *request) thread(id string) {
 			case ev.Role == engine.RoleAgent:
 				label = "Reply (could not be matched to a prompt)"
 			case ev.Author != "" && ev.Author != "pair-tree":
-				label = "Notification"
+				label = openingLabel(ev.Role, ev.Text)
 			}
 			m := s.message(ev, label, MaxMessage, "")
 			ti.Event = &m

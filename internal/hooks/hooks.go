@@ -888,7 +888,7 @@ func (h *handler) prompt(held *store.Locks, s *engine.Session, t *engine.Thread)
 	if err != nil {
 		return err
 	}
-	msg := engine.MessageOptions{Role: engine.RoleUser, Text: h.ev.Text, Sync: !busy, PromptID: h.ev.Turn}
+	msg := engine.MessageOptions{Role: engine.RoleUser, Text: h.ev.Text, Sync: !busy, PromptID: h.ev.Turn, OpensTurn: engine.OpensTurn(true)}
 	if note {
 		// The agent wrote it, not the person: a system message, still
 		// syncing first as the person, since no turn was open.
@@ -950,7 +950,7 @@ func (h *handler) notification(held *store.Locks, s *engine.Session, t *engine.T
 	if err != nil {
 		return err
 	}
-	if _, err = h.eng.AppendMessageHeld(h.ctx, held, t.ID, engine.MessageOptions{Role: engine.RoleSystem, Author: h.agentName(), Text: text}); err != nil {
+	if _, err = h.eng.AppendMessageHeld(h.ctx, held, t.ID, engine.MessageOptions{Role: engine.RoleSystem, Author: h.agentName(), Text: text, OpensTurn: engine.OpensTurn(false)}); err != nil {
 		return err
 	}
 	return h.taskStopped(held, s, t.ID)

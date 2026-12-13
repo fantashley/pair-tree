@@ -449,7 +449,7 @@ func (run *searchRun) messageHits(th *engine.ThreadHistory, terms []string, wrot
 			}
 			m := s.message(&t.Opening, label, 0, "")
 			add(msgHit{Label: label, Who: m.Who, When: m.When, URL: s.turnURL(th.ID, &t.Opening), Turn: t.Opening.Seq,
-				Excerpt: []seg{{Text: firstLine(t.Opening.Text, 200)}}, Hidden: t.Hidden})
+				Excerpt: []seg{{Text: promptTitle(t.Opening.Text, 200)}}, Hidden: t.Hidden})
 		}
 	}
 	if len(terms) == 0 {
@@ -487,11 +487,11 @@ func (run *searchRun) messageHits(th *engine.ThreadHistory, terms []string, wrot
 		label := "Reply"
 		switch {
 		case ev.Role == engine.RoleUser:
-			label = "Prompt"
+			label = openingLabel(ev.Role, ev.Text)
 		case ev.Role == engine.RoleAgent && ev.Subagent != "":
 			label = "Subagent report"
 		case ev.Role == engine.RoleSystem && ev.Author != "" && ev.Author != "pair-tree":
-			label = "Notification"
+			label = openingLabel(ev.Role, ev.Text)
 		case ev.Role == engine.RoleSystem:
 			label = "System"
 		}

@@ -46,6 +46,7 @@
     {{if .Hidden}}<span class="badge warn">hidden by a revert</span>{{end}}
     {{if and .URL (not .InThread)}}<a class="small" href="{{.URL}}">permalink</a>{{end}}
   </div>
+  {{if .Title}}<div class="turn-title">{{.Title}}</div>{{end}}
   {{if .Missing}}
     <p class="note">This conversation was deleted. The edits below still credit thread <code>{{.Thread.Text}}</code>, turn {{.Event}}.</p>
   {{else}}

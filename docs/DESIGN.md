@@ -947,6 +947,22 @@ revert exact: the files at any point in the conversation are known.
 * A message that opens a turn (a prompt, a notification that opens one)
   keeps the agent's ID for that prompt (`prompt_id`, Claude Code's),
   when it gives one: a subagent's later hooks name it.
+* A message an agent's integration recorded for a prompt says whether
+  a turn opened on it (`opens_turn`). `true`: the person's prompt, a
+  prompt the agent submitted itself that opens a turn (a background
+  task's notification, a subagent's hand-back: a `system` message by
+  the agent), and the prompt that hands a checkout over to a new
+  thread. `false`: a notification that opens no turn. Every other
+  event has no such field, a message appended by hand (`thread
+  append`) included, which opens no turn for the hooks; nor have the
+  events recorded before the field, which readers treat as before,
+  one by one, wherever they are in a log (see [Turns and their
+  edits](#turns-and-their-edits)): the field's absence, not an event's
+  place, says an older version wrote it. No reader is strict about an
+  event's fields, so an older version reads a log with the field and
+  ignores it; one that writes a thread's events again (a pull that
+  splits a diverged thread) drops it from the copies it writes, which
+  then read as events from before the field.
 * Each event is its own batch, except that a message whose syncs failed
   shares its batch with the `system` message that says so. Events are numbered 1, 2, 3… (`seq`) in log
   order; `EVENT` and `--messages A-B` use these numbers. A writer holds the
@@ -8231,19 +8247,43 @@ twenty recorded latest, with their subjects.
 
 A turn is opened by a `user` message, or by a `system` message the
 agent's integration recorded for a prompt of its own (a background
-task's notification). The log marks the first kind by its role; the
-second looks like any other `system` message by an agent, so the
-server counts a `system` message as an opening only on evidence: it
-has a `prompt_id`, or an edit's `event` or a subagent report's `turn`
-names it. The turn's replies are the `agent` messages (other than
-subagent reports, which go by their `turn`) after its opening and
-before the next opening, a revert, or a `system` message by an agent
-that isn't a known opening. A reply after such a message may answer it
-or the turn before, and nothing recorded says which: it is shown where
-it is in the conversation, labelled as a reply that could not be
-matched to a prompt, and belongs to no turn. (Marking openings in new events would
-remove the guess; it changes what the hooks record and what remotes
-replicate, so it isn't part of this.)
+task's notification, a subagent's hand-back). An agent's `system`
+message says whether a turn opened on it (`opens_turn`, see [Thread
+events](#thread-events)), and that settles it. One that says nothing
+was recorded before that field: it looks like any other `system`
+message by an agent, so the server counts it as an opening only on
+evidence: it has a `prompt_id`, or an edit's `event` or a subagent
+report's `turn` names it.
+
+The turn's replies are the `agent` messages (other than subagent
+reports, which go by their `turn`) after its opening and before the
+next opening or a revert. A `system` message by an agent that says it
+opened no turn (a notification the agent read without being prompted)
+ends nothing: a reply after it is the turn's before it. One that
+doesn't say, and isn't a known opening, ends the turn: a reply after
+it may answer it or the turn before, and nothing recorded says which,
+so it is shown where it is in the conversation, labelled as a reply
+that could not be matched to a prompt, and belongs to no turn. That
+goes for such a message anywhere in a log, since an older version on
+another machine may have appended it after newer events; history the
+current hooks record has none.
+
+A turn is named by its opening's first line, wherever a turn is named
+(a file's gutter, a timeline, a search result, a link). The prompts an
+agent submits itself are framed in tags, so their first line says
+nothing: a turn opened by a subagent's hand-back is named "Report from
+subagent ID: " and the first line of the report, one opened by a task
+notification "Background task finished: " (or failed, stopped,
+reported) and its summary, and where the turn is shown whole that
+title stands above the message, whose text stays as recorded. They are recognized
+by their text (`hooks.ParseHandback`, `hooks.ParseTaskNotification`),
+whatever the event's role, since history recorded before the hooks
+told them from a person's prompts holds them as `user` messages.
+Text that runs from such a prompt's opening tag to its closing one
+without being one (two blocks in one prompt), and a thread an earlier
+version titled by one's first line (the tag alone), get the title
+without the detail; any other text that starts with such a tag is a
+person's prompt, and keeps its first line.
 
 A turn's edits are the edits whose `thread` is the thread and whose
 `event` is the turn's opening event, in whatever worktree they were

@@ -117,6 +117,15 @@ type Event struct {
 	// on (Claude Code's prompt_id), when it gave one: a subagent's later
 	// hooks name it, which finds the turn that launched it.
 	PromptID string `json:"prompt_id,omitempty"`
+	// OpensTurn says whether the message opened a turn, for a message
+	// an agent's integration recorded for a prompt: true for one a turn
+	// opened on (the person's prompt, or one the agent submitted
+	// itself: a background task's notification, a subagent's
+	// hand-back), and what the agent did next answers it; false for a
+	// notification that opened none. Nil says nothing: every other
+	// event, and all those recorded before the field existed (see
+	// ThreadHistory).
+	OpensTurn *bool `json:"opens_turn,omitempty"`
 }
 
 func (e *Engine) threadPath(id, name string) (string, error) {
@@ -129,6 +138,12 @@ func (e *Engine) threadPath(id, name string) (string, error) {
 	}
 	return filepath.Join(dir, name), nil
 }
+
+// Opens reports whether the event says it opened a turn.
+func (ev *Event) Opens() bool { return ev.OpensTurn != nil && *ev.OpensTurn }
+
+// OpensTurn is a value for Event.OpensTurn and MessageOptions.OpensTurn.
+func OpensTurn(opens bool) *bool { return &opens }
 
 // Thread reads the thread with the given ID, or returns ErrNotFound.
 func (e *Engine) Thread(id string) (*Thread, error) {
@@ -892,6 +907,9 @@ type MessageOptions struct {
 	// PromptID is the agent's ID for the prompt the message opens a
 	// turn on (Event.PromptID).
 	PromptID string
+	// OpensTurn says whether the caller opens a turn on the message
+	// (Event.OpensTurn); nil records nothing.
+	OpensTurn *bool
 }
 
 // Appended is the result of AppendMessage.
@@ -1013,7 +1031,7 @@ func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, threa
 		return nil, errors.New("only an agent message is a subagent's report, naming the subagent and, if it can be told, the turn that launched it")
 	}
 	res.Event = Event{Kind: EventMessage, Role: opts.Role, Author: author, Text: opts.Text, Heads: heads,
-		Subagent: opts.Subagent, Turn: opts.Turn, Batch: opts.Batch, Model: opts.Model, PromptID: opts.PromptID}
+		Subagent: opts.Subagent, Turn: opts.Turn, Batch: opts.Batch, Model: opts.Model, PromptID: opts.PromptID, OpensTurn: opts.OpensTurn}
 	evs := []*Event{&res.Event}
 	if len(res.Failed) > 0 {
 		// In the message's batch, so the warning can't be lost.

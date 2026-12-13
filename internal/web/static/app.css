@@ -222,3 +222,4 @@ table.credited tr.k-human td.g { border-left-color: var(--human); }
 table.credited tr.k-unknown td.g { border-left-color: var(--unknown); }
 table.credited tr.k-unrecorded td.g { border-left-color: var(--warn); }
 .compare-links { margin-top: 1rem; }
+.turn-title { font-weight: 600; margin-bottom: 0.4rem; overflow-wrap: anywhere; }

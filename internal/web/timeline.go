@@ -295,7 +295,7 @@ func (rq *request) turnLink(cache map[string]*threadInfo, thread string, event i
 	l := link{Text: fmt.Sprintf("turn %d of %s", event, ti.Title), URL: rq.s.u("t/" + thread + "/turn/" + strconv.FormatInt(event, 10))}
 	if ev := ti.events[event]; ev != nil {
 		l.URL = rq.s.turnURL(thread, ev)
-		if p := firstLine(ev.Text, 120); p != "" {
+		if p := promptTitle(ev.Text, 120); p != "" {
 			l.Text = p
 		}
 	}
