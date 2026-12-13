@@ -275,7 +275,7 @@ func TestHandoverBlocked(t *testing.T) {
 	p1 := proc1
 	e.agent = &p1
 	n := len(e.events(old))
-	e.lockWait = 200 * time.Millisecond
+	e.lockWait = blockedWait
 	out, errs := e.hook(map[string]any{"hook_event_name": UserPromptSubmit, "session_id": "s2", "prompt": "blocked", "cwd": dir})
 	e.lockWait = 0
 	if out == nil || !strings.Contains(out.SystemMessage, "wasn't recorded") || !strings.Contains(errs, "wasn't recorded") {

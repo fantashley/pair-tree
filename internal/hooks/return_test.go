@@ -32,6 +32,12 @@ func finalEvent(e *env, thread string) engine.Event {
 // twoConversations records a conversation (s1, thread first) and a
 // second one (s2, by /clear in the same process, thread second) that
 // takes the checkout over. Both sessions stay as Claude Code leaves
+// blockedWait is the lock wait of a hook that a test expects to give
+// up, blocked: how long its prompt goes on trying. Each try takes its
+// locks within it, so it must be longer than that takes on a busy
+// machine (a tenth of a second wasn't, in CI's nix check).
+const blockedWait = time.Second
+
 // them: s2 holding the lease.
 func twoConversations(e *env) (first, second string) {
 	e.t.Helper()
@@ -208,7 +214,7 @@ func TestReturnBlocked(t *testing.T) {
 	if out == nil || out.HookSpecificOutput == nil || out.HookSpecificOutput.PermissionDecision != "deny" {
 		t.Fatalf("strict: %+v", out)
 	}
-	e.lockWait = 100 * time.Millisecond
+	e.lockWait = blockedWait
 	out, _ = e.prompt("s1", "blocked")
 	e.lockWait = 0
 	if out == nil || !strings.Contains(out.SystemMessage, "hands this checkout back") || !strings.Contains(out.SystemMessage, "s2") {
@@ -244,7 +250,7 @@ func TestReturnTakeoverBusy(t *testing.T) {
 	e.prompt("s2", "more")
 	e.pre("s2", "toolu_bg", "Bash")
 	e.hook(map[string]any{"hook_event_name": SessionStart, "session_id": "s1", "source": "resume"})
-	e.lockWait = 100 * time.Millisecond
+	e.lockWait = blockedWait
 	out, _ := e.prompt("s1", "back")
 	e.lockWait = 0
 	if out == nil || !strings.Contains(out.SystemMessage, "wasn't recorded") || e.owner() != second || e.session("s2").Lease == nil {
@@ -484,7 +490,7 @@ func TestReturnCodexBusy(t *testing.T) {
 	if s := e.codexSession("s1"); s.Return == nil {
 		t.Fatalf("s1 isn't returning: %+v", s)
 	}
-	e.lockWait = 100 * time.Millisecond
+	e.lockWait = blockedWait
 	out, _ := e.codexHook(map[string]any{"hook_event_name": UserPromptSubmit, "session_id": "s1", "turn_id": "t3", "prompt": "back"})
 	e.lockWait = 0
 	if !strings.Contains(out, "wasn't recorded") || e.owner() != second || e.codexSession("s2").Lease == nil || e.turn(second).Open == nil {
@@ -586,7 +592,7 @@ func TestReturnUnsettled(t *testing.T) {
 					saveWorktree(t, e, w)
 				}
 			}
-			e.lockWait = 100 * time.Millisecond
+			e.lockWait = blockedWait
 			out, _ := e.prompt("s1", "blocked")
 			e.lockWait = 0
 			if out == nil || !strings.Contains(out.SystemMessage, "hands this checkout back") {
@@ -678,7 +684,7 @@ func TestReturnPendingDetach(t *testing.T) {
 // TestReturnClosing: a capture left unfinished in either thread blocks
 // the return before anything is captured.
 func TestReturnClosing(t *testing.T) {
-	handoverRetry = 10 * time.Millisecond
+	handoverRetry = 100 * time.Millisecond
 	t.Cleanup(func() { handoverRetry = 250 * time.Millisecond })
 	e := newEnv(t)
 	first, second := twoConversations(e)
@@ -688,11 +694,11 @@ func TestReturnClosing(t *testing.T) {
 	if err := e.eng.Store().WriteJSON(path, engine.Turn{Closing: &engine.Closing{Batch: "b_closing0test"}}); err != nil {
 		t.Fatal(err)
 	}
-	e.lockWait = 100 * time.Millisecond
-	out, _ := e.prompt("s1", "blocked")
+	e.lockWait = blockedWait
+	out, errs := e.prompt("s1", "blocked")
 	e.lockWait = 0
 	if out == nil || !strings.Contains(out.SystemMessage, "being recorded") || e.owner() != second || e.session("s1").Return == nil {
-		t.Fatalf("prompt: %+v", out)
+		t.Fatalf("prompt: %+v %q", out, errs)
 	}
 }
 
