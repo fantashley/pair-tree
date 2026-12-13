@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -123,5 +124,71 @@ func TestThreadReviewCLI(t *testing.T) {
 	mustRun(t, "thread", "review", "verdict", review, "approve", "--no-note", "--author", "rev")
 	if out2, _ := mustRun(t, "thread", "show", thread); out2 != out {
 		t.Errorf("--no-note changed the reviewed thread:\n%s", out2)
+	}
+}
+
+// TestThreadReviewApplyCLI: thread review apply merges what a verdict
+// was given on, named by the reference the verdict's note carries.
+func TestThreadReviewApplyCLI(t *testing.T) {
+	gittest.Setup(t)
+	t.Setenv("USER", "someone")
+	r := repo(t)
+	out, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt := strings.TrimSpace(out)
+	dir := filepath.Join(t.TempDir(), "co")
+	mustRun(t, "worktree", "mount", wt, dir)
+	out, _ = mustRun(t, "thread", "create", "--title", "cache", "--worktree", wt)
+	thread := strings.TrimSpace(out)
+
+	out, _ = mustRun(t, "--json", "thread", "review", "start", thread, "--author", "rev")
+	var f engine.Forked
+	if err := json.Unmarshal([]byte(out), &f); err != nil || len(f.Worktrees) != 1 {
+		t.Fatalf("review start: %v\n%s", err, out)
+	}
+	review, cwt := f.Thread.ID, f.Worktrees[0].Worktree
+	mustFail(t, "no verdict to apply", "thread", "review", "apply", review)
+
+	cdir := filepath.Join(t.TempDir(), "review")
+	mustRun(t, "worktree", "mount", cwt, cdir)
+	if err := os.WriteFile(filepath.Join(cdir, "fix.txt"), []byte("suggested\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, "sync", cdir, "--author", "rev")
+	out, _ = mustRun(t, "--json", "thread", "review", "verdict", review, "request-changes", "--author", "rev", "take fix.txt")
+	var v engine.VerdictAdded
+	if err := json.Unmarshal([]byte(out), &v); err != nil || v.Note == nil {
+		t.Fatalf("verdict: %v\n%s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(cdir, "fix.txt"), []byte("suggested, then changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, "sync", cdir, "--author", "rev")
+
+	mustFail(t, "a verdict is named R#EVENT", "thread", "review", "apply", review+"#x")
+	// An event number alone names no verdict, whatever thread the
+	// environment or the folder would give.
+	t.Setenv("PAIRTREE_THREAD", review)
+	mustFail(t, "a verdict is named R#EVENT", "thread", "review", "apply", "#"+strconv.FormatInt(v.Event.Seq, 10))
+	mustFail(t, "a verdict is named R#EVENT", "thread", "review", "apply", "wt_x#3")
+	t.Setenv("PAIRTREE_THREAD", "")
+	if _, err := os.Stat(filepath.Join(dir, "fix.txt")); err == nil {
+		t.Fatal("a refused apply merged")
+	}
+	mustFail(t, "is no verdict of it", "thread", "review", "apply", review+"#1")
+	mustFail(t, "is not a review thread", "thread", "review", "apply", thread)
+	// By the reference of the note the verdict left.
+	out, errs := mustRun(t, "thread", "review", "apply", v.Note.Ref, "--author", "Ann")
+	if !strings.Contains(errs, "applying request-changes by rev ("+v.NoteRef+") to "+thread) ||
+		!strings.HasPrefix(out, "merged "+cwt+" (seq 1) into "+wt+" at seq ") || !strings.Contains(out, " fix.txt\n") {
+		t.Errorf("apply: %q %q", out, errs)
+	}
+	if data, err := os.ReadFile(filepath.Join(dir, "fix.txt")); err != nil || string(data) != "suggested\n" {
+		t.Errorf("fix.txt in the reviewed checkout: %q, %v", data, err)
+	}
+	// The last verdict, by default, as JSON; here it is the same one.
+	out, _ = mustRun(t, "--json", "thread", "review", "apply", review, "--author", "Ann")
+	var ap engine.VerdictApplied
+	if err := json.Unmarshal([]byte(out), &ap); err != nil || !ap.Merge.UpToDate || ap.Verdict.Event != v.Event.Seq || ap.Of != thread {
+		t.Errorf("apply again: %v\n%s", err, out)
 	}
 }

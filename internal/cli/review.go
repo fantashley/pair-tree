@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -32,11 +33,13 @@ Its records are notes in its conversation:
 
 A verdict also leaves a note in the reviewed thread that points at it,
 so pair-tree thread show and pair-tree blame --why show it there.
+pair-tree thread review apply merges the changes a verdict was given
+on into the reviewed thread's worktree.
 
 Pairtree writes none of a guide or a verdict and calls nothing to get
 one: a person or an agent supplies the text.`,
 	}
-	cmd.AddCommand(a.reviewStartCommand(), a.reviewGuideCommand(), a.reviewVerdictCommand(), a.reviewShowCommand())
+	cmd.AddCommand(a.reviewStartCommand(), a.reviewGuideCommand(), a.reviewVerdictCommand(), a.reviewApplyCommand(), a.reviewShowCommand())
 	return cmd
 }
 
@@ -258,6 +261,60 @@ added the verdict stands, and the command to add it later is printed.`,
 	cmd.Flags().Int64Var(&at, "at", 0, "the record of the review's worktree the verdict is on (default: its recorded head)")
 	cmd.Flags().StringVar(&opts.Author, "author", "", "who gives the verdict (default: Git's user.name)")
 	cmd.Flags().BoolVar(&opts.NoNote, "no-note", false, "leave the reviewed thread without a note of the verdict")
+	return cmd
+}
+
+func (a *app) reviewApplyCommand() *cobra.Command {
+	var opts engine.MergeOptions
+	cmd := &cobra.Command{
+		Use:   "apply [R|R#EVENT]",
+		Short: "Merge the changes a verdict was given on into the reviewed thread",
+		Long: `Merge review R's suggested changes into the worktree of the thread it
+reviews: the review's worktree at the record the verdict pinned, not at
+its head, so what is merged is what the verdict was given on, whatever
+was recorded in the review's worktree since.
+
+R#EVENT names a verdict by its event in the review thread, which is the
+reference of the note the verdict left in the reviewed thread; R alone,
+or nothing in a checkout of the review's worktree, means the review's
+last verdict.
+
+It is pair-tree worktree merge with that source: the reviewed thread's
+checkouts are synced first and get the result, conflicts are recorded
+for pair-tree resolve, and blame credits the merged lines to whoever
+wrote them in the review's worktree. The review's checkouts aren't
+synced: nothing they hold is merged. It refuses if R isn't a review, if
+the verdict isn't one of R's own, or if the reviewed thread no longer
+owns the worktree reviewed.`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			arg, event := "", int64(0)
+			if len(args) > 0 {
+				arg = args[0]
+				if id, n, ok := strings.Cut(arg, "#"); ok {
+					// A verdict named in full or not at all: no thread
+					// is guessed for an event number.
+					seq, err := strconv.ParseInt(n, 10, 64)
+					if err != nil || seq < 1 || engine.CheckThreadID(id) != nil {
+						return fmt.Errorf("%q: a verdict is named R#EVENT, as in thread_7k2m9q4x1c0p#9", args[0])
+					}
+					arg, event = id, seq
+				}
+			}
+			id, err := a.threadFor(arg, "give a review thread R, or a verdict R#EVENT")
+			if err != nil {
+				return err
+			}
+			res, err := a.eng.ApplyVerdict(cmd.Context(), id, event, opts)
+			if res == nil {
+				return err
+			}
+			a.diag("applying %s by %s (%s#%d) to %s", res.Verdict.Decision, printable(res.Verdict.Author), id, res.Verdict.Event, res.Of)
+			return a.reportMerge(res.Merge, err, res)
+		},
+	}
+	cmd.Flags().StringVar(&opts.Author, "author", "", "the person the merge is attributed to (default: Git's user.name)")
+	cmd.Flags().StringVar(&opts.Agent, "agent", "", "the agent the merge is attributed to")
 	return cmd
 }
 

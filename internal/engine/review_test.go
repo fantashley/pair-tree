@@ -625,3 +625,109 @@ func TestReviewStartUntitled(t *testing.T) {
 		t.Fatalf("the review: %+v, %v", rv, err)
 	}
 }
+
+// TestReviewApply: applying a verdict merges the review's worktree at
+// the record the verdict pinned, not at its head, into the reviewed
+// thread's worktree, and credits the lines to their writer.
+func TestReviewApply(t *testing.T) {
+	e, parent, wt, dir, f := reviewScene(t, ReviewOptions{})
+	ctx := context.Background()
+	review := f.Thread.ID
+	cwt, cdir := forkedWorktree(t, e, f)
+
+	// The reviewer suggests a change, gives a verdict on it, and goes
+	// on editing; the reviewed thread goes on too.
+	write(t, cdir, "mod.txt", "the change, said better\n", 0o644)
+	doSync(t, e, cdir, SyncOptions{Author: "rev"})
+	v1, err := e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewRequestChanges, Text: "say it better", Author: "rev"})
+	if err != nil || v1.Candidate != (StateRef{cwt, 1}) {
+		t.Fatalf("verdict: %+v, %v", v1, err)
+	}
+	write(t, cdir, "mod.txt", "a later thought\n", 0o644)
+	doSync(t, e, cdir, SyncOptions{Author: "rev"})
+	write(t, cdir, "mod.txt", "not even synced\n", 0o644)
+	write(t, dir, "other.txt", "the thread's own work\n", 0o644)
+
+	// No verdict of it: an event that is none, and another thread's.
+	if _, err := e.ApplyVerdict(ctx, review, v1.Event.Seq-1, MergeOptions{Author: "ann"}); err == nil || !strings.Contains(err.Error(), "is no verdict of it") {
+		t.Fatalf("an event that is no verdict: %v", err)
+	}
+	if _, err := e.ApplyVerdict(ctx, parent, 0, MergeOptions{Author: "ann"}); !errors.Is(err, ErrNotReview) {
+		t.Fatalf("applying a thread that is no review: %v", err)
+	}
+	ff, err := e.ForkThread(ctx, review, ForkOptions{At: &v1.Event.Seq})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyVerdict(ctx, ff.Thread.ID, v1.Event.Seq, MergeOptions{Author: "ann"}); !errors.Is(err, ErrNotReview) {
+		t.Fatalf("applying a copied verdict: %v", err)
+	}
+
+	res, err := e.ApplyVerdict(ctx, review, v1.Event.Seq, MergeOptions{Author: "ann"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := res.Merge
+	if res.Of != parent || res.Verdict.Event != v1.Event.Seq || m.Src != (StateRef{cwt, 1}) || m.Dest != wt || m.UpToDate || len(m.Conflicts) != 0 {
+		t.Fatalf("applied: %+v, merge %+v", res, m)
+	}
+	// The pinned state, with the thread's own work, on disk and
+	// recorded; nothing of the review's checkout was synced.
+	if got := read(t, dir, "mod.txt"); got != "the change, said better\n" {
+		t.Errorf("mod.txt in the reviewed checkout: %q", got)
+	}
+	if got := read(t, dir, "other.txt"); got != "the thread's own work\n" || !hasPath(t, e, wt, "other.txt") {
+		t.Errorf("other.txt: %q", got)
+	}
+	if head := lastSeq(t, e, cwt); head != 2 {
+		t.Errorf("the review's worktree is at %d: its checkout was synced", head)
+	}
+	if got := read(t, cdir, "mod.txt"); got != "not even synced\n" {
+		t.Errorf("the review's checkout: %q", got)
+	}
+	// Blame: the line is the reviewer's, written in the review.
+	bl, err := e.Blame(ctx, filepath.Join(dir, "mod.txt"), BlameOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bl.Lines) != 1 || bl.Lines[0].Edit == nil || bl.Lines[0].Edit.Worktree != cwt || bl.Lines[0].Edit.Author.Name != "rev" {
+		t.Errorf("blame: %+v", bl.Lines)
+	}
+
+	// Again: nothing to merge. The last verdict, by default: the head
+	// it was given on.
+	if res, err = e.ApplyVerdict(ctx, review, v1.Event.Seq, MergeOptions{Author: "ann"}); err != nil || !res.Merge.UpToDate {
+		t.Fatalf("applied twice: %+v, %v", res, err)
+	}
+	two := int64(2)
+	v2, err := e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewApprove, Author: "rev", At: &two, NoNote: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err = e.ApplyVerdict(ctx, review, 0, MergeOptions{Agent: "claude-code"}); err != nil || res.Verdict.Event != v2.Event.Seq || res.Merge.Src != (StateRef{cwt, 2}) {
+		t.Fatalf("the last verdict: %+v, %v", res, err)
+	}
+	if got := read(t, dir, "mod.txt"); got != "a later thought\n" {
+		t.Errorf("mod.txt after the last verdict: %q", got)
+	}
+	if _, err := e.ApplyVerdict(ctx, review, 0, MergeOptions{Author: "ann", Agent: "claude-code"}); err == nil {
+		t.Error("a merge by a person and an agent")
+	}
+
+	// The reviewed thread gave its worktree up: the verdict's changes
+	// were for that thread's files.
+	if _, _, err := e.Detach(ctx, wt, parent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyVerdict(ctx, review, 0, MergeOptions{Author: "ann"}); err == nil || !strings.Contains(err.Error(), "no longer owns") {
+		t.Fatalf("after the reviewed thread detached: %v", err)
+	}
+}
+
+// TestReviewApplyNone: a review without a verdict has nothing to apply.
+func TestReviewApplyNone(t *testing.T) {
+	e, _, _, _, f := reviewScene(t, ReviewOptions{})
+	if _, err := e.ApplyVerdict(context.Background(), f.Thread.ID, 0, MergeOptions{Author: "ann"}); err == nil || !strings.Contains(err.Error(), "no verdict to apply") {
+		t.Fatalf("without a verdict: %v", err)
+	}
+}

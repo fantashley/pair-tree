@@ -8675,15 +8675,38 @@ Pairtree names no tool it may come from.
   prints each record by its kind, a copy without a note's fields
   included. Reviews need no remote, and replicate
   as the forks and notes they are.
-* **Not built yet: applying a verdict.** `pair-tree thread review
-  apply R#EVENT` will merge the candidate, **at the record the verdict
-  pinned** and not at its head, into the reviewed thread's worktree,
-  after checking that the verdict is its thread's own and that the
-  lineage above holds; blame credits the merged lines to whoever wrote
-  them in the review thread, as a merge does. Until then `worktree
-  merge` brings a review's worktree back at its head. Inline comments
-  on lines, and reviews of a thread with several worktrees, are not
-  designed.
+* **Applying a verdict.** `pair-tree thread review apply [R|R#EVENT]`
+  brings a verdict's suggested changes into the reviewed thread: it
+  merges the candidate **at the record the verdict pinned**, not at
+  its head, into the base's worktree. `R#EVENT` is the reference of
+  the note the verdict left in the reviewed thread; R alone means the
+  review's last verdict, the one that stands. Either kind of verdict
+  can be applied: a request for changes is often the one that carries
+  them.
+
+  It is a [worktree merge](#merging-worktrees) whose source is a
+  recorded state: the same merge base, policy and conflicts, one batch
+  in the destination with a merge record naming the pinned state, and
+  the result written to the destination's checkouts. Blame credits the
+  merged lines to whoever wrote them in the review's worktree; the
+  merge and any conflict resolution keep their own authors (`--author`,
+  `--agent`). What differs from a merge of two heads: the candidate's
+  checkouts aren't synced, since nothing they hold is merged (an edit
+  the reviewer made after the verdict stays out, recorded or not), and
+  the candidate's included paths, which are its head's, aren't added
+  to the destination's. Applying the same verdict twice merges nothing
+  the second time, as merging the same state twice does.
+
+  Under the merge's locks and the review thread's it checks that the
+  thread is a review whose lineage holds, that the event is a verdict
+  of this review (a verdict copied into a fork of the review
+  authorizes nothing: the fork is no review), and that the reviewed
+  thread still owns the base's worktree: the changes were suggested
+  for that thread's files, and `worktree merge` remains for merging a
+  review's worktree anywhere else, at its head. It records nothing in
+  either conversation: the merge record is its history.
+* **Not designed.** Inline comments on lines, and reviews of a thread
+  with several worktrees.
 
 ### Turns and their edits
 
@@ -10192,5 +10215,5 @@ leases, and a revoked session trying to run a tool.
 
 Remote backends other than a folder, sharing and organizations, resolving
 a diverged remote as a fork, remote garbage collection, co-owned worktrees,
-what [Submodules](#submodules) leaves out, cloud runners, applying a review's verdict and LLM-backed
+what [Submodules](#submodules) leaves out, cloud runners and LLM-backed
 commands (`thread ask`, summaries) are tracked as roadmap issues on GitHub.

@@ -17,6 +17,12 @@ import (
 type MergeOptions struct {
 	Author string
 	Agent  string
+	// srcSeq, if set, is the record of the source to merge instead of
+	// its head (a review's verdict pins one: review.go). The source's
+	// checkouts aren't synced, since nothing of what they hold is
+	// merged, and its included paths, which are its head's, aren't
+	// added to the destination's.
+	srcSeq *int64
 }
 
 // WorktreeMerge is what a worktree merge did.
@@ -155,6 +161,9 @@ func (e *Engine) mergeHeld(ctx context.Context, held *store.Locks, src, dest str
 	syncOpts := SyncOptions{Author: opts.Author, Agent: opts.Agent, IfChanged: true}
 	// Sync every checkout first, so the merge sees what is on disk.
 	for _, w := range []*Worktree{sw, dw} {
+		if w == sw && opts.srcSeq != nil {
+			continue
+		}
 		for _, ref := range w.Checkouts {
 			if err := e.atStep("merge-sync"); err != nil {
 				return res, err
@@ -180,7 +189,12 @@ func (e *Engine) mergeHeld(ctx context.Context, held *store.Locks, src, dest str
 	if dw, err = e.mergeable(dest); err != nil {
 		return res, err
 	}
-	sh, err := e.Head(src)
+	var sh *State
+	if opts.srcSeq != nil {
+		sh, err = e.StateAtContext(ctx, src, *opts.srcSeq)
+	} else {
+		sh, err = e.Head(src)
+	}
 	if err != nil {
 		return res, err
 	}
@@ -197,7 +211,9 @@ func (e *Engine) mergeHeld(ctx context.Context, held *store.Locks, src, dest str
 		// interrupted after its append finishes when run again, even
 		// over the conflicts it made: nothing new is merged.
 		res.UpToDate = true
-		e.mergeIncluded(dw, sw, res)
+		if opts.srcSeq == nil {
+			e.mergeIncluded(dw, sw, res)
+		}
 		return res, nil
 	}
 	for _, x := range []struct {
@@ -291,7 +307,9 @@ func (e *Engine) mergeHeld(ctx context.Context, held *store.Locks, src, dest str
 	if err := e.atStep("merge-included"); err != nil {
 		return res, err
 	}
-	e.mergeIncluded(dw, sw, res)
+	if opts.srcSeq == nil {
+		e.mergeIncluded(dw, sw, res)
+	}
 	// Write the result back to dest's checkouts.
 	for _, ref := range dw.Checkouts {
 		if err := e.atStep("merge-writeback"); err != nil {

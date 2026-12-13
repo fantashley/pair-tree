@@ -2851,9 +2851,8 @@ Thread notes (#138), `internal/engine/note.go`; CLI `thread note`
 
 ## Review threads
 
-Review threads (#16, first slice: start, guide, verdict; applying a
-verdict isn't built), `internal/engine/review.go`; CLI `thread review
-start|guide|verdict|show` (`internal/cli/review.go`); DESIGN.md,
+Review threads (#16), `internal/engine/review.go`; CLI `thread review
+start|guide|verdict|apply|show` (`internal/cli/review.go`); DESIGN.md,
 "Review threads":
 
 * A review thread is a fork (`ForkOptions.review`, a `*reviewFork`):
@@ -2907,6 +2906,16 @@ start|guide|verdict|show` (`internal/cli/review.go`); DESIGN.md,
   with `mapState`, in the text and, if set, `Ref`; `review=` stays.
   `split.mapVerdictNote` maps the `R#EVENT` reference of a `review`
   note when R forked and the event is past its prefix.
+* `e.ApplyVerdict(ctx, review, event, MergeOptions)` →
+  `*VerdictApplied{Review, Of, Verdict, Merge}` (event 0: the last
+  verdict): under `mergeLocks(candidate, base worktree)` and the
+  review thread's lock it reads the review again, finds the verdict
+  among `Review.Verdicts`, checks the reviewed thread owns the base's
+  worktree, and calls `mergeHeld` with **`MergeOptions.srcSeq`
+  (unexported): the source is `StateAt(src, seq)`, its checkouts
+  aren't synced and `mergeIncluded` is skipped**. It appends no event.
+  CLI `reportMerge` (merge.go) prints a merge for `worktree merge` and
+  `thread review apply` alike.
 * CLI: `noteHead` prints a record by its kind and `isNote` takes one
   without a label for a note, `thread show` starts a review with
   `reviewLine`; `readText` (an argument or stdin through
@@ -2917,5 +2926,8 @@ start|guide|verdict|show` (`internal/cli/review.go`); DESIGN.md,
   `TestReviewVerdictCheckout` (behind, conflict work),
   `TestReviewVerdictNote` (interrupted at `review-note`, cancelled,
   a long reason, the reviewed thread gone), `TestReviewStartUntitled`,
-  `TestReviewRemoteSplit`, `TestReviewRemoteSplitOwn` (two machines);
-  `TestThreadReviewCLI`.
+  `TestReviewRemoteSplit`, `TestReviewRemoteSplitOwn` (two machines),
+  `TestReviewApply` (the pinned record, not the head; blame; twice;
+  the last verdict; a copied verdict; the reviewed thread detached),
+  `TestReviewApplyNone`; `TestThreadReviewCLI`,
+  `TestThreadReviewApplyCLI`.

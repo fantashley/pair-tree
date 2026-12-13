@@ -649,3 +649,93 @@ func (e *Engine) aheadOrBehind(ctx context.Context, checkout string, w *Worktree
 	}
 	return "", nil
 }
+
+// VerdictApplied is what ApplyVerdict did.
+type VerdictApplied struct {
+	Review string `json:"review"`
+	// Of is the reviewed thread, and Verdict the verdict applied.
+	Of      string     `json:"of"`
+	Verdict ReviewNote `json:"verdict"`
+	// Merge is the merge of the verdict's pinned state into the
+	// reviewed thread's worktree.
+	Merge *WorktreeMerge `json:"merge"`
+}
+
+// ApplyVerdict merges the changes a verdict was given on into the
+// reviewed thread's worktree: the review's worktree at the record the
+// verdict pinned, not at its head, so what is merged is what the
+// verdict's writer looked at, whatever was recorded there since. event
+// is the verdict's event in the review thread; 0 means the review's
+// last verdict, the one that stands.
+//
+// It is a worktree merge (MergeWorktrees) with a pinned source: the
+// same merge base, policy, conflicts and blame, with the merged lines
+// credited to whoever wrote them in the review's worktree. The
+// review's checkouts aren't synced, and the reviewed thread's are, as
+// any merge's destination's. Under the merge's locks and the review
+// thread's it checks that the thread is a review whose lineage holds
+// (Review), that the verdict is one of its own, and that the reviewed
+// thread still owns the worktree reviewed.
+func (e *Engine) ApplyVerdict(ctx context.Context, review string, event int64, opts MergeOptions) (*VerdictApplied, error) {
+	if opts.Author != "" && opts.Agent != "" {
+		return nil, errors.New("a merge is attributed to a person (--author) or an agent (--agent), not both")
+	}
+	// Read once for the locks, and again under them.
+	first, err := e.Review(review)
+	if err != nil {
+		return nil, err
+	}
+	src, dest := first.Candidate, first.Base.Worktree
+	var res *VerdictApplied
+	err = e.s.WithLocks(ctx, func() ([]store.LockKey, error) {
+		for _, id := range []string{src, dest} {
+			if _, err := e.Worktree(id); errors.Is(err, ErrNotFound) {
+				return nil, fmt.Errorf("review %s: worktree %s is gone", review, id)
+			} else if err != nil {
+				return nil, err
+			}
+		}
+		keys, err := e.mergeLocks(src, dest)
+		if err != nil {
+			return nil, err
+		}
+		return store.SortLockKeys(append(keys, store.ThreadLock(review))), nil
+	}, func(held *store.Locks) error {
+		rv, err := e.Review(review)
+		if err != nil {
+			return err
+		}
+		if rv.Candidate != src || rv.Base.Worktree != dest {
+			return fmt.Errorf("review %s changed while its verdict was being applied: try again", review)
+		}
+		var v *ReviewNote
+		for i := range rv.Verdicts {
+			if rv.Verdicts[i].Event == event || event == 0 {
+				v = &rv.Verdicts[i]
+			}
+		}
+		if v == nil && event == 0 {
+			return fmt.Errorf("review %s has no verdict to apply", review)
+		}
+		if v == nil {
+			return fmt.Errorf("event #%d of review %s is no verdict of it (pair-tree thread review show %s lists them)", event, review, review)
+		}
+		dw, err := e.Worktree(dest)
+		if err != nil {
+			return err
+		}
+		if dw.Owner != rv.Of.Thread {
+			return fmt.Errorf("thread %s, which review %s reviews, no longer owns worktree %s: the verdict's changes are for that thread's files (pair-tree worktree merge %s --into WORKTREE merges the review's worktree, at its head, anywhere)",
+				rv.Of.Thread, review, dest, src)
+		}
+		res = &VerdictApplied{Review: review, Of: rv.Of.Thread, Verdict: *v}
+		mo := opts
+		mo.srcSeq = &v.Candidate.Seq
+		res.Merge, err = e.mergeHeld(ctx, held, src, dest, mo)
+		return err
+	})
+	if err != nil && (res == nil || res.Merge == nil) {
+		return nil, err
+	}
+	return res, err
+}

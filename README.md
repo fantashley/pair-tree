@@ -467,6 +467,7 @@ at any point of the conversation are known.
 | `thread note [T] [--kind LABEL] [--ref REF] [TEXT]` | Record something from outside Pairtree that shaped the work (below). |
 | `thread review start [T] [--at EVENT] [--guide FILE\|-]` | Start a review of a thread: a fork with a guide and verdicts (below). |
 | `thread review guide [R] [TEXT\|-]`, `thread review verdict [R] approve\|request-changes [--at SEQ] [TEXT\|-]`, `thread review show [R]` | Add a review's change guide, give a verdict, show the review. |
+| `thread review apply [R\|R#EVENT]` | Merge the changes a verdict was given on into the reviewed thread's worktree. |
 | `thread rename`, `thread archive`, `thread unarchive` | Retitle a thread, or hide it from list and search. |
 | `thread search QUERY` | Find threads (below). |
 | `thread delete [T] [--force]` | Delete a thread and its worktrees; without `--force`, print what would go. |
@@ -507,7 +508,15 @@ request-changes recorded as thread_x2v0c1hd8r4e#9: on wt_p0m4k8s1tq7z@0, reviewi
 A verdict pins the reviewed state and the state of the review's
 worktree it was given on (`--at SEQ`, or its recorded head), and leaves
 a note in the reviewed thread that points at it. `thread review show`
-prints the guide and the verdicts.
+prints the guide and the verdicts. `thread review apply` merges the
+review's worktree into the reviewed thread's as the verdict saw it,
+leaving out whatever the reviewer recorded there afterwards:
+
+```console
+$ pair-tree thread review apply thread_x2v0c1hd8r4e#9
+merged wt_p0m4k8s1tq7z (seq 3) into wt_ddu26z81abp8 at seq 44, base wt_ddu26z81abp8 (seq 41): 1 edit
+M cache.go
+```
 
 `thread search` matches words against titles and messages, and takes
 qualifiers: `title:`, `body:`, `model:`, `repo:`, `is:archived`, `after:DATE`,

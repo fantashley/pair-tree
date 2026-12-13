@@ -309,6 +309,13 @@ to set it up.
      diff DEST --merge SRC` to preview and `worktree merge SRC --into
      DEST` to bring it back; `worktree diff REF [--since SEQ]` shows what
      a worktree changed.
+   * `"$PT" thread review start [T] --guide FILE` to have a thread's
+     work reviewed in a thread of its own (mount its worktree for
+     suggested changes), `thread review verdict R
+     approve|request-changes "…"` to record the outcome with the exact
+     states it is about, and `thread review apply R#EVENT` to merge
+     what a verdict was given on. Whatever does the reviewing supplies
+     the guide and the verdict's text.
    * jj stays the tool for commits, bookmarks and pushing.
    * `"$PT" worktree exec -- COMMAND` for a long run that must test one
      state (the race suite on the head a review approved): it runs on a

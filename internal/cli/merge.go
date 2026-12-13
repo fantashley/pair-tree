@@ -90,48 +90,7 @@ holds records nothing.`,
 				return fmt.Errorf("--into DEST is required")
 			}
 			res, err := a.eng.MergeWorktrees(cmd.Context(), args[0], into, opts)
-			if res != nil {
-				for i := range res.Synced {
-					a.reportSync(&res.Synced[i])
-				}
-				for i := range res.Written {
-					a.reportSync(&res.Written[i])
-				}
-				for _, f := range res.Failed {
-					a.diag("warning: %s", f)
-				}
-				for _, w := range res.Warnings {
-					a.diag("warning: %s", w)
-				}
-			}
-			if err != nil {
-				return err
-			}
-			if a.json {
-				if err := a.printJSON(res); err != nil {
-					return err
-				}
-			} else {
-				var b strings.Builder
-				if res.UpToDate {
-					fmt.Fprintf(&b, "%s already holds %s (seq %d): nothing to merge\n", res.Dest, res.Src.Worktree, res.Src.Seq)
-				} else {
-					fmt.Fprintf(&b, "merged %s (seq %d) into %s at seq %d, base %s: %d %s\n",
-						res.Src.Worktree, res.Src.Seq, res.Dest, res.Record, res.Base,
-						len(res.Edits), plural(len(res.Edits), "edit", "edits"))
-					for _, ed := range res.Edits {
-						fmt.Fprintf(&b, "%s %s\n", mergeMark(ed), ed.Path)
-					}
-				}
-				if _, err := io.WriteString(a.stdout, b.String()); err != nil {
-					return err
-				}
-			}
-			var made []string
-			for _, c := range res.Conflicts {
-				made = append(made, c.Path)
-			}
-			return conflictsMade(made)
+			return a.reportMerge(res, err, res)
 		},
 	}
 	cmd.Flags().StringVar(&into, "into", "", "the worktree to merge into")
@@ -152,6 +111,54 @@ func mergeMark(ed engine.Edit) string {
 		return "A"
 	}
 	return "M"
+}
+
+// reportMerge prints what a worktree merge did: its syncs and warnings,
+// then the merge and its edits (or out as JSON), and returns the
+// merge's error, or the error that says it made conflicts.
+func (a *app) reportMerge(res *engine.WorktreeMerge, err error, out any) error {
+	if res != nil {
+		for i := range res.Synced {
+			a.reportSync(&res.Synced[i])
+		}
+		for i := range res.Written {
+			a.reportSync(&res.Written[i])
+		}
+		for _, f := range res.Failed {
+			a.diag("warning: %s", f)
+		}
+		for _, w := range res.Warnings {
+			a.diag("warning: %s", w)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	if a.json {
+		if err := a.printJSON(out); err != nil {
+			return err
+		}
+	} else {
+		var b strings.Builder
+		if res.UpToDate {
+			fmt.Fprintf(&b, "%s already holds %s (seq %d): nothing to merge\n", res.Dest, res.Src.Worktree, res.Src.Seq)
+		} else {
+			fmt.Fprintf(&b, "merged %s (seq %d) into %s at seq %d, base %s: %d %s\n",
+				res.Src.Worktree, res.Src.Seq, res.Dest, res.Record, res.Base,
+				len(res.Edits), plural(len(res.Edits), "edit", "edits"))
+			for _, ed := range res.Edits {
+				fmt.Fprintf(&b, "%s %s\n", mergeMark(ed), ed.Path)
+			}
+		}
+		if _, err := io.WriteString(a.stdout, b.String()); err != nil {
+			return err
+		}
+	}
+	var made []string
+	for _, c := range res.Conflicts {
+		made = append(made, c.Path)
+	}
+	return conflictsMade(made)
 }
 
 func (a *app) threadForkCommand() *cobra.Command {
