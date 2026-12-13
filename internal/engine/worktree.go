@@ -503,6 +503,13 @@ func (e *Engine) replay(ref string, upTo int64) (*State, error) {
 }
 
 func (e *Engine) replayContext(ctx context.Context, ref string, upTo int64) (*State, error) {
+	return e.replayVisit(ctx, ref, upTo, nil)
+}
+
+// replayVisit is replayContext calling visit, if it isn't nil, with
+// the state at the start and after each record applied: the one state,
+// changed in place, which visit must not keep or change.
+func (e *Engine) replayVisit(ctx context.Context, ref string, upTo int64, visit func(*State)) (*State, error) {
 	startPath, err := e.worktreePath(ref, StartFile)
 	if err != nil {
 		return nil, err
@@ -525,6 +532,9 @@ func (e *Engine) replayContext(ctx context.Context, ref string, upTo int64) (*St
 	if st.Manifest == nil {
 		st.Manifest = Manifest{}
 	}
+	if visit != nil {
+		visit(st)
+	}
 	err = log.ReadBatches(func(b store.Batch) error {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -535,6 +545,9 @@ func (e *Engine) replayContext(ctx context.Context, ref string, upTo int64) (*St
 			}
 			if err := st.apply(raw); err != nil {
 				return fmt.Errorf("worktree %s: %w", ref, err)
+			}
+			if visit != nil {
+				visit(st)
 			}
 		}
 		st.Offset = b.End

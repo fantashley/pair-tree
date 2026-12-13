@@ -7867,11 +7867,13 @@ Every path is below `/<token>/`.
   edited a path above it (a conflict made or resolved there: a
   conflict's disk form shows its own side's files), with links to that
   edit and to the file as it last was (the state before that record).
-  The record is found by looking, not from the path's edits alone: for
-  each earlier record of the path or of a folder above it, latest
-  first, whether the state before it shows the file, sixteen states
-  at most, under the guard; past that the page says only that the
-  file isn't there. A file page's "go to the latest" says which state it
+  The record is found by looking, not from the path's edits alone: of
+  the earlier records of the path or of a folder above it, it is the
+  latest that the state before it shows the file. One replay of the
+  worktree's log, under the guard, answers for all of them, however
+  many times the path changed (a replay for each made the page of an
+  often-edited path cost as many replays as it looked at states);
+  when none does, the page says only that the file isn't there. A file page's "go to the latest" says which state it
   comes from (`was`, `wb`: the record and its batch, kept across the
   redirect to the head), and the page of a file the head no longer has
   then also links to the comparison of that state with the head.
@@ -8552,9 +8554,27 @@ The server only reads, and what it reads may be changing under it:
   limit, in the order the walk applies them and at most thirty-two
   ahead of it: a version the walk can't have (missing, or over the
   limit) fails it with that version's error, no more than those
-  thirty-two read past it. A blame holds the versions it walked
-  through until it is done; nothing bounds their total but the
-  request's time.
+  thirty-two read past it. A blame doesn't hold the versions it
+  walked through: a walk drops a version's lines once it is past it
+  (unless a version among the thirty-two ahead is the same content,
+  so a file going back and forth isn't read again each time), and
+  keeps the blame of one version in thirty-two, and of its last, for
+  a later walk of the same blame to start from (a fork's start, a
+  merge's source, an undo's target partway is then a few versions
+  from one kept). Everything a blame keeps this way is held to 64 MiB
+  (text plus 32 bytes a line, and 128 bytes a kept state): when it
+  doesn't fit, every other one kept is dropped, from the one least
+  lately kept or used (a walk that starts from a version uses it), so
+  those left are still spread over the histories walked, further
+  apart, and a later walk goes back that much further, within the
+  request's time. The two versions kept or used last always stay,
+  whatever their size: with versions so large that 64 MiB holds one, a walk
+  still leaves the version it started from beside the one it ended
+  at, so states asked for one after another, each earlier than the
+  last, don't each start from the file's first version. Only time
+  depends on what is kept. So what a blame holds while it runs grows
+  neither with the length of the file's history nor with how many of
+  its states the history refers back to.
 * The blames of states' files are kept in memory once made, so that
   going back to a long file, or opening a comparison's diffs of it,
   doesn't walk its history again: the sixteen used last, 64 MiB at

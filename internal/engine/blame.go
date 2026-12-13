@@ -197,13 +197,120 @@ type blamer struct {
 	// maxBlob, if not 0, is the largest recorded version read (blob):
 	// a history that holds a larger one is ErrTooLarge. For BlameState.
 	maxBlob int
+	// kept is the size of what memo holds (blameSize a version,
+	// memoKeyBytes a key), held within keepBudget (memoBudget) by
+	// keep; order is memo's keys, the least lately kept or used
+	// first, and refs how many of them hold each version.
+	kept, keepBudget int64
+	order            []blameKey
+	refs             map[*fileBlame]int
+	// reads counts the recorded versions read (blob), for tests.
+	reads atomic.Int64
+}
+
+// A walk through a file's versions keeps the blame of one in memoEvery
+// of them, and of the last, for a later walk to start from: a fork's
+// start, a merge's source or an undo's target partway is then a few
+// versions from one kept. Everything kept (memo) stays within
+// memoBudget bytes for the whole blame: when it doesn't fit, every
+// other key is dropped, from the one least lately kept or used (a
+// walk starting from a version uses it), so those left are still
+// spread over the histories walked, further apart, and a later walk
+// goes back that much further. The memoKeep versions kept or used last
+// always stay, whatever their size: with versions so large that the
+// budget holds one, a walk still leaves the version it started from
+// beside the one it ended at, for the next walk between them. Nothing
+// but time depends on what is kept. So what a blame holds doesn't
+// grow with the length of the history or with how many of its states
+// are asked for: the versions read ahead (prefetchWindow), those kept
+// within the budget (or memoKeep of them), and the one each walk in
+// progress is at.
+const (
+	memoEvery    = 32
+	memoBudget   = 64 << 20
+	memoKeep     = 2
+	memoKeyBytes = 128
+)
+
+// keep remembers the blame of the version at key, within the budget.
+func (b *blamer) keep(key blameKey, fb *fileBlame) {
+	if _, ok := b.memo[key]; ok {
+		b.used(key)
+		return
+	}
+	b.memo[key] = fb
+	b.order = append(b.order, key)
+	b.kept += memoKeyBytes
+	if fb != nil {
+		if b.refs[fb] == 0 {
+			b.kept += blameSize(fb)
+		}
+		b.refs[fb]++
+	}
+	for b.kept > b.keepBudget {
+		// The keys of the memoKeep versions kept or used last stay:
+		// versions, not keys, since a version may be under two (the
+		// record that wrote it and a later state asked for).
+		stay := len(b.order)
+		last := make([]*fileBlame, 0, memoKeep+1)
+		for stay > 0 {
+			if v := b.memo[b.order[stay-1]]; v != nil && !slices.Contains(last, v) {
+				if last = append(last, v); len(last) > memoKeep {
+					break
+				}
+			}
+			stay--
+		}
+		if stay == 0 {
+			break
+		}
+		// Of the others, every other one goes, from the least
+		// lately used.
+		left := b.order[:0]
+		for i, k := range b.order {
+			if i%2 == 1 || i >= stay {
+				left = append(left, k)
+				continue
+			}
+			old := b.memo[k]
+			delete(b.memo, k)
+			b.kept -= memoKeyBytes
+			if old != nil {
+				if b.refs[old]--; b.refs[old] == 0 {
+					delete(b.refs, old)
+					b.kept -= blameSize(old)
+				}
+			}
+		}
+		b.order = left
+	}
+}
+
+// used marks a kept version as used just now: the last to be dropped.
+func (b *blamer) used(key blameKey) {
+	if i := slices.Index(b.order, key); i >= 0 && i != len(b.order)-1 {
+		b.order = append(slices.Delete(b.order, i, i+1), key)
+	}
+}
+
+// blameSize is about what a blamed version holds in memory: its text,
+// and a line's header and attribution.
+func blameSize(fb *fileBlame) int64 {
+	if fb == nil {
+		return 0
+	}
+	n := int64(len(fb.lines)) * 32
+	for _, l := range fb.lines {
+		n += int64(len(l))
+	}
+	return n
 }
 
 func (e *Engine) newBlamer(ctx context.Context) *blamer {
 	return &blamer{
 		e: e, ctx: ctx,
 		logs: map[string]*worktreeLog{}, missing: map[string]bool{},
-		memo: map[blameKey]*fileBlame{}, busy: map[blameKey]bool{},
+		memo: map[blameKey]*fileBlame{}, busy: map[blameKey]bool{}, keepBudget: memoBudget, refs: map[*fileBlame]int{},
 		lines: map[string][]string{}, starts: map[[3]string]*lineOrigin{},
 		events: map[string][]Event{}, entries: map[blameKey]*Entry{},
 		rewritten: map[string][]rewriteSource{}, gitBlobs: map[string]gitBlob{},
@@ -352,6 +459,7 @@ func (b *blamer) blob(hash string) ([]byte, error) {
 	if err := b.ctx.Err(); err != nil {
 		return nil, err
 	}
+	b.reads.Add(1)
 	if b.maxBlob <= 0 {
 		return b.e.s.GetBlob(hash)
 	}
@@ -411,6 +519,7 @@ func (b *blamer) at(wt string, seq int64, path string) (*fileBlame, error) {
 	nested := b.nested > 0
 	key := blameKey{wt, seq, path, nested}
 	if fb, ok := b.memo[key]; ok {
+		b.used(key)
 		return fb, nil
 	}
 	if err := b.ctx.Err(); err != nil {
@@ -441,6 +550,7 @@ func (b *blamer) at(wt string, seq int64, path string) (*fileBlame, error) {
 		}
 		if ed.Path == cur {
 			if fb, ok := b.memo[blameKey{wt, i, cur, nested}]; ok && ed.Op != OpDelete {
+				b.used(blameKey{wt, i, cur, nested})
 				known, created = fb, true
 				break
 			}
@@ -489,23 +599,45 @@ func (b *blamer) at(wt string, seq int64, path string) (*fileBlame, error) {
 		fb = &fileBlame{}
 	}
 	// chain is newest first and applied oldest first: the versions are
-	// read ahead a window of the walk at a time, in that order.
+	// read ahead a window of the walk at a time, in that order. need
+	// counts, by hash, the versions of the window not applied yet.
 	var ahead []int64
+	need := map[string]int{}
 	for j := len(chain) - 1; j >= 0; j-- {
-		if n := len(chain) - 1 - j; len(chain) >= prefetchMin && n%prefetchWindow == 0 {
+		n := len(chain) - 1 - j
+		if n%prefetchWindow == 0 {
 			ahead = ahead[:0]
+			clear(need)
 			for k := j; k >= 0 && k > j-prefetchWindow; k-- {
 				ahead = append(ahead, chain[k])
+				ed := lg.recs[chain[k]-1].edit
+				if f := fileOf(ed.Path, ed.After); f != nil {
+					need[f.Hash]++
+				}
 			}
-			b.prefetch(lg, ahead)
+			if len(chain) >= prefetchMin {
+				b.prefetch(lg, ahead)
+			}
 		}
+		ed := lg.recs[chain[j]-1].edit
+		if f := fileOf(ed.Path, ed.After); f != nil {
+			need[f.Hash]--
+		}
+		prev := fb
 		if fb, err = b.apply(lg, chain[j], fb); err != nil {
 			return nil, err
 		}
-		ed := lg.recs[chain[j]-1].edit
-		b.memo[blameKey{wt, chain[j], ed.Path, nested}] = fb
+		// The walk is past the version before: its lines aren't held
+		// for it, unless a version of the window is the same content
+		// (content reads them again if another walk comes by).
+		if prev != nil && prev.hash != "" && (fb == nil || fb.hash != prev.hash) && need[prev.hash] <= 0 {
+			delete(b.lines, prev.hash)
+		}
+		if j == 0 || n%memoEvery == memoEvery-1 {
+			b.keep(blameKey{wt, chain[j], ed.Path, nested}, fb)
+		}
 	}
-	b.memo[key] = fb
+	b.keep(key, fb)
 	return fb, nil
 }
 

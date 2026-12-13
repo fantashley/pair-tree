@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/fantashley/pair-tree/internal/difftext"
@@ -28,6 +29,61 @@ func (e *Engine) StateFilesContext(ctx context.Context, ref StateRef) (Manifest,
 	}
 	files, owned := diskFiles(st.Manifest)
 	return files, owned, nil
+}
+
+// StateShows says, for each of seqs (record numbers of the worktree, in
+// ascending order), whether the state after that record shows a file
+// at path, as StateFiles would list it (a conflict's disk form
+// included), from one replay of the log up to the last of them. It
+// fails if the log has fewer records.
+func (e *Engine) StateShows(ctx context.Context, wt, path string, seqs []int64) ([]bool, error) {
+	out := make([]bool, len(seqs))
+	if len(seqs) == 0 {
+		return out, nil
+	}
+	if !slices.IsSorted(seqs) || seqs[0] < 0 {
+		return nil, fmt.Errorf("worktree %s: records %v aren't in ascending order", wt, seqs)
+	}
+	next := 0
+	last := seqs[len(seqs)-1]
+	st, err := e.replayVisit(ctx, wt, last, func(st *State) {
+		for ; next < len(seqs) && seqs[next] == st.Seq; next++ {
+			if next > 0 && seqs[next-1] == st.Seq {
+				out[next] = out[next-1]
+				continue
+			}
+			out[next] = shows(st.Manifest, path)
+		}
+	})
+	if err != nil {
+		return nil, err
+	}
+	if st.Seq != last {
+		return nil, fmt.Errorf("worktree %s has no record %d: its head is %d", wt, last, st.Seq)
+	}
+	return out, nil
+}
+
+// shows reports whether diskFiles(m) has path, without making it: an
+// entry there that isn't a conflict, or the disk form of the conflict
+// at or above it (a conflict's disk form is at its path or below).
+func shows(m Manifest, path string) bool {
+	for a := path; a != ""; a = parentPath(a) {
+		ent, ok := m[a]
+		if !ok {
+			continue
+		}
+		if ent.Type != TypeConflict {
+			if a == path {
+				return true
+			}
+			continue
+		}
+		if _, ok := DiskForm(a, ent).Files[path]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // BlameState attributes each line of the file at path in the worktree's

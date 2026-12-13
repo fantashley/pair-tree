@@ -1033,7 +1033,9 @@ unless something pulled needs its worktree. An interrupted manual pull
 blocks every other command until a pull from the same remote finishes it
 (`pair-tree remote pull NAME`; a pull from another remote refuses, naming
 the remote to pull). An interrupted automatic pull is finished by the
-next command, whichever it is.
+next command that takes PairDB's locks (a sync, a hook, a push or pull),
+whichever remote it names; a command that only reads, or a `--dry-run`,
+leaves it.
 
 A pull downloads into a staging folder in PairDB, checking each object as
 it arrives, and never holds file contents in memory, so a large pull

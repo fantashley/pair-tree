@@ -410,11 +410,12 @@ func TestBlamePrefetchWindow(t *testing.T) {
 		doSync(t, e, dir, SyncOptions{Agent: "claude-code"})
 	}
 	head := lastSeq(t, e, wt)
-	// Whole: every version read, the lines credited.
+	// Whole: the lines credited, and the lines of no version the walk
+	// has passed still held.
 	b := e.newBlamer(ctx)
 	fb, err := b.at(wt, head, "f.txt")
-	if err != nil || len(fb.lines) != versions+1 || len(b.lines) != versions+1 {
-		t.Fatalf("the whole history: %v, %d versions read", err, len(b.lines))
+	if err != nil || len(fb.lines) != versions+1 || len(b.lines) != 1 {
+		t.Fatalf("the whole history: %v, %d versions' lines held", err, len(b.lines))
 	}
 	for i, a := range fb.attrs[1:] {
 		if a.o.edit == nil || a.o.edit.Seq != int64(i)+1 {

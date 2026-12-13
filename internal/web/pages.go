@@ -680,10 +680,6 @@ func (rq *request) file(wt string) {
 // errNoFile is a state without the file asked for.
 var errNoFile = errors.New("the state has no such file")
 
-// goneChecks is how many earlier states a "not found" page looks at
-// to say what became of a file.
-const goneChecks = 16
-
 // noFile is the page for a path the state doesn't have. When the
 // worktree showed a file there before, it says which record took it
 // away (a delete, a rename away, or an edit of a path above it: a
@@ -696,11 +692,10 @@ const goneChecks = 16
 // What a state shows isn't in its path's edits alone (a conflict's
 // disk form shows its own side's subtree; the other side's files,
 // kept apart, are no state's files), so the record is found by
-// looking: for each
-// record before the state that may bear on the path, latest first,
-// whether the state before it shows the file. goneChecks states are
-// looked at, at most; past that the page says only that the file
-// isn't there.
+// looking: of the records before the state that may bear on the path,
+// the latest that the state before it shows the file. One replay of
+// the worktree's log answers for all of them (engine.StateShows),
+// however many times the path changed.
 func (rq *request) noFile(v *engine.HistoryView, wt string, seq int64, p string) {
 	s := rq.s
 	text := fmt.Sprintf("%s has no file %s at record %d.", wt, p, seq)
@@ -713,24 +708,27 @@ func (rq *request) noFile(v *engine.HistoryView, wt string, seq int64, p string)
 	var gone *engine.Edit
 	var at int64
 	err := rq.withGuard(func() error {
-		checks := 0
-		for i := seq; i >= 1 && checks < goneChecks; i-- {
-			if (seq-i)%4096 == 0 && rq.ctx.Err() != nil {
+		// The records that bear on the path, and the states before
+		// them, oldest first.
+		var bearing, before []int64
+		for i := int64(1); i <= seq; i++ {
+			if i%4096 == 0 && rq.ctx.Err() != nil {
 				return rq.ctx.Err()
 			}
 			rec, _ := v.Record(wt, i)
-			ed := rec.Edit
-			if ed == nil || (!bears(ed.Path) && !bears(ed.From)) {
-				continue
+			if ed := rec.Edit; ed != nil && (bears(ed.Path) || bears(ed.From)) {
+				bearing, before = append(bearing, i), append(before, i-1)
 			}
-			checks++
-			files, _, err := s.eng.StateFilesContext(rq.ctx, engine.StateRef{Worktree: wt, Seq: i - 1})
-			if err != nil {
-				return err
-			}
-			if _, ok := files[p]; ok {
-				gone, at = ed, i
-				return nil
+		}
+		shown, err := s.eng.StateShows(rq.ctx, wt, p, before)
+		if err != nil {
+			return err
+		}
+		for k := len(bearing) - 1; k >= 0; k-- {
+			if shown[k] {
+				rec, _ := v.Record(wt, bearing[k])
+				gone, at = rec.Edit, bearing[k]
+				break
 			}
 		}
 		return nil

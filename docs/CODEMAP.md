@@ -2652,7 +2652,20 @@ DESIGN.md, "Browsing the history":
   versions of the walk, in its order, up to `prefetchWorkers` (8) at
   a time into `b.lines`, for a chain of `prefetchMin` (8) or more,
   reporting nothing (`content` fails as before); `fileOf(path,
-  ent)`. `difftext.Diff` numbers only the
+  ent)`. **`b.memo` is a cache, written only by `blamer.keep(key, fb)`**:
+  a walk (`blamer.at`) keeps its last version and one in `memoEvery`
+  (32) on the way, all within `memoBudget` (64 MiB by the engine's
+  `blameSize`; plus `memoKeyBytes` a key; `b.kept`, `b.keepBudget`,
+  `b.order`, `b.refs`); past it `keep` drops every other key, least
+  lately kept or used first (`b.used`: a memo hit, a walk's start),
+  never the keys of the last `memoKeep` (2) distinct versions,
+  whatever their size. A walk deletes a passed version's `b.lines` unless its
+  window still needs that hash (`need`). `at`'s walk back stops at
+  any kept version, so nothing may rely on a record of a chain being
+  in `b.memo`, or on one edit having one `*lineOrigin` (a start's
+  does: `b.starts`). `b.reads` counts versions read, for tests (#135;
+  `TestBlameKeepsFewVersions`, `TestBlameKeepsWhereItStarted`,
+  `TestBlameSameContentAgain`). `difftext.Diff` numbers only the
   lines between the common start and end of the two files (the
   others on demand, for `slideRuns`, which takes a `line(i)`
   function), and `store.getBlob` starts its buffer from the stored
@@ -2675,10 +2688,12 @@ DESIGN.md, "Browsing the history":
   source's when its type and hash are (not `Equal`: the mode may be
   the destination's).
   `rq.noFile(v, wt, seq, path)` is the page for a path a state lacks
-  (`errNoFile`): for each earlier record of the path or a folder
-  above it, latest first, `StateFilesContext` of the state before it
-  (`goneChecks` 16 at most, under `rq.withGuard`), the first that
-  shows the file naming the record that took it away, with links; `was` / `wb` (set by a
+  (`errNoFile`): of the earlier records of the path or a folder
+  above it, the latest whose state before shows the file names the
+  record that took it away, with links; one
+  `Engine.StateShows(ctx, wt, path, seqs)` answers for all of them
+  from one replay (`replayVisit`; `shows(m, path)` is
+  `diskFiles(m)[path]` without making it), under `rq.withGuard`; `was` / `wb` (set by a
   file page's `stateInfo.LatestURL`, kept by `rq.state`'s redirect)
   add the comparison. Not done, with reasons in #134: keeping merge
   previews (one costs 0.14 s on real data), a total bound on a

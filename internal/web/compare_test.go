@@ -791,11 +791,11 @@ func TestMergeCreditExact(t *testing.T) {
 	}
 	// A file that came and went many times: the last record that
 	// took it away is the one named. A path below it was never a
-	// file: every one of those records bears on it, only so many
-	// states are looked at, and the page says no more.
+	// file: every one of those records bears on it, none of their
+	// states shows it, and the page says no more.
 	sc.repo.Write("flip.txt", "x\n", 0o644)
 	sc.sync("Ashley")
-	for range goneChecks + 1 {
+	for range 17 {
 		if err := os.Remove(sc.repo.Path("flip.txt")); err != nil {
 			t.Fatal(err)
 		}
@@ -814,5 +814,27 @@ func TestMergeCreditExact(t *testing.T) {
 	status, gone = sc.get(sc.srv.u("w/"+sc.wt+"/file", "path", "flip.txt/below", "seq", strconv.FormatInt(head(), 10)))
 	if status != http.StatusNotFound || !strings.Contains(gone, "has no file flip.txt/below") || strings.Contains(gone, "It was") {
 		t.Errorf("a path never there, below one often changed: %d\n%s", status, gone)
+	}
+	// A file deleted long ago, with many records bearing on its path
+	// since (a file at its folder's path, coming and going): the
+	// delete is still the record named, however many there were.
+	sc.repo.Write("anc/f", "x\n", 0o644)
+	sc.sync("Ashley")
+	if err := os.RemoveAll(sc.repo.Path("anc")); err != nil {
+		t.Fatal(err)
+	}
+	sc.sync("Ashley")
+	deleted := head()
+	for range 40 {
+		sc.repo.Write("anc", "a file\n", 0o644)
+		sc.sync("Ashley")
+		if err := os.Remove(sc.repo.Path("anc")); err != nil {
+			t.Fatal(err)
+		}
+		sc.sync("Ashley")
+	}
+	status, gone = sc.get(sc.srv.u("w/"+sc.wt+"/file", "path", "anc/f", "seq", strconv.FormatInt(head(), 10)))
+	if status != http.StatusNotFound || !strings.Contains(gone, fmt.Sprintf("It was deleted at record %d.", deleted)) {
+		t.Errorf("a file deleted many bearing records ago: %d\n%s", status, gone)
 	}
 }

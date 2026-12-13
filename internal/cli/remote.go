@@ -727,7 +727,9 @@ shows that join and stops.
 An interrupted manual pull, or apply, blocks every other command until a
 pull from the same remote finishes it: a pull from another remote
 refuses, naming the remote to pull. An interrupted automatic pull is
-finished by the next command, whichever it is.
+finished by the next command that takes PairDB's locks (a sync, a hook,
+a push or pull), whichever remote it names; a command that only reads,
+or a --dry-run, leaves it.
 
 Objects are downloaded --jobs at a time (16 by default).`,
 		Args: cobra.ArbitraryArgs,
