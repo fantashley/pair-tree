@@ -4510,10 +4510,22 @@ watch, gc, blame, diff, push) refuses with "an interrupted remote pull: run
 pull's journal is finished instead by whatever meets it while taking
 its locks holding no other ([Automatic push and
 pull](#automatic-push-and-pull)). The next `remote
-pull`, whichever remote it names, finishes it first, holding the guard
-exclusive, and holding the lock of the remote the journal names (if the
-journal names another remote once the locks are held, it lets them go and
-starts again). A journal whose receipt is already saved (its generation
+pull` from the remote the journal names finishes it first, holding the
+guard exclusive and that remote's lock. A pull from any other remote
+refuses, naming the remote to pull ("an interrupted pull from X must be
+finished first: run `pair-tree remote pull X`"): a pull asked of one
+remote, a restricted one above all, never applies what another remote's
+pull planned, an `--apply-deletes` included. Whose journal it is is
+decided under those locks, so a pull another process starts meanwhile
+is never finished by mistake; an automatic pull's journal of another
+remote is finished, as every command does. The same holds for the
+[join](#publishing-a-join) a pull started applying: only a pull from
+the remote whose join it is, or `pair-tree project join`, finishes it,
+and that too is decided under the join's locks, whichever projects the
+pull is about to join (another remote's pull may have started a join of
+the same two since the pull looked).
+With several remotes and none named, `remote pull` says which remote's
+pull is waiting. A journal whose receipt is already saved (its generation
 and digest, or a later one) was applied whole, and a crash undid its
 removal: it is removed (after fsyncing the receipt's folder), not
 applied again over later writes; recovery compares the journal with the
@@ -6852,8 +6864,10 @@ only where the pull may write:
   worktrees and its alias log with the history of both. One project.
 
 A crash between the join here and the pull leaves a finished (or
-resumable: `project join`, or the next manual pull, which finishes a
-join a pull started before anything else) local join and a pull to
+resumable: `project join`, or the next manual pull from the same
+remote, which finishes a join its own remote's pull started before
+anything else; a pull from another remote refuses, naming that remote)
+local join and a pull to
 run again; a pull's own journal is finished before either. Until then
 the join's journal stops every other command, as any join's does.
 

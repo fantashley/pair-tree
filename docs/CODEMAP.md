@@ -1483,9 +1483,17 @@ DESIGN.md, "Remotes":
   (steps `remote-pull-blobs`, `-journal`, `-append`, `-docs`,
   `-receipt`, `-clear`). **While the journal exists every guard taker
   fails with `store.ErrPullPending`** (hooks deny tools with the
-  advice); `RemotePull` recovers it first (`recoverPull`,
+  advice); `RemotePull` recovers it first (`recoverPull(ctx, name)`,
   `LockExclusive(ctx, true)`, under the journal's remote's lock; a
-  journal whose receipt is saved is dropped, not reapplied). Download
+  journal whose receipt is saved is dropped, not reapplied). **A manual
+  pull finishes only its own remote's journal** (and an automatic
+  pull's, any remote's): another remote's refuses with
+  `*PullPendingError{Remote}` (it `Is` `store.ErrPullPending`), decided
+  again under the locks in `recoverPullFrom`; likewise the join a pull
+  started (`*JoinPendingError`, `ProjectJoinOptions{Remote}` with no
+  projects, checked in `joinHistory`). `PendingPull` names the
+  journal's remote (the CLI's nameless pull and the hooks' advice use
+  it; #132). Download
   rounds don't count against the retry limit; `planPull` also lists
   blobs found here (`kept`), fsynced with `BlobBatch.Keep`. `findProject` fills a pulled project's
   identity (pulled with no root) at the first create.

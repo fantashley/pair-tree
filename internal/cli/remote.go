@@ -724,8 +724,10 @@ where project join would (a remote limited to one of the two, automatic
 push and pull set up for one only), saying what to change. --dry-run
 shows that join and stops.
 
-An interrupted pull, or apply, blocks every other command until pull
-finishes it.
+An interrupted manual pull, or apply, blocks every other command until a
+pull from the same remote finishes it: a pull from another remote
+refuses, naming the remote to pull. An interrupted automatic pull is
+finished by the next command, whichever it is.
 
 Objects are downloaded --jobs at a time (16 by default).`,
 		Args: cobra.ArbitraryArgs,
@@ -738,6 +740,11 @@ Objects are downloaded --jobs at a time (16 by default).`,
 			}
 			name, err := a.eng.RemoteName(optName(args))
 			if err != nil {
+				// With several remotes, say which one's interrupted
+				// pull the advice to run remote pull meant.
+				if p, perr := a.eng.PendingPull(); perr == nil && p != "" {
+					return fmt.Errorf("%w (an interrupted pull from %s is waiting: pair-tree remote pull %s)", err, p, p)
+				}
 				return err
 			}
 			res, err := a.eng.RemotePull(cmd.Context(), name, opts)

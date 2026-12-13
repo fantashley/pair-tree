@@ -163,6 +163,10 @@ type ProjectJoinOptions struct {
 	// dropped project whatever the two identities say, and either
 	// project may be missing here (docs/DESIGN.md, "Publishing a
 	// join", Applying a published join here).
+	// An interrupted join is then finished only if a pull from that
+	// remote started it, with A and B given or empty: any other
+	// refuses (a *JoinPendingError naming its remote, or
+	// store.ErrJoinPending for one project join started).
 	Remote string
 	DryRun bool
 	// view is a dry run's evidence for Remote: the state just read. A
@@ -419,6 +423,15 @@ func (e *Engine) joinHistory(ctx context.Context, ex *store.Locks, opts ProjectJ
 	switch {
 	case j == nil && opts.A == "":
 		return nil, false, ErrNoJoin
+	case j != nil && opts.Remote != "" && j.Remote != opts.Remote:
+		// A pull finishes only the join a pull from its own remote
+		// started, whichever projects it asks for: this journal is
+		// another remote's pull's, or project join's (written since
+		// the pull looked, perhaps for the same two projects).
+		if j.Remote == "" {
+			return nil, false, fmt.Errorf("%w: the join of %s into %s", store.ErrJoinPending, j.Dropped, j.Survivor)
+		}
+		return nil, false, &JoinPendingError{Remote: j.Remote, Dropped: j.Dropped, Survivor: j.Survivor}
 	case j != nil && opts.A != "" && !(opts.A == j.Dropped && opts.B == j.Survivor || opts.A == j.Survivor && opts.B == j.Dropped):
 		return nil, false, fmt.Errorf("%w: the join of %s into %s (run pair-tree project join with no arguments)", store.ErrJoinPending, j.Dropped, j.Survivor)
 	case j != nil && opts.DryRun:

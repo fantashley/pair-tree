@@ -240,7 +240,13 @@ func (ad *Adapter) handle(ctx context.Context, eng *engine.Engine, ev *Event, op
 	if errors.Is(err, store.ErrPullPending) {
 		// Nothing can be recorded until the pull is finished, and
 		// nothing must change unrecorded: see docs/DESIGN.md, "Pull".
-		msg := "Pairtree: an interrupted `pair-tree remote pull` must be finished before anything can be recorded: ask the person to run `pair-tree remote pull` in a terminal."
+		// A pull from the journal's remote finishes it; one from
+		// another remote refuses.
+		cmd := "pair-tree remote pull"
+		if name, perr := h.eng.PendingPull(); perr == nil && name != "" {
+			cmd += " " + name
+		}
+		msg := "Pairtree: an interrupted `pair-tree remote pull` must be finished before anything can be recorded: ask the person to run `" + cmd + "` in a terminal."
 		if ev.Event == EventToolStart {
 			h.res.Deny = msg
 		} else {

@@ -346,12 +346,24 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 		// A join an earlier pull started applying is finished first.
 		if j, err := e.readJoinJournal(); err != nil {
 			return nil, err
+		} else if j != nil && j.Remote != "" && j.Remote != name {
+			// Another remote's pull started it: only a pull from that
+			// remote, or project join, finishes it.
+			return nil, &JoinPendingError{Remote: j.Remote, Dropped: j.Dropped, Survivor: j.Survivor}
 		} else if j != nil && j.Remote != "" {
-			done, err := e.JoinProjects(ctx, ProjectJoinOptions{})
-			if err != nil {
+			// Checked again under the join's locks.
+			done, err := e.JoinProjects(ctx, ProjectJoinOptions{Remote: name})
+			var other *JoinPendingError
+			switch {
+			case errors.As(err, &other):
+				return nil, err
+			case errors.Is(err, ErrNoJoin):
+				// Finished by another process meanwhile.
+			case err != nil:
 				return nil, fmt.Errorf("finishing the join of %s into %s that a pull from %s started: %w", j.Dropped, j.Survivor, j.Remote, err)
+			default:
+				joined = append(joined, done)
 			}
-			joined = append(joined, done)
 			// What the selection named may lead elsewhere now.
 			if err := resolveSel(); err != nil {
 				return nil, err
@@ -418,7 +430,7 @@ func (e *Engine) remotePull(ctx context.Context, name string, opts PullOptions) 
 			return nil, err
 		}
 	} else if !opts.DryRun {
-		recovered, err := e.recoverPull(ctx)
+		recovered, err := e.recoverPull(ctx, name)
 		if err != nil {
 			return nil, err
 		}
@@ -784,20 +796,71 @@ func (e *Engine) pullHeld(ctx context.Context, ex *store.Locks, name string, nv 
 	return true, e.applyPull(ctx, plan.journal)
 }
 
-// recoverPull finishes an interrupted pull from its journal, and returns
-// the remote it was from ("" if there was none).
-func (e *Engine) recoverPull(ctx context.Context) (string, error) {
+// PullPendingError is a manual pull's refusal to finish the interrupted
+// pull of another remote: it is store.ErrPullPending, naming the remote
+// whose pull finishes it.
+type PullPendingError struct {
+	Remote string
+}
+
+func (p *PullPendingError) Error() string {
+	return fmt.Sprintf("an interrupted pull from %s must be finished first: run pair-tree remote pull %s", p.Remote, p.Remote)
+}
+
+// Is makes it match store.ErrPullPending.
+func (p *PullPendingError) Is(target error) bool { return target == store.ErrPullPending }
+
+// JoinPendingError is a manual pull's refusal to finish the project
+// join that a pull from another remote started: it is
+// store.ErrJoinPending, naming that remote.
+type JoinPendingError struct {
+	Remote, Dropped, Survivor string
+}
+
+func (p *JoinPendingError) Error() string {
+	return fmt.Sprintf("the join of %s into %s that a pull from %s started must be finished first: run pair-tree remote pull %s, or pair-tree project join", p.Dropped, p.Survivor, p.Remote, p.Remote)
+}
+
+// Is makes it match store.ErrJoinPending.
+func (p *JoinPendingError) Is(target error) bool { return target == store.ErrJoinPending }
+
+// PendingPull returns the remote an interrupted pull's journal names,
+// or "".
+func (e *Engine) PendingPull() (string, error) {
+	j, err := e.readJournal()
+	if err != nil || j == nil {
+		return "", err
+	}
+	return j.Remote, nil
+}
+
+// recoverPull finishes, for a manual pull from name, an interrupted
+// pull from its journal, and returns the remote it was from ("" if
+// there was none). It finishes name's own journal and an automatic
+// pull's (which every command finishes); a manual pull's journal of
+// another remote it leaves, refusing with a *PullPendingError. Both are
+// decided again under the recovery's locks.
+func (e *Engine) recoverPull(ctx context.Context, name string) (string, error) {
 	for {
 		j, err := e.readJournal()
 		if err != nil || j == nil {
 			return "", err
 		}
-		done, err := e.recoverPullFrom(ctx, j.Remote, false)
+		if j.Remote != name && !j.Auto {
+			return "", &PullPendingError{Remote: j.Remote}
+		}
+		// Another remote's journal is finished only while it is still
+		// an automatic one.
+		done, err := e.recoverPullFrom(ctx, j.Remote, j.Remote != name)
+		if errors.Is(err, store.ErrPullPending) {
+			// A manual pull replaced the automatic journal meanwhile.
+			return "", &PullPendingError{Remote: j.Remote}
+		}
 		if err != nil || done {
 			return j.Remote, err
 		}
 		// The journal named another remote by the time the locks were
-		// held: start again with its lock.
+		// held: start again.
 	}
 }
 
