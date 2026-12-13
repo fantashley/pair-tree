@@ -74,7 +74,9 @@ func newNote(ctx context.Context, opts NoteOptions) (*MessageOptions, error) {
 	}
 	author := strings.TrimSpace(opts.Author)
 	if author == "" {
-		author = defaultUserName(ctx)
+		if author = defaultUserName(ctx); author == "" {
+			return nil, errors.New("a note has an author: name one (--author), since Git's user.name and $USER are not set")
+		}
 	}
 	ref := strings.TrimSpace(opts.Ref)
 	// The message's text says everything, the label and the reference

@@ -7,12 +7,16 @@ import (
 
 	"github.com/fantashley/pair-tree/internal/engine"
 	"github.com/fantashley/pair-tree/internal/gittest"
+	"github.com/fantashley/pair-tree/internal/gitx"
 )
 
 // TestThreadNoteCLI: thread note records a note, and thread show has
 // it in every format.
 func TestThreadNoteCLI(t *testing.T) {
 	gittest.Setup(t)
+	// Where a note's author comes from when none is named and Git has
+	// no user.name: not every environment sets it (a build sandbox).
+	t.Setenv("USER", "someone")
 	r := repo(t)
 	out, _ := mustRun(t, "worktree", "create", r.Dir)
 	wt := strings.TrimSpace(out)
@@ -33,6 +37,13 @@ func TestThreadNoteCLI(t *testing.T) {
 		!strings.HasSuffix(ev.Text, "\n> a decision made in a call") || ev.Author == "" || ev.Ref != "" {
 		t.Errorf("a note from stdin: exit %d %q %q %v", code, out, errs, err)
 	}
+	// With no author to be found, the note is refused, saying how to
+	// name one.
+	t.Setenv("USER", "")
+	if _, ok, _ := gitx.UserConfig(t.Context(), "user.name"); !ok {
+		mustFail(t, "name one (--author)", "thread", "note", thread, "nobody's")
+	}
+	t.Setenv("USER", "someone")
 	// A reference alone needs no text, and stdin isn't read for one.
 	mustRun(t, "thread", "note", thread, "--kind", "ticket", "--ref", "TICKET-7", "--author", "Ann")
 	mustFail(t, "a text, a reference or both", "thread", "note", thread, "--kind", "ci", " ")
