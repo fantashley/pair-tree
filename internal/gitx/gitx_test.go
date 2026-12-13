@@ -364,7 +364,9 @@ func TestReadOnlyRunsNoVerifier(t *testing.T) {
 	ctx := context.Background()
 	mark := filepath.Join(t.TempDir(), "verified")
 	gpg := filepath.Join(t.TempDir(), "gpg")
-	script := "#!/bin/sh\ncase \"$*\" in *--verify*) : > '" + mark + "'; echo '[GNUPG:] GOODSIG 0 t'; exit 0;; esac\n" +
+	// It reads what Git writes to it before answering: Git fails a
+	// commit whose signer closed the pipe first.
+	script := "#!/bin/sh\ncat >/dev/null\ncase \"$*\" in *--verify*) : > '" + mark + "'; echo '[GNUPG:] GOODSIG 0 t'; exit 0;; esac\n" +
 		"echo '[GNUPG:] SIG_CREATED D 1 8 00 0 9 0' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nabc\\n-----END PGP SIGNATURE-----\\n'\n"
 	if err := os.WriteFile(gpg, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
