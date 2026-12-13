@@ -465,6 +465,8 @@ at any point of the conversation are known.
 | `thread show [T] [--format transcript\|messages\|prose\|json] [--messages A-B] [--all]` | Show the conversation; `--all` includes events a revert hid. |
 | `thread append [T] --role user\|agent [TEXT]` | Add a message (a `user` message syncs first). |
 | `thread note [T] [--kind LABEL] [--ref REF] [TEXT]` | Record something from outside Pairtree that shaped the work (below). |
+| `thread review start [T] [--at EVENT] [--guide FILE\|-]` | Start a review of a thread: a fork with a guide and verdicts (below). |
+| `thread review guide [R] [TEXT\|-]`, `thread review verdict [R] approve\|request-changes [--at SEQ] [TEXT\|-]`, `thread review show [R]` | Add a review's change guide, give a verdict, show the review. |
 | `thread rename`, `thread archive`, `thread unarchive` | Retitle a thread, or hide it from list and search. |
 | `thread search QUERY` | Find threads (below). |
 | `thread delete [T] [--force]` | Delete a thread and its worktrees; without `--force`, print what would go. |
@@ -487,6 +489,25 @@ knows no review tool, CI system or tracker, and gives a note no meaning.
 It shows in `thread show`, on the web UI's conversation page, and under
 `blame --why` for the lines the turn wrote after it; `thread search`
 finds its text.
+
+`thread review` reviews a thread's work in a thread of its own: a fork
+whose worktree holds the reviewed files, where the reviewer's suggested
+changes are recorded like any edits. A person or an agent writes the
+guide and the verdicts; Pairtree records them with the exact states
+they are about.
+
+```console
+$ pair-tree thread review start --guide guide.md
+reviewing thread_qtbp5xngbksg at #6 as thread_x2v0c1hd8r4e: wt_ddu26z81abp8 at record 41, forked as wt_p0m4k8s1tq7z
+thread_x2v0c1hd8r4e
+$ pair-tree thread review verdict thread_x2v0c1hd8r4e request-changes "the cache is never bounded"
+request-changes recorded as thread_x2v0c1hd8r4e#9: on wt_p0m4k8s1tq7z@0, reviewing wt_ddu26z81abp8@41
+```
+
+A verdict pins the reviewed state and the state of the review's
+worktree it was given on (`--at SEQ`, or its recorded head), and leaves
+a note in the reviewed thread that points at it. `thread review show`
+prints the guide and the verdicts.
 
 `thread search` matches words against titles and messages, and takes
 qualifiers: `title:`, `body:`, `model:`, `repo:`, `is:archived`, `after:DATE`,

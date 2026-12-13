@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"github.com/fantashley/pair-tree/internal/store"
 )
@@ -25,6 +26,8 @@ type ForkOptions struct {
 	// thread's worktrees, as they are now, as a guest (Thread.Shares),
 	// whatever At is.
 	Share bool
+	// review makes the fork a review thread (review.go).
+	review *reviewFork
 }
 
 // ForkedWorktree is a worktree a fork made: Worktree, forked from the
@@ -44,6 +47,9 @@ type Forked struct {
 	// that failed: their unsynced edits stay out of the fork.
 	Synced []SyncResult `json:"synced,omitempty"`
 	Failed []string     `json:"failed,omitempty"`
+	// Warnings say what went wrong after the fork was made whole: a
+	// review that couldn't be given its title.
+	Warnings []string `json:"warnings,omitempty"`
 }
 
 // forkLocks returns the locks a fork of thread needs: forking now, or
@@ -139,6 +145,12 @@ func (e *Engine) forkHeld(ctx context.Context, held *store.Locks, thread, id str
 		if err != nil {
 			return nil, err
 		}
+		if opts.review != nil && len(res.Failed) > 0 {
+			// A review pins the state it starts from: not one that
+			// misses edits on disk.
+			return nil, fmt.Errorf("thread %s isn't reviewed as it is now, since %s (try again, or review it at an event: --at): %s",
+				thread, plural(len(res.Failed), "a sync of its checkouts failed", "syncs of its checkouts failed"), strings.Join(res.Failed, "; "))
+		}
 		owned, err := e.ListWorktrees(thread)
 		if err != nil {
 			return nil, err
@@ -185,6 +197,9 @@ func (e *Engine) forkHeld(ctx context.Context, held *store.Locks, thread, id str
 		if err := e.checkHeld(held, "forking thread "+thread, keys); err != nil {
 			return nil, err
 		}
+	}
+	if opts.review != nil && len(sources) != 1 {
+		return nil, fmt.Errorf("a review has one worktree to review: thread %s owned %d at #%d", thread, len(sources), at)
 	}
 	copied := events
 	for i, ev := range events {
@@ -242,6 +257,15 @@ func (e *Engine) forkHeld(ctx context.Context, held *store.Locks, thread, id str
 			title = parent.Title + " (fork)"
 		}
 	}
+	// A review is titled as one once its records are recorded: until
+	// then, and if it stops before, it is a fork like any other.
+	reviewTitle := ""
+	if opts.review != nil && opts.Name == "" {
+		reviewTitle = "review of " + thread
+		if parent.Title != "" {
+			reviewTitle = parent.Title + " (review)"
+		}
+	}
 	if opts.Share && opts.Name == "" {
 		title = "shared fork of " + thread
 		if parent.Title != "" {
@@ -287,12 +311,35 @@ func (e *Engine) forkHeld(ctx context.Context, held *store.Locks, thread, id str
 		}
 		evs = append(evs, &Event{Kind: EventMessage, Role: RoleSystem, Author: "pair-tree", Text: note})
 	}
+	if rv := opts.review; rv != nil {
+		// In the batch of the copies: a review is one from its first
+		// event of its own.
+		more, err := rv.events(t, res.Worktrees[0])
+		if err != nil {
+			return res, err
+		}
+		evs = append(evs, more...)
+	}
 	if len(evs) > 0 {
 		if err := e.atStep("fork-events"); err != nil {
 			return res, err
 		}
 		if err := e.AppendEventsHeld(held, id, evs...); err != nil {
 			return res, err
+		}
+	}
+	if reviewTitle != "" {
+		if err := e.atStep("review-title"); err != nil {
+			return res, err
+		}
+		// The review is whole without it: failing to write the title
+		// fails nothing.
+		titled := *t
+		titled.Title = reviewTitle
+		if err := e.saveThread(&titled); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("the review is made, but titling it %q failed: %v (pair-tree thread rename sets a title)", reviewTitle, err))
+		} else {
+			res.Thread = &titled
 		}
 	}
 	return res, nil
@@ -324,6 +371,9 @@ func forkEvents(events []Event, forks map[string]string) []*Event {
 	for _, ev := range events {
 		c := ev
 		c.Batch = ""
+		// A copy of what is recorded, a review's records included:
+		// history in the new thread (review.go).
+		c.record = true
 		if ev.Heads != nil {
 			c.Heads = Heads{}
 			for w := range ev.Heads {

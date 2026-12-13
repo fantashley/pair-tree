@@ -8526,10 +8526,164 @@ where it happened in the conversation.
   neither for the person's word nor for Pairtree's (a copy that lost
   its fields is given as the system message it is, and its text says
   the same).
-* **Not review threads.** Review threads and change guides (verdicts
-  with snapshots, pulling a verdict's changes into the parent; not
-  built) are a feature of Pairtree's own, with state; a note is a
-  record of something elsewhere, with none. They share no event.
+* **A review's records are notes of Pairtree's own.** [Review
+  threads](#review-threads) write their records as notes whose
+  reference starts with `pair-tree-review/`, and read state from them.
+  `thread note` refuses such a reference, so every other note stays
+  what this section says: a record of something elsewhere, from which
+  Pairtree derives nothing.
+
+### Review threads
+
+A review looks at one thread's work at one point, may suggest changes
+to it, and ends in verdicts. It needs a place for the reviewer's
+conversation and edits that isn't the reviewed thread's, an exact
+statement of which files were looked at, and a way for the reviewed
+thread to hear the outcome. A review thread is that place: **an
+ordinary fork of the reviewed thread** ([Fork](#pairtree-worktree-where-the-work-lives)),
+made by `pair-tree thread review start [T] [--at EVENT]`, with a few
+records of its own. Pairtree writes no part of a guide or a verdict and
+calls nothing to get one: a person or an agent supplies the text, and
+Pairtree names no tool it may come from.
+
+* **One worktree.** The reviewed thread must own exactly one worktree
+  at the point reviewed. The fork's worktree starts from that
+  worktree's state there (its `fork_origin`), which is **the base**:
+  the files reviewed. The fork's worktree is **the candidate**: mounted
+  (`worktree mount`), it records the reviewer's suggested changes as
+  anyone's edits are recorded, by whoever makes them. Reviewing now
+  syncs the reviewed thread's checkouts first, as a fork does, but
+  refuses if one of those syncs fails (while an agent's tool runs,
+  say), where a fork carries on with a warning: a review states what
+  it looked at, so it never starts from a state that silently misses
+  edits on disk. A refused review makes nothing.
+* **Records.** A review's records are [notes](#thread-notes) in the
+  review thread: `system` messages that open no turn, with a label and
+  a reference. The reference is a line Pairtree writes,
+  `pair-tree-review/1 KIND review=R …`, and what the record says is the
+  note's text:
+
+  | Kind | Label | Reference also names | Text |
+  |---|---|---|---|
+  | `start` | `review` | `of=T#EVENT`, `base=WT@SEQ`, `candidate=WT@0` | none |
+  | `guide` | `guide` | | the change guide |
+  | `approve`, `request-changes` | `verdict` | `base=WT@SEQ`, `candidate=WT@SEQ` | the reasons (may be empty) |
+
+  The start record is appended in the batch of the fork's copied
+  events, and a guide given with `--guide` after it in the same batch,
+  so a review's records exist together or not at all, and whether a
+  thread is a review never depends on a guide existing. A start that
+  stops before that batch leaves what any interrupted fork leaves: a
+  thread with fewer worktrees or events than planned, which is no
+  review and isn't titled as one (the thread gets its title, "… (review)",
+  in a last step, after its records), and which `thread delete`
+  removes. Past that batch the review is whole: if its title can't be
+  written the command still succeeds and prints the review's ID, with
+  a warning, and the review keeps a fork's title.
+* **Why notes and not an event kind.** A version of Pairtree from
+  before an event kind refuses the log that holds one, part-way through
+  copying it for a fork; and a version from before a field drops it
+  from the copies it writes. A note's text holds its label and
+  reference in its first line, so a review's records are read **from
+  that line, not from the fields**: an older version shows them as
+  system messages that say what they are, copies them whole, and a
+  newer one reads the copies as it reads the originals.
+* **Only the review commands write a record.** Since a record is read
+  from a message's text, the text decides, whoever wrote it. So only
+  the exact line this version writes is a record: the label, one
+  space, the reference with its fields in their order and nothing
+  more, and the clause every note's first line ends with. And no other
+  writer may produce that line: `thread note` refuses a reference with
+  the records' prefix, and appending any message whose text reads as a
+  record is refused unless a review command wrote it or it is a fork's
+  copy of an event already recorded. A note whose label and reference
+  together spell something like a record is an ordinary note.
+* **A record belongs to the thread it names.** Every record names its
+  review thread, and only a record whose `review=` is the thread it is
+  in counts. A fork of a review thread copies its records, which stay
+  readable history there, but the fork is no review and its copied
+  verdicts are no verdicts of it. A thread is a review when it is a
+  fork, has a start record of its own that agrees with where the thread
+  was forked from, and its worktree was forked from the base
+  (`pair-tree thread review show` and every review command check
+  this). A revert in the review thread hides the records after its
+  target, as it hides any event.
+* **Change guide.** `--guide FILE|-` at the start, or `pair-tree thread
+  review guide [R] [TEXT|-]` later: what the change is for, what
+  changed, where to look, in its writer's words (Markdown by
+  convention; at most a note's 64 KiB). The latest guide is the
+  review's; earlier ones stay in the conversation. Pairtree checks a
+  guide as it checks any note's text and nothing else: its claims are
+  its author's.
+* **Verdict.** `pair-tree thread review verdict [R]
+  approve|request-changes [--at SEQ] [TEXT|-]` records the decision,
+  the reasons, and **two pinned states: the base, and the candidate at
+  record SEQ**, the state the reviewer looked at (`worktree diff`,
+  `worktree export` and `worktree exec` show and run a recorded
+  state). Without `--at` the verdict is on the candidate's recorded
+  head, and is refused unless every checkout of the candidate holds
+  exactly that: no change the next sync would record, no work on a
+  conflicted file (which no sync records until the conflict is
+  resolved), no interrupted sync, none of the worktree's records still
+  to be written to it, no submodule elsewhere than the worktree puts
+  it. The refusal says to sync or to name the record: the default
+  never pins a state other than the one on the reviewer's disk. The
+  review, the candidate's owner and head, and the checkouts are read
+  under the locks the verdict is appended under (the thread's, its
+  worktrees' and their checkouts', with a committed handover's events
+  settled first), so no sync, detach or revert comes between the check
+  and the record. A review may have many verdicts; the last one
+  stands. The review thread must still own the candidate.
+* **Telling the reviewed thread.** The verdict is appended to the
+  review thread first, and that alone decides whether the command
+  succeeds. Then the reviewed thread gets an ordinary note: label
+  `review`, reference `R#EVENT`, and the decision with the first line
+  of its reasons. It is a pointer, not a record: `thread show` shows
+  it there, and `blame --why` under the lines the turn wrote after it,
+  with no code of their own. If it can't be added (the thread has an
+  unfinished revert, or is gone, or the command is cancelled while
+  waiting for it) the verdict stands and the command succeeds, with a
+  warning and the `thread note` command that adds it later;
+  `--no-note` leaves it out. The note quotes at most the first 200
+  characters of the reasons' first line. A missing or doubled pointer
+  harms nothing.
+* **Kept history.** A verdict's pinned states must stay readable.
+  Worktree logs are never trimmed today, and local garbage collection
+  keeps every blob a worktree's start and log name, so nothing is
+  built for this; whatever trims a log later keeps the states verdicts
+  pin, as it keeps fork points.
+* **Diverged history.** When a pull takes this machine's line of a
+  thread or worktree as a fork ([Divergence](#divergence)), it maps
+  what the local records name as it maps the lineage they are checked
+  against: the thread reviewed as a thread's parent is mapped, and
+  each pinned state as every state reference is (a state past the
+  common prefix is its fork's). A review of a thread that forked here
+  is thus still a review, of the fork, and a verdict's pin never comes
+  to mean the other line's state at the same sequence. The review
+  thread a record names is left as it is: when a review thread itself
+  diverged, the remote's line stays the review and this machine's
+  line is a fork of it, where the records are history, as in any fork.
+  The reviewed thread's note of a verdict follows its verdict: a note
+  labelled `review` whose reference is exactly `R#EVENT`, with R
+  forked here and the event past the common prefix, is given the
+  fork's ID, since the event of that number in R is now the remote
+  line's, maybe another verdict. No other note's reference is
+  touched.
+* **Shown.** `thread review show [R]` prints what is reviewed, whether
+  the reviewed worktree has changed since, the latest guide and every
+  verdict; `thread show R` starts with a line saying it is a review and
+  prints each record by its kind, a copy without a note's fields
+  included. Reviews need no remote, and replicate
+  as the forks and notes they are.
+* **Not built yet: applying a verdict.** `pair-tree thread review
+  apply R#EVENT` will merge the candidate, **at the record the verdict
+  pinned** and not at its head, into the reviewed thread's worktree,
+  after checking that the verdict is its thread's own and that the
+  lineage above holds; blame credits the merged lines to whoever wrote
+  them in the review thread, as a merge does. Until then `worktree
+  merge` brings a review's worktree back at its head. Inline comments
+  on lines, and reviews of a thread with several worktrees, are not
+  designed.
 
 ### Turns and their edits
 
@@ -10038,5 +10192,5 @@ leases, and a revoked session trying to run a tool.
 
 Remote backends other than a folder, sharing and organizations, resolving
 a diverged remote as a fork, remote garbage collection, co-owned worktrees,
-what [Submodules](#submodules) leaves out, cloud runners, review threads and LLM-backed
+what [Submodules](#submodules) leaves out, cloud runners, applying a review's verdict and LLM-backed
 commands (`thread ask`, summaries) are tracked as roadmap issues on GitHub.

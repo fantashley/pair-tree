@@ -131,6 +131,11 @@ type Event struct {
 	// the thing itself (a URL, an ID). A note always has a label.
 	Label string `json:"label,omitempty"`
 	Ref   string `json:"ref,omitempty"`
+	// record says the event may be a review's record (review.go): one
+	// that review.go wrote, or a copy of an event already recorded.
+	// Anything else whose text reads as a record is refused
+	// (appendEvents). It isn't stored.
+	record bool
 }
 
 // IsNote reports whether the event is a note: a system message with a
@@ -399,6 +404,11 @@ func (e *Engine) appendEvents(held *store.Locks, thread string, mustExist bool, 
 				if err := checkNote(ev); err != nil {
 					return err
 				}
+			}
+			// Records are read from a message's text, whoever wrote
+			// it: only review.go writes a text that reads as one.
+			if !ev.record && ReviewRecordOf(ev) != nil {
+				return errors.New("a message whose text is a review's record is written by pair-tree thread review, and by nothing else")
 			}
 		case EventAttach, EventDetach, EventRevert:
 		default:
@@ -929,6 +939,8 @@ type MessageOptions struct {
 	// Label and Ref make the message a note (Event.Label, Event.Ref):
 	// see AddNote.
 	Label, Ref string
+	// record says the message is a review's record (Event.record).
+	record bool
 }
 
 // Appended is the result of AppendMessage.
@@ -1051,7 +1063,7 @@ func (e *Engine) AppendMessageHeld(ctx context.Context, held *store.Locks, threa
 	}
 	res.Event = Event{Kind: EventMessage, Role: opts.Role, Author: author, Text: opts.Text, Heads: heads,
 		Subagent: opts.Subagent, Turn: opts.Turn, Batch: opts.Batch, Model: opts.Model, PromptID: opts.PromptID, OpensTurn: opts.OpensTurn,
-		Label: opts.Label, Ref: opts.Ref}
+		Label: opts.Label, Ref: opts.Ref, record: opts.record}
 	evs := []*Event{&res.Event}
 	if len(res.Failed) > 0 {
 		// In the message's batch, so the warning can't be lost.

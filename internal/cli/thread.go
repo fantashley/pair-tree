@@ -45,7 +45,7 @@ func (a *app) threadFor(arg, hint string) (string, error) {
 func (a *app) threadCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "thread",
-		Short: "Create, show, append to, search, revert, fork and delete threads",
+		Short: "Create, show, append to, search, revert, fork, review and delete threads",
 		Long: `A thread is a conversation with an agent, recorded with the heads of the
 worktrees it owns at every message.
 
@@ -54,7 +54,7 @@ $PAIRTREE_THREAD, else to the owner thread of the checkout that contains
 the current folder.`,
 	}
 	cmd.AddCommand(a.threadCreateCommand(), a.threadListCommand(), a.threadShowCommand(),
-		a.threadAppendCommand(), a.threadNoteCommand(), a.threadSearchCommand(), a.threadRevertCommand(), a.threadForkCommand(), a.threadClaimCommand(), a.threadUndoCommand(),
+		a.threadAppendCommand(), a.threadNoteCommand(), a.threadSearchCommand(), a.threadRevertCommand(), a.threadForkCommand(), a.threadReviewCommand(), a.threadClaimCommand(), a.threadUndoCommand(),
 		a.threadRenameCommand(), a.threadArchiveCommand(true), a.threadArchiveCommand(false), a.threadDeleteCommand())
 	return cmd
 }
@@ -297,6 +297,12 @@ as hidden.`,
 				if len(t.Shares) > 0 {
 					fmt.Fprintf(&b, "a shared fork: it works in %s as a guest\n", strings.Join(t.Shares, ", "))
 				}
+				switch rv, err := a.eng.Review(t.ID); {
+				case err == nil:
+					b.WriteString(reviewLine(rv))
+				case !errors.Is(err, engine.ErrNotReview):
+					return err
+				}
 			}
 			for i, s := range out {
 				hidden := ""
@@ -311,7 +317,7 @@ as hidden.`,
 					if i > 0 {
 						b.WriteString("\n")
 					}
-					if s.IsNote() {
+					if isNote(&s.Event) {
 						fmt.Fprintf(&b, "#%d %s%s\n", s.Seq, noteHead(&s.Event), hidden)
 						b.WriteString(noteBody(&s.Event, ""))
 						break
@@ -322,8 +328,9 @@ as hidden.`,
 					if i > 0 {
 						b.WriteString("\n")
 					}
-					if s.IsNote() {
-						fmt.Fprintf(&b, "N%s%s:\n%s", noteHead(&s.Event)[1:], hidden, noteBody(&s.Event, ""))
+					if isNote(&s.Event) {
+						head := noteHead(&s.Event)
+						fmt.Fprintf(&b, "%s%s%s:\n%s", strings.ToUpper(head[:1]), head[1:], hidden, noteBody(&s.Event, ""))
 						break
 					}
 					role := strings.ToUpper(s.Role[:1]) + s.Role[1:]
@@ -393,6 +400,20 @@ func subagentOf(ev engine.Event) string {
 // reference. What a note says came from outside the conversation, and
 // maybe from another machine: control characters are escaped.
 func noteHead(ev *engine.Event) string {
+	if r := engine.ReviewRecordOf(ev); r != nil {
+		// A review's record: its reference is Pairtree's own line.
+		head := fmt.Sprintf("review %s by %s", r.Kind, printable(ev.Author))
+		if r.Kind == engine.ReviewStart {
+			head += fmt.Sprintf(" · of %s#%d", r.Of.Thread, r.Of.Event)
+		}
+		if r.IsVerdict() {
+			head += fmt.Sprintf(" · on %s@%d", r.Candidate.Worktree, r.Candidate.Seq)
+		}
+		if r.Base != nil {
+			head += fmt.Sprintf(" · reviewing %s@%d", r.Base.Worktree, r.Base.Seq)
+		}
+		return head
+	}
 	head := fmt.Sprintf("note (%s) by %s", printable(ev.Label), printable(ev.Author))
 	if ev.Ref != "" {
 		head += " · " + printable(ev.Ref)
@@ -403,7 +424,23 @@ func noteHead(ev *engine.Event) string {
 // noteBody is a note's text, each line after indent, with control
 // characters other than tabs escaped; "" for a note without text.
 func noteBody(ev *engine.Event, indent string) string {
-	text := ev.NoteBody()
+	if engine.ReviewRecordOf(ev) != nil {
+		return indentText(engine.ReviewBody(ev), indent)
+	}
+	return indentText(ev.NoteBody(), indent)
+}
+
+// isNote reports whether the event is shown as a note: a note, or a
+// review's record, which is one even in a copy without a note's fields
+// (its text says so).
+func isNote(ev *engine.Event) bool {
+	return ev.IsNote() || engine.ReviewRecordOf(ev) != nil
+}
+
+// indentText is text with each line after indent and control
+// characters other than tabs escaped, ending in a line end; "" for no
+// text.
+func indentText(text, indent string) string {
 	if strings.TrimSpace(text) == "" {
 		return ""
 	}
@@ -430,7 +467,7 @@ func writeTranscriptEvent(b *strings.Builder, ev engine.Event, hidden string) {
 		return fmt.Sprintf(" at seq %d", *ev.Head)
 	}
 	switch {
-	case ev.IsNote():
+	case isNote(&ev):
 		fmt.Fprintf(b, "#%d %s · %s · heads %s%s\n", ev.Seq, noteHead(&ev), when, formatHeads(ev.Heads), hidden)
 		b.WriteString(noteBody(&ev, "    "))
 		return

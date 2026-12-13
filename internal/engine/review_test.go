@@ -1,0 +1,627 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// reviewScene is a thread with one worktree and a checkout, an edit
+// recorded, and a review of it started now.
+func reviewScene(t *testing.T, opts ReviewOptions) (e *Engine, parent, wt, dir string, f *Forked) {
+	t.Helper()
+	e = newEngine(t)
+	r := syncRepo(t)
+	parent, wt, dir = threadWith(t, e, r.Dir)
+	write(t, dir, "mod.txt", "the change\n", 0o644)
+	doSync(t, e, dir, SyncOptions{Agent: "claude-code"})
+	if opts.Author == "" {
+		opts.Author = "rev"
+	}
+	f, err := e.StartReview(context.Background(), parent, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e, parent, wt, dir, f
+}
+
+// TestReviewStart: a review is a fork with one worktree whose first
+// event of its own says what it reviews; a guide given with it follows.
+func TestReviewStart(t *testing.T) {
+	e, parent, wt, dir, f := reviewScene(t, ReviewOptions{Guide: "Read mod.txt first.\nThen the rest.", HasGuide: true})
+	ctx := context.Background()
+	head := lastSeq(t, e, wt)
+	rv, err := e.Review(f.Thread.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rv.Of != *f.Thread.Parent || rv.Of.Thread != parent || rv.Base != (StateRef{wt, head}) ||
+		rv.Candidate != f.Worktrees[0].Worktree || rv.Head != 0 || rv.BaseHead != head || len(rv.Verdicts) != 0 {
+		t.Fatalf("review: %+v", rv)
+	}
+	if g := rv.Guide; g == nil || g.Text != "Read mod.txt first.\nThen the rest." || g.Author != "rev" || g.Event != rv.Start+1 {
+		t.Fatalf("guide: %+v", rv.Guide)
+	}
+	if f.Thread.Title != "work (review)" {
+		t.Errorf("title %q", f.Thread.Title)
+	}
+	events, err := e.Events(f.Thread.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := events[rv.Start-1]
+	if !start.IsNote() || start.Opens() || start.Heads[rv.Candidate] != 0 || events[len(events)-1].Batch != events[0].Batch {
+		t.Errorf("start record %+v, in batch %s of %s", start, start.Batch, events[0].Batch)
+	}
+	// The parent moves on: the review says so, and still names its base.
+	write(t, dir, "mod.txt", "later\n", 0o644)
+	doSync(t, e, dir, SyncOptions{Agent: "claude-code"})
+	if rv, err = e.Review(f.Thread.ID); err != nil || rv.Base.Seq != head || rv.BaseHead != head+1 {
+		t.Fatalf("after the parent moved: %+v, %v", rv, err)
+	}
+	// A later guide is the review's.
+	if _, err := e.AddReviewGuide(ctx, f.Thread.ID, "Second thoughts.", "other"); err != nil {
+		t.Fatal(err)
+	}
+	if rv, err = e.Review(f.Thread.ID); err != nil || rv.Guide.Text != "Second thoughts." || rv.Guide.Author != "other" {
+		t.Fatalf("after a second guide: %+v, %v", rv.Guide, err)
+	}
+	if _, err := e.AddReviewGuide(ctx, f.Thread.ID, " \n", "other"); err == nil {
+		t.Error("an empty guide was recorded")
+	}
+
+	// Neither the parent nor a fork of the review is a review: the
+	// copied records name the review they were written in.
+	if _, err := e.Review(parent); !errors.Is(err, ErrNotReview) {
+		t.Errorf("the parent: %v", err)
+	}
+	ff, err := e.ForkThread(ctx, f.Thread.ID, ForkOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Review(ff.Thread.ID); !errors.Is(err, ErrNotReview) {
+		t.Errorf("a fork of the review: %v", err)
+	}
+	if _, err := e.AddReviewGuide(ctx, ff.Thread.ID, "x", "rev"); !errors.Is(err, ErrNotReview) {
+		t.Errorf("a guide in a fork of the review: %v", err)
+	}
+	if _, err := e.AddVerdict(ctx, ff.Thread.ID, VerdictOptions{Decision: ReviewApprove, Author: "rev"}); !errors.Is(err, ErrNotReview) {
+		t.Errorf("a verdict in a fork of the review: %v", err)
+	}
+}
+
+// TestReviewStartRefuses: a review needs exactly one worktree, a guide
+// that says something, and, now, checkouts that sync; refused, nothing
+// is made.
+func TestReviewStartRefuses(t *testing.T) {
+	e := newEngine(t)
+	ctx := context.Background()
+	r := syncRepo(t)
+	parent, _, dir := threadWith(t, e, r.Dir)
+	count := func() int {
+		ts, err := e.ListThreads(true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(ts)
+	}
+	n := count()
+	zero := int64(0)
+	if _, err := e.StartReview(ctx, parent, ReviewOptions{Author: "rev", At: &zero}); err == nil || !strings.Contains(err.Error(), "one worktree to review") {
+		t.Errorf("before the worktree was attached: %v", err)
+	}
+	if _, err := e.StartReview(ctx, parent, ReviewOptions{Author: "rev", HasGuide: true, Guide: "\n"}); err == nil {
+		t.Error("an empty guide started a review")
+	}
+	if _, err := e.StartReview(ctx, parent, ReviewOptions{Author: "rev", HasGuide: true, Guide: "bell \a"}); err == nil {
+		t.Error("a guide with a control character started a review")
+	}
+	if _, err := e.StartReview(ctx, parent, ReviewOptions{Author: "rev", HasGuide: true, Guide: strings.Repeat("x", MaxNoteText+1)}); err == nil {
+		t.Error("a guide past a note's limit started a review")
+	}
+	// A checkout that can't be synced: its folder is no repository any
+	// more.
+	write(t, dir, "mod.txt", "unsynced\n", 0o644)
+	gone := dir + ".away"
+	if err := os.Rename(filepath.Join(dir, ".git"), gone); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.StartReview(ctx, parent, ReviewOptions{Author: "rev"}); err == nil || !strings.Contains(err.Error(), "isn't reviewed as it is now") {
+		t.Errorf("with a checkout that can't be synced: %v", err)
+	}
+	if err := os.Rename(gone, filepath.Join(dir, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if got := count(); got != n {
+		t.Fatalf("%d threads after refused reviews, %d before", got, n)
+	}
+	if _, err := e.StartReview(ctx, parent, ReviewOptions{Author: "rev"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestReviewVerdict: a verdict pins the state reviewed and a state of
+// the review's worktree, the recorded head unless one is named, and
+// leaves a note in the reviewed thread.
+func TestReviewVerdict(t *testing.T) {
+	e, parent, wt, _, f := reviewScene(t, ReviewOptions{})
+	ctx := context.Background()
+	review := f.Thread.ID
+	cwt, cdir := forkedWorktree(t, e, f)
+	base := StateRef{wt, lastSeq(t, e, wt)}
+
+	// On the review as it started.
+	v, err := e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewRequestChanges, Text: "\nmod.txt says too little\nmore below", Author: "rev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Base != base || v.Candidate != (StateRef{cwt, 0}) || v.Of != parent || v.NoteError != "" || v.Note == nil {
+		t.Fatalf("verdict: %+v", v)
+	}
+	if n := v.Note; !n.IsNote() || n.Label != "review" || n.Ref != review+"#"+strconv.FormatInt(v.Event.Seq, 10) ||
+		n.NoteBody() != "request-changes: mod.txt says too little" || n.Author != "rev" {
+		t.Errorf("the parent's note: %+v", n)
+	}
+	pe, err := e.Events(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last := pe[len(pe)-1]; last.Seq != v.Note.Seq || ReviewRecordOf(&last) != nil {
+		t.Errorf("the parent's last event: %+v", last)
+	}
+
+	// A suggested change, not synced: the head isn't what was looked at.
+	write(t, cdir, "mod.txt", "the change, said better\n", 0o644)
+	if _, err := e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewApprove, Author: "rev"}); err == nil || !strings.Contains(err.Error(), "no sync has recorded") {
+		t.Fatalf("with unsynced changes: %v", err)
+	}
+	zero, far := int64(0), int64(9)
+	if _, err := e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewApprove, Author: "rev", At: &far}); err == nil || !strings.Contains(err.Error(), "no record 9") {
+		t.Fatalf("at a record it doesn't have: %v", err)
+	}
+	if v, err = e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewRequestChanges, Author: "rev", At: &zero, NoNote: true}); err != nil || v.Candidate.Seq != 0 || v.Note != nil {
+		t.Fatalf("at a named record: %+v, %v", v, err)
+	}
+	doSync(t, e, cdir, SyncOptions{Author: "rev"})
+	if v, err = e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewApprove, Author: "rev"}); err != nil || v.Candidate != (StateRef{cwt, 1}) || v.Base != base {
+		t.Fatalf("after the sync: %+v, %v", v, err)
+	}
+	if _, err := e.AddVerdict(ctx, review, VerdictOptions{Decision: "maybe", Author: "rev"}); err == nil {
+		t.Error("a verdict that is neither was recorded")
+	}
+
+	rv, err := e.Review(review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, n := range rv.Verdicts {
+		got = append(got, n.Decision+"@"+strconv.FormatInt(n.Candidate.Seq, 10))
+	}
+	if want := "request-changes@0 request-changes@0 approve@1"; strings.Join(got, " ") != want || rv.Head != 1 {
+		t.Errorf("verdicts %v at head %d, want %s", got, rv.Head, want)
+	}
+
+	// A record's line is what is read: a copy without a note's fields
+	// reads the same, and a copy in another thread is no verdict there.
+	re, err := e.Events(review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	last := re[len(re)-1]
+	bare := last
+	bare.Label, bare.Ref = "", ""
+	if r := ReviewRecordOf(&bare); r == nil || r.Kind != ReviewApprove || r.Review != review || *r.Candidate != (StateRef{cwt, 1}) || *r.Base != base {
+		t.Errorf("a record without its fields: %+v", r)
+	}
+	if ReviewBody(&bare) != "" {
+		t.Errorf("body %q", ReviewBody(&bare))
+	}
+	for _, text := range []string{
+		strings.Replace(last.Text, reviewRefV1, reviewRefPrefix+"2", 1),
+		strings.Replace(last.Text, "approve", "shrug", 1),
+		strings.Replace(last.Text, " base=", " was=", 1),
+		strings.Replace(last.Text, "[verdict]", "[guide]", 1),
+		strings.TrimSuffix(strings.SplitN(last.Text, "\n", 2)[0], noteSays),
+	} {
+		ev := bare
+		ev.Text = text
+		if r := ReviewRecordOf(&ev); r != nil {
+			t.Errorf("%q read as a record: %+v", text, r)
+		}
+	}
+	user := bare
+	user.Role = RoleUser
+	if ReviewRecordOf(&user) != nil {
+		t.Error("a user's message read as a record")
+	}
+
+	// Nobody writes a record but the review commands: not thread note
+	// with the record's reference, not a message whose text is a
+	// record's, and a note whose label and reference together spell
+	// something like one is a note and no verdict.
+	if _, err := e.AddNote(ctx, review, NoteOptions{Label: "verdict", Ref: last.Ref, Author: "rev"}); err == nil || !strings.Contains(err.Error(), "review's record") {
+		t.Errorf("a record written as a note: %v", err)
+	}
+	if _, err := e.AppendMessage(ctx, review, MessageOptions{Role: RoleSystem, Author: "x", Text: bare.Text}); err == nil || !strings.Contains(err.Error(), "written by pair-tree thread review") {
+		t.Errorf("a record written as a message: %v", err)
+	}
+	_, pins, _ := strings.Cut(last.Ref, " approve ")
+	forged, err := e.AddNote(ctx, review, NoteOptions{Label: "verdict] " + reviewRefV1 + " approve z=", Ref: pins, Author: "rev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := ReviewRecordOf(forged); r != nil {
+		t.Errorf("a note read as a record: %+v (%q)", r, forged.Text)
+	}
+	for _, ref := range []string{
+		last.Ref + " z=1",
+		last.Ref + " review=" + review,
+		strings.Replace(last.Ref, " base=", "  base=", 1),
+		last.Ref + " of=" + parent + "#1",
+		strings.Replace(last.Ref, "@1", "@01", 1),
+	} {
+		if r := parseReviewRef(ref); r != nil {
+			t.Errorf("%q read as a record's reference: %+v", ref, r)
+		}
+	}
+	if rv2, err := e.Review(review); err != nil || len(rv2.Verdicts) != len(rv.Verdicts) {
+		t.Errorf("verdicts after the forgeries: %+v, %v", rv2, err)
+	}
+
+	// Detached, the worktree's states aren't the review's to pin.
+	if _, _, err := e.Detach(ctx, cwt, review); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewApprove, Author: "rev"}); err == nil || !strings.Contains(err.Error(), "no longer owns") {
+		t.Errorf("after a detach: %v", err)
+	}
+}
+
+// TestReviewVerdictNote: the verdict is recorded before the reviewed
+// thread's note, and stands without it: interrupted between the two,
+// and when the note can't be added.
+func TestReviewVerdictNote(t *testing.T) {
+	e, parent, _, _, f := reviewScene(t, ReviewOptions{})
+	ctx := context.Background()
+	review := f.Thread.ID
+	before, err := e.Events(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.step = func(n string) error {
+		if n == "review-note" {
+			return errors.New("stop")
+		}
+		return nil
+	}
+	if _, err := e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewApprove, Text: "fine", Author: "rev"}); err == nil {
+		t.Fatal("not interrupted")
+	}
+	e.step = nil
+	rv, err := e.Review(review)
+	if err != nil || len(rv.Verdicts) != 1 || rv.Verdicts[0].Text != "fine" {
+		t.Fatalf("after the interruption: %+v, %v", rv, err)
+	}
+	if after, err := e.Events(parent); err != nil || len(after) != len(before) {
+		t.Fatalf("the parent has %d events, %d before (%v)", len(after), len(before), err)
+	}
+
+	// Cancelled once the verdict is recorded: it is the result, with
+	// the note that is missing, and no error.
+	cctx, cancel := context.WithCancel(ctx)
+	e.step = func(n string) error {
+		if n == "review-note" {
+			cancel()
+		}
+		return nil
+	}
+	c, err := e.AddVerdict(cctx, review, VerdictOptions{Decision: ReviewApprove, Text: "again", Author: "rev"})
+	e.step = nil
+	cancel()
+	if err != nil || c == nil || c.Note != nil || c.NoteError == "" || c.NoteRef != review+"#"+strconv.FormatInt(c.Event.Seq, 10) {
+		t.Fatalf("cancelled after the verdict: %+v, %v", c, err)
+	}
+	if after, err := e.Events(parent); err != nil || len(after) != len(before) {
+		t.Fatalf("the parent has %d events, %d before (%v)", len(after), len(before), err)
+	}
+	// Reasons of one long line: the reviewed thread's note quotes its
+	// start, and is a note that fits.
+	long := strings.Repeat("é", MaxNoteText/2)
+	l, err := e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewRequestChanges, Text: long, Author: "rev"})
+	if err != nil || l.Note == nil || l.NoteError != "" || l.NoteText != "request-changes: "+strings.Repeat("é", maxVerdictLine)+"…" {
+		t.Fatalf("a long reason: %+v, %v", l, err)
+	}
+
+	// The reviewed thread is gone: the verdict stands, and says what
+	// note is missing.
+	if _, err := e.DeleteThread(ctx, parent, true); err != nil {
+		t.Fatal(err)
+	}
+	v, err := e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewRequestChanges, Text: "no", Author: "rev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Note != nil || v.NoteError == "" || v.NoteRef != review+"#"+strconv.FormatInt(v.Event.Seq, 10) || v.NoteText != "request-changes: no" {
+		t.Errorf("verdict: %+v", v)
+	}
+	// (The reviewed worktree is kept: the review's is forked from it.)
+	if rv, err = e.Review(review); err != nil || len(rv.Verdicts) != 4 {
+		t.Fatalf("after the parent was deleted: %+v, %v", rv, err)
+	}
+}
+
+// TestReviewVerdictCheckout: without a record named, a verdict is on
+// the recorded head only when every checkout of the review's worktree
+// holds exactly it: not behind it, and without work on a conflict,
+// which no sync records.
+func TestReviewVerdictCheckout(t *testing.T) {
+	e, _, _, _, f := reviewScene(t, ReviewOptions{})
+	ctx := context.Background()
+	review := f.Thread.ID
+	cwt, a := forkedWorktree(t, e, f)
+	b := mount(t, e, MountOptions{Worktree: cwt, Dir: filepath.Join(tempDir(t), "second")}).Path
+	approve := func() error {
+		_, err := e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewApprove, Author: "rev"})
+		return err
+	}
+	if err := approve(); err != nil {
+		t.Fatal(err)
+	}
+	// One checkout is behind what the other recorded.
+	write(t, a, "mod.txt", "from a\n", 0o644)
+	doSync(t, e, a, SyncOptions{Author: "rev"})
+	if err := approve(); err == nil || !strings.Contains(err.Error(), "doesn't have the worktree's latest records") {
+		t.Fatalf("with a checkout behind: %v", err)
+	}
+	// Both saved the file: a conflict. Work on it isn't recorded.
+	write(t, b, "mod.txt", "from b\n", 0o644)
+	doSync(t, e, b, SyncOptions{Author: "rev"})
+	doSync(t, e, a, SyncOptions{Author: "rev"})
+	if err := approve(); err != nil {
+		t.Fatalf("with a conflict both checkouts show: %v", err)
+	}
+	write(t, a, "mod.txt", read(t, a, "mod.txt")+"half resolved\n", 0o644)
+	if err := approve(); err == nil || !strings.Contains(err.Error(), "conflicted files") || !strings.Contains(err.Error(), "mod.txt") {
+		t.Fatalf("with work on a conflict: %v", err)
+	}
+	head := lastSeq(t, e, cwt)
+	if v, err := e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewRequestChanges, Author: "rev", At: &head}); err != nil || v.Candidate.Seq != head {
+		t.Fatalf("at the head, named: %+v, %v", v, err)
+	}
+}
+
+// TestReviewStartInterrupted: a start that stops before its records
+// leaves a fork like any interrupted fork, no review and not titled as
+// one; past them, a whole review.
+func TestReviewStartInterrupted(t *testing.T) {
+	for _, at := range []string{"fork-start", "fork-thread", "fork-worktree", "fork-events", "review-title"} {
+		t.Run(at, func(t *testing.T) {
+			e := newEngine(t)
+			ctx := context.Background()
+			r := syncRepo(t)
+			parent, _, _ := threadWith(t, e, r.Dir)
+			e.step = func(name string) error {
+				if name == at {
+					return errors.New("crash")
+				}
+				return nil
+			}
+			if _, err := e.StartReview(ctx, parent, ReviewOptions{Author: "rev", HasGuide: true, Guide: "look"}); err == nil {
+				t.Fatal("not stopped")
+			}
+			e.step = nil
+			all, err := e.ListThreads(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, th := range all {
+				if th.ID == parent {
+					continue
+				}
+				rv, err := e.Review(th.ID)
+				if at == "review-title" {
+					if err != nil || rv.Guide == nil || rv.Head != 0 || th.Title != "work (fork)" {
+						t.Errorf("stopped before its title: %q %+v, %v", th.Title, rv, err)
+					}
+					continue
+				}
+				if !errors.Is(err, ErrNotReview) || strings.Contains(th.Title, "review") {
+					t.Errorf("left: %q, %v", th.Title, err)
+				}
+				if _, err := e.DeleteThread(ctx, th.ID, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := e.StartReview(ctx, parent, ReviewOptions{Author: "rev"}); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestReviewRemoteSplit: a pull that takes this machine's line of the
+// reviewed thread and worktree as forks maps what a review's records
+// name with them: the review still agrees with where it was forked
+// from, and its verdicts pin the same files.
+func TestReviewRemoteSplit(t *testing.T) {
+	_, b, wt, thread, _, _ := diverge(t)
+	ctx := context.Background()
+	f, err := b.e.StartReview(ctx, thread, ReviewOptions{Author: "rev", HasGuide: true, Guide: "b.txt is new"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	review := f.Thread.ID
+	if _, err := b.e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewApprove, Text: "fine", Author: "rev", NoNote: true}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := b.e.Review(review)
+	if err != nil || before.Of.Thread != thread || before.Base.Worktree != wt {
+		t.Fatalf("before the pull: %+v, %v", before, err)
+	}
+	baseFiles := headOf(t, b.e, wt).Manifest
+
+	res := b.pullWith(t, PullOptions{Fork: true})
+	wf, tf := forkOf(t, res, worktreeKey(wt)), forkOf(t, res, threadKey(thread))
+	rv, err := b.e.Review(review)
+	if err != nil {
+		t.Fatalf("after the pull: %v", err)
+	}
+	if rv.Of.Thread != tf || rv.Of.Event != before.Of.Event || rv.Base.Worktree != wf || rv.Candidate != before.Candidate ||
+		rv.Guide == nil || rv.Guide.Text != "b.txt is new" || len(rv.Verdicts) != 1 || *rv.Verdicts[0].Base != rv.Base {
+		t.Fatalf("after the pull: %+v (was %+v)", rv, before)
+	}
+	// The base is the same files, in the fork.
+	st, err := b.e.StateAt(rv.Base.Worktree, rv.Base.Seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(st.Manifest) != len(baseFiles) {
+		t.Errorf("the base has %d files, %d before", len(st.Manifest), len(baseFiles))
+	}
+	for p, ent := range baseFiles {
+		if got, ok := st.Manifest[p]; !ok || !got.Equal(&ent) {
+			t.Errorf("the base's %s changed", p)
+		}
+	}
+	// The records say so in their text and their fields alike.
+	events, err := b.e.Events(review)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range events {
+		r := ReviewRecordOf(&ev)
+		if r == nil {
+			continue
+		}
+		if ev.Ref != r.ref() || !strings.HasPrefix(ev.Text, noteHeader(ev.Label, ev.Ref)) {
+			t.Errorf("#%d: reference %q, text %q", ev.Seq, ev.Ref, ev.Text)
+		}
+		if r.Base != nil && r.Base.Worktree != wf {
+			t.Errorf("#%d names %+v", ev.Seq, r.Base)
+		}
+	}
+	// And a verdict is still given there.
+	if _, err := b.e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewRequestChanges, Author: "rev", NoNote: true}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestReviewRemoteSplitOwn: a review both machines gave a verdict in
+// diverged. The remote's line stays the review; this machine's line
+// is its fork, and the reviewed thread's note of this machine's
+// verdict follows the verdict there, instead of pointing at the
+// remote's verdict of the same number.
+func TestReviewRemoteSplitOwn(t *testing.T) {
+	a, b, _ := twoMachines(t)
+	ctx := context.Background()
+	_, thread, coA := a.start(t)
+	a.work(t, thread, coA, "base.txt", "base\n")
+	f, err := a.e.StartReview(ctx, thread, ReviewOptions{Author: "rev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	review := f.Thread.ID
+	a.push(t)
+	b.pull(t)
+	va, err := a.e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewApprove, Author: "ann"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.push(t)
+	vb, err := b.e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewRequestChanges, Text: "not yet", Author: "bob"})
+	if err != nil || vb.Note == nil || vb.Event.Seq != va.Event.Seq {
+		t.Fatalf("b's verdict: %+v, %v (a's is #%d)", vb, err, va.Event.Seq)
+	}
+	res := b.pullWith(t, PullOptions{Fork: true})
+	rf, tf := forkOf(t, res, threadKey(review)), forkOf(t, res, threadKey(thread))
+
+	// The review is the remote's line, with its verdict.
+	rv, err := b.e.Review(review)
+	if err != nil || len(rv.Verdicts) != 1 || rv.Verdicts[0].Decision != ReviewApprove {
+		t.Fatalf("the review after the pull: %+v, %v", rv, err)
+	}
+	// This machine's line is a fork of it: its records are history.
+	if _, err := b.e.Review(rf); !errors.Is(err, ErrNotReview) {
+		t.Errorf("the review's fork: %v", err)
+	}
+	fe, err := b.e.Events(rf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mine := fe[vb.Event.Seq-1]
+	if r := ReviewRecordOf(&mine); r == nil || r.Kind != ReviewRequestChanges || r.Review != review {
+		t.Fatalf("the fork's #%d: %+v", mine.Seq, mine)
+	}
+	// The note of it, now in the reviewed thread's fork, points there.
+	pe, err := b.e.Events(tf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var note *Event
+	for i := range pe {
+		if pe[i].IsNote() && pe[i].Author == "bob" {
+			note = &pe[i]
+		}
+	}
+	want := rf + "#" + strconv.FormatInt(vb.Event.Seq, 10)
+	if note == nil || note.Ref != want || !strings.HasPrefix(note.Text, noteHeader(reviewLabel, want)+"\n") || note.NoteBody() != "request-changes: not yet" {
+		t.Fatalf("b's note: %+v, want a reference to %s", note, want)
+	}
+	// The remote's note points at the remote's verdict, as it did.
+	oe, err := b.e.Events(thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last := oe[len(oe)-1]; !last.IsNote() || last.Author != "ann" || last.Ref != review+"#"+strconv.FormatInt(va.Event.Seq, 10) {
+		t.Errorf("a's note: %+v", last)
+	}
+}
+
+// TestReviewStartUntitled: a review whose title can't be written is
+// made all the same, and StartReview returns it with a warning: its
+// records are recorded by then.
+func TestReviewStartUntitled(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes to a folder without write permission")
+	}
+	e := newEngine(t)
+	ctx := context.Background()
+	r := syncRepo(t)
+	parent, _, _ := threadWith(t, e, r.Dir)
+	var dir string
+	e.step = func(name string) error {
+		if name != "review-title" {
+			return nil
+		}
+		all, err := e.ListThreads(false)
+		if err != nil {
+			return err
+		}
+		for _, th := range all {
+			if th.ID != parent {
+				if dir, err = e.s.ThreadDir(th.ID); err != nil {
+					return err
+				}
+			}
+		}
+		return os.Chmod(dir, 0o555)
+	}
+	f, err := e.StartReview(ctx, parent, ReviewOptions{Author: "rev"})
+	e.step = nil
+	if dir != "" {
+		if err := os.Chmod(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err != nil || f == nil || len(f.Warnings) != 1 || !strings.Contains(f.Warnings[0], "thread rename") || f.Thread.Title != "work (fork)" {
+		t.Fatalf("start: %+v, %v", f, err)
+	}
+	if rv, err := e.Review(f.Thread.ID); err != nil || rv.Candidate != f.Worktrees[0].Worktree {
+		t.Fatalf("the review: %+v, %v", rv, err)
+	}
+}

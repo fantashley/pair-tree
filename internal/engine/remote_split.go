@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/fantashley/pair-tree/internal/store"
@@ -447,7 +448,85 @@ func (sp *split) mapEvent(ev Event, copy bool) Event {
 	if ev.To != "" {
 		c.To = sp.mapThread(ev.To)
 	}
+	sp.mapReview(&c)
+	sp.mapVerdictNote(&c)
 	return c
+}
+
+// mapVerdictNote maps the reference of a reviewed thread's note of a
+// verdict (label "review", reference THREAD#EVENT, as AddVerdict
+// writes it): when the review thread forked here and the verdict is
+// past the common prefix, it is the fork's event of that number, and
+// the original thread's event of that number is the remote line's,
+// maybe another verdict. Read from the text's first line, as a
+// review's records are.
+func (sp *split) mapVerdictNote(ev *Event) {
+	if ev.Kind != EventMessage || ev.Role != RoleSystem {
+		return
+	}
+	line, rest, more := strings.Cut(ev.Text, "\n")
+	ref, ok := strings.CutPrefix(line, "["+reviewLabel+"] ")
+	if !ok {
+		return
+	}
+	if ref, ok = strings.CutSuffix(ref, noteSays); !ok {
+		return
+	}
+	id, n, ok := strings.Cut(ref, "#")
+	seq, err := strconv.ParseInt(n, 10, 64)
+	f, forked := sp.th[id]
+	if !ok || err != nil || !forked || seq <= sp.pseq[threadKey(id)] || ref != fmt.Sprintf("%s#%d", id, seq) {
+		return
+	}
+	mapped := fmt.Sprintf("%s#%d", f, seq)
+	ev.Text = noteHeader(reviewLabel, mapped)
+	if more {
+		ev.Text += "\n" + rest
+	}
+	if ev.Ref != "" {
+		ev.Ref = mapped
+	}
+}
+
+// mapReview maps what a review's record (review.go) names, in the
+// event's text and, where the event has it, its reference: the thread
+// reviewed as a thread's parent is mapped (planRewrites), and the
+// states as every state is (mapState). So a record keeps naming the
+// files it was written about, a review whose reviewed thread or
+// worktree was forked here still agrees with its lineage, and a
+// verdict's pin never comes to mean the other line's state at the same
+// sequence. The review thread a record names stays: a diverged
+// review's fork is a fork of the review, where its records are
+// history, as in any fork.
+func (sp *split) mapReview(ev *Event) {
+	r := ReviewRecordOf(ev)
+	if r == nil {
+		return
+	}
+	old := r.ref()
+	if r.Of != nil {
+		if f, ok := sp.th[r.Of.Thread]; ok && r.Of.Event > sp.pseq[threadKey(r.Of.Thread)] {
+			r.Of = &ThreadParent{Thread: f, Event: r.Of.Event}
+		}
+	}
+	for _, s := range []**StateRef{&r.Base, &r.Candidate} {
+		if *s != nil {
+			n := sp.mapState(**s)
+			*s = &n
+		}
+	}
+	ref := r.ref()
+	if ref == old {
+		return
+	}
+	_, rest, more := strings.Cut(ev.Text, "\n")
+	ev.Text = noteHeader(r.label(), ref)
+	if more {
+		ev.Text += "\n" + rest
+	}
+	if ev.Ref != "" {
+		ev.Ref = ref
+	}
 }
 
 // ownLog is what a worktree record moving into its worktree's fork needs

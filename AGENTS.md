@@ -354,7 +354,7 @@ forks; Shared worktrees; New conversations; PairDB remotes, first slice of
 Parallel transfers; Automatic push and pull; Pull selections; Staged pulls;
 On-demand local history; Restricted remotes; Project spellings; Project
 names and roots; Remote deletes and remote gc; Web UI; Exports; Thread
-notes; Edit notes.
+notes; Edit notes; Review threads.
 
 ## How to work
 

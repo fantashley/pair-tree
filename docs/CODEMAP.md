@@ -2776,8 +2776,13 @@ Thread notes (#138), `internal/engine/note.go`; CLI `thread note`
   without its fields (an older version drops them from copies it
   writes); `Event.NoteBody()` is what the note says: readers of notes
   use it, not `Text`.**
-* **Nothing derives state from a note's label, reference or text, and
-  Pairtree names no tool a note may come from: keep both.**
+* **Nothing derives state from a note's label, reference or text
+  (but a review's records, whose reference starts with
+  `reviewRefPrefix` and which only review.go writes: `newNote` refuses
+  that prefix, and `appendEvents` any message whose text reads as a
+  record unless `Event.record` is set), and Pairtree names no tool a
+  note may come from: keep both.** `noteText(label, ref, says)` is a
+  note's message text.
 * Shown by `thread show` in every format (`noteHead`, `noteBody`:
   control characters escaped, tabs kept), the web thread page
   (`pages.go`: a `message` with `Ref`/`RefURL`, linked only for
@@ -2843,3 +2848,74 @@ Thread notes (#138), `internal/engine/note.go`; CLI `thread note`
   `TestEditNoteLines` (locate, both adapters, Codex's hunk placing),
   `TestEditNoteEvent`, `TestEditNoteText`; `TestSettingsEditNotes`
   (engine).
+
+## Review threads
+
+Review threads (#16, first slice: start, guide, verdict; applying a
+verdict isn't built), `internal/engine/review.go`; CLI `thread review
+start|guide|verdict|show` (`internal/cli/review.go`); DESIGN.md,
+"Review threads":
+
+* A review thread is a fork (`ForkOptions.review`, a `*reviewFork`):
+  `forkHeld` refuses a failed sync and anything but one source
+  worktree before it writes, appends `reviewFork.events` (the start
+  record, then the guide) **in the batch of the copied events**, and
+  only then (step `review-title`) titles the thread "(review)": a
+  start that stops earlier leaves an interrupted fork, no review, and
+  a title that can't be written is `Forked.Warnings`, not an error. `e.StartReview(ctx, thread,
+  ReviewOptions{At, Name, Author, Guide, HasGuide})` → `*Forked` checks
+  the records with trial IDs first, so a bad guide makes nothing.
+* **Records are notes whose reference is `ReviewRecord.ref()`
+  (`pair-tree-review/1 KIND review=R [of=T#E] [base=WT@SEQ]
+  [candidate=WT@SEQ]`); `ReviewRecordOf(ev)` reads one from the first
+  line of the message's text (`noteSays` ends it), never from `Label`
+  or `Ref`, and `ReviewBody` its text the same way: a copy without
+  the fields reads the same. A record counts only in the thread its
+  `review=` names. `parseReviewRef` takes only the exact line `ref()`
+  writes (known fields, those of its kind, in order, re-rendered and
+  compared), and `appendEvents` refuses a message that reads as a
+  record without `Event.record` (unexported, not stored: set by
+  review.go, `MessageOptions.record`, and `forkEvents`' copies): keep
+  both, since the text is all a record is.** Kinds `ReviewStart`, `ReviewGuide`,
+  `ReviewApprove`, `ReviewRequestChanges`; labels `review`, `guide`,
+  `verdict`. Another version's reference (`pair-tree-review/2`) is no
+  record.
+* `e.Review(thread)` → `*Review{Thread, Of, Base, Candidate, Start,
+  Guide, Verdicts, Head, BaseHead}` from the visible events, or
+  `ErrNotReview`: no fork, no start record of its own, a start that
+  disagrees with `Thread.Parent`, or a candidate whose `ForkOrigin`
+  isn't the base. `Head` and `BaseHead` are -1 for a worktree that is
+  gone.
+* `reviewAppend(ctx, review, author, record)` appends a record
+  **under `ThreadLocks` and `OwnerEventLocks`, after
+  `FinishOwnerEventsHeld`, reading the review and calling `record`
+  for the kind, pins and text there**. `e.AddReviewGuide(ctx, review,
+  text, author)`; `e.AddVerdict(ctx, review, VerdictOptions{Decision,
+  At, Text, Author, NoNote})` → `*VerdictAdded{Event, Base, Candidate,
+  Of, Note, NoteError, NoteRef, NoteText}`: the candidate must be
+  owned by the review; without `At` it pins the recorded head and
+  refuses unless every checkout holds exactly it (`aheadOrBehind`:
+  `localStatus` under the held locks; local changes, rescued saves,
+  unrecorded conflict work, remote changes, awaiting submodules, a
+  pending sync, or a checkout that can't be read); **the verdict is
+  appended first and decides the result**, then step `review-note`,
+  then `AddNote` in the reviewed thread (label `review`, reference
+  `R#EVENT`, the reasons' first line cut at `maxVerdictLine`), whose
+  failure, a cancelled context included, is `NoteError` and no error.
+* `split.mapReview` (remote_split.go, from `mapEvent`) maps a
+  record's `of=` as `planRewrites` maps `Thread.Parent` and its states
+  with `mapState`, in the text and, if set, `Ref`; `review=` stays.
+  `split.mapVerdictNote` maps the `R#EVENT` reference of a `review`
+  note when R forked and the event is past its prefix.
+* CLI: `noteHead` prints a record by its kind and `isNote` takes one
+  without a label for a note, `thread show` starts a review with
+  `reviewLine`; `readText` (an argument or stdin through
+  the note limit), `indentText` (shared with `noteBody`).
+* Tests: `TestReviewStart`, `TestReviewStartRefuses`,
+  `TestReviewStartInterrupted` (every fork step and `review-title`),
+  `TestReviewVerdict` (pins, record parsing, forged records),
+  `TestReviewVerdictCheckout` (behind, conflict work),
+  `TestReviewVerdictNote` (interrupted at `review-note`, cancelled,
+  a long reason, the reviewed thread gone), `TestReviewStartUntitled`,
+  `TestReviewRemoteSplit`, `TestReviewRemoteSplitOwn` (two machines);
+  `TestThreadReviewCLI`.
