@@ -8,9 +8,10 @@
     # fixes until the end of 2026), so that system builds from it.
     nixpkgs-x86_64-darwin.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
     # pi, which the pi extension (integrations/pi) is built and checked
-    # against: flake.lock pins its release (piVersion below says which).
-    # Only pi is taken from it.
-    nixpkgs-pi.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # against: a commit of nixpkgs-unstable, named here so that a refresh
+    # of flake.lock (Renovate's weekly one) leaves it alone. piVersion
+    # below says which pi it has. Only pi is taken from it.
+    nixpkgs-pi.url = "github:NixOS/nixpkgs/81aaf405385a4a2b475fa9983647adf5e057f87b";
   };
 
   outputs =
@@ -42,8 +43,8 @@
           f pkgs (perSystem pkgs (piFor system))
         );
 
-      # The pi release integrations/pi is built against. When
-      # `nix flake update nixpkgs-pi` brings another, checks.pi fails
+      # The pi release integrations/pi is built against. When a new
+      # commit in nixpkgs-pi's url brings another, checks.pi fails
       # until this says it: check the extension against it (checks.pi
       # runs its tests and live check), then change this and
       # integrations/pi/README.md.
@@ -108,6 +109,9 @@
             };
             # Update whenever go.mod or go.sum change: set it to
             # lib.fakeHash, run `nix build`, and copy the hash it reports.
+            # Renovate's own updates do it themselves (renovate.json5).
+            # Keep this the file's only `vendorHash = "…";` line: that is
+            # how they find it.
             vendorHash = "sha256-sJPAiP/15BiEkCgOLVTmODi0TQxvLJr2ZcrdH9pMu4w=";
             subPackages = [ "cmd/pair-tree" ];
             ldflags = [

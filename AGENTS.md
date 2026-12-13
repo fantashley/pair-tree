@@ -368,15 +368,22 @@ notes; Edit notes.
   check). **Whenever Go dependencies change (`go.mod` or `go.sum`),
   update `vendorHash` in `flake.nix` in the same change:** set it to
   `lib.fakeHash`, run `nix build`, and copy the `got:` hash (CI's `nix`
-  job fails with that hash otherwise, Renovate's bumps included). When
+  job fails with that hash otherwise). Renovate's own updates need no
+  help: a task in the lead's Renovate configuration writes the hash into
+  the same commit, finding it as the only `vendorHash = "…";` line in
+  `flake.nix`. Renovate also refreshes `flake.lock` each week
+  (`renovate.json5`), which moves the two nixpkgs inputs that follow a
+  branch. When
   `go.mod`'s `go` line passes what the flake's nixpkgs has, the flake
   says so: move the nixpkgs input or `go_1_xx` in `flake.nix` forward.
   `nix build` leaves a `result` link, which `.gitignore` keeps out of
   recordings. **pi** comes from a separate input, `nixpkgs-pi`
-  (nixpkgs-unstable, locked): the extension has no npm dependencies, and
-  its types, tests and live check use that pi's own packages. `nix flake
-  update nixpkgs-pi` moves to the pi there; `checks.pi` then fails until
-  `piVersion` in `flake.nix` names it: check the extension against it
+  (a commit of nixpkgs-unstable, named in `flake.nix` so the weekly
+  refresh leaves it alone): the extension has no npm dependencies, and
+  its types, tests and live check use that pi's own packages. To move
+  to a newer pi, put a newer commit in the input's url and run `nix
+  flake update nixpkgs-pi`; `checks.pi` then fails until `piVersion` in
+  `flake.nix` names it: check the extension against it
   (integrations/pi/README.md, "Updating pi") and update `piVersion` and
   the README's version.
 * **Version control:** the repo is colocated with jj; use `jj`, not `git`.

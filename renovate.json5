@@ -1,8 +1,42 @@
+// Renovate runs self-hosted on the lead's machine, whose configuration
+// (the lead's dotfiles, nixos/ashley-nuc/ci/renovate-go-vendor-hash.nix)
+// gives this repository a post-upgrade task: after a Go or flake.lock
+// update it writes the new vendorHash into flake.nix, in the same commit.
 {
   $schema: 'https://docs.renovatebot.com/renovate-schema.json',
   extends: ['config:recommended'],
-  enabledManagers: ['gomod', 'github-actions'],
+  timezone: 'America/Chicago',
+  enabledManagers: ['gomod', 'github-actions', 'nix'],
   automerge: true,
   platformAutomerge: false,
   postUpdateOptions: ['gomodTidy'],
+
+  // Renovate's nix manager is opt-in. flake.lock is refreshed as a whole
+  // with `nix flake update`, once a week: that moves the two nixpkgs
+  // inputs that follow a branch. nixpkgs-pi names a commit in flake.nix,
+  // so the refresh leaves it alone (see "Updating pi" in
+  // integrations/pi/README.md).
+  nix: { enabled: true },
+  lockFileMaintenance: {
+    enabled: true,
+    schedule: ['before 9am on monday'],
+    commitMessageAction: 'update',
+    commitMessageTopic: 'flake.lock',
+    commitMessageExtra: 'inputs',
+  },
+
+  packageRules: [
+    {
+      description: 'nixpkgs-pi moves only by hand, with the extension checked against the new pi.',
+      matchManagers: ['nix'],
+      matchDepNames: ['nixpkgs-pi'],
+      enabled: false,
+    },
+    {
+      description: 'Flake inputs one at a time: the weekly flake.lock refresh covers them.',
+      matchManagers: ['nix'],
+      matchUpdateTypes: ['major', 'minor', 'patch', 'digest', 'pin', 'pinDigest'],
+      enabled: false,
+    },
+  ],
 }

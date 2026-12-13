@@ -157,11 +157,14 @@ test/live.sh                      # the live check, below
 .#checks.x86_64-linux.pi` (part of `nix flake check`) runs all three
 against them, the live check with the flake's own `pair-tree`.
 
-**Updating pi.** `nix flake update nixpkgs-pi` brings the pi in
-nixpkgs-unstable; `checks.pi` then fails until `piVersion` in
-`flake.nix` names it. Run the checks, read pi's changelog for changes to
-the events above, fix what changed, and update `piVersion` and the
-version this README names.
+**Updating pi.** The flake's `nixpkgs-pi` input names a commit of
+nixpkgs-unstable, so nothing moves it but this: put a newer commit of
+that branch in its url in `flake.nix` (`git ls-remote
+https://github.com/NixOS/nixpkgs nixpkgs-unstable` prints the latest)
+and run `nix flake update nixpkgs-pi`. `checks.pi` then fails until
+`piVersion` in `flake.nix` names the pi that commit has. Run the checks,
+read pi's changelog for changes to the events above, fix what changed,
+and update `piVersion` and the version this README names.
 
 ## Live check (pi 1.8.0)
 
