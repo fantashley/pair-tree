@@ -374,12 +374,15 @@ names and roots; Remote deletes and remote gc; Web UI.
 * **CI:** after pushing, watch the CI run on `main` until its Linux
   (`test (ubuntu-latest)`) and `nix` jobs finish: poll `gh run view <id>
   --json jobs` (`gh run watch` waits for every job, macOS included). Once
-  both pass, the change has landed: **never wait for the macOS job**,
-  whether it is running, queued or cancelled, and never rerun a cancelled
-  one. Its result is checked later, before the next change lands; a real
-  failure on any OS is fixed at once, in a new reviewed change.
-  The engine tests take minutes under `-race` on macOS (about 17 on a
-  good runner, over 20 on a slow one), so CI runs `go test -race` with
+  both pass, the change has landed: **never wait for the macOS jobs**,
+  whether they are running, queued or cancelled, and never rerun a
+  cancelled one. Their results are checked later, before the next change
+  lands; a real failure on any OS is fixed at once, in a new reviewed
+  change. macOS runs the tests in three jobs (`test (macos-latest, 1)`
+  to `3`): each runs every third engine test, by name, and the first the
+  other packages too, since the engine tests in one job took 30 to 40
+  minutes there under `-race` and met the limit. Every job runs `go test
+  -race` with
   `-timeout 40m`. A common macOS trap: `t.TempDir()` is under `/var`, a
   link to `/private/var`, so compare paths after `filepath.EvalSymlinks`.
 * **Design changes:** if the implementation needs the design to change,

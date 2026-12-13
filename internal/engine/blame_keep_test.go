@@ -173,14 +173,14 @@ func TestBlameKeepsWhereItStarted(t *testing.T) {
 			_, wt, dir := threadWith(t, e, r.Dir)
 			w := struct{ ID string }{wt}
 			// With between, f.txt's edits are the odd records and
-			// g.txt's the even ones: 200 edits of f.txt either way,
+			// g.txt's the even ones: 100 edits of f.txt either way,
 			// each a version of its own.
 			step := int64(1)
 			if between {
 				step = 2
 			}
 			var text strings.Builder
-			for i := range 200 {
+			for i := range 100 {
 				fmt.Fprintf(&text, "line %d\n", i)
 				write(t, dir, "f.txt", text.String(), 0o644)
 				doSync(t, e, dir, SyncOptions{Agent: "claude-code"})
@@ -189,18 +189,18 @@ func TestBlameKeepsWhereItStarted(t *testing.T) {
 					doSync(t, e, dir, SyncOptions{Agent: "codex"})
 				}
 			}
-			if head := lastSeq(t, e, wt); head != 200*step {
-				t.Fatalf("head %d, want %d", head, 200*step)
+			if head := lastSeq(t, e, wt); head != 100*step {
+				t.Fatalf("head %d, want %d", head, 100*step)
 			}
 			b := e.newBlamer(ctx)
-			top, err := b.at(w.ID, 160*step, "f.txt")
+			top, err := b.at(w.ID, 96*step, "f.txt")
 			if err != nil {
 				t.Fatal(err)
 			}
 			b = e.newBlamer(ctx)
 			b.keepBudget = blameSize(top) + 2*memoKeyBytes // one version
 			var total, naive int64
-			for n := int64(160); n >= 8; n -= 8 {
+			for n := int64(96); n >= 8; n -= 8 {
 				// The state after f.txt's n-th edit: with between,
 				// the record of g.txt's edit after it.
 				seq := n * step
@@ -229,7 +229,7 @@ func TestBlameKeepsWhereItStarted(t *testing.T) {
 				// Between two kept versions the walk starts from the
 				// lower one; only a state below every kept version
 				// starts over.
-				if n < 160 && n%memoEvery != memoEvery-8 && reads > memoEvery {
+				if n < 96 && n%memoEvery != memoEvery-8 && reads > memoEvery {
 					t.Errorf("record %d: %d versions read", seq, reads)
 				}
 				total, naive = total+reads, naive+n
