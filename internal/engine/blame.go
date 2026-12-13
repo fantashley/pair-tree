@@ -1436,13 +1436,29 @@ func (b *blamer) gitBlame(o *lineOrigin, repo *gitx.Repo) ([]gitx.BlameLine, err
 	if err != nil {
 		return nil, err
 	}
+	// A reader with a budget (the web UI) doesn't read what the blame
+	// would take, the look for the commit included: the lines stay
+	// git-only without a commit.
+	overBudget := func(err error) bool {
+		if !errors.Is(err, gitx.ErrBudget) || b.ctx.Err() != nil {
+			return false
+		}
+		b.warn("the lines of %s that Git wrote are shown without their commits: its history at %s is more of the repository than a page reads", o.path, shortCommit(base))
+		return true
+	}
 	if repo != nil {
-		if has, err := repo.HasCommit(b.ctx, base); err != nil || !has {
+		has, err := repo.HasCommit(b.ctx, base)
+		if overBudget(err) {
+			return nil, nil
+		}
+		if err != nil || !has {
 			repo = nil
 		}
 	}
 	if repo == nil {
-		if repo, err = b.e.repoWith(b.ctx, []string{base}, lg.w); err != nil {
+		if repo, err = b.e.repoWith(b.ctx, []string{base}, lg.w); overBudget(err) {
+			return nil, nil
+		} else if err != nil {
 			return nil, err
 		}
 	}
@@ -1464,6 +1480,9 @@ func (b *blamer) gitBlame(o *lineOrigin, repo *gitx.Repo) ([]gitx.BlameLine, err
 		if errors.As(err, &ge) {
 			// A file the base commit doesn't have, say: no commits to
 			// give.
+			return nil, nil
+		}
+		if overBudget(err) {
 			return nil, nil
 		}
 		b.warn("git blame %s: %v", o.path, err)
@@ -1490,6 +1509,11 @@ func (b *blamer) checkoutLines(lg *worktreeLog, ed *Edit, hash string, lines []s
 	if has, err := b.repo.HasCommit(b.ctx, ed.Commit); err != nil || !has {
 		if cerr := b.ctx.Err(); cerr != nil {
 			return nil, cerr
+		}
+		if errors.Is(err, gitx.ErrBudget) {
+			// Not a missing commit: a reader with a budget couldn't
+			// look. Its lines aren't the checkout's to credit.
+			return nil, err
 		}
 		b.warn("the repository doesn't have %s, which %s's lines came from: they are shown as the checkout's", shortCommit(ed.Commit), ed.Path)
 		return nil, nil

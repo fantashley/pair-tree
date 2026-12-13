@@ -2674,9 +2674,13 @@ DESIGN.md, "Browsing the history":
   store write path must call `s.writable()`** (`TestOpenReadOnly`).
 * gitx: `gitx.ReadOnly(ctx)` makes every Git run under that context set
   `GIT_OPTIONAL_LOCKS=0`, `GIT_NO_LAZY_FETCH=1`, `GIT_TERMINAL_PROMPT=0`.
-* engine: `e.BlameState(ctx, StateRef, path)` → `*BlameResult` for a
+* engine: `e.BlameState(ctx, StateRef, path, maxBytes)` → `*BlameResult` for a
   recorded state (no checkout; conflicts in disk form; `ErrNotFound`,
-  `ErrSubmodule`, `ErrBinary`), with `blamer.memIndex`: checked-out
+  `ErrSubmodule`, `ErrBinary`; Git under `stateContext`, a commit
+  page's `gitx.Budget` (#133): the base commit's blame over it is a
+  warning, its lines without commits; a checked-out commit's is
+  `ErrTooLarge`, and the page shows the file without blame;
+  `TestBlameStateBudget`, `TestStateBlameBudget`), with `blamer.memIndex`: checked-out
   commits are followed through `memoryCommitIndex(project)` (built from
   the worktree logs' commit records), never `CommitIndex`.
   `e.StateFiles(ref)` → the state's manifest and conflict disk entries.

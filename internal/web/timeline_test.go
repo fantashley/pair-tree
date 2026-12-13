@@ -312,3 +312,47 @@ func TestTimelineMixedMerge(t *testing.T) {
 		}
 	}
 }
+
+// TestStateBlameBudget: a state's file whose lines came from a commit
+// with a very large earlier version of the file is shown without
+// blame: git may not allocate what that blame would take.
+func TestStateBlameBudget(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes a 65 MiB file")
+	}
+	h := newHistory(t)
+	sc := h.scene
+	other := filepath.Join(t.TempDir(), "large")
+	gitIn(t, sc.repo.Dir, nil, "clone", "-q", sc.repo.Dir, other)
+	big := filepath.Join(other, "grown.txt")
+	if err := os.WriteFile(big, []byte("start\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Over git's allocation limit under the budget (64 MiB); zeros, so
+	// the repository stays small.
+	if err := os.Truncate(big, 65<<20); err != nil {
+		t.Fatal(err)
+	}
+	env := []string{"GIT_COMMITTER_EMAIL=upstream@example.com"}
+	gitIn(t, other, nil, "add", "-A")
+	gitIn(t, other, env, "commit", "-qm", "upstream: a large file")
+	if err := os.WriteFile(big, []byte("small again\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitIn(t, other, env, "commit", "-qam", "upstream: shrink it")
+	sc.repo.Git("fetch", "-q", other, "HEAD")
+	sc.repo.Git("merge", "-q", "--ff-only", "FETCH_HEAD")
+	sc.sync("Ashley")
+	sc.serve()
+	before := snapshot(t, sc.home)
+	gitBefore := snapshot(t, filepath.Join(sc.repo.Dir, ".git"))
+	page := sc.page(sc.srv.u("w/"+sc.wt+"/file", "path", "grown.txt"),
+		"small again", "can&#39;t be shown here", "more of the repository than a page reads")
+	if strings.Contains(page, `class="run`) {
+		t.Errorf("the file was blamed:\n%s", page)
+	}
+	// Another file of the same state is blamed as ever.
+	sc.page(sc.srv.u("w/"+sc.wt+"/file", "path", "upstream.txt"), "from upstream", h.brought[:12])
+	sameSnapshot(t, before, snapshot(t, sc.home))
+	sameSnapshot(t, gitBefore, snapshot(t, filepath.Join(sc.repo.Dir, ".git")))
+}

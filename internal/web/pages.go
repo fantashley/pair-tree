@@ -623,7 +623,17 @@ func (rq *request) file(wt string) {
 		case <-rq.ctx.Done():
 			return rq.ctx.Err()
 		}
-		res, err := s.eng.BlameState(rq.ctx, ref, p)
+		res, err := s.eng.BlameState(rq.ctx, ref, p, MaxBlameBytes)
+		if errors.Is(err, engine.ErrTooLarge) && rq.ctx.Err() == nil {
+			// Git would read more than the budget for a commit the
+			// file's lines came from: the file is shown without blame.
+			body.Kind = "plain"
+			body.Note = "Who wrote this file's lines can't be shown here: its history is more of the repository than a page reads."
+			for i, l := range lines[:min(len(lines), MaxLines)] {
+				body.Lines = append(body.Lines, codeLine{N: i + 1, Text: strings.TrimSuffix(l, "\n")})
+			}
+			return nil
+		}
 		if err != nil {
 			return err
 		}

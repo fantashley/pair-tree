@@ -8231,6 +8231,21 @@ The server only reads, and what it reads may be changing under it:
   own blame, matched to the state's lines by a line diff against the
   commit's blob, a CRLF ending read as LF where the path's `text` and
   `eol` attributes and `core.autocrlf` make Git read it so.
+* Git reads within a budget on every page, whatever the repository's
+  history holds (`gitx.Budget`, with the limits of [Commits in the
+  browser](#commits-in-the-browser): no object over 1 MiB read whole,
+  8 MiB of output from one command, 96 MiB for one read, and git
+  itself held to 64 MiB per allocation). A blame walks through a
+  file's earlier versions, which git loads whole, so the size of the
+  version shown doesn't bound it. For a state's file
+  (`BlameState`): when the base commit's blame can't be made within
+  the budget, the lines Git wrote are shown without their commits and
+  a warning says so (recorded lines need no Git); when the blame of a
+  commit a checkout brought can't, nothing says which of its lines
+  are whose, and the file is shown without blame, with a note, as a
+  commit's file is. A commit git can't even look up within the budget
+  (its message alone is too large) is treated the same way, never as
+  a commit the repository lacks.
 * A request has 30 seconds, and at most four blames run at once; a
   search reads files for at most five of them ([Search](#search)).
 

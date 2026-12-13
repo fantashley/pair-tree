@@ -39,15 +39,20 @@ func (e *Engine) StateFilesContext(ctx context.Context, ref StateRef) (Manifest,
 // It writes nothing: a checked-out commit is followed through a commit
 // index made in memory from the project's worktree logs, never the one
 // CommitIndex keeps, and Git runs only in a repository on this machine,
-// under gitx.ReadOnly. It holds the blob guard while it runs. See
+// under gitx.ReadOnly and within a budget (stateContext: no object over
+// maxBytes or 1 MiB read whole, git's own allocations bounded), whatever
+// the repository's history holds. The base commit's blame that can't be
+// made within it leaves the lines Git wrote without their commits (a
+// warning says so); a checked-out commit's that can't makes the whole
+// blame ErrTooLarge. It holds the blob guard while it runs. See
 // docs/DESIGN.md, "Browsing the history".
-func (e *Engine) BlameState(ctx context.Context, ref StateRef, path string) (*BlameResult, error) {
+func (e *Engine) BlameState(ctx context.Context, ref StateRef, path string, maxBytes int) (*BlameResult, error) {
 	guard, err := e.s.Lock(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer guard.Release()
-	ctx = gitx.ReadOnly(ctx)
+	ctx = stateContext(ctx, maxBytes)
 	b := e.newBlamer(ctx)
 	b.memIndex = true
 	lg, err := b.log(ref.Worktree)
@@ -99,7 +104,7 @@ func (e *Engine) BlameState(ctx context.Context, ref StateRef, path string) (*Bl
 		fb, err = b.at(ref.Worktree, ref.Seq, path)
 	}
 	if err != nil {
-		return nil, err
+		return nil, tooLarge(err)
 	}
 	lines := difftext.Lines(data)
 	if fb == nil || len(fb.lines) != len(lines) {
@@ -113,10 +118,21 @@ func (e *Engine) BlameState(ctx context.Context, ref StateRef, path string) (*Bl
 		res.Lines[i] = BlameLine{Line: i + 1, Text: strings.TrimSuffix(l, "\n")}
 	}
 	if err := b.finish(res, fb.attrs, repo); err != nil {
-		return nil, err
+		return nil, tooLarge(err)
 	}
 	res.Warnings = append(res.Warnings, b.warnings...)
 	return res, nil
+}
+
+// stateContext is the context a recorded state's blame reads Git
+// under: gitx.ReadOnly and a new gitx.Budget with a commit page's
+// limits (commitContext), so a repository whose history holds a very
+// large version of a file can't make the blame hold it. Replacement
+// refs stay as the repository has them, as a command's blame of the
+// same file reads them.
+func stateContext(ctx context.Context, maxObject int) context.Context {
+	b := &gitx.Budget{Object: max(int64(maxObject), maxCommitBytes), Output: maxCommitOutput, Total: maxCommitRead, Alloc: maxCommitAlloc}
+	return gitx.WithBudget(gitx.ReadOnly(ctx), b)
 }
 
 // memoryCommitIndex returns the project's commit index as its

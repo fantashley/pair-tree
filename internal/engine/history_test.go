@@ -53,7 +53,7 @@ func TestBlameState(t *testing.T) {
 		wt, dir string
 	}{{wt, dir}, {fwt, fdir}} {
 		want := blameFile(t, e, filepath.Join(c.dir, "f.txt"), BlameOptions{})
-		got, err := ro.BlameState(ctx, StateRef{Worktree: c.wt, Seq: lastSeq(t, e, c.wt)}, "f.txt")
+		got, err := ro.BlameState(ctx, StateRef{Worktree: c.wt, Seq: lastSeq(t, e, c.wt)}, "f.txt", 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -62,7 +62,7 @@ func TestBlameState(t *testing.T) {
 		}
 	}
 	// An earlier state.
-	got, err := ro.BlameState(ctx, StateRef{Worktree: wt, Seq: s1}, "f.txt")
+	got, err := ro.BlameState(ctx, StateRef{Worktree: wt, Seq: s1}, "f.txt", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,10 +73,10 @@ func TestBlameState(t *testing.T) {
 	if got.Lines[0].Status != BlameGitOnly || got.Lines[0].Commit == nil {
 		t.Errorf("a git-only line: %+v", got.Lines[0])
 	}
-	if _, err := ro.BlameState(ctx, StateRef{Worktree: wt, Seq: s2}, "nope.txt"); !errors.Is(err, ErrNotFound) {
+	if _, err := ro.BlameState(ctx, StateRef{Worktree: wt, Seq: s2}, "nope.txt", 0); !errors.Is(err, ErrNotFound) {
 		t.Errorf("a missing path: %v", err)
 	}
-	if _, err := ro.BlameState(ctx, StateRef{Worktree: wt, Seq: s2 + 50}, "f.txt"); err == nil {
+	if _, err := ro.BlameState(ctx, StateRef{Worktree: wt, Seq: s2 + 50}, "f.txt", 0); err == nil {
 		t.Error("a state past the head was blamed")
 	}
 	// The commit index: a command's blame of a commit writes it; the
@@ -349,7 +349,7 @@ func TestBlameStateCheckoutEdit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got, err := readOnly(t, e).BlameState(context.Background(), StateRef{Worktree: sc.wt, Seq: lastSeq(t, e, sc.wt)}, "f.txt")
+	got, err := readOnly(t, e).BlameState(context.Background(), StateRef{Worktree: sc.wt, Seq: lastSeq(t, e, sc.wt)}, "f.txt", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +388,7 @@ func TestBlameStateRunsNoFilter(t *testing.T) {
 		write(t, repo, ".git/info/attributes", "* filter=mark\n", 0o644)
 		git(t, repo, "config", "filter.mark.clean", "sh -c 'echo ran >> "+mark+"; cat'")
 	}
-	got, err := readOnly(t, e).BlameState(context.Background(), StateRef{Worktree: wt, Seq: lastSeq(t, e, wt)}, "f.txt")
+	got, err := readOnly(t, e).BlameState(context.Background(), StateRef{Worktree: wt, Seq: lastSeq(t, e, wt)}, "f.txt", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,7 +520,7 @@ func TestBlameStateCRLF(t *testing.T) {
 			text := "one\r\ntwo\r\nmore\r\nthree\r\n"
 			r.Write("f.txt", text, 0o644)
 			wt := create(t, e, CreateOptions{Repo: r.Dir, FromWorkingCopy: true}).Worktree.ID
-			got, err := readOnly(t, e).BlameState(context.Background(), StateRef{Worktree: wt}, "f.txt")
+			got, err := readOnly(t, e).BlameState(context.Background(), StateRef{Worktree: wt}, "f.txt", 0)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -539,4 +539,88 @@ func TestBlameStateCRLF(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestBlameStateBudget: a state's blame reads Git within a budget. A
+// file whose history holds a version larger than git may allocate at
+// once keeps its recorded lines, the ones Git wrote without their
+// commits; when a checked-out commit's blame would take that much, the
+// blame is too large to make. The same holds when git can't even look
+// a commit up within it (a commit message that large): that isn't a
+// missing commit.
+func TestBlameStateBudget(t *testing.T) {
+	large := strings.Repeat("0123456789abcde\n", 3<<16)
+	t.Run("a large earlier version", func(t *testing.T) { blameStateBudget(t, large, "small") })
+	t.Run("large commit messages", func(t *testing.T) { blameStateBudget(t, "", large) })
+}
+
+// blameStateBudget blames f.txt in a worktree made at a base commit
+// and in one that fast-forwarded to a commit made elsewhere, with git's
+// allocations capped below what the history needs: an earlier version
+// of the file (earlier), or the commits' own messages (message).
+func blameStateBudget(t *testing.T, earlier, message string) {
+	e := newEngine(t)
+	ctx := context.Background()
+	r := gittest.Init(t)
+	msg := filepath.Join(tempDir(t), "message")
+	if err := os.WriteFile(msg, []byte(message), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if earlier != "" {
+		r.Write("f.txt", earlier, 0o644)
+		r.Commit("large")
+	}
+	r.Write("f.txt", "one\n", 0o644)
+	git(t, r.Dir, "add", "-A")
+	git(t, r.Dir, "commit", "-qF", msg)
+	base := git(t, r.Dir, "rev-parse", "HEAD")
+	_, wt, dir := threadWith(t, e, r.Dir)
+	doSync(t, e, dir, SyncOptions{Author: "Bob"})
+	w2 := create(t, e, CreateOptions{Repo: r.Dir}).Worktree
+	dir2 := mount(t, e, MountOptions{Worktree: w2.ID, Dir: filepath.Join(tempDir(t), "co2")}).Path
+	write(t, dir2, "f.txt", "one\nagent\n", 0o644)
+	doSync(t, e, dir2, SyncOptions{Agent: "claude-code"})
+	agent := fmt.Sprintf("claude-code %s@%d", w2.ID, editOf(t, e, w2.ID, "f.txt"))
+	git(t, dir2, "add", "-A")
+	upstream(t, func() { git(t, dir2, "commit", "-qF", msg) })
+	doSync(t, e, dir2, SyncOptions{Author: "Bob"})
+	git(t, dir2, "push", "-q", "local", "HEAD:refs/heads/topic")
+	git(t, dir, "fetch", "-q", "local", "topic")
+	git(t, dir, "merge", "-q", "--ff-only", "FETCH_HEAD")
+	doSync(t, e, dir, SyncOptions{Author: "Bob"})
+
+	ro := readOnly(t, e)
+	forked := StateRef{Worktree: w2.ID, Seq: lastSeq(t, e, w2.ID)}
+	moved := StateRef{Worktree: wt, Seq: lastSeq(t, e, wt)}
+	// Within the budget both answer in full.
+	for _, ref := range []StateRef{forked, moved} {
+		got, err := ro.BlameState(ctx, ref, "f.txt", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantWho(t, got, "git "+base, agent)
+		if len(got.Warnings) > 0 {
+			t.Errorf("warnings %v", got.Warnings)
+		}
+	}
+	oldAlloc := maxCommitAlloc
+	maxCommitAlloc = 1 << 20
+	t.Cleanup(func() { maxCommitAlloc = oldAlloc })
+	// The base commit's blame walks through 3 MiB: it isn't made, and
+	// the line Git wrote has no commit.
+	got, err := ro.BlameState(ctx, forked, "f.txt", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantWho(t, got, "git", agent)
+	if len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], "without their commits") {
+		t.Errorf("warnings %v", got.Warnings)
+	}
+	// The checked-out commit's blame does too: no line of the file can
+	// be told from it.
+	if _, err := ro.BlameState(ctx, moved, "f.txt", 0); !errors.Is(err, ErrTooLarge) {
+		t.Errorf("the blame through a checked-out commit when git may allocate 1 MiB at once: %v", err)
+	}
+	// A command's blame has no budget.
+	wantWho(t, blameFile(t, e, filepath.Join(dir, "f.txt"), BlameOptions{}), "git "+base, agent)
 }
