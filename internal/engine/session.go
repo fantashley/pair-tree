@@ -259,8 +259,9 @@ func (e *Engine) EditNoted(agent, id, file string) (bool, error) {
 
 // MarkEditNoted marks file as looked at for an edit note in the
 // session, and reports whether this call did: false if it was marked
-// already, or the session has MaxEditNoted marks. Of calls that race,
-// one marks. It takes no lock and syncs nothing to disk: a mark lost
+// already, or the session has MaxEditNoted marks. Of calls that race
+// for one file, one marks; the limit is counted before the mark is
+// made, so calls that race for different files can pass it by a few. It takes no lock and syncs nothing to disk: a mark lost
 // in a crash costs one more note.
 func (e *Engine) MarkEditNoted(agent, id, file string) (bool, error) {
 	dir, err := e.editNotedDir(agent, id)

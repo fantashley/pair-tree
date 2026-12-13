@@ -9294,8 +9294,9 @@ What asked for them: pair-tree blame /repo/internal/x.go -L 12,51 --why
   named by a hash of the path and created exclusively just before the
   blame, so of tools that start together one looks at a file. Marks
   take no lock and aren't synced to disk (one lost in a crash costs one
-  more note); a session has at most 2000, and gets no more notes past
-  that.
+  more note); a session has about 2000 at most, and gets no more notes
+  past that (the count is read before a mark is made, so tools that
+  start together can pass it by a few).
 * **What.** The file is blamed as it is on disk, without looking up
   commits. The note lists lines whose last edit was a recorded write
   (origin `sync`) of **another thread than the session's, or of no
