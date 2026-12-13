@@ -9159,7 +9159,7 @@ Every event is one JSON object with these fields:
 | `session.end` | `reason` | Release the lease, close the session's turn, forget its subagents. |
 | `prompt` | `text` | Sync as the person, append a `user` message, open a turn (`UserPromptSubmit`). A pending session's first one runs its handover first, and is recorded in the new thread; a returning session's first one runs its return first, and is recorded in its own thread. |
 | `notification` | `text`; optional `task`, `status`, `summary`; `opens_turn`; `stopped`; `handback` | A message the agent generated (a background task finished): a `system` message by the agent. With `stopped`, the task has stopped: a subagent of the session it names is marked stopped once the message is recorded (see [Subagents](#subagents)). `handback` says `text` is the final report of the subagent `task` names, handed back to its session. With `opens_turn` it is handled as a prompt that doesn't title the thread (Claude Code's task notifications); without, it is appended with no sync and no turn. When `task` names a background subagent of the session whose report is already recorded, the core records a short note naming the task, `status`, `summary` and the report's event instead of `text` (for a `handback`, which carries its `report` unframed, one naming the subagent and the report's event, and only if the recorded report is that one), deciding under the thread's locks so a concurrent `subagent.end` can't record the report twice. |
-| `tool.start` | `call`, `tool`; optional `parent_call` (kept on the window, shown by `status`); `actor`: `agent` (default) or `human`; `launches_subagents`; `paths` (files the tool writes, absolute or relative to `cwd`) and `scoped` (the tool writes nothing but `paths`) | Deny the tool to a revoked session, while a thread is being reverted, or in strict mode to a session refused for sharing a thread (see [Results](#results)); else open a window for `call`, recording its actor, model and whether it launches subagents, syncing as the person first if no other window is open (`PreToolUse`), and a guest window on each other checkout it targets (see [Guest checkouts](#guest-checkouts)). |
+| `tool.start` | `call`, `tool`; optional `parent_call` (kept on the window, shown by `status`); `actor`: `agent` (default) or `human`; `launches_subagents`; `paths` (files the tool writes, absolute or relative to `cwd`) and `scoped` (the tool writes nothing but `paths`); `edit_notes` and `lines` (`[{path, start, end}]`: the lines of its paths' files the tool changes), see [Edit notes](#edit-notes) | Deny the tool to a revoked session, while a thread is being reverted, or in strict mode to a session refused for sharing a thread (see [Results](#results)); else open a window for `call`, recording its actor, model and whether it launches subagents, syncing as the person first if no other window is open (`PreToolUse`), and a guest window on each other checkout it targets (see [Guest checkouts](#guest-checkouts)). |
 | `tool.end` | `call`, `tool`, `outcome`: `completed`, `failed`, `skipped` or `unknown`; `actor`, `paths` and `scoped` as for `tool.start`; optional `launched` `{subagent, background}`, `running` | `completed` and `failed` sync as the agent, whether or not `call`'s window is still open (its `tool.start` may have found the locks busy, or the window been abandoned meanwhile), then close the window if it is; a failed tool can still have written files (`PostToolUse`, `PostToolUseFailure`). With `running` (the tool returned, but what it started runs on, as a subagent the integration can't follow), the window isn't closed but kept as a **background** window (see `turn.end`). `skipped` (the tool never ran) closes the window without a sync (`PermissionDenied`); `unknown` leaves it to be abandoned. `launched` says which subagent a tool launched and whether in the background, when the agent says so at the tool's end: `background: true` marks it running in the background (recording it if `subagent.start` didn't); `background: false` means it ran in the foreground and has finished, its report being the tool's result, so it is forgotten. |
 | `turn.end` | optional `reply`, `running`, `running_subagents` | Close windows still open as abandoned (but running background subagents' and background windows), sync, append the reply as an `agent` message, close the turn (`Stop`). The adapter resolves the reply (a transcript fallback) before the core sees it. With `running` (the agent says tools of the turn run on in the background past its end, as a command it backgrounded), the session's open windows become background windows first. A background window outlives its turn and the next prompt: what changes while it is open is the agent's, as for any open window. Any sync as the agent while one is open credits the turn every open agent window shares (a background window's is the turn it opened in, a running subagent's its launching turn, any other's the open turn), else no turn: a batch tools of different turns may have written belongs to none. It closes at its `tool.end`, at its limit, when its session's lease ends (both captured as abandoned windows, first), or at the session's next `turn.end` without `running`, which syncs as the agent first: the agent says nothing runs any more. A `turn.end` that names a turn settles only the background windows opened in that turn, even a late one (naming a turn already closed); one naming none settles all the session's. With `running_subagents` (the session's background subagents the agent says still run; empty: none), a turn's end that isn't late marks stopped the running background subagents of the session its main agent launched that the list leaves out and that have no window open (see [Subagents](#subagents)); without it, nothing about them is concluded. |
 | `turn.aborted` | optional `reason`; `stopped` or `running` | The person interrupted the turn. With `stopped` (the agent says its tools have stopped), close the turn's windows now as abandoned, keeping running background subagents' windows, forget its foreground subagents, and close the turn without a reply. With `running` (the agent says its tools run on), close the turn without a reply and mark the session's open windows `interrupted`: they outlive the turn (a later prompt or `turn.end` doesn't capture them), and close only at their `tool.end`, their limit, or when the session's lease ends. A running subagent's windows are left as they are. While an interrupted window is open, a hook's sync can't tell its writes from anyone else's, so it records what it finds as `unknown`, credited to no turn, and so does the capture that closes it, or any capture while one is open. With neither, nothing changes: the next prompt, `turn.end` or a stale lease captures them. |
@@ -9226,7 +9226,7 @@ The result is one JSON object, empty when there is nothing to say:
 | Field | Meaning |
 |---|---|
 | `deny` | `tool.start` only: deny the tool, with this reason. |
-| `context` | Text for the agent's context (the transcript after a revert, or that the session is revoked). |
+| `context` | Text for the agent's context (the transcript after a revert, that the session is revoked, or a `tool.start`'s [edit note](#edit-notes)). |
 | `warning` | Text for the person. |
 
 Each native adapter writes them in its agent's channel: Claude Code's and
@@ -9268,6 +9268,92 @@ the tool) catches every failure itself. Lock waits stay inside the
 agent's hook deadline: the adapter sets them per event (a second for
 Claude Code's `SessionEnd`, two seconds for Codex's `SessionEnd` and
 `Interrupt`, a minute otherwise).
+
+### Edit notes
+
+Before an agent changes lines it didn't write, it should know whose
+they are and be able to read why they are as they are. Asking agents to
+run `pair-tree blame` first depends on their remembering to. So the
+hook says it, at the moment it matters:
+
+```
+pair-tree: a note, not an instruction. In internal/x.go, lines this edit changes were last written outside this conversation:
+  lines 12-30, 44: codex (gpt-x), thread_ab12#14 (2026-12-10)
+  line 51: Ann, thread_cd34#3 (2026-12-01)
+What asked for them: pair-tree blame /repo/internal/x.go -L 12,51 --why
+```
+
+* **When.** On a `tool.start` of an agent's tool (not the person's)
+  that is `scoped` to its `paths`, for each of the first three of those
+  files that exists, is in a checkout, and that the session hasn't had
+  looked at before: a file is looked at **once in a session**, at the
+  first such tool, whether a note comes of it or not. A file is known
+  by its path with symbolic links resolved, however the tool spells
+  it. Each file looked at gets a mark: an empty-named file in
+  `sessions/AGENT/SESSION.edit-noted/`, beside the session's record,
+  named by a hash of the path and created exclusively just before the
+  blame, so of tools that start together one looks at a file. Marks
+  take no lock and aren't synced to disk (one lost in a crash costs one
+  more note); a session has at most 2000, and gets no more notes past
+  that.
+* **What.** The file is blamed as it is on disk, without looking up
+  commits. The note lists lines whose last edit was a recorded write
+  (origin `sync`) of **another thread than the session's, or of no
+  thread**: lines the conversation wrote itself, lines from before
+  Pairtree recorded the file, and lines not recorded yet say nothing.
+  With none left there is no note. Lines are grouped by author and turn
+  (`THREAD#EVENT`, the turn's prompt), the groups with the most lines
+  first, four at most, each with its latest date; the last line is the
+  command that shows the prompts behind them (`blame --why`).
+* **Which lines.** `lines` on the event names the lines the tool
+  changes, as the file is now; the note is about those. A path with no
+  `lines` may be changed anywhere (a `Write`), and the note is about
+  the whole file, saying "may change". The native adapters find them
+  themselves, and only for a file that is being looked at (nothing is
+  read for a tool that gets no note):
+  * Claude Code, for `Edit` and `MultiEdit`: where each `old_string`
+    is in the file (every occurrence with `replace_all`).
+  * Codex, for `apply_patch`: the lines each hunk of the file's update
+    **removes**, the hunk placed as Codex places it: after the lines
+    its `@@` headers name, from where the hunk before ended, at the
+    end of the file for one marked `*** End of File`, matching lines
+    (without their ends, `\n` or `\r\n`) exactly, then without spaces
+    at their ends, then at both ends. A hunk that only adds lines
+    changes none.
+  
+  Whenever the lines can't be told (a string or hunk that isn't found,
+  more than 256 places, a patch that can't be read, a file of over
+  4 MiB), the adapter names none, and the note is about the whole
+  file: it never claims lines it isn't sure of.
+* **Who gets one.** Only an agent whose hook can give the model
+  context on a tool start without denying the tool: Claude Code and
+  Codex (`PreToolUse`'s `additionalContext`). Antigravity's
+  `PreToolUse` takes a decision only, so its adapter never asks. An
+  integration that speaks the contract asks per event with
+  `edit_notes: true`; pi's doesn't, having no such channel. Nothing is
+  looked at, or marked, where no note could be delivered.
+* **Time.** Everything a note adds to a tool's start happens after
+  the tool's window is open and the hook's locks are released, beside
+  the hook, under one limit of two seconds for the `tool.start`:
+  finding the files, marking them, finding the lines and blaming them.
+  When the limit passes the work is left behind, unfinished, and the
+  tool starts without a note (a file marked by then stays marked: the
+  next edit wouldn't be faster). Notes add no write and no wait to the
+  hook's own path. The hook doesn't wait for work it left behind; it
+  only leaves automatic push and pull to the tool's end if that work
+  still reads the store. Nothing about a note can deny the tool or fail
+  the hook.
+* **What it is to the agent.** Information from Pairtree's records, and
+  it says so: it names who, where and when, and a command. It quotes no
+  one's words: no prompt, no title. Authors' names are shown on one
+  line, without control characters, cut to 60 characters; a file whose
+  path (resolved, absolute or within its checkout) has control
+  characters or isn't valid UTF-8 gets no note, and isn't marked.
+* **Turning it off.** `"edit_notes": "off"` (or `false`) in the
+  `.pairtree/settings.json` of the checkout the file is in (default
+  `"on"`). Any other value, of whatever JSON type, warns and counts as
+  on, and never affects the file's other settings: it is read apart
+  from them.
 
 ### Processes
 
@@ -9421,7 +9507,9 @@ and for a subagent hand-back, also recognized by its text,
 → `tool.start` (`launches_subagents` for the `Agent` and `Task` tools;
 `scoped` with `paths` = `tool_input.file_path` or `notebook_path` for
 `Write`, `Edit`, `MultiEdit` and `NotebookEdit`, and with none for
-`Read`, `Glob`, `Grep`, `LS`, `WebFetch`, `WebSearch` and `TodoWrite`);
+`Read`, `Glob`, `Grep`, `LS`, `WebFetch`, `WebSearch` and `TodoWrite`;
+`lines` for `Edit` and `MultiEdit`, and an [edit note](#edit-notes)
+asked for on every tool);
 `PostToolUse` → `tool.end` `completed`, with `launched` when an `Agent`
 tool's `tool_response` names the subagent it ran (`background` when its
 status is `async_launched`); `PostToolUseFailure` → `tool.end` `failed`;
@@ -9551,7 +9639,8 @@ its parent's), `cwd`, `hook_event_name` and, but for `SessionEnd`,
   `collaborationspawn_agent`; `scoped` for `apply_patch`, with `paths`
   the files its patch adds, updates, deletes or moves to, read from the
   `*** Add File:`, `*** Update File:`, `*** Delete File:` and `*** Move
-  to:` lines of `tool_input.command`).
+  to:` lines of `tool_input.command`; `lines` from its hunks, and an
+  [edit note](#edit-notes) asked for on every tool).
 * `PostToolUse` → `tool.end` `completed`. Codex runs it after a shell
   command that exits non-zero too, and has no failure hook: a tool that
   fails before it runs (an `apply_patch` that doesn't apply) runs no

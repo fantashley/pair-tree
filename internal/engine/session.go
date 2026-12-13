@@ -23,6 +23,10 @@ const LeaseFallback = 12 * time.Hour
 // Session is an agent session's record: sessions/<agent>/<id>.json. It
 // is never deleted, so a revert can still revoke it. See docs/DESIGN.md,
 // "Session leases" and "Revert and agent sessions".
+// MaxEditNoted is the most files a session is marked as looked at for
+// an edit note: past it, the session gets no more edit notes.
+const MaxEditNoted = 2000
+
 type Session struct {
 	ID    string `json:"id"`
 	Agent string `json:"agent"`
@@ -220,6 +224,69 @@ func (e *Engine) SaveSession(s *Session) error {
 		return err
 	}
 	return e.s.WriteJSON(p, s)
+}
+
+// editNotedDir is the folder of the session's edit-note marks, beside
+// its record: one empty-named file per file looked at.
+func (e *Engine) editNotedDir(agent, id string) (string, error) {
+	p, err := e.sessionPath(agent, id)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(p, ".json") + ".edit-noted", nil
+}
+
+// editNotedName names file's mark.
+func editNotedName(file string) string {
+	return store.HashBytes([]byte(file))[:32]
+}
+
+// EditNoted reports whether file (an absolute path) is marked as looked
+// at for an edit note in the session. See docs/DESIGN.md, "Edit notes".
+func (e *Engine) EditNoted(agent, id, file string) (bool, error) {
+	dir, err := e.editNotedDir(agent, id)
+	if err != nil {
+		return false, err
+	}
+	if _, err := os.Lstat(filepath.Join(dir, editNotedName(file))); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// MarkEditNoted marks file as looked at for an edit note in the
+// session, and reports whether this call did: false if it was marked
+// already, or the session has MaxEditNoted marks. Of calls that race,
+// one marks. It takes no lock and syncs nothing to disk: a mark lost
+// in a crash costs one more note.
+func (e *Engine) MarkEditNoted(agent, id, file string) (bool, error) {
+	dir, err := e.editNotedDir(agent, id)
+	if err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return false, err
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	if len(ents) >= MaxEditNoted {
+		return false, nil
+	}
+	f, err := os.OpenFile(filepath.Join(dir, editNotedName(file)), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	// What it marks, for whoever looks.
+	_, werr := f.WriteString(file + "\n")
+	return true, errors.Join(werr, f.Close())
 }
 
 // Sessions returns every session record, of every agent, oldest first.

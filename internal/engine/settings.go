@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"path/filepath"
+	"strconv"
 	"time"
 
 	"github.com/fantashley/pair-tree/internal/store"
@@ -30,6 +32,36 @@ type Settings struct {
 	// unrecorded; "deny", have every agent tool denied (see
 	// docs/DESIGN.md, "Session leases").
 	SharedCheckout string `json:"shared_checkout,omitempty"`
+	// EditNotes says whether an agent about to change lines that
+	// others wrote in this project's files is told who wrote them:
+	// "on" (or absent), or "off" (see docs/DESIGN.md, "Edit notes").
+	// It is kept as written: a value of the wrong type is NoteEdits'
+	// error, and never the whole file's, whose other settings (strict
+	// mode among them) must hold whatever this one says.
+	EditNotes json.RawMessage `json:"edit_notes,omitempty"`
+}
+
+// NoteEdits reports whether the settings ask for edit notes: "on",
+// "off", or true and false. Any other value is an error, and counts as
+// on.
+func (s *Settings) NoteEdits() (bool, error) {
+	if len(s.EditNotes) == 0 {
+		return true, nil
+	}
+	var v any
+	if err := json.Unmarshal(s.EditNotes, &v); err == nil {
+		switch v {
+		case nil, "on", true:
+			return true, nil
+		case "off", false:
+			return false, nil
+		}
+	}
+	raw := string(s.EditNotes)
+	if len(raw) > 40 {
+		raw = raw[:40] + "…"
+	}
+	return true, fmt.Errorf("%s: edit_notes %s is neither \"on\" nor \"off\"", SettingsFile, strconv.Quote(raw))
 }
 
 // The values of shared_checkout.

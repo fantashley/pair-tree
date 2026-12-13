@@ -286,7 +286,9 @@ to set it up.
    equivalents where they fit, and report what gets in the way as a
    `dogfood` issue:
    * `"$PT" blame FILE [-L A,B] --why` before changing code you didn't
-     write: it shows the lines in runs, each under the agent or person
+     write (a Claude Code or Codex session with the plugin is told, at
+     its first edit of a file, whose the lines it changes are and the
+     command to run): it shows the lines in runs, each under the agent or person
      who wrote it and the start of the prompt that asked for it
      (`thread show T --messages E-E` shows the whole message), so you
      can read why. `--revision REV` blames a commit (`main`, a jj commit id)
@@ -351,7 +353,7 @@ forks; Shared worktrees; New conversations; PairDB remotes, first slice of
 Parallel transfers; Automatic push and pull; Pull selections; Staged pulls;
 On-demand local history; Restricted remotes; Project spellings; Project
 names and roots; Remote deletes and remote gc; Web UI; Exports; Thread
-notes.
+notes; Edit notes.
 
 ## How to work
 

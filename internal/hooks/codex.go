@@ -45,6 +45,9 @@ var Codex = &Adapter{
 	ReplacesAny:      true,
 	Waits:            map[string]time.Duration{EventSessionEnd: 2 * time.Second, EventTurnAborted: 2 * time.Second},
 	SubagentOwnTurns: true,
+	// PreToolUse's additionalContext reaches the model with the tool
+	// allowed.
+	EditNotes: true,
 }
 
 // CodexInput is the JSON a Codex hook reads on stdin. Fields an event
@@ -99,6 +102,7 @@ func CodexEvent(in *CodexInput) *Event {
 	case PreToolUse:
 		ev.Event, ev.Call, ev.Tool, ev.LaunchesSubagents = EventToolStart, in.ToolUseID, in.ToolName, codexLaunches(in.ToolName)
 		ev.Paths, ev.Scoped = codexPaths(in)
+		ev.lines = codexPatchLines(in)
 	case PostToolUse:
 		// Codex runs PostToolUse after a shell command that exits non-zero
 		// too, and none after a tool that fails before it runs (an
@@ -216,6 +220,194 @@ var codexContext = map[string]bool{
 // codexPatchFile matches the lines of an apply_patch patch that name
 // the files it writes.
 var codexPatchFile = regexp.MustCompile(`(?m)^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+?)\s*$`)
+
+// codexPatchLines returns what finds the lines of a file that an
+// apply_patch removes or replaces, as the file is now: each hunk is
+// placed as Codex places it (after its @@ anchors, from where the hunk
+// before ended, at the end of the file for one marked so), and the
+// lines it removes are named. It finds none, so that the patch may
+// change the file anywhere, when any hunk can't be placed or the patch
+// can't be read. nil for any other tool.
+func codexPatchLines(in *CodexInput) func(string) []LineRange {
+	if in.ToolName != "apply_patch" {
+		return nil
+	}
+	return func(file string) []LineRange {
+		var input struct {
+			Command string `json:"command"`
+		}
+		if err := json.Unmarshal(in.ToolInput, &input); err != nil {
+			return nil
+		}
+		hunks, ok := codexHunks(input.Command, func(path string) bool {
+			real, ok := realFile(absPath(in.Cwd, path))
+			return ok && real == file
+		})
+		if !ok || len(hunks) == 0 {
+			return nil
+		}
+		content, ok := readForLines(file)
+		if !ok {
+			return nil
+		}
+		return placeHunks(file, content, hunks)
+	}
+}
+
+// patchHunk is one hunk of an apply_patch's update of a file: the
+// lines its @@ headers name, the lines it expects to find (context and
+// removed ones, removed saying which), and whether it is marked as the
+// end of the file.
+type patchHunk struct {
+	anchors []string
+	old     []string
+	removed []bool
+	eof     bool
+	added   bool
+}
+
+// codexHunks returns the hunks of the patch's updates of the files
+// that is recognizes, and false for a patch it can't read.
+func codexHunks(patch string, is func(path string) bool) ([]patchHunk, bool) {
+	var hunks []patchHunk
+	var cur *patchHunk
+	in := false
+	flush := func() {
+		if cur != nil && (len(cur.old) > 0 || cur.added || len(cur.anchors) > 0) {
+			hunks = append(hunks, *cur)
+		}
+		cur = nil
+	}
+	lines := strings.Split(patch, "\n")
+	for i, l := range lines {
+		l = strings.TrimSuffix(l, "\r")
+		switch {
+		case strings.HasPrefix(l, "*** Move to: "):
+		case l == "*** End of File":
+			if in && cur != nil {
+				cur.eof = true
+			}
+		case strings.HasPrefix(l, "*** "):
+			flush()
+			in = false
+			if path, ok := strings.CutPrefix(l, "*** Update File: "); ok && is(strings.TrimSpace(path)) {
+				in, cur = true, &patchHunk{}
+			}
+		case !in:
+		case strings.HasPrefix(l, "@@"):
+			if len(cur.old) > 0 || cur.added {
+				flush()
+				cur = &patchHunk{}
+			}
+			if a := strings.TrimPrefix(strings.TrimPrefix(l, "@@"), " "); a != "" {
+				cur.anchors = append(cur.anchors, a)
+			}
+		case strings.HasPrefix(l, "+"):
+			cur.added = true
+		case strings.HasPrefix(l, " "), strings.HasPrefix(l, "-"):
+			cur.old, cur.removed = append(cur.old, l[1:]), append(cur.removed, l[0] == '-')
+		case l == "":
+			// An empty context line; the patch's own last line end
+			// isn't one.
+			if i < len(lines)-1 {
+				cur.old, cur.removed = append(cur.old, ""), append(cur.removed, false)
+			}
+		default:
+			return nil, false
+		}
+	}
+	flush()
+	return hunks, true
+}
+
+// placeHunks finds each hunk in content, in order, and returns the
+// lines the hunks remove; nil if one can't be placed, or they are too
+// many.
+func placeHunks(path, content string, hunks []patchHunk) []LineRange {
+	// A line's text is what comes before its end, "\n" or "\r\n", as
+	// Codex reads a file.
+	lines := strings.Split(content, "\n")
+	if n := len(lines); n > 0 && lines[n-1] == "" {
+		lines = lines[:n-1]
+	}
+	for i, l := range lines {
+		lines[i] = strings.TrimSuffix(l, "\r")
+	}
+	var out []LineRange
+	pos := 0
+	for _, h := range hunks {
+		for _, a := range h.anchors {
+			i := seekLines(lines, []string{a}, pos, false)
+			if i < 0 {
+				return nil
+			}
+			pos = i + 1
+		}
+		if len(h.old) == 0 {
+			continue // lines added only: none of the file's is changed
+		}
+		old := h.old
+		i := seekLines(lines, old, pos, h.eof)
+		if i < 0 && old[len(old)-1] == "" {
+			// The file's last line end, written as an empty line.
+			old = old[:len(old)-1]
+			i = seekLines(lines, old, pos, h.eof)
+		}
+		if i < 0 {
+			return nil
+		}
+		for j := range old {
+			if !h.removed[j] {
+				continue
+			}
+			line := i + j + 1
+			if n := len(out); n > 0 && out[n-1].End == line-1 {
+				out[n-1].End = line
+				continue
+			}
+			if len(out) == maxLineRanges {
+				return nil
+			}
+			out = append(out, LineRange{Path: path, Start: line, End: line})
+		}
+		pos = i + len(old)
+	}
+	return out
+}
+
+// seekLines returns where pattern is in lines at or after start, or at
+// the very end with eof if it is there, else -1: first exactly, then
+// with spaces at line ends ignored, then at both ends of lines.
+func seekLines(lines, pattern []string, start int, eof bool) int {
+	if len(pattern) == 0 {
+		return start
+	}
+	if len(pattern) > len(lines) {
+		return -1
+	}
+	if eof {
+		start = len(lines) - len(pattern)
+	}
+	for _, norm := range []func(string) string{
+		func(s string) string { return s },
+		func(s string) string { return strings.TrimRight(s, " \t\r") },
+		strings.TrimSpace,
+	} {
+		for i := start; i+len(pattern) <= len(lines); i++ {
+			match := true
+			for j, p := range pattern {
+				if norm(lines[i+j]) != norm(p) {
+					match = false
+					break
+				}
+			}
+			if match {
+				return i
+			}
+		}
+	}
+	return -1
+}
 
 // codexPaths returns the files a Codex tool writes and whether it
 // writes only those: apply_patch's are the files its patch names (see

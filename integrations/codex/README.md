@@ -133,6 +133,11 @@ So:
   another live session records the checkout's thread run unrecorded;
   `"deny"` blocks all of its tools, so it can't change files no one
   records. `pair-tree workspace add` gives it a folder of its own.
+* `edit_notes`: `"on"` (default) tells Codex, the first time a session
+  edits a file, who last wrote the lines the edit changes when another
+  conversation did: the agent or person, the thread and turn, and the
+  `pair-tree blame FILE -L A,B --why` command that shows what asked
+  for them. Once per file and session; `"off"` turns it off.
 
 `PAIRTREE_AGENT_PID` overrides the process the session's lease names,
 should Pairtree fail to find Codex among the hook's parent processes;

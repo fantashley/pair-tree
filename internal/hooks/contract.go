@@ -98,6 +98,13 @@ type Event struct {
 	// checkouts").
 	Paths  []string `json:"paths,omitempty"`
 	Scoped bool     `json:"scoped,omitempty"`
+	// tool.start: EditNotes says the integration gives the result's
+	// context to the model without denying the tool, and so asks for an
+	// edit note; Lines are the lines of Paths' files, as they are now,
+	// that the tool changes (a path with none: any of its lines). See
+	// docs/DESIGN.md, "Edit notes".
+	EditNotes bool        `json:"edit_notes,omitempty"`
+	Lines     []LineRange `json:"lines,omitempty"`
 	// turn.end.
 	Reply string `json:"reply,omitempty"`
 	// turn.end: the session's background subagents the agent says still
@@ -125,7 +132,23 @@ type Event struct {
 	// under the thread's locks instead: an adapter's fallback, such as
 	// reading the agent's transcript, which warn reports failures of.
 	text func(warn func(format string, args ...any)) string
+	// lines, if set, finds Lines for one file (its path, symlinks
+	// resolved) when they are wanted: an adapter's reading of the file,
+	// which must not cost a tool.start that gives no edit note
+	// anything. nil from it: the tool may change the file anywhere.
+	lines func(file string) []LineRange
 }
+
+// LineRange is the lines Start to End (from 1, inclusive) of the file
+// at Path (absolute, or relative to the event's Cwd).
+type LineRange struct {
+	Path  string `json:"path"`
+	Start int    `json:"start"`
+	End   int    `json:"end"`
+}
+
+// maxLineRanges is the most line ranges a tool.start may name.
+const maxLineRanges = 256
 
 // Launched is a tool.end's report of the subagent its tool launched.
 type Launched struct {
@@ -209,6 +232,20 @@ func (ev *Event) Validate() error {
 	}
 	if (len(ev.Paths) > 0 || ev.Scoped) && ev.Event != EventToolStart && ev.Event != EventToolEnd {
 		return fmt.Errorf("%s: paths and scoped are for tool.start and tool.end", ev.Event)
+	}
+	if (ev.EditNotes || len(ev.Lines) > 0) && ev.Event != EventToolStart {
+		return fmt.Errorf("%s: edit_notes and lines are for tool.start", ev.Event)
+	}
+	if len(ev.Lines) > maxLineRanges {
+		return fmt.Errorf("lines: %d ranges, more than %d", len(ev.Lines), maxLineRanges)
+	}
+	for _, l := range ev.Lines {
+		if l.Path == "" || !filepath.IsAbs(l.Path) && !filepath.IsAbs(ev.Cwd) {
+			return fmt.Errorf("lines: %q isn't absolute, and cwd isn't either", l.Path)
+		}
+		if l.Start < 1 || l.End < l.Start {
+			return fmt.Errorf("lines: %d to %d of %q isn't a range of lines", l.Start, l.End, l.Path)
+		}
 	}
 	switch ev.Event {
 	case EventToolEnd:

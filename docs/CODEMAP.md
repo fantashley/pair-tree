@@ -2789,3 +2789,57 @@ Thread notes (#138), `internal/engine/note.go`; CLI `thread note`
 * Tests: `TestThreadNote` (engine), `TestThreadNoteCLI`,
   `TestBlameWhyCLI` (cli), `TestThreadNotePage` (web),
   `TestWorkspaceForkSession` (hooks).
+
+## Edit notes
+
+#139. docs/DESIGN.md, "Edit notes".
+
+* `internal/hooks/editnote.go`: `handler.editNote`, called by
+  `toolStart` after its locks are released when the window was opened
+  and nothing denied the tool. Through `within` (`editNoteBudget`), for
+  the first three files of a scoped agent tool: `realFile`, `showable`,
+  `Engine.EditNoted`, the checkout's settings, `Engine.MarkEditNoted`,
+  then `editNoteFor` (`editRanges`, `Engine.Blame` with
+  `BlameOptions.Recorded`, lines of other threads' `sync` edits grouped
+  by author and turn); the texts are added to `Result.Context`.
+* **Everything a note costs runs through `within`: in a goroutine,
+  under the limit, abandoned when it passes. Nothing for a note may run
+  on the hook's own path, under its locks or as a synced write. The
+  work gets copies of what it reads and touches nothing of the
+  handler's (its warnings come back as values).** `handler.editBusy`
+  says leftover work still runs; `handle` then skips `autoDispatch` (an
+  automatic pull takes the blob guard alone, which a leftover blame may
+  hold).
+* Marks: `Engine.EditNoted`, `Engine.MarkEditNoted`
+  (`internal/engine/session.go`): files in
+  `sessions/AGENT/SESSION.edit-noted/`, created with `O_EXCL`, no lock,
+  no fsync, at most `MaxEditNoted`. `Engine.Sessions` skips the folder
+  (it isn't a `.json` file).
+* **Lines are found lazily**: `Event.lines` (unexported, set by
+  `claudeCodeLines` and `codexPatchLines`) is called per file being
+  looked at; a contract event names them in `Event.Lines`. Codex:
+  `codexHunks` parses the patch, `placeHunks` / `seekLines` place
+  hunks as Codex's apply_patch does and name removed lines only.
+  **When lines can't be told exactly, name none (the whole file): a
+  note must not claim lines it isn't sure of.**
+* **A note is asked for by `Adapter.EditNotes` (Claude Code, Codex) or
+  an event's `edit_notes`; set neither for an agent whose tool-start
+  hook can't give the model context: files would be marked for notes
+  nobody reads.** The recorded fixtures' events carry neither
+  `edit_notes` nor `lines`, which is why the native adapters use the
+  flag and the lazy lines.
+* **A note quotes nothing a person or another machine wrote but
+  authors' names (`oneLine`) and the file's paths (`showable`,
+  `shellQuote`). Keep it so: it goes into an agent's context.**
+* Contract: `Event.EditNotes`, `Event.Lines` (`LineRange`; tool.start
+  only, at most `maxLineRanges`), in `schema.json`. Settings:
+  `Settings.EditNotes` (**a `json.RawMessage`, so that a value of the
+  wrong type can't fail the whole file's decoding and with it strict
+  mode**), `NoteEdits()`. `BlameOptions.Recorded` skips the git blame
+  for git-only lines.
+* Tests: `TestEditNote` (who gets one, once, own lines, git-only
+  lines, whole file, settings), `TestEditNoteBudget` (and marks),
+  `TestEditNoteWithin`, `TestEditNoteNames` (links, unshowable paths),
+  `TestEditNoteLines` (locate, both adapters, Codex's hunk placing),
+  `TestEditNoteEvent`, `TestEditNoteText`; `TestSettingsEditNotes`
+  (engine).

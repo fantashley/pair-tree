@@ -139,6 +139,25 @@
           "type": "boolean",
           "description": "tool.start, tool.end: the tool writes only its paths (none: it writes nothing). Without it, the tool may write anywhere: its targets are the checkout of cwd and those its session joined."
         },
+        "edit_notes": {
+          "type": "boolean",
+          "description": "tool.start: the integration gives the result's context to the model without denying the tool, and so asks for an edit note: who last wrote the lines the tool is about to change in a file the session hasn't changed yet (see Edit notes)."
+        },
+        "lines": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {"type": "string"},
+              "start": {"type": "integer", "minimum": 1},
+              "end": {"type": "integer", "minimum": 1}
+            },
+            "required": ["path", "start", "end"],
+            "additionalProperties": false
+          },
+          "description": "tool.start: the lines (from 1, inclusive) of its paths' files, as they are now, that the tool changes; a path with none may be changed anywhere. An edit note is about these lines."
+        },
         "launches_subagents": {
           "type": "boolean",
           "description": "tool.start: the tool can launch subagents."

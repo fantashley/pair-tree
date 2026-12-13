@@ -86,6 +86,11 @@ type Adapter struct {
 	// (Subagent.NoTurn) if they name several; without any, to the
 	// session's open turn.
 	SubagentOwnTurns bool
+	// EditNotes says the agent's tool.start hook gives the result's
+	// context to the model with the tool allowed, so every tool.start
+	// asks for an edit note (an event's own edit_notes asks for one
+	// through any adapter). See docs/DESIGN.md, "Edit notes".
+	EditNotes bool
 	// LegacyLauncher reports whether a window recorded before windows
 	// said whether they launch subagents is such a tool.
 	LegacyLauncher func(engine.Window) bool
@@ -164,6 +169,13 @@ type handler struct {
 	// says tool.start recorded its guest windows.
 	joined         map[engine.GuestRef]bool
 	guestsRecorded bool
+	// editThread is the thread tool.start opened its window in, and
+	// editSession the session: who an edit note is for.
+	editThread  string
+	editSession string
+	// editLeft are the edit note's works that ran out of time: each is
+	// closed once its work has ended (see within).
+	editLeft []<-chan struct{}
 	// syncedDirs are the checkouts the handler's syncs synced (owned
 	// and guest ones), by project and folder: automatic push and pull
 	// looks at each once the handler's locks are released.
@@ -223,7 +235,10 @@ func (ad *Adapter) handle(ctx context.Context, eng *engine.Engine, ev *Event, op
 		return h.res, err
 	}
 	err = h.dispatch()
-	if err == nil || !errors.Is(err, store.ErrPullPending) && !errors.Is(err, store.ErrJoinPending) {
+	// (Not while an edit note's work that ran out of time still reads
+	// the store: it may hold the blob guard an automatic pull takes
+	// alone. The tool's end dispatches then.)
+	if (err == nil || !errors.Is(err, store.ErrPullPending) && !errors.Is(err, store.ErrJoinPending)) && !h.editBusy() {
 		h.autoDispatch()
 	}
 	if errors.Is(err, store.ErrJoinPending) {
@@ -1235,6 +1250,7 @@ func (h *handler) toolStart() error {
 		}
 	}
 	err = h.withSession(func(held *store.Locks, s *engine.Session, t *engine.Thread) error {
+		h.editThread = ""
 		if err := h.warnUnadopted(s); err != nil {
 			h.warn("%v", err)
 		}
@@ -1330,8 +1346,14 @@ func (h *handler) toolStart() error {
 			return h.eng.SaveTurnHeld(held, t.ID, turn)
 		}
 		h.guestsRecorded = true
+		h.editThread, h.editSession = t.ID, s.ID
 		return nil
 	})
+	// Its window is open and the locks are released: an edit note, if
+	// one is due, costs the tool's start nothing but its time limit.
+	if err == nil && h.res.Deny == "" && h.editThread != "" {
+		h.editNote()
+	}
 	// In strict mode a guest tool runs only once its guest windows are
 	// recorded: a hook that failed before (its locks, its own window)
 	// denies it.

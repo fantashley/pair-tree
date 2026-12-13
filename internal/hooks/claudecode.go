@@ -45,7 +45,10 @@ var ClaudeCode = &Adapter{
 	Name:           "Claude Code",
 	Match:          proc.IsClaudeCode,
 	AnyReplacement: true,
-	Waits:          map[string]time.Duration{EventSessionEnd: time.Second},
+	// PreToolUse's additionalContext reaches Claude with the tool
+	// allowed.
+	EditNotes: true,
+	Waits:     map[string]time.Duration{EventSessionEnd: time.Second},
 	// Windows opened before windows said whether they launch subagents.
 	LegacyLauncher: func(w engine.Window) bool { return AgentTools[w.Tool] },
 }
@@ -238,6 +241,7 @@ func ClaudeCodeEvent(in *Input) *Event {
 	case PreToolUse:
 		ev.Event, ev.Call, ev.Tool, ev.LaunchesSubagents = EventToolStart, in.ToolUseID, in.ToolName, AgentTools[in.ToolName]
 		ev.Paths, ev.Scoped = claudeCodePaths(in)
+		ev.lines = claudeCodeLines(in, ev.Paths)
 	case PostToolUse, PostToolUseFailure, PermissionDenied:
 		ev.Event, ev.Call, ev.Tool = EventToolEnd, in.ToolUseID, in.ToolName
 		ev.Paths, ev.Scoped = claudeCodePaths(in)
@@ -460,6 +464,45 @@ func claudeCodePaths(in *Input) ([]string, bool) {
 		return nil, false
 	}
 	return []string{absPath(in.Cwd, path)}, true
+}
+
+// claudeCodeLines returns what finds the lines of the file an Edit or
+// a MultiEdit is about to change: those its old strings are on now.
+// It finds none when the file can't be read, holds none of them, or
+// holds too many to name: the tool may change it anywhere. nil for any
+// other tool.
+func claudeCodeLines(in *Input, paths []string) func(string) []LineRange {
+	if len(paths) != 1 || in.ToolName != "Edit" && in.ToolName != "MultiEdit" {
+		return nil
+	}
+	return func(file string) []LineRange {
+		if real, ok := realFile(paths[0]); !ok || real != file {
+			return nil
+		}
+		type edit struct {
+			Old string `json:"old_string"`
+			All bool   `json:"replace_all"`
+		}
+		var input struct {
+			edit
+			Edits []edit `json:"edits"`
+		}
+		if err := json.Unmarshal(in.ToolInput, &input); err != nil {
+			return nil
+		}
+		content, ok := readForLines(file)
+		if !ok {
+			return nil
+		}
+		var lines []LineRange
+		for _, e := range append([]edit{input.edit}, input.Edits...) {
+			found, ok := locate(file, content, e.Old, e.All)
+			if lines = append(lines, found...); !ok || len(lines) > maxLineRanges {
+				return nil
+			}
+		}
+		return lines
+	}
 }
 
 // absPath makes path absolute against dir.

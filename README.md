@@ -294,6 +294,11 @@ abandoned and records what it changed as `unknown` (default `10m`); raise
 it if you let commands run longer.
 `"shared_checkout": "deny"` blocks the tools of a second session the
 checkout's thread can't record (default `"warn"`: it runs unrecorded).
+`"edit_notes": "off"` turns off the note Claude Code and Codex get the
+first time a session edits a file whose lines another conversation
+wrote: who wrote the lines the edit changes, in which thread and turn,
+and the `pair-tree blame … --why` command that shows what asked for
+them (default `"on"`; a value that is neither warns and counts as on).
 
 A session binds to the checkout's owner thread (creating one if the
 worktree has none) and holds a **lease** on it, tied to the Claude Code

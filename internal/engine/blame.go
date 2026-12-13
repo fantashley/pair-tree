@@ -39,6 +39,9 @@ type BlameOptions struct {
 	// Start and End limit the lines reported (from 1, inclusive); 0
 	// means the first or the last line.
 	Start, End int
+	// Recorded leaves git-only lines without their commits: what a
+	// reader that wants only recorded edits saves is a git blame.
+	Recorded bool
 }
 
 // BlameResult is a file's lines and where each came from.
@@ -165,6 +168,8 @@ type blamer struct {
 	events   map[string][]Event
 	entries  map[blameKey]*Entry
 	warnings []string
+	// recorded: git-only lines' commits aren't looked up.
+	recorded bool
 
 	// For --revision: the repository, the project's commit index and
 	// aliases, and what following rewritten commits found.
@@ -1065,6 +1070,7 @@ func (e *Engine) Blame(ctx context.Context, file string, opts BlameOptions) (*Bl
 	}
 	res.Lines = res.Lines[first-1 : max(last, first-1)]
 	attrs = attrs[first-1 : max(last, first-1)]
+	b.recorded = opts.Recorded
 	if err := b.finish(res, attrs, repo); err != nil {
 		return nil, err
 	}
@@ -1647,6 +1653,8 @@ func (b *blamer) finish(res *BlameResult, attrs []lineAttr, repo *gitx.Repo) err
 			if l.Commit == nil || l.Commit.Commit != o.commit.Commit {
 				l.Commit = o.commit
 			}
+		case o.status == BlameGitOnly && b.recorded:
+			l.Commit = nil
 		case o.status == BlameGitOnly:
 			gl, ok := gitBlames[o]
 			if !ok {
