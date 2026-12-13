@@ -280,9 +280,12 @@ type worktreeRow struct {
 	Owner     *link
 	Checkouts []string
 	Fork      *link
-	Tombstone bool
-	Base      string
-	Updated   when
+	// Since compares a fork with the state it was forked at, and
+	// Merge previews merging it into the worktree it was forked from.
+	Since, Merge string
+	Tombstone    bool
+	Base         string
+	Updated      when
 }
 
 type projectBody struct {
@@ -336,6 +339,13 @@ func (rq *request) project(id string) {
 		}
 		if f := w.ForkOrigin; f != nil {
 			row.Fork = &link{Text: fmt.Sprintf("%s at %d", f.Worktree, f.Seq), URL: s.stateURL(v, "tree", f.Worktree, f.Seq, "", "")}
+			// What the fork changed since it split, and what merging
+			// it back would change.
+			row.Since = s.compareURL(v, w.ID, 0, head, "", "")
+			if parent, ok := v.Worktree(f.Worktree); ok && !parent.Tombstone && !w.Tombstone && parent.Project == w.Project {
+				ph, _ := v.Head(f.Worktree)
+				row.Merge = s.mergeURL(v, f.Worktree, ph, w.ID, head, "", "")
+			}
 		}
 		if r, ok := v.Record(w.ID, head); ok {
 			row.Updated = s.when(r.Time())
@@ -443,7 +453,10 @@ type stateInfo struct {
 	IsHead    bool
 	LatestURL string
 	// History is the worktree's timeline from this state down.
-	History   string
+	History string
+	// Compare is the timeline, choosing a state to compare this one
+	// with.
+	Compare   string
 	Owner     *link
 	Tombstone bool
 	When      when
@@ -460,6 +473,9 @@ func (rq *request) stateInfo(v *engine.HistoryView, w *engine.Worktree, seq int6
 	s := rq.s
 	head, _ := v.Head(w.ID)
 	si := stateInfo{Worktree: w.ID, Seq: seq, Head: head, IsHead: seq == head, Tombstone: w.Tombstone, History: s.historyURL(v, w.ID, seq)}
+	if head > 0 {
+		si.Compare = s.pickURL(v, w.ID, seq)
+	}
 	if !si.IsHead {
 		si.LatestURL = s.u("w/"+w.ID+"/"+kind, key, val)
 	}
@@ -753,6 +769,11 @@ type diffLine struct {
 	Op        string
 	Text      string
 	NoNewline bool
+	// Kind is who wrote an added line (a run's kind), and Run its run,
+	// set on the first of the run's adjacent added lines: a
+	// comparison's diffs (credit).
+	Kind string
+	Run  *run
 }
 
 type diffHunk struct {
@@ -765,6 +786,10 @@ type diffFile struct {
 	Note               string
 	Hunks              []diffHunk
 	Added, Removed     int
+	// Credited says the added lines name who wrote them; Credit says
+	// why they don't.
+	Credited bool
+	Credit   string
 }
 
 func diffFiles(fds []engine.FileDiff) []diffFile {

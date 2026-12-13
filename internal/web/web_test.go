@@ -269,6 +269,8 @@ func links(body string) []string {
 func (sc *scene) crawl() map[string]string {
 	sc.t.Helper()
 	seen := map[string]string{}
+	// from is the first page found linking to each URL.
+	from := map[string]string{}
 	todo := []string{sc.srv.u("")}
 	for len(todo) > 0 {
 		u := todo[0]
@@ -285,9 +287,14 @@ func (sc *scene) crawl() map[string]string {
 			continue
 		}
 		if status != http.StatusOK {
-			sc.t.Errorf("GET %s: %d\n%s", u, status, body)
+			sc.t.Errorf("GET %s: %d (linked from %s)\n%s", u, status, from[u], body)
 		}
 		seen[u] = body
+		for _, l := range links(body) {
+			if _, ok := from[l]; !ok {
+				from[l] = u
+			}
+		}
 		todo = append(todo, links(body)...)
 		if strings.Contains(u, "/turn/") && !strings.Contains(u, "fragment=") {
 			sep := "?"
@@ -414,6 +421,11 @@ func TestPagesRender(t *testing.T) {
 
 	// A record's page: the person's edit, with its diff.
 	sc.page(sc.srv.u("w/"+sc.wt+"/edit/3"), "docs/notes.txt", "Ashley", "remember the tests", "outside any turn")
+
+	// What the worktree changed since it was made, and a preview of
+	// merging the fork back (it has changed nothing since it was made).
+	sc.page(sc.srv.u("w/"+sc.wt+"/diff"), "Changes", "greet.go", "docs/notes.txt")
+	sc.page(sc.srv.u("w/"+sc.wt+"/merge", "src", sc.fork.Worktrees[0].Worktree), "Merge preview", "The merge would change nothing")
 
 	sc.page(sc.srv.u("static/app.css"), "--agent")
 	sc.page(sc.srv.u("static/app.js"), "fragment")

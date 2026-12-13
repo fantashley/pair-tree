@@ -438,7 +438,7 @@ func (e *Engine) DiffEntries(ctx context.Context, path, from string, before, aft
 	if after != nil {
 		b[path] = *after
 	}
-	fds, err := diffFiles(a, b, e.s.NewMemoryBlobs())
+	fds, err := diffFiles(ctx, a, b, e.s.NewMemoryBlobs())
 	if err != nil {
 		return nil, err
 	}

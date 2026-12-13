@@ -135,36 +135,10 @@ func (e *Engine) DiffWorktree(ctx context.Context, ref string, opts DiffOptions)
 		if err != nil {
 			return nil, err
 		}
-		srcRef := StateRef{Worktree: src.ID, Seq: sh.Seq}
-		// As in the merge, a source the head already holds is nothing
-		// to merge, conflicts or not.
-		up, err := e.newDAG().isAncestor(srcRef, headRef)
-		if err != nil {
-			return nil, err
-		}
-		if !up {
-			for _, x := range []struct {
-				w string
-				m Manifest
-			}{{src.ID, sh.Manifest}, {ref, head.Manifest}} {
-				if c := conflictPaths(x.m); len(c) > 0 {
-					return nil, fmt.Errorf("worktree %s %w (%s): a merge would refuse; resolve them first", x.w, ErrMergeConflicted, joinPaths(c))
-				}
-			}
-		}
-		d.Merge = &WorktreeMerge{Src: srcRef, Dest: ref, Edits: []Edit{}}
-		d.From, d.To = DiffSide{Kind: DiffState, State: &headRef}, DiffSide{Kind: DiffMerge}
 		from = head.Manifest
-		if up {
-			d.Merge.UpToDate = true
-			to = head.Manifest
-			break
-		}
-		merged, err := e.previewMerge(ctx, blobs, headRef, head.Manifest, srcRef, sh.Manifest, d.Merge)
-		if err != nil {
+		if to, err = e.mergeDiff(ctx, d, blobs, headRef, head.Manifest, StateRef{Worktree: src.ID, Seq: sh.Seq}, sh.Manifest, mergeLimits{}); err != nil {
 			return nil, err
 		}
-		to = merged.Manifest
 	case opts.Since != nil:
 		st, err := e.StateAt(ref, *opts.Since)
 		if err != nil {
@@ -186,7 +160,7 @@ func (e *Engine) DiffWorktree(ctx context.Context, ref string, opts DiffOptions)
 		d.From = DiffSide{Kind: DiffCommit, Commit: w.BaseCommit}
 	}
 	d.Conflicts = conflictStatuses(to)
-	if d.Files, err = diffFiles(from, to, blobs); err != nil {
+	if d.Files, err = diffFiles(ctx, from, to, blobs); err != nil {
 		return nil, err
 	}
 	return d, nil
@@ -196,12 +170,32 @@ func (e *Engine) DiffWorktree(ctx context.Context, ref string, opts DiffOptions)
 // shows them, with their line diffs (for a type change, which WriteText
 // shows as a deletion and an addition, those two's), reading contents
 // through blobs.
-func diffFiles(a, b Manifest, blobs *store.BlobBatch) ([]FileDiff, error) {
+func diffFiles(ctx context.Context, a, b Manifest, blobs *store.BlobBatch) ([]FileDiff, error) {
+	out, err := changedFiles(ctx, a, b)
+	if err != nil {
+		return nil, err
+	}
+	if err := diffHunks(out, blobs); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// changedFiles lists the changes from the manifest a to b, as a
+// checkout shows them, by their entries alone: no contents are read,
+// and no line diff is made (diffHunks). It stops with the context's
+// error.
+func changedFiles(ctx context.Context, a, b Manifest) ([]FileDiff, error) {
 	av, _ := diskFiles(a)
 	bv, owned := diskFiles(b)
 	var added, deleted []string
 	out := []FileDiff{}
-	for _, p := range manifestPaths(av, bv) {
+	for i, p := range manifestPaths(av, bv) {
+		if i%1024 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		before, after := entryAt(av, p), entryAt(bv, p)
 		if before.Equal(after) {
 			continue
@@ -222,22 +216,44 @@ func diffFiles(a, b Manifest, blobs *store.BlobBatch) ([]FileDiff, error) {
 	}
 	// Renames: a deleted and an added path with the same contents and
 	// type, the same name preferred.
-	type key struct{ typ, hash string }
+	// Each added path takes the first deleted one, in path order, that
+	// has its contents and its name and isn't taken, else the first
+	// with its contents: found through two queues per contents (all,
+	// and by name), each read once, so the pairing takes time in
+	// proportion to the paths.
+	type key struct{ typ, hash, base string }
 	gone := map[key][]string{}
 	for _, p := range deleted {
-		k := key{av[p].Type, av[p].Hash + av[p].OID}
+		k := key{typ: av[p].Type, hash: av[p].Hash + av[p].OID}
+		gone[k] = append(gone[k], p)
+		k.base = path.Base(p)
 		gone[k] = append(gone[k], p)
 	}
 	used := map[string]bool{}
-	for _, p := range added {
+	// first takes the first path of a queue that isn't used yet.
+	first := func(k key) string {
+		q := gone[k]
+		for len(q) > 0 && used[q[0]] {
+			q = q[1:]
+		}
+		gone[k] = q
+		if len(q) == 0 {
+			return ""
+		}
+		return q[0]
+	}
+	for i, p := range added {
+		if i%1024 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		after := entryAt(bv, p)
 		fd := FileDiff{Path: p, Status: DiffAdded, New: after}
-		cands := gone[key{after.Type, after.Hash + after.OID}]
-		pick := ""
-		for _, c := range cands {
-			if !used[c] && (pick == "" || path.Base(c) == path.Base(p) && path.Base(pick) != path.Base(p)) {
-				pick = c
-			}
+		k := key{typ: after.Type, hash: after.Hash + after.OID}
+		pick := first(key{k.typ, k.hash, path.Base(p)})
+		if pick == "" {
+			pick = first(k)
 		}
 		if pick != "" {
 			used[pick] = true
@@ -252,10 +268,18 @@ func diffFiles(a, b Manifest, blobs *store.BlobBatch) ([]FileDiff, error) {
 	}
 	slices.SortFunc(out, func(x, y FileDiff) int { return strings.Compare(x.Path, y.Path) })
 	for i := range out {
-		fd := &out[i]
-		if de, ok := owned[fd.Path]; ok {
-			fd.Conflict = de.Conflict
+		if de, ok := owned[out[i].Path]; ok {
+			out[i].Conflict = de.Conflict
 		}
+	}
+	return out, nil
+}
+
+// diffHunks gives each of the changes its line diff, reading contents
+// through blobs.
+func diffHunks(out []FileDiff, blobs *store.BlobBatch) error {
+	for i := range out {
+		fd := &out[i]
 		switch fd.Status {
 		case DiffRenamed:
 			continue
@@ -263,11 +287,11 @@ func diffFiles(a, b Manifest, blobs *store.BlobBatch) ([]FileDiff, error) {
 			// A deletion and an addition, as WriteText shows it.
 			del, err := diffOne(fd.Old, nil, blobs)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			add, err := diffOne(nil, fd.New, blobs)
 			if err != nil {
-				return nil, err
+				return err
 			}
 			fd.typeHalves = &[2]FileDiff{
 				{Path: fd.Path, Status: DiffDeleted, Old: fd.Old, Hunks: del.Hunks, Binary: del.Binary},
@@ -277,11 +301,11 @@ func diffFiles(a, b Manifest, blobs *store.BlobBatch) ([]FileDiff, error) {
 		}
 		one, err := diffOne(fd.Old, fd.New, blobs)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		fd.Binary, fd.Hunks = one.Binary, one.Hunks
 	}
-	return out, nil
+	return nil
 }
 
 // entryMode is an entry's mode as Git writes it.

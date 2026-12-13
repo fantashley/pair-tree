@@ -62,6 +62,10 @@ type Merger struct {
 	e      *Engine
 	Blobs  *store.BlobBatch
 	Labels MergeLabels
+	// limits bound what a preview for a bounded reader reads; merges
+	// counts the paths merged by their contents.
+	limits mergeLimits
+	merges int
 }
 
 // NewMerger returns a Merger that stores what it makes through blobs, and
@@ -131,18 +135,21 @@ func (m *Merger) MergeEntry(ctx context.Context, p string, base, ours, theirs *E
 		return &ent, warnings, nil
 	}
 	// Both changed the contents: a text merge, unless one is binary.
+	if m.merges++; m.limits.maxMerges > 0 && m.merges > m.limits.maxMerges {
+		return nil, nil, fmt.Errorf("%w: both sides changed over %d files", ErrTooLarge, m.limits.maxMerges)
+	}
 	var baseData []byte
 	if baseFile != nil {
 		var err error
-		if baseData, err = m.Blobs.Get(baseFile.Hash); err != nil {
+		if baseData, err = m.e.blobWithin(m.Blobs, baseFile.Hash, m.limits.maxBytes); err != nil {
 			return nil, nil, fmt.Errorf("merging %s: %w", p, err)
 		}
 	}
-	oursData, err := m.Blobs.Get(ours.Hash)
+	oursData, err := m.e.blobWithin(m.Blobs, ours.Hash, m.limits.maxBytes)
 	if err != nil {
 		return nil, nil, fmt.Errorf("merging %s: %w", p, err)
 	}
-	theirsData, err := m.Blobs.Get(theirs.Hash)
+	theirsData, err := m.e.blobWithin(m.Blobs, theirs.Hash, m.limits.maxBytes)
 	if err != nil {
 		return nil, nil, fmt.Errorf("merging %s: %w", p, err)
 	}

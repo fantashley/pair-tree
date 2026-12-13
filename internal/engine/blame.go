@@ -186,6 +186,9 @@ type blamer struct {
 	// logs (memoryCommitIndex) instead of catching up the project's,
 	// which writes: for BlameState.
 	memIndex bool
+	// maxBlob, if not 0, is the largest recorded version read (blob):
+	// a history that holds a larger one is ErrTooLarge. For BlameState.
+	maxBlob int
 }
 
 func (e *Engine) newBlamer(ctx context.Context) *blamer {
@@ -248,13 +251,29 @@ func (b *blamer) content(path string, ent *Entry) (string, []string, error) {
 	if l, ok := b.lines[ent.Hash]; ok {
 		return ent.Hash, l, nil
 	}
-	data, err := b.e.s.GetBlob(ent.Hash)
+	data, err := b.blob(ent.Hash)
 	if err != nil {
 		return "", nil, err
 	}
 	l := difftext.Lines(data)
 	b.lines[ent.Hash] = l
 	return ent.Hash, l, nil
+}
+
+// blob reads a recorded version: within maxBlob when that is set, and
+// not once the blamer's context is done.
+func (b *blamer) blob(hash string) ([]byte, error) {
+	if err := b.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if b.maxBlob <= 0 {
+		return b.e.s.GetBlob(hash)
+	}
+	data, err := b.e.s.GetBlobMax(hash, b.maxBlob)
+	if errors.Is(err, store.ErrBlobTooLarge) {
+		return nil, fmt.Errorf("%w: the file's history has a version over %d bytes", ErrTooLarge, b.maxBlob)
+	}
+	return data, err
 }
 
 // carry attributes the lines of a new version: a line that a source
@@ -1432,7 +1451,7 @@ func (b *blamer) gitBlame(o *lineOrigin, repo *gitx.Repo) ([]gitx.BlameLine, err
 	if base == "" {
 		return nil, nil
 	}
-	data, err := b.e.s.GetBlob(o.hash)
+	data, err := b.blob(o.hash)
 	if err != nil {
 		return nil, err
 	}

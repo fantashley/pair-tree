@@ -7863,11 +7863,15 @@ Every path is below `/<token>/`.
   browser](#commits-in-the-browser)). A timeline's commit entries, a
   checked-out edit's page, a `git-only` run of a commit's file and a
   turn's page (the commits that hold its edits) link to it.
+* `/w/WT/diff?from=A&to=B` is what differs between two states of a
+  worktree, and `/w/WT/merge?src=SRC` a preview of merging another
+  worktree into it (see [Comparing states](#comparing-states)). A
+  timeline's entries, a state's bar and a fork's row on its project's
+  page link to them.
 * `/search?q=QUERY` searches conversations, file names and code (see
   [Search](#search)); every page's header has its box.
 
-Not in this version: diffs between arbitrary states and of a fork
-against its parent, search of states other than the heads, regular
+Not in this version: search of states other than the heads, regular
 expressions, syntax highlighting, and refreshing a page when history
 grows. There is
 nothing to change history with.
@@ -8032,6 +8036,93 @@ scan). Out of time, the page fails whole.
 A page holds 100 entries; "Older" continues from the record before the
 last entry's first, so an entry is never cut between two pages (a URL
 typed with a `to` inside a run shows that run's records up to it).
+
+### Comparing states
+
+**Two states of a worktree.** `/w/WT/diff?from=A&to=B` compares the
+worktree's state after record A with its state after record B, either
+way round (A after B shows what going back would change). `from`
+defaults to 0, the worktree as it was made, which for a fork is the
+state it was forked at: so `from=0` is what a fork changed since it
+split, and the project's page links to it beside every fork ("what it
+changed since"). A URL without `to` reads the head once and redirects
+to the URL that names it, as a tree's does; the links the server
+writes carry both records' batches (`fb`, `tb`), and a request whose
+record isn't in its batch any more is answered as stale.
+
+The two states are chosen from the timeline: every entry has "compare
+with…", which shows the timeline again with that entry's state chosen
+(`/w/WT/history?pick=SEQ&pb=BATCH`), and there every other entry has
+"compare with this" (the earlier state is `from`), beside links to
+compare with the worktree as it was made and with its head. A state's
+bar, on its tree and file pages, has "compare with…" too.
+
+The page lists the changed paths as `worktree diff` does (added,
+modified, deleted, type-changed, and renamed: a deleted and an added
+path with the same contents), three hundred at most, the rest counted,
+and the unresolved conflicts of the later state. It reads no file's
+contents: the list is made from the two states' entries. Each path's
+diff is loaded when its row is opened
+(`/w/WT/diff/file?from=A&to=B&path=PATH`), made by the same code as a
+turn's diffs, with the same limits (a version over 1 MiB isn't
+diffed, a long diff is cut).
+
+**Who wrote the added lines.** A path's diff names, beside each line
+the later state added, the run it belongs to in that state's blame
+(`BlameState` of the path at `to`): the author, the model, the turn's
+prompt, linked to the turn (or the edit, or the commit) as in a file's
+margin, the name shown once per run of adjacent added lines. The blame
+takes a blame slot, reads Git within the budget, and reads no recorded
+version of the file over 1 MiB, the versions between the two states
+included (two small versions may have a large one between them); when
+it can't be made, the diff is shown without it, and says so. Removed
+lines aren't
+credited: the file page of the earlier state shows who wrote them.
+
+**A merge preview.** `/w/DEST/merge?src=SRC` shows what merging the
+worktree SRC into DEST would change, as `worktree diff DEST --merge
+SRC` does: DEST's state against the merged result, the merge base, and
+the conflicts the merge would make, in their disk form. SRC must be
+another worktree of DEST's project. The URL names both states
+(`seq`, `b` for DEST; `sseq`, `sb` for SRC), and one without them
+redirects to the heads', so a preview keeps showing the merge of the
+states it was made for while both worktrees go on. Beside a fork, the
+project's page links to the preview of merging it into the worktree it
+was forked from ("preview merging it back"); a comparison's page of a
+fork links to both directions.
+
+The preview is made by the merge's own code (`FindMergeBase`,
+`Merger.MergeManifests`) over the two recorded states, with what it
+makes kept in memory (`NewMemoryBlobs`) and dropped with the request:
+nothing is stored, and no checkout is synced or read. It refuses as
+the merge would (a conflict on either side, unless DEST already holds
+SRC's state, which is said to be nothing to merge; worktrees that
+record submodules differently), and the page says why. Because a
+request must stay bounded, it also gives up, saying which command
+shows the preview, when
+
+* both sides changed the contents of more than two hundred paths (each
+  is a three-way merge),
+* one of those paths has a version over 1 MiB, or
+* the base is a Git commit (worktrees with no common recorded state:
+  the merge base of their base commits) whose tree can't be read
+  within the Git budget of [Reading without
+  writing](#reading-without-writing): its files are read into memory
+  to merge against.
+
+A path's diff (`/w/DEST/merge/file?…&path=PATH`) makes the preview
+again and diffs that path; nothing is kept between requests. A preview
+takes a blame slot, so four run at once at most. Where the merge takes
+a file whole from SRC (only SRC changed it), its added lines are
+credited as SRC's state credits them; a file merged from both sides
+has no state to blame, and its diff says so.
+
+Text is merged by `git merge-file`, as in the command: it runs outside
+any repository, on three private temporary files in the system's
+temporary folder (readable by this user only, removed when it
+returns), and runs no filter, hook or driver. These files are the only
+thing the server writes anywhere, and only for a preview's paths that
+both sides changed.
 
 ### Commits in the browser
 
@@ -8217,8 +8308,9 @@ The server only reads, and what it reads may be changing under it:
 * Git runs only in a local repository (a checkout of the worktree whose
   folder still exists, else the project's folder), for `git-only`
   lines' commits, checked-out commits, the subjects of a timeline's
-  commits and a commit's own pages ([Commits in the
-  browser](#commits-in-the-browser)), with optional locks off,
+  commits, a commit's own pages ([Commits in the
+  browser](#commits-in-the-browser)) and the base commit of a merge
+  preview, with optional locks off,
   fetching of missing objects off (`GIT_OPTIONAL_LOCKS=0`,
   `GIT_NO_LAZY_FETCH=1`), signature checks off (`-c log.showSignature=false`
   on every command: a verifier is a configured program) and blame's
@@ -8245,9 +8337,26 @@ The server only reads, and what it reads may be changing under it:
   are whose, and the file is shown without blame, with a note, as a
   commit's file is. A commit git can't even look up within the budget
   (its message alone is too large) is treated the same way, never as
-  a commit the repository lacks.
-* A request has 30 seconds, and at most four blames run at once; a
-  search reads files for at most five of them ([Search](#search)).
+  a commit the repository lacks. The recorded versions a blame walks
+  through are bounded the same way: one over 1 MiB isn't read, and
+  the file is shown without blame, with the note.
+* A comparison's list of changed paths
+  ([Comparing states](#comparing-states)) is made in time that grows
+  with the two states' paths (renames are paired through an index by
+  contents and name, not by trying every pair), and it, the replay of
+  each state and the reading of the worktrees' ancestry for a merge
+  preview stop when the request's time is up.
+* A merge preview ([Comparing states](#comparing-states)) writes
+  nothing to PairDB or to a repository: what it merges stays in
+  memory. `git merge-file` is given the three versions of a path both
+  sides changed as private temporary files outside any repository,
+  removed when it returns; it reads them as they are (no filter, no
+  attribute, no driver applies to them). When the base is a Git
+  commit, its tree and files are read with `ls-tree` and `cat-file`,
+  within the budget.
+* A request has 30 seconds, and at most four blames or merge previews
+  run at once; a search reads files for at most five of them
+  ([Search](#search)).
 
 ### Access
 

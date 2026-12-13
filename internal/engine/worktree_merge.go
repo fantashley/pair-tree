@@ -213,7 +213,7 @@ func (e *Engine) mergeHeld(ctx context.Context, held *store.Locks, src, dest str
 		return res, err
 	}
 	blobs := e.s.NewBlobBatch(held)
-	merged, err := e.previewMerge(ctx, blobs, destRef, dh.Manifest, res.Src, sh.Manifest, res)
+	merged, err := e.previewMerge(ctx, e.newDAG(), blobs, destRef, dh.Manifest, res.Src, sh.Manifest, res, mergeLimits{})
 	if err != nil {
 		return res, err
 	}
@@ -337,9 +337,10 @@ func (e *Engine) mergeIncluded(dw, sw *Worktree, res *WorktreeMerge) {
 
 // previewMerge merges the state src (whose manifest is srcM) into dest
 // (destM), with the merge base FindMergeBase finds, storing what it makes
-// through blobs. It sets res.Base and adds warnings to res.
-func (e *Engine) previewMerge(ctx context.Context, blobs *store.BlobBatch, dest StateRef, destM Manifest, src StateRef, srcM Manifest, res *WorktreeMerge) (*MergeResult, error) {
-	base, baseM, warnings, err := e.FindMergeBase(ctx, dest, src, blobs)
+// through blobs. It sets res.Base and adds warnings to res. With lim it
+// reads no more than a bounded reader may (ErrTooLarge).
+func (e *Engine) previewMerge(ctx context.Context, dg *dag, blobs *store.BlobBatch, dest StateRef, destM Manifest, src StateRef, srcM Manifest, res *WorktreeMerge, lim mergeLimits) (*MergeResult, error) {
+	base, baseM, warnings, err := e.findMergeBase(ctx, dg, dest, src, blobs)
 	if err != nil {
 		return nil, err
 	}
@@ -350,6 +351,7 @@ func (e *Engine) previewMerge(ctx context.Context, blobs *store.BlobBatch, dest 
 		Base:   "base " + base.String(),
 		Theirs: fmt.Sprintf("%s (seq %d)", src.Worktree, src.Seq),
 	})
+	m.limits = lim
 	merged, err := m.MergeManifests(ctx, baseM, destM, srcM)
 	if err != nil {
 		return nil, err

@@ -212,6 +212,14 @@ func (s *Server) route(rq *request, path string) {
 		rq.guarded(func() { rq.tree(parts[1]) })
 	case n == 3 && parts[0] == "w" && parts[2] == "file":
 		rq.guarded(func() { rq.file(parts[1]) })
+	case n == 3 && parts[0] == "w" && parts[2] == "diff":
+		rq.guarded(func() { rq.compare(parts[1]) })
+	case n == 4 && parts[0] == "w" && parts[2] == "diff" && parts[3] == "file":
+		rq.guarded(func() { rq.compareFile(parts[1]) })
+	case n == 3 && parts[0] == "w" && parts[2] == "merge":
+		rq.guarded(func() { rq.mergePreview(parts[1]) })
+	case n == 4 && parts[0] == "w" && parts[2] == "merge" && parts[3] == "file":
+		rq.guarded(func() { rq.mergeFile(parts[1]) })
 	case n == 3 && parts[0] == "w" && parts[2] == "history":
 		rq.timeline(parts[1])
 	case n == 4 && parts[0] == "w" && parts[2] == "edit":

@@ -55,6 +55,7 @@ func (e *Engine) BlameState(ctx context.Context, ref StateRef, path string, maxB
 	ctx = stateContext(ctx, maxBytes)
 	b := e.newBlamer(ctx)
 	b.memIndex = true
+	b.maxBlob = maxBytes
 	lg, err := b.log(ref.Worktree)
 	if err != nil {
 		return nil, err
@@ -62,7 +63,7 @@ func (e *Engine) BlameState(ctx context.Context, ref StateRef, path string, maxB
 	if lg == nil {
 		return nil, fmt.Errorf("worktree %s: %w", ref.Worktree, ErrNotFound)
 	}
-	st, err := e.StateAt(ref.Worktree, ref.Seq)
+	st, err := e.StateAtContext(ctx, ref.Worktree, ref.Seq)
 	if err != nil {
 		return nil, err
 	}
@@ -78,7 +79,7 @@ func (e *Engine) BlameState(ctx context.Context, ref StateRef, path string, maxB
 	default:
 		return nil, fmt.Errorf("%s is a %s, which has no lines to blame", path, ent.Type)
 	}
-	data, err := e.s.GetBlob(ent.Hash)
+	data, err := b.blob(ent.Hash)
 	if err != nil {
 		return nil, err
 	}

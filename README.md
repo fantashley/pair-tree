@@ -712,6 +712,19 @@ worktree and a file:
   file with who wrote its lines, in which turn, also for a commit that
   was rebased, squashed or aliased since. A turn's page lists the
   commits that hold its edits.
+* **Comparing two states**: in a worktree's history, "compare with…"
+  on an entry chooses the state after it, and "compare with this" on
+  another shows what changed between the two (a file or folder page's
+  bar has "compare with…" too): the files added, changed, renamed and
+  deleted, each with its diff, and beside every added line who wrote
+  it and in which turn.
+* **A fork against its parent**: beside a forked worktree, on its
+  project's page, "what it changed since" shows the fork against the
+  state it was forked at, and "preview merging it back" shows what
+  `pair-tree worktree merge` would change in the parent, with the
+  conflicts it would make, as `pair-tree worktree diff PARENT --merge
+  FORK` does. The lines a merge takes whole from the fork keep their
+  turns. Nothing is merged or stored.
 * File and folder pages name one recorded state (`seq` in the URL), so a
   link keeps showing what it showed while agents carry on working.
 * **The search box** at the top of every page (press `/`) searches

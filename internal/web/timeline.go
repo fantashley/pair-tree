@@ -44,8 +44,11 @@ type historyEntry struct {
 	Records  string
 	StateURL string
 	EditURL  string
-	Paths    []historyPath
-	More     int
+	// PickURL chooses the state after the entry to compare another
+	// with; CompareURL, while one is chosen, compares the two.
+	PickURL, CompareURL string
+	Paths               []historyPath
+	More                int
 	// Source is the state a merge took from.
 	Source *link
 	// A commit record.
@@ -71,6 +74,16 @@ type historyBody struct {
 	OlderURL  string
 	NewestURL string
 	Empty     bool
+	// Pick is the state chosen to compare another with.
+	Pick *pickBody
+}
+
+// pickBody is the state a timeline's entries are compared with.
+type pickBody struct {
+	Seq int64
+	// StartURL compares it with the worktree as it was made, and
+	// HeadURL with its head; CancelURL is the timeline without it.
+	StartURL, HeadURL, CancelURL string
 }
 
 // historyURL is the URL of a worktree's timeline from record to down
@@ -113,6 +126,16 @@ func (rq *request) timeline(wt string) {
 			return
 		}
 	}
+	// A state chosen to compare with: each entry then links to the
+	// comparison of the two, the earlier first.
+	pick, picking, err := rq.seqParam("pick")
+	if err != nil {
+		rq.fail(http.StatusNotFound, "Not found", err.Error()+".", latest)
+		return
+	}
+	if picking && !rq.pinned(v, wt, pick, "pb", latest) {
+		return
+	}
 	entries, next, err := v.Timeline(rq.ctx, wt, to, HistoryPage)
 	if err != nil {
 		rq.failErr(err)
@@ -124,6 +147,23 @@ func (rq *request) timeline(wt string) {
 	}
 	if next > 0 {
 		body.OlderURL = s.historyURL(v, wt, next)
+	}
+	if picking {
+		body.Pick = &pickBody{Seq: pick, CancelURL: s.historyURL(v, wt, to)}
+		if pick != 0 {
+			body.Pick.StartURL = s.compareURL(v, wt, 0, pick, "", "")
+		}
+		if pick != head {
+			body.Pick.HeadURL = s.compareURL(v, wt, pick, head, "", "")
+		}
+		pk, pb := strconv.FormatInt(pick, 10), v.BatchOf(wt, pick)
+		body.NewestURL = ""
+		if to != 0 && to != head {
+			body.NewestURL = s.u("w/"+wt+"/history", "pick", pk, "pb", pb)
+		}
+		if next > 0 {
+			body.OlderURL = s.u("w/"+wt+"/history", "to", strconv.FormatInt(next, 10), "b", v.BatchOf(wt, next), "pick", pk, "pb", pb)
+		}
 	}
 	cache := map[string]*threadInfo{}
 	if w.Owner != "" {
@@ -159,6 +199,12 @@ func (rq *request) timeline(wt string) {
 			return
 		}
 		he := historyEntry{Kind: e.Kind, When: s.when(e.End), StateURL: s.stateURL(v, "tree", wt, e.Last, "", ""), EditURL: s.editURL(v, wt, e.Last)}
+		switch {
+		case !picking:
+			he.PickURL = s.pickURL(v, wt, e.Last)
+		case e.Last != pick:
+			he.CompareURL = s.compareURL(v, wt, min(pick, e.Last), max(pick, e.Last), "", "")
+		}
 		switch {
 		case e.First == e.Last:
 			he.Records = fmt.Sprintf("record %d", e.Last)

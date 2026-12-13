@@ -1,0 +1,44 @@
+{{define "body"}}
+{{if .Merge}}
+<h1>Merge preview <span class="muted">of <code>{{.SourceID}}</code> into <code>{{.Worktree}}</code></span></h1>
+<div class="state">
+  <span>into {{template "link" .From}}</span>
+  <span>merging {{template "link" .Source}}</span>
+  {{if .Base}}<span>merge base {{template "link" .Base}}</span>{{end}}
+</div>
+<p class="hint">What the merge would change in <code>{{.Worktree}}</code>. Nothing is merged or stored here: <code>pair-tree worktree merge</code> merges.</p>
+{{else}}
+<h1>Changes <span class="muted">in worktree <code>{{.Worktree}}</code></span></h1>
+<div class="state">
+  <span>from {{template "link" .From}}</span>
+  <span>to {{template "link" .To}}</span>
+  {{if .Fork}}<span>forked from {{template "link" .Fork}}</span>{{end}}
+</div>
+{{end}}
+{{if .Refused}}<p class="note">{{.Refused}}</p>
+{{else}}
+{{if .UpToDate}}<p class="note">Nothing to merge: <code>{{.Worktree}}</code> already holds that state.</p>{{end}}
+{{if .Conflicts}}
+<h2>{{if .Merge}}Conflicts the merge would make{{else}}Unresolved conflicts in the later state{{end}}</h2>
+<ul class="edits">{{range .Conflicts}}<li>{{template "link" .}}</li>{{end}}</ul>
+{{end}}
+{{if not .UpToDate}}
+<h2>Files changed <span class="muted">{{.Total}}</span></h2>
+{{if .Files}}
+<p class="hint">Open a file to see its diff, and beside each added line who wrote it and in which turn.</p>
+<ul class="edits">
+{{range .Files}}
+  <li>
+    <details class="lazy" data-src="{{.DiffURL}}" data-path="{{.Path}}">
+      <summary><span class="op">{{.Status}}</span> {{if .From}}<span class="path muted">{{.From}}</span> → {{end}}{{if .FileURL}}<a class="path" href="{{.FileURL}}">{{.Path}}</a>{{else}}<span class="path">{{.Path}}</span>{{end}}{{if .Conflict}} <span class="badge warn">conflict</span>{{end}}</summary>
+      <div class="lazy-body"><a href="{{.DiffURL}}">Show the diff</a></div>
+    </details>
+  </li>
+{{end}}
+{{if .MoreFiles}}<li class="muted">and {{.MoreFiles}} more files</li>{{end}}
+</ul>
+{{else}}<p class="note">{{if .Merge}}The merge would change nothing in this worktree.{{else}}The two states hold the same files.{{end}}</p>{{end}}
+{{end}}
+{{end}}
+{{if .Links}}<ul class="edits compare-links">{{range .Links}}<li>{{template "link" .}}</li>{{end}}</ul>{{end}}
+{{end}}

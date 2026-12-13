@@ -446,7 +446,7 @@ func (e *Engine) CommitDiff(ctx context.Context, project, commit, path string, m
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	fds, err := diffFiles(a, b, blobs)
+	fds, err := diffFiles(ctx, a, b, blobs)
 	if err != nil {
 		return nil, err
 	}

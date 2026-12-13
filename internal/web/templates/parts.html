@@ -68,14 +68,16 @@
 <div class="diff">
   <div class="diff-head"><span class="op">{{.Status}}</span> {{if .From}}<span class="path muted">{{.From}}</span> → {{end}}<span class="path">{{.Path}}</span> <span class="added">+{{.Added}}</span> <span class="removed">−{{.Removed}}</span></div>
   {{if .Hunks}}
-  <table class="code diff-lines">
+  {{$f := .}}
+  <table class="code diff-lines{{if .Credited}} credited{{end}}">
   {{range .Hunks}}
-    <tr class="hunk"><td class="n"></td><td class="n"></td><td class="src">{{.Header}}</td></tr>
-    {{range .Lines}}<tr class="d-{{.Op}}"><td class="n">{{.Old}}</td><td class="n">{{.New}}</td><td class="src">{{.Text}}{{if .NoNewline}}<span class="muted"> (no newline at the end)</span>{{end}}</td></tr>
+    <tr class="hunk">{{if $f.Credited}}<td class="g"></td>{{end}}<td class="n"></td><td class="n"></td><td class="src">{{.Header}}</td></tr>
+    {{range .Lines}}<tr class="d-{{.Op}}{{if .Kind}} k-{{.Kind}}{{end}}">{{if $f.Credited}}<td class="g">{{with .Run}}{{if .URL}}<a class="run-link" href="{{.URL}}">{{template "runlabel" .}}</a>{{else}}<span class="run-link">{{template "runlabel" .}}</span>{{end}}{{end}}</td>{{end}}<td class="n">{{.Old}}</td><td class="n">{{.New}}</td><td class="src">{{.Text}}{{if .NoNewline}}<span class="muted"> (no newline at the end)</span>{{end}}</td></tr>
     {{end}}
   {{end}}
   </table>
   {{end}}
+  {{if .Credit}}<p class="note">{{.Credit}}</p>{{end}}
   {{if .Note}}<p class="note">{{.Note}}</p>{{end}}
 </div>
 {{else}}
@@ -101,6 +103,7 @@
   {{if .Tombstone}}<span class="badge warn">kept for history only</span>{{end}}
   {{if .LatestURL}}<a href="{{.LatestURL}}">go to the latest</a>{{end}}
   {{if .History}}<a href="{{.History}}">history</a>{{end}}
+  {{if .Compare}}<a href="{{.Compare}}">compare with…</a>{{end}}
 </div>
 {{end}}
 

@@ -8,7 +8,7 @@
 <thead><tr><th>Worktree</th><th>Thread</th><th>Folders</th><th>Records</th><th>Updated</th></tr></thead>
 <tbody>
 {{range .Worktrees}}<tr>
-  <td><a href="{{.URL}}"><code>{{.ID}}</code></a> <a class="small" href="{{.URL}}">browse files</a> <a class="small" href="{{.History}}">history</a>{{if .Tombstone}} <span class="badge warn">history only</span>{{end}}{{if .Fork}}<div class="muted small">forked from {{template "link" .Fork}}</div>{{end}}</td>
+  <td><a href="{{.URL}}"><code>{{.ID}}</code></a> <a class="small" href="{{.URL}}">browse files</a> <a class="small" href="{{.History}}">history</a>{{if .Tombstone}} <span class="badge warn">history only</span>{{end}}{{if .Fork}}<div class="muted small">forked from {{template "link" .Fork}}{{if .Since}} · <a href="{{.Since}}">what it changed since</a>{{end}}{{if .Merge}} · <a href="{{.Merge}}">preview merging it back</a>{{end}}</div>{{end}}</td>
   <td>{{if .Owner}}{{template "link" .Owner}}{{else}}<span class="muted">detached</span>{{end}}</td>
   <td class="path muted">{{range .Checkouts}}<div>{{.}}</div>{{else}}not mounted{{end}}</td>
   <td>{{.Head}}</td>

@@ -2680,7 +2680,9 @@ DESIGN.md, "Browsing the history":
   page's `gitx.Budget` (#133): the base commit's blame over it is a
   warning, its lines without commits; a checked-out commit's is
   `ErrTooLarge`, and the page shows the file without blame;
-  `TestBlameStateBudget`, `TestStateBlameBudget`), with `blamer.memIndex`: checked-out
+  `TestBlameStateBudget`, `TestStateBlameBudget`; `blamer.maxBlob`,
+  read through `blamer.blob`: a recorded version over `maxBytes`,
+  an earlier one too, is `ErrTooLarge`, #128), with `blamer.memIndex`: checked-out
   commits are followed through `memoryCommitIndex(project)` (built from
   the worktree logs' commit records), never `CommitIndex`.
   `e.StateFiles(ref)` → the state's manifest and conflict disk entries.
@@ -2836,6 +2838,41 @@ DESIGN.md, "Browsing the history":
   `newHistory` plus an unrecorded rewritten copy and an aliased copy of
   its second commit), `internal/engine/commit_view_test.go` (a shallow
   clone, the budget), `TestReadOnlyRunsNoVerifier` (a fake `gpg`).
+* Comparisons (#128), `internal/web/compare.go`, `templates/
+  compare.html`; `internal/engine/state_diff.go`; DESIGN.md,
+  "Comparing states": `/w/WT/diff?from=A&to=B[&fb=&tb=]`
+  (`request.compare`; `from` defaults to 0, a fork's origin state; no
+  `to`: a redirect to the head's), `/w/WT/diff/file?…&path=`
+  (`compareFile`, the `diff` page), `/w/DEST/merge?src=SRC[&seq=&b=
+  &sseq=&sb=]` (`mergePreview`; SRC in DEST's project) and
+  `/merge/file?…&path=` (`mergeFile`), all inside `guarded`;
+  `/w/WT/history?pick=SEQ&pb=BATCH` chooses a state (`pickBody`,
+  entries' `PickURL` / `CompareURL`). `rq.compared` / `rq.merged`
+  resolve and pin the states (`rq.pinned`, `rq.seqParam`);
+  `s.compareURL`, `s.mergeURL`, `s.pickURL`, `s.stateLink`.
+  `rq.credit(v, project, ref, fds, out, only)` gives a diff's added
+  lines their runs from `BlameState` of `ref` (`diffLine.Kind` / `Run`,
+  `diffFile.Credited` / `Credit`; the `diffs` template's gutter); with
+  `only` (a merge: the source's files) just the paths whose new entry
+  is the source's. Limits: `MaxDiffFiles`, `MaxMerges`,
+  `MaxBlameBytes`; a merge preview takes a blame slot. engine:
+  `e.DiffStates(ctx, from, to StateRef, StateDiffOptions{Path,
+  MaxBytes, MaxMerges})` and `e.DiffMergeStates(ctx, dest, src, opts)`
+  → `*WorktreeDiff` (no `Path`: the changed paths by their entries, no
+  contents read, no hunks; with it: that path's `FileDiff`s with
+  hunks, `ErrNotFound` if it doesn't differ, `ErrTooLarge` over
+  `MaxBytes`); `DiffWorktree`'s merge case and they share
+  `e.mergeDiff`; `diffFiles(ctx, …)` = `changedFiles(ctx, a, b)` (renames
+  paired through queues per contents and per contents and name;
+  stops with `ctx`) + `diffHunks`; `e.newDAGContext(ctx)` and
+  `e.findMergeBase(ctx, dag, …)` (one DAG for the ancestry check and
+  the base, read under the context);
+  `previewMerge(…, mergeLimits)` sets `Merger.limits` (content merges
+  counted, blobs read through `e.blobWithin`), and with `MaxBytes`
+  Git reads under `stateContext`. Tests: `internal/web/
+  compare_test.go` (`newCompared`: a rename, a binary file, a fork
+  with edits on both sides, a conflict), `internal/engine/
+  state_diff_test.go`.
 
 ## How to work
 

@@ -84,12 +84,24 @@ type dagNode struct {
 // has the source state it integrated. Nodes are read once.
 type dag struct {
 	e     *Engine
+	ctx   context.Context
 	nodes map[string]*dagNode
 }
 
-func (e *Engine) newDAG() *dag { return &dag{e: e, nodes: map[string]*dagNode{}} }
+func (e *Engine) newDAG() *dag { return e.newDAGContext(context.Background()) }
+
+// newDAGContext is newDAG for a caller with a deadline: reading a
+// worktree's log stops with the context's error between its batches.
+func (e *Engine) newDAGContext(ctx context.Context) *dag {
+	return &dag{e: e, ctx: ctx, nodes: map[string]*dagNode{}}
+}
 
 func (d *dag) node(id string) (*dagNode, error) {
+	// Checked for a node read already too: every step of a walk comes
+	// through here, so a walk over cached nodes stops as well.
+	if err := d.ctx.Err(); err != nil {
+		return nil, err
+	}
 	if n, ok := d.nodes[id]; ok {
 		return n, nil
 	}
@@ -110,6 +122,9 @@ func (d *dag) node(id string) (*dagNode, error) {
 		return nil, err
 	}
 	err = log.ReadBatches(func(b store.Batch) error {
+		if err := d.ctx.Err(); err != nil {
+			return err
+		}
 		for _, raw := range b.Records {
 			var r struct {
 				RecordHead
@@ -221,6 +236,9 @@ func (d *dag) commonAncestor(a, b StateRef) (StateRef, bool, error) {
 	}
 	var best []StateRef
 	for i, c := range cands {
+		if err := d.ctx.Err(); err != nil {
+			return StateRef{}, false, err
+		}
 		dominated := false
 		for j := range cands {
 			if i != j {
@@ -272,13 +290,18 @@ func (d *dag) isAncestor(a, b StateRef) (bool, error) {
 // stores through blobs. A state's conflicts are taken in their disk form,
 // the files both sides went on from.
 func (e *Engine) FindMergeBase(ctx context.Context, dest, src StateRef, blobs *store.BlobBatch) (*MergeBase, Manifest, []string, error) {
-	d := e.newDAG()
+	return e.findMergeBase(ctx, e.newDAGContext(ctx), dest, src, blobs)
+}
+
+// findMergeBase is FindMergeBase over a DAG the caller has read from
+// already (its ancestry check), so no log is read twice.
+func (e *Engine) findMergeBase(ctx context.Context, d *dag, dest, src StateRef, blobs *store.BlobBatch) (*MergeBase, Manifest, []string, error) {
 	ca, ok, err := d.commonAncestor(dest, src)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	if ok {
-		st, err := e.StateAt(ca.Worktree, ca.Seq)
+		st, err := e.StateAtContext(ctx, ca.Worktree, ca.Seq)
 		if err != nil {
 			return nil, nil, nil, err
 		}

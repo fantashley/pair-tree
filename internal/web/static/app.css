@@ -214,3 +214,11 @@ ul.tl-paths, ul.tl-turns { list-style: none; margin: 0.2rem 0 0; padding: 0; dis
 ul.tl-turns { display: block; }
 .commit-meta { margin: 0.4rem 0; }
 .commit-msg { margin: 0.6rem 0; padding: 0.5rem 0.8rem; border-left: 3px solid var(--line); max-width: 70rem; }
+
+/* A comparison's diffs: who wrote each added line. */
+table.credited td.g { width: 17rem; min-width: 17rem; max-width: 17rem; padding: 0 0.5rem; border-right: 1px solid var(--line); border-left: 3px solid transparent; font-family: var(--sans); overflow: hidden; background: var(--bg2); }
+table.credited tr.k-agent td.g { border-left-color: var(--agent); }
+table.credited tr.k-human td.g { border-left-color: var(--human); }
+table.credited tr.k-unknown td.g { border-left-color: var(--unknown); }
+table.credited tr.k-unrecorded td.g { border-left-color: var(--warn); }
+.compare-links { margin-top: 1rem; }
