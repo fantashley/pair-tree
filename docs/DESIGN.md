@@ -5264,7 +5264,9 @@ A thread is **in scope** when that set names at least one project,
 every project it names is on the list, and its parent, if it has one,
 is in scope too. It is out of scope otherwise, failing closed: a
 worktree whose project neither side knows, a parent neither side has,
-or a parent chain that loops makes it out of scope.
+or a parent chain that loops makes it out of scope. A parent the
+remote deleted is placed by what its delete recorded, if it recorded
+anything ([Placing a deleted parent](#placing-a-deleted-parent)).
 So a conversation that handed its worktree over stays its project's (its
 attach and detach name the worktree), a shared fork is its shares'
 projects', and a thread that owned worktrees of two projects, or none
@@ -6517,14 +6519,17 @@ is one no earlier version made. A view past `format4` is cached only as
 * **[Restricted remotes](#restricted-remotes).** Delete stays for
   unrestricted configurations. A tombstone's project is checked before
   its history satisfies a reference. A thread the remote keeps whose
-  parent it deleted is out of scope there, as any thread with an
-  unknown parent is, even where a copy of the parent is still here
-  (recording a deleted thread's projects is issue #120; a fork the
-  remote never held is placed as before, and left out of pushes). Since a project's
-  worktrees bring their owners, a restricted remote's pulls and pushes
-  of a project refuse, naming the fork, while the remote keeps a fork
-  of a deleted thread owning one of its worktrees: use an unrestricted
-  configuration for that project, or delete the fork too.
+  parent it deleted is placed there by what the delete recorded for
+  the parent ([Placing a deleted parent](#placing-a-deleted-parent)),
+  even where a copy of the parent is still here. Without a record (a
+  delete made before placements were recorded, or a parent that
+  couldn't be placed) it is out of scope, as any thread with an
+  unknown parent is; a fork the remote never held is placed as before,
+  and left out of pushes. Since a project's worktrees bring their
+  owners, a restricted remote's pulls and pushes of a project refuse,
+  naming the fork, while the remote keeps such an unplaced fork owning
+  one of its worktrees: use an unrestricted configuration for that
+  project, or delete the fork too.
 * **`remote status`** shows a copy here as **tombstoned on the
   remote**, with the frozen log's batches and whether the copy holds
   history past it (which stays here).
@@ -6539,6 +6544,87 @@ is one no earlier version made. A view past `format4` is cached only as
 create-if-absent generation: nothing else is written on the remote, and
 losing the number means reviewing the set again. Importing a tombstone
 is part of a pull's journal.
+
+#### Placing a deleted parent
+
+A [restricted remote](#restricted-remotes) places a thread by its own
+ties and its parent's. Once a delete removes the parent, its events are
+gone, so the delete writes down where the parent belonged.
+
+**What a delete records.** For each thread it deletes that a thread the
+remote keeps was forked from (the kept thread's `parent` on the remote
+names it), `placed`: the project IDs the remote's history tied the
+deleted thread to, sorted. They are worked out from the remote's state
+just before the delete, as a restricted remote places a live thread:
+the worktrees every event of its log names (`worktree`, `heads`, a
+revert's `detached` and `left`), those it owns on the remote, and its
+`shares`, each by the `project` of the remote's document of that
+worktree (a tombstone's, or the proof of one deleted earlier, read
+through the state's joins); and its parent's projects the same way, or
+a parent deleted earlier by that parent's own `placed`. The delete
+already reads every log. Every thread on the chain must be placed on
+its own account, as a live thread's parent must be in scope: a thread
+tied to a worktree whose project the remote doesn't know, or whose
+parent is tied to no project, isn't held by the remote, was deleted
+without a `placed`, or loops, gets none, whatever it is tied to itself.
+It can't be placed, and neither could its forks before the delete.
+
+**The generation.** A delete that records at least one `placed` is of
+**format 7**; one that records none keeps the format it had (2, or 4).
+`placed` sits in the thread's `deleted` entry:
+
+```json
+{"format":7,"gen":44,"prev":"…","time":"…",
+ "deleted":{"t/thread_…":{"logs":{…},"placed":["proj_…"]}},
+ "tombstoned":{…}}
+```
+
+Applying it is applying a delete, with `placed` checked (a thread's
+entry, in a format-7 generation, project IDs, sorted, none twice) and
+kept in the state's deletion record. The state records the first
+format-7 generation (`format7`; it counts as its `format4` too if it
+had none), and from then on every compaction generation and checkpoint
+is of format 7 (the checkpoint's `state` carries `format7` and each
+`placed`, left out when unset; a checkpoint whose format marks are
+negative, or that holds a `placed` without `format7`, is refused) and the state is cached only as
+`view-7.json`. So a version without placements refuses the remote from
+the first such delete on, also once a compaction has removed it. A
+format-7 compaction forgets what a [format-6 one
+does](#compacting-the-generations).
+
+**Scope.** For a thread the remote holds whose parent the remote
+deleted, the parent's `placed` stands in for the parent: its projects
+join the thread's own, and the thread is in scope when every one is on
+the list. The record is used only
+
+* with a sound deletion proof (the deleted thread's document and log
+  as the state held them, agreeing with the delete's positions);
+* for the fork the remote holds: its document there names that parent,
+  and a copy of the fork here names the same parent at the same event;
+* when none of its projects has since been joined into another on the
+  remote by a join this machine hasn't applied (pull applies it
+  first); a project this machine redirects reads as the one it leads
+  to, as in any document.
+
+Anything else is out of scope, saying why. The recorded projects count
+among those a transfer of the fork, or of a thread below it (through
+its parents, by either side's documents), touches, so a pull or push
+that names such a thread, or a project one of its worktrees is in, finds a join
+of a recorded project before it starts, as it does for the fork's own
+projects ([Publishing a join](#publishing-a-join)). The record is used on push
+and pull alike, also on a machine that still holds a copy of the
+deleted parent: the copy may have been tied elsewhere since, and the
+remote's conversation is what the kept fork copied. The parent stays
+an ID, and a fork of it made after the delete still can't be published
+([Remote tombstones](#remote-tombstones), Push).
+
+**Trust.** The record is a claim by the machine that deleted, written
+from the remote's state, which a restricted machine already relies on
+to place every live thread (it downloads their events for that). A
+wrong record naming a project off the list keeps the fork out; one
+that leaves out a project the parent was really tied to lets the fork
+through, as a doctored event log of a live parent would. The fork's
+own log is still checked whole.
 
 #### Trimming tombstones
 

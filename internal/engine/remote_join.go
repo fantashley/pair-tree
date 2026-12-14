@@ -354,6 +354,62 @@ func (e *Engine) transferProjects(db *localDB, nv *remoteView, c *RemoteConfig, 
 			add(id)
 		}
 	}
+	// A fork the remote keeps of a thread it deleted is placed by the
+	// projects the delete recorded for the parent (docs/DESIGN.md,
+	// "Placing a deleted parent"), and so is every thread below the
+	// fork, through its parents. So a join of one of those matters to
+	// a transfer of a thread the selection names, or of one that owns
+	// a worktree of the projects found so far: its parents are
+	// followed, by either side's document as the scope follows them,
+	// to each deleted one's record.
+	in := maps.Clone(set)
+	owns := map[string]bool{}
+	for _, w := range db.worktrees {
+		if w.Owner != "" && (in[w.Project] || in[db.projectOf(w.Project)]) {
+			owns[w.Owner] = true
+		}
+	}
+	for k, d := range nv.Docs {
+		if kind, _, err := parseObjectKey(k); err == nil && kind == objWorktree {
+			if o, p := docString(d, "owner"), docString(d, "project"); o != "" && (in[p] || in[db.projectOf(p)]) {
+				owns[o] = true
+			}
+		}
+	}
+	for _, id := range sel.Threads {
+		owns[id] = true
+	}
+	seen := map[string]bool{}
+	var up func(id string)
+	up = func(id string) {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		var parents []string
+		if t := db.threads[id]; t != nil && t.Parent != nil && t.Parent.Thread != "" {
+			parents = append(parents, t.Parent.Thread)
+		}
+		if rp := nv.remoteParent(id); rp != nil {
+			parents = append(parents, rp.Thread)
+		}
+		for _, p := range parents {
+			if _, held := nv.Docs[threadKey(p)]; held {
+				up(p)
+				continue
+			}
+			if ps, ok := nv.placedOf(p); ok {
+				for _, q := range ps {
+					add(q)
+				}
+			} else {
+				up(p) // a parent only this machine holds
+			}
+		}
+	}
+	for id := range owns {
+		up(id)
+	}
 	return set, false, nil
 }
 

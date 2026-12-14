@@ -623,12 +623,13 @@ func TestRemoteTombstoneCLI(t *testing.T) {
 	mustFail(t, "forked from w/"+wt, "remote", "delete", "--thread", thread)
 	mustFail(t, "or pass --tombstone", "remote", "delete", "--thread", thread)
 	out, _ = mustRun(t, "remote", "delete", "--thread", thread, "--tombstone", "--dry-run")
-	if !strings.Contains(out, "would delete t/"+thread) || !strings.Contains(out, "would tombstone w/"+wt) || !strings.Contains(out, "kept: t/"+fork+" descends from t/"+thread) {
+	if !strings.Contains(out, "would delete t/"+thread) || !strings.Contains(out, "would tombstone w/"+wt) || !strings.Contains(out, "kept: t/"+fork+" descends from t/"+thread) ||
+		!strings.Contains(out, "recorded for its forks: it belonged to proj_") {
 		t.Fatalf("dry run:\n%s", out)
 	}
 	out, _ = mustRun(t, "--json", "remote", "delete", "--thread", thread, "--tombstone")
 	var res engine.RemoteDeleteResult
-	if err := json.Unmarshal([]byte(out), &res); err != nil || len(res.Objs) != 1 || len(res.Tombstoned) != 1 || res.Tombstoned[0].Key != "w/"+wt || len(res.Descendants) != 1 {
+	if err := json.Unmarshal([]byte(out), &res); err != nil || len(res.Objs) != 1 || len(res.Tombstoned) != 1 || res.Tombstoned[0].Key != "w/"+wt || len(res.Descendants) != 1 || len(res.Objs[0].Placed) != 1 {
 		t.Fatalf("delete: %s (%v)", out, err)
 	}
 	out, _ = mustRun(t, "remote", "status")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -133,7 +134,9 @@ func TestRemoteTombstone(t *testing.T) {
 			t.Fatalf("delete: %+v", res)
 		}
 		g, _, err := readGen(ctx, r, res.Gen)
-		if err != nil || g.Format != RemoteFormat4 || len(g.Tombstoned) != 1 {
+		// The fork is kept, so the delete records where its parent
+		// belonged, in format 7.
+		if err != nil || g.Format != RemoteFormat7 || len(g.Tombstoned) != 1 || !slices.Equal(g.Deleted[s.tk].Placed, []string{a.project(t, s.fw)}) {
 			t.Fatalf("the delete's generation: %+v, %v", g, err)
 		}
 		if n := oldVersionReads(t, r); n != res.Gen {
@@ -147,16 +150,16 @@ func TestRemoteTombstone(t *testing.T) {
 		if docString(tomb.Doc, "owner") != "" || len(tomb.Logs[s.wk]) == 0 || tomb.Start == "" {
 			t.Fatalf("the tombstone: %+v", tomb)
 		}
-		// The cache is view-4.json alone.
-		for _, f := range []string{remoteViewFile, remoteView2File, remoteView3File} {
+		// The cache is view-7.json alone.
+		for _, f := range []string{remoteViewFile, remoteView2File, remoteView3File, remoteView4File, remoteView5File, remoteView6File} {
 			p, _ := a.e.remoteFile("shared", f)
 			if _, err := os.Stat(p); err == nil {
 				t.Errorf("%s is left", f)
 			}
 		}
-		if p, _ := a.e.remoteFile("shared", remoteView4File); true {
+		if p, _ := a.e.remoteFile("shared", remoteView7File); true {
 			if _, err := os.Stat(p); err != nil {
-				t.Errorf("no view-4.json: %v", err)
+				t.Errorf("no view-7.json: %v", err)
 			}
 		}
 		// It can't be named or tombstoned again.
@@ -790,13 +793,13 @@ func TestRemoteTombstoneGCCompact(t *testing.T) {
 					t.Fatalf("the checkpoint %d isn't past the delete %d", k, del.Gen)
 				}
 				// The delete's generation is gone, and the checkpoint
-				// and its generation are of format 4: a version that
-				// reads format 3 refuses them.
+				// and its generation are of the delete's format: a
+				// version that reads format 3 refuses them.
 				if got := numbered(t, r, "gen/"); slices.Contains(got, del.Gen) {
 					t.Fatalf("generations %v still hold the delete %d", got, del.Gen)
 				}
 				g, _, err := readGen(ctx, r, k)
-				if err != nil || g.Format != RemoteFormat4 || g.Compact == nil {
+				if err != nil || g.Format != RemoteFormat7 || g.Compact == nil {
 					t.Fatalf("the compaction generation: %+v, %v", g, err)
 				}
 				cdata, err := remote.ReadAll(ctx, r, ckptKey(k))
@@ -810,7 +813,7 @@ func TestRemoteTombstoneGCCompact(t *testing.T) {
 						Tombstoned map[string]json.RawMessage `json:"tombstoned"`
 					} `json:"state"`
 				}
-				if err := json.Unmarshal(cdata, &ck); err != nil || ck.Format != RemoteFormat4 || ck.State.Format4 != del.Gen || ck.State.Tombstoned[s.wk] == nil {
+				if err := json.Unmarshal(cdata, &ck); err != nil || ck.Format != RemoteFormat7 || ck.State.Format4 != del.Gen || ck.State.Tombstoned[s.wk] == nil {
 					t.Fatalf("the checkpoint: format %d, format4 %d, %v", ck.Format, ck.State.Format4, err)
 				}
 				// The tombstone's start is still at its rehomed location,
@@ -829,7 +832,7 @@ func TestRemoteTombstoneGCCompact(t *testing.T) {
 				c.pull(t)
 
 				// The fork deleted too: the tombstone goes, and later
-				// checkpoints stay of format 4.
+				// checkpoints stay of that format.
 				out := a.remoteDelete(t, RemoteDeleteOptions{Threads: []string{s.f}})
 				if !slices.Contains(deletedKeys(out.Objs), s.wk) {
 					t.Fatalf("the tombstone stayed: %+v", out.Objs)
@@ -837,7 +840,7 @@ func TestRemoteTombstoneGCCompact(t *testing.T) {
 				a.remoteGC(t, RemoteGCOptions{})
 				res = a.compact(t, RemoteCompactOptions{Grace: time.Hour})
 				g, _, err = readGen(ctx, r, res.Checkpoint)
-				if err != nil || g.Format != RemoteFormat4 {
+				if err != nil || g.Format != RemoteFormat7 {
 					t.Fatalf("the compaction generation after the last tombstone: %+v, %v", g, err)
 				}
 				cdata, err = remote.ReadAll(ctx, r, ckptKey(res.Checkpoint))
@@ -845,7 +848,7 @@ func TestRemoteTombstoneGCCompact(t *testing.T) {
 					t.Fatal(err)
 				}
 				ck.State.Tombstoned = nil
-				if err := json.Unmarshal(cdata, &ck); err != nil || ck.Format != RemoteFormat4 || len(ck.State.Tombstoned) != 0 {
+				if err := json.Unmarshal(cdata, &ck); err != nil || ck.Format != RemoteFormat7 || len(ck.State.Tombstoned) != 0 {
 					t.Fatalf("the checkpoint after: format %d, %v", ck.Format, err)
 				}
 				for _, key := range payloads(t, r) {
@@ -913,44 +916,216 @@ func TestRemoteTombstoneStaleWriter(t *testing.T) {
 }
 
 // TestRemoteTombstoneRestricted: on a restricted remote a kept fork of a
-// deleted thread is out of scope, failing closed: its project's pulls
-// and pushes there refuse, naming it, while another project's go on.
+// deleted thread is placed by what the delete recorded for its parent;
+// without a record it is out of scope, failing closed.
 func TestRemoteTombstoneRestricted(t *testing.T) {
-	a, b, dir := twoMachines(t)
-	ctx := context.Background()
-	s := newTombScene(t, a, b)
-	s.tombstone(t)
-	proj := a.project(t, s.fw)
-	c := newMachineOn(t, dir, a.repo)
-	if _, err := c.e.RemoteAdd(ctx, "only", dir, proj); err != nil {
-		t.Fatal(err)
-	}
-	_, err := c.e.RemotePull(ctx, "only", PullOptions{})
-	if ref := refusal(t, err); len(ref.OutOfScope) == 0 || !strings.Contains(ref.OutOfScope[0], s.fk) || !strings.Contains(ref.OutOfScope[0], "deleted on the remote") {
-		t.Fatalf("restricted pull: %v", err)
-	}
-	if _, err := c.e.Thread(s.f); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("the fork of a deleted parent on a restricted remote: %v", err)
-	}
-	// On the machine that holds it, a restricted push refuses too.
-	if _, err := a.e.RemoteAdd(ctx, "only", dir, proj); err != nil {
-		t.Fatal(err)
-	}
-	a.work(t, s.f, s.cof, "f2.txt", "f2\n")
-	_, err = a.e.RemotePush(ctx, "only", PushOptions{})
-	var rref *RemoteRefusal
-	if !errors.As(err, &rref) && !errors.Is(err, ErrRemoteAhead) {
-		t.Fatalf("restricted push: %v", err)
-	}
-	// Delete and tombstones are for unrestricted configurations.
-	if _, err := a.e.RemoteDelete(ctx, "only", RemoteDeleteOptions{Threads: []string{s.f}, Tombstone: true}); !errors.Is(err, ErrRemoteRestricted) {
-		t.Fatalf("delete on a restricted remote: %v", err)
-	}
-	// The unrestricted configuration goes on.
-	p := a.push(t)
-	if p.Logs[s.fk] == 0 {
-		t.Fatalf("published %v", p.Logs)
-	}
+	t.Run("no record", func(t *testing.T) {
+		a, b, dir := twoMachines(t)
+		ctx := context.Background()
+		s := newTombScene(t, a, b)
+		// The delete as a version without placements wrote it.
+		r := remoteOf(t, a)
+		v := freshViewAt(t, a)
+		pos := func(lk string) logPos {
+			bs := v.Logs[lk]
+			return logPos{Batches: len(bs), SHA: bs[len(bs)-1].SHA}
+		}
+		g := &generation{Format: RemoteFormat4, Gen: v.Gen + 1, Prev: v.Digest, Time: time.Now(),
+			Deleted:    map[string]deletedObject{s.tk: {Logs: map[string]logPos{s.tk: pos(s.tk)}}},
+			Tombstoned: map[string]genTombstone{s.wk: {Logs: map[string]logPos{s.wk: pos(s.wk)}, Start: v.Starts[s.w]}}}
+		data, _ := json.Marshal(g)
+		if created, err := createGen(ctx, r, g.Gen, data); err != nil || !created {
+			t.Fatalf("writing the delete: %v, %v", created, err)
+		}
+		a.pull(t)
+		proj := a.project(t, s.fw)
+		c := newMachineOn(t, dir, a.repo)
+		if _, err := c.e.RemoteAdd(ctx, "only", dir, proj); err != nil {
+			t.Fatal(err)
+		}
+		_, err := c.e.RemotePull(ctx, "only", PullOptions{})
+		if ref := refusal(t, err); len(ref.OutOfScope) == 0 || !strings.Contains(ref.OutOfScope[0], s.fk) || !strings.Contains(ref.OutOfScope[0], "deleted on the remote, and the delete didn't record where it belonged") {
+			t.Fatalf("restricted pull: %v", err)
+		}
+		if _, err := c.e.Thread(s.f); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("the fork of a deleted parent on a restricted remote: %v", err)
+		}
+		// On the machine that holds it, a restricted push refuses too.
+		if _, err := a.e.RemoteAdd(ctx, "only", dir, proj); err != nil {
+			t.Fatal(err)
+		}
+		a.work(t, s.f, s.cof, "f2.txt", "f2\n")
+		_, err = a.e.RemotePush(ctx, "only", PushOptions{})
+		var rref *RemoteRefusal
+		if !errors.As(err, &rref) && !errors.Is(err, ErrRemoteAhead) {
+			t.Fatalf("restricted push: %v", err)
+		}
+		// The unrestricted configuration goes on.
+		if p := a.push(t); p.Logs[s.fk] == 0 {
+			t.Fatalf("published %v", p.Logs)
+		}
+	})
+	t.Run("placed", func(t *testing.T) {
+		a, b, dir := twoMachines(t)
+		ctx := context.Background()
+		s := newTombScene(t, a, b)
+		proj := a.project(t, s.fw)
+		dry := a.remoteDelete(t, RemoteDeleteOptions{Threads: []string{s.t}, Tombstone: true, DryRun: true})
+		res := s.tombstone(t)
+		for _, d := range []*RemoteDeleteResult{dry, res} {
+			if len(d.Objs) != 1 || !slices.Equal(d.Objs[0].Placed, []string{proj}) {
+				t.Fatalf("the delete's placement (dry run %v): %+v", d.DryRun, d.Objs)
+			}
+		}
+		if v := freshViewAt(t, a); v.Format7 != res.Gen || v.Format4 != res.Gen || !slices.Equal(v.Deleted[s.tk].Placed, []string{proj}) {
+			t.Fatalf("the state: format7 %d, format4 %d, %+v", v.Format7, v.Format4, v.Deleted[s.tk])
+		}
+		if p, _ := a.e.remoteFile("shared", remoteView7File); !fileExists(p) {
+			t.Error("no view-7.json")
+		}
+		// A new machine restricted to the project gets the fork, and
+		// the tombstone it replays from.
+		c := newMachineOn(t, dir, a.repo)
+		if _, err := c.e.RemoteAdd(ctx, "only", dir, proj); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.e.RemotePull(ctx, "only", PullOptions{}); err != nil {
+			t.Fatalf("restricted pull: %v", err)
+		}
+		here(t, c, s.f, s.fw)
+		gone(t, c, s.t)
+		if w, err := c.e.Worktree(s.w); err != nil || !w.Tombstone {
+			t.Fatalf("the tombstone there: %+v, %v", w, err)
+		}
+		// The machine that still holds the deleted parent pushes the
+		// fork's new work through its restricted configuration.
+		if _, err := a.e.RemoteAdd(ctx, "only", dir, proj); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.e.RemotePull(ctx, "only", PullOptions{}); err != nil {
+			t.Fatalf("restricted pull where the parent's copy is: %v", err)
+		}
+		here(t, a, s.t, s.w)
+		a.work(t, s.f, s.cof, "f2.txt", "f2\n")
+		p, err := a.e.RemotePush(ctx, "only", PushOptions{})
+		if err != nil || p.Logs[s.fk] == 0 || p.Logs[s.fwk] == 0 {
+			t.Fatalf("restricted push: %+v, %v", p, err)
+		}
+		if _, err := c.e.RemotePull(ctx, "only", PullOptions{}); err != nil {
+			t.Fatalf("restricted pull of the new work: %v", err)
+		}
+		sameHistoryOf(t, a, c, s.fwk)
+		// A fork of the deleted thread made since still can't go.
+		f2, err := a.e.ForkThread(ctx, s.t, ForkOptions{Author: "ashley"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.e.RemotePush(ctx, "only", PushOptions{Select: PushSelection{Threads: []string{f2.Thread.ID}}}); err == nil {
+			t.Fatal("a new fork of the deleted thread was published")
+		}
+		// Delete and tombstones are for unrestricted configurations.
+		if _, err := a.e.RemoteDelete(ctx, "only", RemoteDeleteOptions{Threads: []string{s.f}, Tombstone: true}); !errors.Is(err, ErrRemoteRestricted) {
+			t.Fatalf("delete on a restricted remote: %v", err)
+		}
+
+		// The scope's rules for the record, on the new machine.
+		db, err := c.e.readLocal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		verdict := func(edit func(v *remoteView)) scopeVerdict {
+			t.Helper()
+			nv := freshViewAt(t, a)
+			edit(nv)
+			sv, err := newScope(&RemoteConfig{Name: "only", Projects: []string{proj}}, db, nv).thread(s.f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return sv
+		}
+		del := func(v *remoteView, edit func(d *deletedObject)) {
+			d := v.Deleted[s.tk]
+			edit(&d)
+			v.Deleted[s.tk] = d
+		}
+		if sv := verdict(func(*remoteView) {}); !sv.in {
+			t.Fatalf("the fork is out of scope: %s", sv.why)
+		}
+		other := "proj_zzzzzzzzzzzz"
+		for name, c := range map[string]struct {
+			edit func(v *remoteView)
+			why  string
+		}{
+			"another project too": {func(v *remoteView) { del(v, func(d *deletedObject) { d.Placed = []string{proj, other} }) }, "takes only"},
+			"no placement":        {func(v *remoteView) { del(v, func(d *deletedObject) { d.Placed = nil }) }, "didn't record"},
+			"no proof":            {func(v *remoteView) { del(v, func(d *deletedObject) { d.Proof = nil }) }, "didn't record"},
+			"a proof that disagrees": {func(v *remoteView) {
+				del(v, func(d *deletedObject) { p := *d.Proof; p.OK = false; d.Proof = &p })
+			}, "didn't record"},
+			"another fork point on the remote": {func(v *remoteView) {
+				d := maps.Clone(v.Docs[s.fk])
+				d["parent"] = json.RawMessage(`{"thread":"` + s.t + `","event":999}`)
+				v.Docs[s.fk] = d
+			}, "deleted on the remote"},
+			"joined since, not applied here": {func(v *remoteView) {
+				v.Joined = map[string]*viewJoin{proj: {Into: other, Gen: v.Gen}}
+			}, "pull to apply the join first"},
+		} {
+			if sv := verdict(c.edit); sv.in || !strings.Contains(sv.why, c.why) {
+				t.Errorf("%s: in %v, %q", name, sv.in, sv.why)
+			}
+		}
+		// A transfer of the fork counts the parent's recorded projects,
+		// so a join of one of them is found before the transfer starts.
+		nv := freshViewAt(t, a)
+		del(nv, func(d *deletedObject) { d.Placed = []string{proj, other} })
+		both := &RemoteConfig{Name: "only", Projects: []string{proj, other}}
+		for name, sel := range map[string]PushSelection{
+			"the fork":    {Threads: []string{s.f}},
+			"its project": {Projects: []string{proj}},
+			"everything":  {},
+		} {
+			set, all, err := c.e.transferProjects(db, nv, both, sel, nil, nil)
+			if err != nil || all || !set[other] || !set[proj] {
+				t.Errorf("a transfer of %s: %v, all %v, %v", name, set, all, err)
+			}
+		}
+		// So does a transfer of a thread below the fork, through a live
+		// parent that owns nothing, on the machine that made it (a
+		// loop of parents ends).
+		leaf, err := a.e.ForkThread(ctx, s.f, ForkOptions{Author: "ashley"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		adb, err := a.e.readLocal()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range adb.worktrees {
+			if w.Owner == s.f {
+				w.Owner = ""
+			}
+		}
+		nv = freshViewAt(t, a)
+		del(nv, func(d *deletedObject) { d.Placed = []string{proj, other} })
+		for k, d := range nv.Docs {
+			if docString(d, "owner") == s.f {
+				d = maps.Clone(d)
+				d["owner"] = json.RawMessage(`""`)
+				nv.Docs[k] = d
+			}
+		}
+		set, _, err := a.e.transferProjects(adb, nv, both, PushSelection{Threads: []string{leaf.Thread.ID}}, nil, nil)
+		if err != nil || !set[other] {
+			t.Errorf("a transfer of a thread below the fork: %v, %v", set, err)
+		}
+		loop := maps.Clone(nv.Docs[s.fk])
+		loop["parent"] = json.RawMessage(`{"thread":"` + leaf.Thread.ID + `","event":1}`)
+		nv.Docs[s.fk] = loop
+		if _, _, err := a.e.transferProjects(adb, nv, both, PushSelection{Threads: []string{leaf.Thread.ID}}, nil, nil); err != nil {
+			t.Errorf("a loop of parents: %v", err)
+		}
+	})
 }
 
 // TestCheckpointEncodingFormat4 pins the bytes of a checkpoint whose

@@ -171,11 +171,15 @@ func (s *remoteScope) threadIn(id string, stack map[string]bool) (scopeVerdict, 
 		for _, p := range s.parentsOf(id) {
 			if _, held := s.nv.Docs[threadKey(id)]; held && s.nv.isDeleted(threadKey(p)) {
 				// A fork the remote keeps of a thread it deleted: what
-				// the parent was tied to went with it, so fail closed,
-				// even with a copy of it here. (A fork the remote never
+				// the parent was tied to went with it. Where the delete
+				// recorded that, the record places the parent, even
+				// with a copy of it here (the copy may have gone on);
+				// without one it fails closed. (A fork the remote never
 				// held is placed as before, and left out of pushes.)
-				why = fmt.Sprintf("its parent %s is deleted on the remote", threadKey(p))
-				break
+				if why = s.placedParent(id, p, projs); why != "" {
+					break
+				}
+				continue
 			}
 			pv, pp, err := s.threadIn(p, stack)
 			if err != nil {
@@ -210,6 +214,34 @@ func (s *remoteScope) threadIn(id string, stack map[string]bool) (scopeVerdict, 
 		s.memo[id], s.memoProjs[id] = v, projs
 	}
 	return v, projs, nil
+}
+
+// placedParent adds to projs the projects the remote's delete of thread
+// p recorded for it, for its kept fork id. It returns why the record
+// can't place the fork, failing closed: no sound record, a fork that
+// isn't the one the remote holds (another parent or fork point here),
+// or a recorded project the remote joined into another since, which
+// this machine hasn't applied.
+func (s *remoteScope) placedParent(id, p string, projs map[string]bool) string {
+	gone := fmt.Sprintf("its parent %s is deleted on the remote", threadKey(p))
+	rp := s.nv.remoteParent(id)
+	if rp == nil || rp.Thread != p {
+		return gone
+	}
+	if t := s.db.threads[id]; t != nil && (t.Parent == nil || t.Parent.Thread != rp.Thread || t.Parent.Event != rp.Event) {
+		return gone
+	}
+	ps, ok := s.nv.placedOf(p)
+	if !ok {
+		return gone + ", and the delete didn't record where it belonged"
+	}
+	for _, q := range ps {
+		if j := s.nv.Joined[q]; j != nil && s.db.projectOf(q) != s.db.projectOf(j.Into) {
+			return fmt.Sprintf("its deleted parent %s belonged to %s, which the remote joined into %s: pull to apply the join first", threadKey(p), q, j.Into)
+		}
+		projs[s.db.projectOf(q)] = true
+	}
+	return ""
 }
 
 // tie adds the projects of the worktrees tied to thread id itself to

@@ -1073,8 +1073,12 @@ keeps its parent's ID, and its own copies of the parent's messages up
 to its fork point (they are listed: delete those threads too to remove
 them). A tombstone goes with a later remote delete once nothing the
 remote keeps needs it. Once a remote holds a tombstone, versions of
-Pairtree without them refuse the remote. See docs/DESIGN.md, "Remote
-tombstones".
+Pairtree without them refuse the remote. The delete also records which
+projects each thread it leaves a fork of belonged to, so a machine
+that restricts the remote to some projects can still tell where the
+fork belongs; versions of Pairtree without that record refuse the
+remote from such a delete on. See docs/DESIGN.md, "Remote tombstones"
+and "Placing a deleted parent".
 
 --dry-run lists what would go and whether this machine holds history of
 it the remote doesn't, writing nothing. Delete reads every project's
@@ -1138,6 +1142,9 @@ projects. See docs/DESIGN.md, "Deleting on a remote".`,
 					here += "; a tombstone nothing the remote keeps needs any more"
 				}
 				fmt.Fprintf(a.stdout, "%s %s (%s%s)\n", verb, o.Key, countBatches(o.Batches), here)
+				if len(o.Placed) > 0 {
+					fmt.Fprintf(a.stdout, "  recorded for its forks: it belonged to %s\n", strings.Join(o.Placed, ", "))
+				}
 			}
 			tverb := "tombstoned"
 			if res.DryRun {

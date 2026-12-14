@@ -2504,6 +2504,42 @@ Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
   compaction step with a tombstone's start at a rehomed location, a
   stale writer, restricted remotes, descendants),
   `TestRemoteTombstoneCLI`.
+* Placing a deleted parent (#120), `internal/engine/remote_placed.go`;
+  DESIGN.md, "Placing a deleted parent": `remoteDelete` records
+  `deletedObject.Placed` (sorted project IDs) for each thread of its
+  set that a kept thread's remote `parent` names (`forked`), computed
+  by `placeDeleted(view, rr, id)` from the pre-delete view alone (the
+  thread's events through `tiedTo`, remote owners, `shares`, worktree
+  projects by `heldDoc` or a deleted worktree's sound `Proof.Doc`
+  through `view.Joined`, the parent recursively or its own
+  `placedOf`; nil when unplaceable, **and each thread on the chain
+  must place on its own account**: a parent with no projects places
+  none of its forks), shown as `RemoteDeleted.Placed`.
+  **A delete that records one is of format 7** (`RemoteFormat7`,
+  `generation.placing()`; `applyDeleted` refuses `placed` in any
+  other format, off a thread, or not `validPlaced`); it sets
+  `remoteView.Format7` and, if unset, `Format4`; `ckptFormat` is 7
+  from then on (`ckptState.format7`, `ckptDeleted.placed`;
+  `placedSound` in `parseCheckpoint`), the cache `view-7.json`
+  (`remoteView7File`). **Non-compaction generations are told apart
+  by their format, compaction ones follow `ckptFormat`** (a format-6
+  compaction is accepted early only while `ckptFormat` < 6). Scope:
+  `remoteScope.threadIn` → `placedParent(id, p, projs)` for a held
+  fork of a deleted parent: `placedOf` (needs `Proof.OK`),
+  `remoteParent(id)` naming `p` and agreeing with a local copy's
+  parent and event, no recorded project joined on the remote but
+  unapplied here; else out of scope with the reason.
+  `transferProjects` follows the parents (local and remote, as
+  `parentsOf`) of each thread a transfer names or that owns a
+  worktree of its projects, adding each deleted parent's recorded
+  projects, so `relevantJoins` finds their joins before the transfer.
+  `parseCheckpoint` refuses negative format marks. Tests:
+  `remote_placed_test.go` (the generation's and checkpoint's rules; a
+  chain of two deletes; a thread tied to nothing stays format 4; a
+  parent tied to nothing places no fork that is),
+  `TestRemoteTombstoneRestricted` (no record refuses; a record lets a
+  restricted pull and push through, also where the parent's copy is;
+  the scope's rules for a doctored record), `TestRemoteTombstoneCLI`.
 * Trimming tombstones (#118), `internal/engine/remote_trim.go`; CLI
   `remote trim-tombstones [NAME] [--dry-run] [--jobs N]`
   (`remoteTrimCommand`); DESIGN.md, "Trimming tombstones":

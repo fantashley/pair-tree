@@ -103,8 +103,9 @@ worktrees kept as frozen tombstones (`remote delete --tombstone`, #110,
 done; `--apply-deletes` turns a copy that matches a remote tombstone
 into a local one, removing its thread, #119, done; `remote
 trim-tombstones` cuts each tombstone's log on the remote to what kept
-history refers to, #118, done; placing a deleted parent's forks on a
-restricted remote #120), and a remote's generations are
+history refers to, #118, done; a delete records where a deleted
+thread belonged, so a restricted remote still places the forks kept of
+it, #120, done), and a remote's generations are
 compacted behind a checkpoint (`remote compact`, #109, done; gc and
 compaction run by the automatic worker where turned on per remote name
 and machine, `remote maintain NAME --gc --compact`, #115, done; off by
@@ -124,7 +125,8 @@ delete`, `remote gc`, `remote compact`, `remote trim-tombstones` or
 `remote publish-join` against the lead's real remotes, and never turn `remote maintain` on in the
 default `$PAIRTREE_HOME`** (the first compaction of a remote makes every
 older binary refuse it, and so do the first `--tombstone` delete, the
-first trim and the first published join). The rest are
+first delete that leaves a fork of what it deletes, the first trim and
+the first published join). The rest are
 follow-up issues: other backends #84,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
 the default `$PAIRTREE_HOME`** while trying remotes: use temporary

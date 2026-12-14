@@ -135,10 +135,11 @@ func TestRemoteTrim(t *testing.T) {
 		c.pull(t)
 		b.pull(t)
 
-		// A checkpoint after a trim is of format 6, and carries it.
+		// A checkpoint after a trim carries it, in the newest format the
+		// remote has seen (7: the scene's delete placed its thread).
 		cres := a.compact(t, RemoteCompactOptions{})
 		cg, _, err := readGen(ctx, r, cres.Checkpoint)
-		if err != nil || cg.Format != RemoteFormat6 {
+		if err != nil || cg.Format != RemoteFormat7 {
 			t.Fatalf("the compaction generation: %+v, %v", cg, err)
 		}
 		nv := freshViewAt(t, b)
@@ -348,7 +349,7 @@ func TestTrimGenerationRules(t *testing.T) {
 	if !v0.trimSound() || !base.trimSound() {
 		t.Error("a sound state doesn't pass")
 	}
-	if data, err := ckptBytes(func() *remoteView { c := v0.clone(); c.Fence = 1; return c }(), make([]string, v0.Gen-1)); err != nil || !strings.Contains(string(data), `"whole":{`) || !strings.Contains(string(data), `"format":6`) {
+	if data, err := ckptBytes(func() *remoteView { c := v0.clone(); c.Fence = 1; return c }(), make([]string, v0.Gen-1)); err != nil || !strings.Contains(string(data), `"whole":{`) || !strings.Contains(string(data), `"format6":`) {
 		t.Fatalf("the checkpoint of a trimmed state: %v", err)
 	}
 	// The view a trim was applied to shares nothing with its source.

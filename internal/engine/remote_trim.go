@@ -383,7 +383,7 @@ func (e *Engine) remoteTrim(ctx context.Context, name string, r remote.Remote, r
 // generation.
 func (v *remoteView) trimSound() bool {
 	for _, t := range v.Tombstoned {
-		if t == nil || len(t.Whole) > 0 && v.Format6 == 0 {
+		if t == nil || len(t.Whole) > 0 && v.Format6 <= 0 {
 			return false
 		}
 	}

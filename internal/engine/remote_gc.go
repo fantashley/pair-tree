@@ -55,6 +55,10 @@ type deletedObject struct {
 	// compactions forgot (in the view only): gc counts an object it
 	// finds under one of its keys as retired then.
 	Forgot *time.Time `json:"forgot,omitempty"`
+	// Placed is format 7's, for a thread a kept thread was forked
+	// from: the projects the remote's history tied it to, with its
+	// parents', sorted (docs/DESIGN.md, "Placing a deleted parent").
+	Placed []string `json:"placed,omitempty"`
 }
 
 // deletedProof is a deleted object's state on the remote just before its
@@ -181,6 +185,12 @@ func (v *remoteView) applyDeleted(g *generation) error {
 		}
 		if d.Start != "" && !validSHA(d.Start) {
 			return fmt.Errorf("%w: generation %d deletes %s with start %q", ErrRemoteChanged, g.Gen, k, d.Start)
+		}
+		if len(d.Placed) > 0 && (g.Format != RemoteFormat7 || kind != objThread || !validPlaced(d.Placed)) {
+			return fmt.Errorf("%w: generation %d deletes %s placed in %q", ErrRemoteChanged, g.Gen, k, d.Placed)
+		}
+		if d.Placed != nil && len(d.Placed) == 0 {
+			d.Placed = nil
 		}
 		if v.isDeleted(k) {
 			continue
@@ -460,6 +470,9 @@ type RemoteDeleted struct {
 	// WasTombstone marks an earlier tombstone nothing kept needs any
 	// more.
 	WasTombstone bool `json:"was_tombstone,omitempty"`
+	// Placed lists, for a thread a kept thread was forked from, the
+	// projects the delete records it was placed in.
+	Placed []string `json:"placed,omitempty"`
 }
 
 // RemoteDescendant is a kept thread that descends from a deleted one:
@@ -751,9 +764,14 @@ func (e *Engine) remoteDelete(ctx context.Context, name string, r remote.Remote,
 		return ""
 	}
 	orphans := false
+	// forked: the threads of the set a kept thread was forked from.
+	forked := map[string]bool{}
 	for _, k := range slices.Sorted(mapsKeys(view.Docs)) {
 		if kind, _, _ := parseObjectKey(k); kind != objThread || set[k] {
 			continue
+		}
+		if p := parentOf(k); set[p] {
+			forked[p] = true
 		}
 		var chain []string
 		seen := map[string]bool{k: true}
@@ -768,6 +786,7 @@ func (e *Engine) remoteDelete(ctx context.Context, name string, r remote.Remote,
 		}
 	}
 	// The generation: each object at its position.
+	placing := false
 	g := &generation{Format: RemoteFormat2, Gen: view.Gen + 1, Prev: view.Digest, Time: e.now(), Deleted: map[string]deletedObject{}}
 	for _, k := range slices.Sorted(mapsKeys(set)) {
 		d := deletedObject{Logs: map[string]logPos{}}
@@ -784,6 +803,16 @@ func (e *Engine) remoteDelete(ctx context.Context, name string, r remote.Remote,
 		kind, id, _ := parseObjectKey(k)
 		if kind == objWorktree {
 			d.Start = view.heldStart(id)
+		}
+		if forked[k] {
+			// Where the remote's history placed it, for the forks it
+			// keeps (a restricted remote places them by it).
+			ps, err := placeDeleted(view, rr, id)
+			if err != nil {
+				return nil, err
+			}
+			d.Placed, o.Placed = ps, ps
+			placing = placing || len(ps) > 0
 		}
 		if rr.db.has(k) {
 			o.Here = "same"
@@ -810,6 +839,9 @@ func (e *Engine) remoteDelete(ctx context.Context, name string, r remote.Remote,
 	}
 	if len(g.Tombstoned) > 0 || orphans {
 		g.Format = RemoteFormat4
+	}
+	if placing {
+		g.Format = RemoteFormat7
 	}
 	if opts.DryRun {
 		return res, nil

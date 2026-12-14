@@ -1111,7 +1111,12 @@ pushes a tombstoned worktree again (`remote status` shows a copy as
 `tombstoned on the remote`); a new machine gets it only with what needs
 it; and a later `remote delete` removes it once nothing kept does. From
 the first `--tombstone` delete on, a version of Pairtree without
-tombstones refuses the remote. A tombstone keeps its whole history;
+tombstones refuses the remote. Such a delete also records which
+projects the deleted thread belonged to, so a machine that restricts
+the remote to some projects still knows where the kept fork belongs
+(a version of Pairtree from before that record refuses the remote from
+then on; a fork whose parent was deleted before stays out of scope on
+restricted machines). A tombstone keeps its whole history;
 `pair-tree remote trim-tombstones` (`--dry-run` first) cuts each one's
 log after the last state that kept history refers to (a fork's origin,
 a merge's source or base), so the next gc reclaims the rest. States up
