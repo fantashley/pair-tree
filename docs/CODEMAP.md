@@ -935,8 +935,8 @@ Project joins (#106), `internal/engine/project_join.go`; store
   `TestEventJoinPending`.
 
 Published joins (#117), `internal/engine/remote_join.go`; CLI `remote
-publish-join NAME DROPPED SURVIVOR [--dry-run] [--jobs N]`
-(`internal/cli/remote.go`); DESIGN.md, "Publishing a join":
+publish-join NAME DROPPED SURVIVOR [DROPPED SURVIVOR]… [--dry-run]
+[--jobs N]` (`internal/cli/remote.go`); DESIGN.md, "Publishing a join":
 
 * Format 5 (`RemoteFormat5`): `generation.Join` (`genJoin{From, Into,
   IdentityKind, Identity, Aliases *logPos}`) with at most the
@@ -968,6 +968,22 @@ publish-join NAME DROPPED SURVIVOR [--dry-run] [--jobs N]`
   moved)`: a join generation moves only `read`, and the agreed
   `project` of `moved`. Steps `remote-join-objects`, `-intent`, `-gen`,
   `-receipt`; `finishPush` settles the intent like a push's.
+  `e.RemotePublishJoins(ctx, name, []JoinPair{Dropped, Survivor},
+  opts)` → `RemoteJoinsPublished{Published, Stopped, Left}`: checks
+  every pair against the redirects here and `hereUnder` first, then
+  calls `RemotePublishJoin` for each in order and stops at the first
+  error, **returning the result with the error** (what was published,
+  the pair that stopped as `JoinStopped{JoinPair, State, Gen}`, the
+  pairs not tried). `publishJoin` wraps every error from saving the
+  intent on in `*JoinPublishStopped{…, Gen, State}` (`JoinNotPublished`,
+  `JoinPublished` once `createGen` succeeded, `JoinMaybePublished` when
+  `createGen` itself failed; `Unwrap` keeps `errors.Is` working), and
+  `RemotePublishJoin` a `finishPush` error in `*PushUnsettled` (the
+  batch then sets `Unsettled` and no `Stopped`: not that pair's). The
+  CLI prints both, and as JSON several pairs always print the batch
+  result, one pair alone `RemoteJoinPublished` (nothing on an error). `publishJoin`
+  refuses a pair whose dropped project the remote joined into one this
+  machine joined further, naming the pair to publish instead.
 * Applying: `e.remoteJoins(view)` → `[]RemoteJoin{Dropped, Into, Gen,
   Applied}` (applied: a redirect here, both lead to one project,
   nothing here under the dropped ID), `unappliedJoins`,
@@ -1002,7 +1018,11 @@ publish-join NAME DROPPED SURVIVOR [--dry-run] [--jobs N]`
   every step of the join a pull applies interrupted, a lost race,
   chains and conflicts, consent, irrelevant joins, a project that came
   back, automatic transfers, compaction and gc, apply rules and
-  damage), `TestRemotePublishJoinCLI`.
+  damage), `TestRemotePublishJoinCLI`; `remote_joins_test.go`
+  (`threeSpellings`; several pairs on both backends, the checks before
+  anything is published (a project that came back included), a second
+  pair that needs a pull first, each step of a later pair interrupted,
+  its state reported, and finished by the same run again, a chain), `TestRemotePublishJoinsCLI`.
 
 jj checkouts (#18), `internal/engine/jj.go`; `internal/jjx`:
 

@@ -685,3 +685,93 @@ func TestRemotePublishJoinCLI(t *testing.T) {
 		t.Fatalf("c's projects:\n%s", out)
 	}
 }
+
+// TestRemotePublishJoinsCLI: several joins named in one run.
+func TestRemotePublishJoinsCLI(t *testing.T) {
+	gittest.Setup(t)
+	clone := func(url string) string {
+		r := gittest.Init(t)
+		r.Write("a.txt", "a\n", 0o644)
+		r.Commit("one")
+		r.Git("remote", "add", "origin", url)
+		return r.Dir
+	}
+	shared := filepath.Join(t.TempDir(), "shared")
+	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "a"))
+	personal, work, canon := clone("github-personal:o/r"), clone("github-work:o/r"), clone("https://github.com/o/r")
+	for _, dir := range []string{personal, work, canon} {
+		mustRun(t, "adopt", dir)
+	}
+	mustRun(t, "remote", "add", "shared", shared)
+	mustRun(t, "remote", "push", "--all")
+	var pairs []string
+	for _, dir := range []string{personal, work} {
+		mustRun(t, "project", "endpoint", dir, "--url", "git@github.com:o/r.git")
+		out, _ := mustRun(t, "--json", "project", "join", dir, canon, "--clone", dir)
+		var joined engine.ProjectJoin
+		if err := json.Unmarshal([]byte(out), &joined); err != nil || joined.Dropped == "" {
+			t.Fatalf("join: %s (%v)", out, err)
+		}
+		pairs = append(pairs, joined.Dropped, joined.Survivor)
+	}
+	mustRun(t, "remote", "push", "--all")
+	s := pairs[1]
+
+	mustFail(t, "each join as its two project IDs", "remote", "publish-join", "shared", pairs[0], pairs[1], pairs[2])
+	mustFail(t, "each join as its two project IDs", "remote", "publish-join", "shared")
+	// Checked before anything is published.
+	mustFail(t, "isn't joined into", "remote", "publish-join", "shared", pairs[0], s, s, pairs[2])
+	mustFail(t, "named as joined twice", "remote", "publish-join", "shared", pairs[0], s, pairs[0], s)
+	out, _ := mustRun(t, "remote", "status", "shared")
+	if strings.Count(out, "joined here, not on the remote") != 2 {
+		t.Fatalf("status before:\n%s", out)
+	}
+	// A remote that refuses the first pair (it holds nothing yet): what
+	// stopped and what wasn't tried is said in both forms.
+	mustRun(t, "remote", "add", "empty", filepath.Join(t.TempDir(), "empty"))
+	toEmpty := append([]string{"remote", "publish-join", "empty"}, pairs...)
+	code, out, errs := run(t, toEmpty...)
+	if code == 0 || out != "" || !strings.Contains(errs, "the join of "+pairs[0]+" into "+s+" was not published:") ||
+		!strings.Contains(errs, "not tried: the join of "+pairs[2]+" into "+s) || !strings.Contains(errs, "push it first") {
+		t.Fatalf("to an empty remote: %d %q %q", code, out, errs)
+	}
+	code, out, errs = run(t, append([]string{"--json"}, toEmpty...)...)
+	var stopped engine.RemoteJoinsPublished
+	if err := json.Unmarshal([]byte(out), &stopped); code == 0 || err != nil || stopped.Published == nil || len(stopped.Published) != 0 ||
+		stopped.Stopped == nil || stopped.Stopped.Dropped != pairs[0] || stopped.Stopped.State != engine.JoinNotPublished ||
+		len(stopped.Left) != 1 || stopped.Left[0].Dropped != pairs[2] || !strings.Contains(errs, "push it first") {
+		t.Fatalf("to an empty remote, as JSON: %d %q %q (%v)", code, out, errs, err)
+	}
+	// One pair alone prints nothing but the error, as it always did.
+	mustFail(t, "push it first", "--json", "remote", "publish-join", "empty", pairs[0], s)
+
+	args := append([]string{"remote", "publish-join", "shared"}, pairs...)
+	out, _ = mustRun(t, append(args, "--dry-run")...)
+	if strings.Count(out, "would publish the join of ") != 2 || strings.Contains(out, "older versions") {
+		t.Fatalf("dry run:\n%s", out)
+	}
+	out, _ = mustRun(t, args...)
+	if !strings.Contains(out, "published the join of "+pairs[0]+" into "+s+" to shared: generation 3\n") ||
+		!strings.Contains(out, "published the join of "+pairs[2]+" into "+s+" to shared: generation 4\n") ||
+		strings.Count(out, "older versions of pair-tree no longer read shared") != 1 {
+		t.Fatalf("publish:\n%s", out)
+	}
+	out, _ = mustRun(t, append([]string{"--json"}, args...)...)
+	var all engine.RemoteJoinsPublished
+	if err := json.Unmarshal([]byte(out), &all); err != nil || len(all.Published) != 2 || !all.Published[0].Already || !all.Published[1].Already {
+		t.Fatalf("publish again: %s (%v)", out, err)
+	}
+	out, _ = mustRun(t, "remote", "status", "shared")
+	if strings.Count(out, "joined on the remote: project ") != 2 || strings.Contains(out, "joined here, not") {
+		t.Fatalf("status after:\n%s", out)
+	}
+
+	// A machine pulling for the first time gets one project.
+	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "b"))
+	mustRun(t, "remote", "add", "shared", shared)
+	mustRun(t, "remote", "pull")
+	out, _ = mustRun(t, "project", "list")
+	if strings.Count(out, "worktrees") != 1 || !strings.Contains(out, "3 worktrees") {
+		t.Fatalf("b's projects:\n%s", out)
+	}
+}

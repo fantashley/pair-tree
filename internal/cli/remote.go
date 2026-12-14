@@ -1316,8 +1316,8 @@ generations".`,
 func (a *app) remotePublishJoinCommand() *cobra.Command {
 	var opts engine.RemotePublishJoinOptions
 	cmd := &cobra.Command{
-		Use:   "publish-join NAME DROPPED SURVIVOR [--dry-run] [--jobs N]",
-		Short: "Publish a project join made here to a remote",
+		Use:   "publish-join NAME DROPPED SURVIVOR [DROPPED SURVIVOR]… [--dry-run] [--jobs N]",
+		Short: "Publish project joins made here to a remote",
 		Long: `Publish to the remote NAME the join of project DROPPED into project
 SURVIVOR that pair-tree project join made on this machine (project IDs,
 as pair-tree project list shows them). The remote then says the two are
@@ -1342,9 +1342,23 @@ The first join published to a remote makes it unreadable to older
 versions of pair-tree: upgrade every machine that uses the remote
 first.
 
---dry-run shows what would be published, writing nothing. See
+Several joins are published in the order given, one after the other,
+each named by its two projects. All are checked against the joins made
+here before any is published. A join the remote refuses stops the run:
+what was published stays, and the rest is listed as not tried (a
+publication can leave the next one needing a pull first). When the
+remote already joins A into B and this machine has since joined B into
+C, publish B C: that puts A under C too.
+
+--dry-run shows what would be published, writing nothing (each join
+as the remote is now, not as the joins before it would leave it). See
 docs/DESIGN.md, "Publishing a join".`,
-		Args: cobra.ExactArgs(3),
+		Args: func(cmd *cobra.Command, args []string) error {
+			if len(args) < 3 || len(args)%2 != 1 {
+				return errors.New("give the remote, then each join as its two project IDs: NAME DROPPED SURVIVOR [DROPPED SURVIVOR]…")
+			}
+			return nil
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if opts.Jobs < 1 {
 				return fmt.Errorf("--jobs must be at least 1")
@@ -1358,32 +1372,52 @@ docs/DESIGN.md, "Publishing a join".`,
 					return fmt.Errorf("%q isn't a project ID (pair-tree project list shows them)", id)
 				}
 			}
-			res, err := a.eng.RemotePublishJoin(cmd.Context(), name, args[1], args[2], opts)
-			if err != nil {
+			var pairs []engine.JoinPair
+			for i := 1; i < len(args); i += 2 {
+				pairs = append(pairs, engine.JoinPair{Dropped: args[i], Survivor: args[i+1]})
+			}
+			all, err := a.eng.RemotePublishJoins(cmd.Context(), name, pairs, opts)
+			if all == nil {
 				return a.remoteError(err)
 			}
-			if a.json {
-				return a.printJSON(res)
+			// What was done is said whatever stopped the rest; as JSON,
+			// one pair alone is printed as it always was.
+			switch {
+			case a.json && len(pairs) == 1 && err != nil:
+			case a.json && len(pairs) == 1:
+				if perr := a.printJSON(all.Published[0]); perr != nil {
+					return perr
+				}
+			case a.json:
+				if perr := a.printJSON(all); perr != nil {
+					return perr
+				}
+			default:
+				for _, res := range all.Published {
+					a.printPublishedJoin(name, res)
+				}
+				if n := len(all.Published); n > 0 && !opts.DryRun && !allAlready(all.Published) {
+					fmt.Fprintf(a.stdout, "older versions of pair-tree no longer read %s\n", name)
+				}
 			}
-			if res.Already {
-				fmt.Fprintf(a.stdout, "%s already joins %s into %s (read to generation %d)\n", name, res.Dropped, res.Survivor, res.Read)
-				return nil
-			}
-			verb, moves, puts := "published", "moved", "put"
-			if res.DryRun {
-				verb, moves, puts = "would publish", "would move", "would put"
-			}
-			if res.DryRun {
-				fmt.Fprintf(a.stdout, "%s the join of %s into %s to %s (at generation %d)\n", verb, res.Dropped, res.Survivor, name, res.Read)
-			} else {
-				fmt.Fprintf(a.stdout, "%s the join of %s into %s to %s: generation %d\n", verb, res.Dropped, res.Survivor, name, res.Gen)
-			}
-			fmt.Fprintf(a.stdout, "%s %d %s of the remote's to %s\n", moves, res.Worktrees, plural(res.Worktrees, "worktree", "worktrees"), res.Survivor)
-			if res.AliasBatches+res.AliasSkipped > 0 {
-				fmt.Fprintf(a.stdout, "commit alias batches: %s %d under %s, %d already there\n", puts, res.AliasBatches, res.Survivor, res.AliasSkipped)
-			}
-			if !res.DryRun {
-				fmt.Fprintf(a.stdout, "older versions of pair-tree no longer read %s\n", name)
+			if err != nil {
+				st := all.Stopped
+				switch {
+				case st == nil:
+					// An earlier interrupted push or publication, not a
+					// pair of this run.
+					a.diag("no join was tried after that: an earlier push or publication to %s was interrupted and couldn't be finished (pair-tree remote status %s; the same command again, or pair-tree remote pull %s, tries once more)", name, name, name)
+				case st.State == engine.JoinPublished:
+					a.diag("the join of %s into %s is on %s (generation %d), but recording that here stopped: run the command again, or pair-tree remote pull %s, to finish", st.Dropped, st.Survivor, name, st.Gen, name)
+				case st.State == engine.JoinMaybePublished:
+					a.diag("the join of %s into %s may or may not be on %s (generation %d): run the command again, or pair-tree remote pull %s, to find out and finish", st.Dropped, st.Survivor, name, st.Gen, name)
+				case len(pairs) > 1:
+					a.diag("the join of %s into %s was not published:", st.Dropped, st.Survivor)
+				}
+				for _, p := range all.Left {
+					a.diag("not tried: the join of %s into %s", p.Dropped, p.Survivor)
+				}
+				return a.remoteError(err)
 			}
 			return nil
 		},
@@ -1391,6 +1425,36 @@ docs/DESIGN.md, "Publishing a join".`,
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "show what would be published, writing nothing")
 	cmd.Flags().IntVar(&opts.Jobs, "jobs", engine.DefaultRemoteJobs, "how many objects to transfer at once")
 	return cmd
+}
+
+func allAlready(rs []*engine.RemoteJoinPublished) bool {
+	for _, r := range rs {
+		if !r.Already {
+			return false
+		}
+	}
+	return true
+}
+
+// printPublishedJoin prints what one publication did, or would do.
+func (a *app) printPublishedJoin(name string, res *engine.RemoteJoinPublished) {
+	if res.Already {
+		fmt.Fprintf(a.stdout, "%s already joins %s into %s (read to generation %d)\n", name, res.Dropped, res.Survivor, res.Read)
+		return
+	}
+	verb, moves, puts := "published", "moved", "put"
+	if res.DryRun {
+		verb, moves, puts = "would publish", "would move", "would put"
+	}
+	if res.DryRun {
+		fmt.Fprintf(a.stdout, "%s the join of %s into %s to %s (at generation %d)\n", verb, res.Dropped, res.Survivor, name, res.Read)
+	} else {
+		fmt.Fprintf(a.stdout, "%s the join of %s into %s to %s: generation %d\n", verb, res.Dropped, res.Survivor, name, res.Gen)
+	}
+	fmt.Fprintf(a.stdout, "%s %d %s of the remote's to %s\n", moves, res.Worktrees, plural(res.Worktrees, "worktree", "worktrees"), res.Survivor)
+	if res.AliasBatches+res.AliasSkipped > 0 {
+		fmt.Fprintf(a.stdout, "commit alias batches: %s %d under %s, %d already there\n", puts, res.AliasBatches, res.Survivor, res.AliasSkipped)
+	}
 }
 
 // objectKinds counts remote objects by kind: "3 blobs, 1 start, 2

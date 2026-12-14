@@ -1015,6 +1015,11 @@ moved 1 worktree of the remote's to proj_2d4tn0xk8wqa
 older versions of pair-tree no longer read shared
 ```
 
+Several joins can be published in one run, each named by its two IDs
+(`publish-join shared OLD1 NEW OLD2 NEW`): they go one after the other,
+and one the remote refuses stops the run, saying which were published
+and which weren't tried.
+
 From then on the old ID is gone from the remote: every other machine's
 next `remote pull` joins the two projects the same way before it brings
 anything in (refusing where `project join` would, and saying what to

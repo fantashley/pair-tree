@@ -6729,8 +6729,8 @@ applies a delete, and nor does a plain pull.
 
 ### Publishing a join
 
-`pair-tree remote publish-join NAME DROPPED SURVIVOR [--dry-run]
-[--jobs N]` publishes a [join](#joining-two-projects) made here to a
+`pair-tree remote publish-join NAME DROPPED SURVIVOR [DROPPED
+SURVIVOR]… [--dry-run] [--jobs N]` publishes a [join](#joining-two-projects) made here to a
 remote: the remote's state then says that DROPPED is SURVIVOR, every
 machine's pull applies the same join, and the dropped project's
 document and alias log leave the remote. Until it is run, a join
@@ -6745,9 +6745,45 @@ the remote is the person's say-so, and the only one: a join whose
 evidence was a clone's endpoint (what an SSH alias stands for is one
 machine's knowledge) is published like any other, by this command and
 nothing else. No push publishes a join, and neither does the automatic
-worker. One pair is published per run. The first published join on a
+worker. The first published join on a
 remote makes every older version of Pairtree refuse it (Older versions,
 below), which is one more reason it is a command of its own.
+
+**Several pairs.** A run may name several pairs, each by its two IDs.
+They are published in the order given, one generation each, each
+exactly as a run naming it alone would be (its own reading of the
+remote, its own intent, its own receipt). There is no way to say "every
+join made here": each pair named is one say-so, and what `remote
+status` lists as joined here and not on the remote is a hint, which
+may hold pairs that can't be published yet. Before anything is
+published, every pair is checked against this machine (DROPPED leads
+to SURVIVOR through its redirects; no DROPPED named twice; nothing is
+here under any DROPPED), so a pair that is wrong here publishes
+nothing. A pair that then fails stops the run: the pairs before it
+stay published, and the command says which pair stopped, why, which
+weren't tried, and what became of the one that stopped, in its output
+and as JSON (`stopped.state`): `not_published` (the remote refused it,
+or it stopped before its generation was created), `published` (its
+generation is on the remote and this machine's record of it wasn't
+finished) or `unknown` (creating the generation failed without saying
+whether the remote took it). The last two are settled as any
+interrupted publication is, by the same command again or a manual
+pull. A run that can't finish what an earlier push or publication
+left interrupted (every publication settles that first) blames no
+pair of its own: it reports that (`unsettled`), with every pair from
+the one it was about to try as not tried. A refusal happens in
+ordinary use: a publication that puts alias batches under the survivor
+lengthens the remote's survivor log, so the next pair into the same
+survivor must pull first. Running the same command again after the
+remedy finds the published pairs already there and goes on. `--dry-run`
+judges each pair against the remote as it is, not as the pairs before
+it would leave it.
+
+The order doesn't matter for the `joined` map: every pair's SURVIVOR is
+where its DROPPED leads on this machine now, so it is no pair's
+DROPPED. When the remote already joins A into B and this machine has
+since joined B into C, the pair to publish is B and C, whose generation
+leads A to C as well; naming A and C is refused with that advice.
 
 **The generation.** A published join is one generation of **format 5**:
 
@@ -7011,8 +7047,7 @@ applied here, and this machine's redirects the remote doesn't hold,
 for projects it holds something of (the dropped project's document or
 the survivor's).
 
-Later work: applying a join in an automatic pull, and publishing
-several at once (#121); previewing the pull that follows an unapplied
+Later work: applying a join in an automatic pull (#121); previewing the pull that follows an unapplied
 join (#122); forgetting the retirements of the dropped project's alias
 batches at a compaction (#123).
 
@@ -7418,11 +7453,12 @@ pair-tree remote delete [NAME] (--thread T | --worktree W)... [--tombstone] [--d
                                    remote); --tombstone keeps, frozen
                                    and ownerless, the worktrees kept
                                    history needs (Remote tombstones)
-pair-tree remote publish-join NAME DROPPED SURVIVOR [--dry-run] [--jobs N]
-                                   publishes a project join made here,
-                                   so pulls apply it and the dropped
-                                   project leaves the remote (Publishing
-                                   a join)
+pair-tree remote publish-join NAME DROPPED SURVIVOR [DROPPED SURVIVOR]…
+                         [--dry-run] [--jobs N]
+                                   publishes project joins made here,
+                                   in the order given, so pulls apply
+                                   them and the dropped projects leave
+                                   the remote (Publishing a join)
 pair-tree remote gc [NAME] [--grace DUR] [--dry-run] [--jobs N]
                                    removes from the remote what no
                                    generation can name any more (Remote

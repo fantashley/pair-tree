@@ -553,7 +553,9 @@ func (e *Engine) RemotePublishJoin(ctx context.Context, name, dropped, survivor 
 	}
 	if !opts.DryRun {
 		if rec, err = e.finishPush(ctx, name, r, rec, opts.Jobs); err != nil {
-			return nil, err
+			// Not this pair's failure: what was interrupted is an
+			// earlier push or publication, of whatever it was.
+			return nil, &PushUnsettled{Remote: name, Err: err}
 		}
 	}
 	stale := 0
@@ -572,6 +574,150 @@ func (e *Engine) RemotePublishJoin(ctx context.Context, name, dropped, survivor 
 		}
 	}
 	return nil, fmt.Errorf("publishing the join to %s: %w (other machines keep writing; try again)", name, ErrRemoteAhead)
+}
+
+// JoinPair names a join: the project dropped and the one it was joined
+// into.
+type JoinPair struct {
+	Dropped  string `json:"dropped"`
+	Survivor string `json:"survivor"`
+}
+
+// What became of a publication that returned an error.
+const (
+	// JoinNotPublished: its generation wasn't created. (An intent it
+	// saved is left for the next manual push, pull or publication of
+	// the remote, which creates the generation from it if the number
+	// is still free.)
+	JoinNotPublished = "not_published"
+	// JoinPublished: its generation is on the remote; this machine's
+	// record of it wasn't finished, which the next manual push, pull
+	// or publication of the remote does.
+	JoinPublished = "published"
+	// JoinMaybePublished: creating its generation failed in a way that
+	// doesn't say whether the remote took it.
+	JoinMaybePublished = "unknown"
+)
+
+// JoinPublishStopped is the error of a publication that stopped after
+// it began to write: State says what became of generation Gen.
+type JoinPublishStopped struct {
+	Dropped  string
+	Survivor string
+	Gen      int64
+	State    string
+	Err      error
+}
+
+func (j *JoinPublishStopped) Error() string { return j.Err.Error() }
+func (j *JoinPublishStopped) Unwrap() error { return j.Err }
+
+// PushUnsettled is the error of a publication that couldn't finish an
+// earlier interrupted push or publication of the remote, which comes
+// before anything of its own: it says nothing about the pair it was
+// asked to publish, which wasn't tried.
+type PushUnsettled struct {
+	Remote string
+	Err    error
+}
+
+func (p *PushUnsettled) Error() string {
+	return fmt.Sprintf("finishing an interrupted push or publication to %s: %v", p.Remote, p.Err)
+}
+func (p *PushUnsettled) Unwrap() error { return p.Err }
+
+// JoinStopped is the pair a run of several stopped at.
+type JoinStopped struct {
+	JoinPair
+	// State is JoinNotPublished, JoinPublished or JoinMaybePublished;
+	// Gen the generation meant for it, when it got that far.
+	State string `json:"state"`
+	Gen   int64  `json:"gen,omitempty"`
+}
+
+// RemoteJoinsPublished is what RemotePublishJoins did: the pairs
+// published (or found published already), in order, and, when one
+// returned an error, that pair with what became of it and the ones
+// after it, which weren't tried.
+type RemoteJoinsPublished struct {
+	Remote    string                 `json:"remote"`
+	DryRun    bool                   `json:"dry_run,omitempty"`
+	Published []*RemoteJoinPublished `json:"published"`
+	Stopped   *JoinStopped           `json:"stopped,omitempty"`
+	Left      []JoinPair             `json:"left,omitempty"`
+	// Unsettled is set when the run stopped because an earlier
+	// interrupted push or publication of the remote couldn't be
+	// finished: no pair stopped, and Left holds every pair from the one
+	// it was about to try. What that earlier work was, and whether its
+	// generation is on the remote, isn't known here; the pairs before
+	// it in this run stay published.
+	Unsettled bool `json:"unsettled,omitempty"`
+}
+
+// RemotePublishJoins publishes several joins made here to the remote
+// named name, one generation each, in the order given, each exactly as
+// RemotePublishJoin does. Every pair is checked against this machine's
+// redirects, and for anything here under a dropped ID, before any is
+// published, so a pair that is wrong here publishes nothing. It stops
+// at the first pair that returns an error and returns the error with
+// what was done and what became of that pair: a publication can change
+// what the next needs (it may lengthen the survivor's alias log on the
+// remote, so that a pull must come first). With DryRun each pair is
+// judged against the remote as it is, not as the pairs before it would
+// leave it.
+func (e *Engine) RemotePublishJoins(ctx context.Context, name string, pairs []JoinPair, opts RemotePublishJoinOptions) (*RemoteJoinsPublished, error) {
+	if len(pairs) == 0 {
+		return nil, errors.New("no join to publish")
+	}
+	rs, err := e.redirects()
+	if err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	for _, p := range pairs {
+		for _, id := range []string{p.Dropped, p.Survivor} {
+			if !validProjectID(id) {
+				return nil, fmt.Errorf("%q isn't a project ID", id)
+			}
+		}
+		switch {
+		case p.Dropped == p.Survivor:
+			return nil, fmt.Errorf("project %s: one project, no join to publish", p.Dropped)
+		case seen[p.Dropped]:
+			return nil, fmt.Errorf("project %s is named as joined twice", p.Dropped)
+		case rs[p.Dropped] == nil || rs.resolve(p.Dropped) != p.Survivor:
+			return nil, fmt.Errorf("project %s isn't joined into %s here: join them first (pair-tree project join %s %s)", p.Dropped, p.Survivor, p.Dropped, p.Survivor)
+		}
+		seen[p.Dropped] = true
+	}
+	here, err := e.hereUnder(slices.Sorted(mapsKeys(seen)))
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range pairs {
+		if here[p.Dropped] {
+			return nil, fmt.Errorf("project %s is here again since it was joined into %s: repeat the join first (pair-tree project join %s %s)", p.Dropped, p.Survivor, p.Dropped, p.Survivor)
+		}
+	}
+	out := &RemoteJoinsPublished{Remote: name, DryRun: opts.DryRun, Published: []*RemoteJoinPublished{}}
+	for i, p := range pairs {
+		res, err := e.RemotePublishJoin(ctx, name, p.Dropped, p.Survivor, opts)
+		var un *PushUnsettled
+		if errors.As(err, &un) {
+			out.Unsettled, out.Left = true, pairs[i:]
+			return out, err
+		}
+		if err != nil {
+			out.Stopped, out.Left = &JoinStopped{JoinPair: p, State: JoinNotPublished}, pairs[i+1:]
+			var st *JoinPublishStopped
+			if errors.As(err, &st) {
+				out.Stopped.State, out.Stopped.Gen = st.State, st.Gen
+			}
+			return out, err
+		}
+		out.Published = append(out.Published, res)
+	}
+	return out, nil
 }
 
 // publishJoin runs one attempt of a publication; retry is set when
@@ -614,6 +760,10 @@ func (e *Engine) publishJoin(ctx context.Context, name string, c *RemoteConfig, 
 			e.saveView(name, view)
 		}
 		return res, false, nil
+	} else if old != nil && rs.resolve(old.Into) == survivor {
+		// Joined further here since: publishing that join puts this
+		// project under the survivor too.
+		return nil, false, fmt.Errorf("remote %s already joins project %s into %s, which was joined into %s here since: publish that join instead (pair-tree remote publish-join %s %s %s)", name, dropped, old.Into, survivor, name, old.Into, survivor)
 	} else if old != nil {
 		return nil, false, fmt.Errorf("remote %s joined project %s into %s, not %s: %w", name, dropped, old.Into, survivor, unappliedAdvice(name, []RemoteJoin{{Dropped: dropped, Into: old.Into, Gen: old.Gen}}))
 	}
@@ -800,39 +950,45 @@ func (e *Engine) publishJoin(ctx context.Context, name string, c *RemoteConfig, 
 	if err != nil {
 		return nil, false, err
 	}
+	// From here on an error leaves the publication under way: its
+	// intent may be saved, and its generation created.
+	under := func(state string, err error) error {
+		return &JoinPublishStopped{Dropped: dropped, Survivor: survivor, Gen: g.Gen, State: state, Err: err}
+	}
 	if err := e.savePushIntent(name, &pushIntent{Gen: g.Gen, Data: data, Moved: moved}); err != nil {
-		return nil, false, err
+		return nil, false, under(JoinNotPublished, err)
 	}
 	if err := e.atStep("remote-join-intent"); err != nil {
-		return nil, false, err
+		return nil, false, under(JoinNotPublished, err)
 	}
 	created, err := createGen(ctx, r, g.Gen, data)
 	if err != nil {
-		return nil, false, err
+		// The request may have reached the remote all the same.
+		return nil, false, under(JoinMaybePublished, err)
 	}
 	if !created {
 		if err := e.removePushIntent(name); err != nil {
-			return nil, false, err
+			return nil, false, under(JoinNotPublished, err)
 		}
 		return nil, true, nil
 	}
 	if err := view.apply(g, sha(data)); err != nil {
-		return nil, false, err
+		return nil, false, under(JoinPublished, err)
 	}
 	if err := e.atStep("remote-join-gen"); err != nil {
-		return nil, false, err
+		return nil, false, under(JoinPublished, err)
 	}
 
 	// 4. The receipt, then the intent goes.
 	advanceReceipt(next, g, sha(data), moved)
 	if err := e.saveReceipt(name, next); err != nil {
-		return nil, false, err
+		return nil, false, under(JoinPublished, err)
 	}
 	if err := e.atStep("remote-join-receipt"); err != nil {
-		return nil, false, err
+		return nil, false, under(JoinPublished, err)
 	}
 	if err := e.removePushIntent(name); err != nil {
-		return nil, false, err
+		return nil, false, under(JoinPublished, err)
 	}
 	e.saveView(name, view)
 	res.Gen = view.Gen
