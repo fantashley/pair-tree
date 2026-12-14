@@ -385,7 +385,9 @@ func (v *remoteView) apply(g *generation, digest string) error {
 			// A compaction generation: of the format the state's
 			// history asks for (4 once it has seen a format-4 delete,
 			// 5 once it has seen a join).
-			if !validSHA(g.Compact.Checkpoint) || payload+len(g.Deleted)+len(g.Tombstoned)+len(g.Trimmed) > 0 || g.Join != nil || g.Format != v.ckptFormat() {
+			// A person may ask for format 6 before the state does
+			// (remote compact --format 6).
+			if !validSHA(g.Compact.Checkpoint) || payload+len(g.Deleted)+len(g.Tombstoned)+len(g.Trimmed) > 0 || g.Join != nil || g.Format != v.ckptFormat() && g.Format != RemoteFormat6 {
 				return fmt.Errorf("%w: generation %d of format %d isn't a compaction generation", ErrRemoteChanged, g.Gen, g.Format)
 			}
 		case g.Format == RemoteFormat3:

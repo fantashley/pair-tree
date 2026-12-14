@@ -116,8 +116,10 @@ format-5 generation that every machine's manual pull applies, so a
 fresh pull yields one project (`remote publish-join NAME DROPPED
 SURVIVOR`, #117, done; several pairs per run, and an automatic pull
 applying a join where both projects have the same mapping, #121, done;
-previewing the pull after an unapplied join #122, forgetting
-the dropped alias batches' retirements #123). **Never run `remote
+a compaction of format 6 (`remote compact --format 6`, or any after a
+trim) forgetting the retirements of the dropped project's alias
+batches, #123, done; previewing the pull after an unapplied join
+#122). **Never run `remote
 delete`, `remote gc`, `remote compact`, `remote trim-tombstones` or
 `remote publish-join` against the lead's real remotes, and never turn `remote maintain` on in the
 default `$PAIRTREE_HOME`** (the first compaction of a remote makes every

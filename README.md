@@ -1144,7 +1144,11 @@ compact` stops there and refuses the remote, so update every machine
 that uses it first. The generations up to the fence are kept for good;
 later compactions remove everything between the fence and the newest
 checkpoint. Compaction also forgets what gc recorded about the keys of
-deleted threads and worktrees once it is older than `--grace`.
+deleted threads and worktrees once it is older than `--grace`. With
+`--format 6` (or on a remote already trimmed with `remote
+trim-tombstones`) it forgets the same about projects joined into
+others; versions of Pairtree from before that format then refuse the
+remote, so update every machine first.
 
 **Maintaining a remote automatically.** `remote maintain` has the
 worker that does automatic push and pull run gc, compaction or both on

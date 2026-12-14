@@ -922,7 +922,177 @@ func TestRemoteJoinCompactGC(t *testing.T) {
 		d := fresh()
 		d.pull(t)
 		sameHistory(t, a, d)
+
+		// A compaction of format 6 past the grace forgets those
+		// retirements: the dropped ID can never be written again. One
+		// of the remote's own format (5) keeps them, as the versions
+		// that wrote that format replay it.
+		kept := func(v *remoteView) (n int) {
+			for key := range v.Retired {
+				if strings.HasPrefix(key, "p/"+sa.old+"/") {
+					n++
+				}
+			}
+			return n
+		}
+		more := func(name string) {
+			t.Helper()
+			// A compaction needs a generation after the newest
+			// checkpoint.
+			a.work(t, thread, co, name, name+"\n")
+			a.push(t)
+		}
+		day := RemoteCompactOptions{Grace: 24 * time.Hour}
+		if kept(freshViewAt(t, a)) != len(g1.Retired) {
+			t.Fatalf("the retirements before: %d, want %d", kept(freshViewAt(t, a)), len(g1.Retired))
+		}
+		a.e.Now = func() time.Time { return time.Now().Add(49 * time.Hour) }
+		defer func() { a.e.Now = time.Now }()
+		more("again.txt")
+		if res := a.compact(t, day); res.Forgot != 0 || freshViewAt(t, a).Format6 != 0 {
+			t.Fatalf("a format-5 compaction forgot %d", res.Forgot)
+		}
+		// The remote is idle, its newest generation a checkpoint: asked
+		// for format 6, a compaction still has one to write.
+		six := RemoteCompactOptions{Grace: 24 * time.Hour, Format: RemoteFormat6}
+		sixDry := six
+		sixDry.DryRun = true
+		if dry, err := a.e.RemoteCompact(ctx, "shared", sixDry); err != nil || dry.Gen == 0 || dry.Forgot != len(g1.Retired) {
+			t.Fatalf("a format-6 dry run on an idle remote: %+v, %v", dry, err)
+		}
+		a.e.Now = time.Now
+		if dry, err := a.e.RemoteCompact(ctx, "shared", sixDry); err != nil || dry.Gen == 0 || dry.Forgot != 0 {
+			t.Fatalf("a format-6 dry run within the grace: %+v, %v", dry, err)
+		}
+		a.e.Now = func() time.Time { return time.Now().Add(49 * time.Hour) }
+		// A format-5 compaction stopped after its generation: the run
+		// that asks for format 6 finishes it, then writes its own. That
+		// one, stopped after its generation too, is finished by another
+		// machine, which computes the same checkpoint from the
+		// generation alone.
+		stop := func(opts RemoteCompactOptions) {
+			t.Helper()
+			a.e.step = func(name string) error {
+				if name == "remote-compact-gen" {
+					return errors.New("stop")
+				}
+				return nil
+			}
+			_, err := a.e.RemoteCompact(ctx, "shared", opts)
+			a.e.step = nil
+			if err == nil {
+				t.Fatal("the compaction didn't stop")
+			}
+		}
+		more("within.txt")
+		stop(day)
+		open := freshViewAt(t, a)
+		if open.Format6 != 0 || kept(open) != len(g1.Retired) {
+			t.Fatalf("the interrupted format-5 compaction: format6 %d, %d kept", open.Format6, kept(open))
+		}
+		stop(six)
+		if n := numbered(t, r, ckptPrefix); !slices.Contains(n, open.Gen) {
+			t.Fatalf("the interrupted compaction's checkpoint %d wasn't written: %v", open.Gen, n)
+		}
+		b.pull(t)
+		fin := b.compact(t, day)
+		cg, _, err := readGen(ctx, r, fin.Checkpoint)
+		if err != nil || cg.Format != RemoteFormat6 || cg.Compact == nil {
+			t.Fatalf("the compaction generation: %+v, %v", cg, err)
+		}
+		v := freshViewAt(t, a)
+		if j := v.Joined[sa.old]; kept(v) != 0 || j == nil || j.Forgot == nil || j.Into != sa.canon || v.Format6 != fin.Checkpoint {
+			t.Fatalf("after: %d retirements kept, join %+v, format6 %d (checkpoint %d)", kept(v), j, v.Format6, fin.Checkpoint)
+		}
+		if p, _ := b.e.remoteFile("shared", remoteView6File); !fileExists(p) {
+			t.Error("no view-6.json")
+		}
+		// What gc finds under the dropped ID afterwards (a late upload)
+		// counts as retired then, and goes.
+		stray := g1.Retired[0]
+		if _, key, ok := parseRehome(stray); ok {
+			stray = key
+		}
+		if _, err := r.PutIfAbsent(ctx, stray, strings.NewReader("late")); err != nil {
+			t.Fatal(err)
+		}
+		a.pull(t)
+		g2 := a.remoteGC(t, RemoteGCOptions{Grace: DefaultRemoteGCGrace})
+		if len(g2.Retired) != 0 || !slices.Contains(g2.Deleted, stray) || under() != 0 {
+			t.Fatalf("gc after the compaction: retired %v, deleted %v, %d left", g2.Retired, g2.Deleted, under())
+		}
+		// Later compactions stay of format 6 without being asked, and
+		// keep the mark; a new machine reads it.
+		more("last.txt")
+		last := a.compact(t, day)
+		if cg, _, err := readGen(ctx, r, last.Checkpoint); err != nil || cg.Format != RemoteFormat6 {
+			t.Fatalf("the next compaction generation: %+v, %v", cg, err)
+		}
+		if j := freshViewAt(t, a).Joined[sa.old]; j == nil || j.Forgot == nil {
+			t.Fatalf("the next checkpoint lost the mark: %+v", j)
+		}
+		f := fresh()
+		f.pull(t)
+		sameHistory(t, a, f)
+		checkRemote(t, a, true)
+		// Only format 6 can be asked for, and never by the worker.
+		if _, err := a.e.RemoteCompact(ctx, "shared", RemoteCompactOptions{Format: RemoteFormat5}); err == nil {
+			t.Error("a compaction asked for format 5 ran")
+		}
 	})
+}
+
+// TestCompactForgetsByFormat: the same compaction generation forgets a
+// joined project's retirements in format 6, and keeps them in the
+// formats earlier versions write.
+func TestCompactForgetsByFormat(t *testing.T) {
+	old, into := "proj_aaaaaaaaaaaa", "proj_bbbbbbbbbbbb"
+	key := batchKey(aliasesKey(old), "b1")
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	base := func() *remoteView {
+		v := newView()
+		v.Gen, v.Digest, v.Fence, v.Format5 = 4, strings.Repeat("d", 64), 2, 3
+		v.Docs[projectKey(into)] = doc{}
+		v.Joined = map[string]*viewJoin{old: {Into: into, Gen: 3}}
+		v.Retired = map[string][]int64{key: {4}, "blobs/" + strings.Repeat("e", 64): {4}}
+		v.RetireTimes = map[int64]time.Time{4: at}
+		return v
+	}
+	gen := func(format int) *generation {
+		return &generation{Format: format, Gen: 5, Prev: strings.Repeat("d", 64), Time: at.Add(72 * time.Hour),
+			Compact: &genCompact{ForgetBefore: at.Add(48 * time.Hour), Checkpoint: strings.Repeat("c", 64)}}
+	}
+	v5 := base()
+	if err := v5.apply(gen(RemoteFormat5), strings.Repeat("f", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if len(v5.Retired[key]) != 1 || v5.Joined[old].Forgot != nil || v5.Format6 != 0 {
+		t.Fatalf("format 5: retired %v, join %+v", v5.Retired, v5.Joined[old])
+	}
+	src := base()
+	v6 := src.clone()
+	if err := v6.apply(gen(RemoteFormat6), strings.Repeat("f", 64)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := v6.Retired[key]; ok || len(v6.Retired) != 1 || v6.Joined[old].Forgot == nil || !v6.Joined[old].Forgot.Equal(at) || v6.Format6 != 5 {
+		t.Fatalf("format 6: retired %v, join %+v, format6 %d", v6.Retired, v6.Joined[old], v6.Format6)
+	}
+	if src.Joined[old].Forgot != nil {
+		t.Fatal("applying the compaction changed the state it was cloned from")
+	}
+	if at2, ok := v6.forgotten(key); !ok || !at2.Equal(at) {
+		t.Fatalf("forgotten: %v, %v", at2, ok)
+	}
+	if _, ok := v5.forgotten(key); ok {
+		t.Fatal("format 5 counts the key as forgotten")
+	}
+	// Within the cutoff nothing goes.
+	g := gen(RemoteFormat6)
+	g.Compact.ForgetBefore = at
+	v := base()
+	if err := v.apply(g, strings.Repeat("f", 64)); err != nil || len(v.Retired[key]) != 1 {
+		t.Fatalf("within the cutoff: %v, %v", v.Retired, err)
+	}
 }
 
 // TestRemoteJoinApplyDeletes: a delete's proof names the project the

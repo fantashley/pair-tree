@@ -584,6 +584,8 @@ func TestRemoteTrimCLI(t *testing.T) {
 		t.Fatalf("status:\n%s", out)
 	}
 	mustFail(t, "at least 1", "remote", "trim-tombstones", "--jobs", "0")
+	mustFail(t, "format 6 only", "remote", "compact", "--format", "5")
+	mustRun(t, "remote", "compact", "--format", "6")
 
 	// A new machine gets the fork, which replays from what was kept.
 	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "b"))

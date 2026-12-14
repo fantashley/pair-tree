@@ -6587,7 +6587,9 @@ nothing); anything else is damage. It then shortens the tombstone's
 batch list, and records, the first time a log is cut, a digest of the
 whole frozen batch list (`whole`, by log: the SHA-256 of each batch's
 ID and digest, in order) next to it, for good. The state records the
-first format-6 generation (`format6`), and from then on every
+first format-6 generation (`format6`: a trim, or a compaction asked
+for that format, [Compacting the
+generations](#compacting-the-generations)), and from then on every
 compaction generation and checkpoint is of format 6 (the checkpoint's
 `state` carries `format6`, and `whole` in a trimmed tombstone, both
 left out when unset), and the state is cached only as `view-6.json`.
@@ -7247,8 +7249,11 @@ refuses.
 generations; its alias batches (`p/proj_D/aliases/b/…`) are named by no
 generation's state once the join is applied, so [remote
 gc](#remote-garbage-collection) retires and removes them like any
-unreachable payload, with its usual grace. Their retirements stay in
-the state (forgetting them at a compaction is later work).
+unreachable payload, with its usual grace. A
+[compaction](#compacting-the-generations) of format 6 forgets their
+retirements once they are older than its cutoff, as every compaction
+does a deleted object's: nothing can name a key under a dropped ID
+again.
 
 **`remote status`** lists the remote's joins with whether each is
 applied here, and this machine's redirects the remote doesn't hold,
@@ -7256,8 +7261,7 @@ for projects it holds something of (the dropped project's document or
 the survivor's).
 
 Later work: previewing the pull that follows an unapplied
-join (#122); forgetting the retirements of the dropped project's alias
-batches at a compaction (#123).
+join (#122).
 
 ### Remote garbage collection
 
@@ -7306,9 +7310,10 @@ the receipt's `read`, which recovery would take for a finished pull):
    either a **location** (the current location of its key: it needs
    retiring) or **dead** (a location a generation retired, or a key no
    generation made a location there: an upload that arrived after its
-   key moved; or a batch or start of a deleted object whose retirements
+   key moved; or a batch or start of a deleted object, or an alias
+   batch of a project joined into another, whose retirements
    a compaction forgot, which counts as retired at the time that
-   compaction kept for the object).
+   compaction kept for the object or the join).
 3. **Retire.** If any listed object is an unreachable location, create
    generation `M+1`, of format 2, retiring every one of them, and save
    the receipt's `read` there (as a push does) and the view. If another
@@ -7388,7 +7393,7 @@ deleted objects, and bills them, until its own retention ends.
 
 ### Compacting the generations
 
-`pair-tree remote compact [NAME] [--grace DUR] [--dry-run] [--jobs N]`
+`pair-tree remote compact [NAME] [--grace DUR] [--format 6] [--dry-run] [--jobs N]`
 writes a **checkpoint**, the remote's whole state in one object, and
 removes the generations behind it. Without it every generation is kept,
 and a machine reading the remote for the first time replays them all.
@@ -7426,6 +7431,24 @@ generations alone:
   still holds (`forget_before` is the compaction's time less `--grace`,
   24 hours by default). Times of generations no retirement refers to
   any more leave the state too.
+* A compaction generation **of format 6** forgets, by the same rule,
+  the retirements of the alias batches of a project a generation
+  [joined into another](#publishing-a-join): a later generation naming
+  that project's log is damage, so their keys can't come back either,
+  and the join's entry in `joined` takes the `forgot`. Only format 6
+  does: a version that writes formats 3 to 5 replays those compaction
+  generations by the rule above alone, and every reader must compute
+  the same state from the same generations. A remote's compactions are
+  of format 6 from its first format-6 generation on: a
+  [trim](#trimming-tombstones), or a compaction a person runs with
+  `--format 6`, which writes the compaction generation in format 6
+  where the remote's history asks for an earlier one (that generation
+  is then the state's `format6`). Such a run writes a compaction
+  generation even when none follows the newest checkpoint, and after
+  finishing an interrupted compaction of an earlier format it runs
+  once more for its own. Either way versions without format 6
+  refuse the remote from there on. The automatic worker never asks for
+  a format.
 * Retirements of blobs, and of batch and start keys of objects the
   remote still holds (an upload never published), **stay**: such a key
   can be named again, and "a location once retired is never a location
@@ -7467,7 +7490,7 @@ as value), and fields are compared as bytes, so a value's own escapes
 and the order of its members stay as written. Of the
 checkpoint's own members, `logs`, `docs` and `starts` are always
 present, and `deleted`, `retired`, `retire_times`, `fence` and a
-deleted object's `forgot` are left out when empty. A
+deleted object's or a join's `forgot` are left out when empty. A
 test holds a checkpoint's bytes and digest for a fixed chain (a
 document with a zero field in it), so a
 change to the encoding can't pass unnoticed. A compactor that computes
@@ -7774,7 +7797,7 @@ pair-tree remote gc [NAME] [--grace DUR] [--dry-run] [--jobs N]
                                    removes from the remote what no
                                    generation can name any more (Remote
                                    garbage collection)
-pair-tree remote compact [NAME] [--grace DUR] [--dry-run] [--jobs N]
+pair-tree remote compact [NAME] [--grace DUR] [--format 6] [--dry-run] [--jobs N]
                                    writes a checkpoint of the remote's
                                    state and removes the generations
                                    behind it (Compacting the
@@ -9733,7 +9756,7 @@ pair-tree remote delete [NAME] (--thread T | --worktree W)... [--tombstone] [--d
                                         Deleting on a remote)
 pair-tree remote gc [NAME] [--grace DUR] [--dry-run] [--jobs N]
                                         see Remote garbage collection
-pair-tree remote compact [NAME] [--grace DUR] [--dry-run] [--jobs N]
+pair-tree remote compact [NAME] [--grace DUR] [--format 6] [--dry-run] [--jobs N]
                                         see Compacting the generations
 pair-tree remote trim-tombstones [NAME] [--dry-run] [--jobs N]
                                         see Trimming tombstones

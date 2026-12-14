@@ -83,10 +83,11 @@ type ckptState struct {
 
 // ckptJoin is a joined project in a format-5 checkpoint.
 type ckptJoin struct {
-	Gen          int64  `json:"gen"`
-	Identity     string `json:"identity,omitempty"`
-	IdentityKind string `json:"identity_kind,omitempty"`
-	Into         string `json:"into"`
+	Forgot       *time.Time `json:"forgot,omitempty"`
+	Gen          int64      `json:"gen"`
+	Identity     string     `json:"identity,omitempty"`
+	IdentityKind string     `json:"identity_kind,omitempty"`
+	Into         string     `json:"into"`
 }
 
 // ckptTomb is a tombstoned worktree in a format-4 checkpoint.
@@ -204,7 +205,12 @@ func ckptBytes(v *remoteView, history []string) ([]byte, error) {
 	if len(v.Joined) > 0 {
 		st.Joined = map[string]ckptJoin{}
 		for id, j := range v.Joined {
-			st.Joined[id] = ckptJoin{Gen: j.Gen, Identity: j.Identity, IdentityKind: j.IdentityKind, Into: j.Into}
+			cj := ckptJoin{Gen: j.Gen, Identity: j.Identity, IdentityKind: j.IdentityKind, Into: j.Into}
+			if j.Forgot != nil {
+				t := j.Forgot.UTC()
+				cj.Forgot = &t
+			}
+			st.Joined[id] = cj
 		}
 	}
 	if history == nil {
@@ -333,7 +339,7 @@ func parseCheckpoint(k int64, data, gdata []byte) (*checkpoint, error) {
 	if o.Format != g.Format || o.Gen != k || o.State == nil || o.State.Gen != k || int64(len(o.History)) != k-1 || o.State.Fence < 1 || o.State.Fence > k ||
 		o.State.ckptFormat() != o.Format || o.State.Format4 >= k || o.State.Format4 == 0 && len(o.State.Tombstoned) > 0 ||
 		o.State.Format5 >= k || o.State.Format5 == 0 && len(o.State.Joined) > 0 || !o.State.joinedSound() ||
-		o.State.Format6 >= k || !o.State.trimSound() {
+		o.State.Format6 > k || o.State.Format6 == k && o.Format != RemoteFormat6 || !o.State.trimSound() {
 		return nil, fmt.Errorf("%w: checkpoint %d is malformed", ErrRemoteChanged, k)
 	}
 	for _, h := range o.History {
@@ -368,8 +374,11 @@ func payloadOwner(key string) string {
 }
 
 // applyCompact applies the compaction generation g: the first one is
-// the fence, and the retirements of deleted objects' keys whose
-// generations are all older than its cutoff leave the state.
+// the fence, and the retirements of keys that can never be named again
+// whose generations are all older than its cutoff leave the state: a
+// deleted object's, and, for a compaction generation of format 6, the
+// alias batches of a project joined into another (versions that write
+// earlier formats replay those by the first rule alone).
 func (v *remoteView) applyCompact(g *generation) {
 	if v.Fence == 0 {
 		v.Fence = g.Gen
@@ -377,8 +386,12 @@ func (v *remoteView) applyCompact(g *generation) {
 	cut := g.Compact.ForgetBefore
 	for _, key := range slices.Sorted(mapsKeys(v.Retired)) {
 		owner := payloadOwner(key)
-		d, ok := v.Deleted[owner]
-		if owner == "" || !ok {
+		d, deleted := v.Deleted[owner]
+		var joined *viewJoin
+		if g.Format >= RemoteFormat6 {
+			joined = v.joinedOwner(owner)
+		}
+		if owner == "" || !deleted && joined == nil {
 			continue
 		}
 		var latest time.Time
@@ -396,10 +409,18 @@ func (v *remoteView) applyCompact(g *generation) {
 		if !old {
 			continue
 		}
-		if d.Forgot == nil || latest.After(*d.Forgot) {
+		if deleted && (d.Forgot == nil || latest.After(*d.Forgot)) {
 			t := latest.UTC()
 			d.Forgot = &t
 			v.Deleted[owner] = d
+		}
+		if joined != nil && (joined.Forgot == nil || latest.After(*joined.Forgot)) {
+			// A copy: clones of a view share their joins.
+			t := latest.UTC()
+			j := *joined
+			j.Forgot = &t
+			_, id, _ := parseObjectKey(owner)
+			v.Joined[id] = &j
 		}
 		delete(v.Retired, key)
 	}
@@ -421,16 +442,33 @@ func (v *remoteView) applyCompact(g *generation) {
 
 // forgotten returns, for a location gc listed under the payload key
 // key, the time it counts as retired at when a compaction forgot the
-// key's retirements: its deleted owner's.
+// key's retirements: its deleted owner's, or its joined project's.
 func (v *remoteView) forgotten(key string) (time.Time, bool) {
 	if len(v.Retired[key]) > 0 {
 		return time.Time{}, false
 	}
-	d, ok := v.Deleted[payloadOwner(key)]
-	if !ok || d.Forgot == nil {
-		return time.Time{}, false
+	owner := payloadOwner(key)
+	if d, ok := v.Deleted[owner]; ok && d.Forgot != nil {
+		return *d.Forgot, true
 	}
-	return *d.Forgot, true
+	if j := v.joinedOwner(owner); j != nil && j.Forgot != nil {
+		return *j.Forgot, true
+	}
+	return time.Time{}, false
+}
+
+// joinedOwner returns the join of the project owner names ("p/<id>"),
+// if a generation joined it into another: nothing can name a key under
+// it again.
+func (v *remoteView) joinedOwner(owner string) *viewJoin {
+	if len(v.Joined) == 0 {
+		return nil
+	}
+	kind, id, err := parseObjectKey(owner)
+	if err != nil || kind != objProject {
+		return nil
+	}
+	return v.Joined[id]
 }
 
 // createGen creates generation n with data, and reports whether the
@@ -485,6 +523,12 @@ type RemoteCompactOptions struct {
 	Grace  time.Duration
 	DryRun bool
 	Jobs   int
+	// Format, if not 0, is the format to write the compaction
+	// generation in when the remote's history asks for an earlier one:
+	// RemoteFormat6, whose compactions also forget the retirements of
+	// joined projects' alias batches. Older versions then refuse the
+	// remote. Never the automatic worker's.
+	Format int
 	// auto is set for the automatic worker's run, which makes no
 	// remote's first compaction (ErrNoFence).
 	auto *maintainRun
@@ -522,6 +566,9 @@ type RemoteCompactResult struct {
 func (e *Engine) RemoteCompact(ctx context.Context, name string, opts RemoteCompactOptions) (*RemoteCompactResult, error) {
 	if opts.Grace < 0 {
 		return nil, errors.New("the grace can't be negative")
+	}
+	if opts.Format != 0 && (opts.Format != RemoteFormat6 || opts.auto != nil) {
+		return nil, fmt.Errorf("a compaction can be asked for format %d only, not %d", RemoteFormat6, opts.Format)
 	}
 	r, rec, unlock, pending, err := e.remoteMaintenance(ctx, name, opts.DryRun, opts.Jobs, true, opts.auto)
 	if err != nil {
@@ -648,15 +695,23 @@ func (e *Engine) remoteCompact(ctx context.Context, name string, r remote.Remote
 	}
 	res := &RemoteCompactResult{Remote: name, Read: view.Gen, DryRun: opts.DryRun, Checkpoint: rp.newest, Fence: view.Fence}
 	// 2. The compaction generation: an interrupted one to finish, else
-	// a new one when generations follow the newest checkpoint.
+	// a new one when generations follow the newest checkpoint, or when
+	// a format is asked for that the newest checkpoint isn't of.
 	var ckpt []byte
+	// again: the interrupted compaction this pass finishes isn't of the
+	// format asked for, so another pass follows it.
+	again := false
 	switch {
 	case rp.open > 0 && rp.ckpt != nil:
 		res.Checkpoint, ckpt = rp.open, rp.ckpt
-	case view.Gen > rp.newest:
-		g := &generation{Format: view.ckptFormat(), Gen: view.Gen + 1, Prev: view.Digest, Time: e.now().UTC(),
+		again = !opts.DryRun && opts.Format > view.ckptFormat()
+	case view.Gen > rp.newest || opts.Format > view.ckptFormat():
+		g := &generation{Format: max(view.ckptFormat(), opts.Format), Gen: view.Gen + 1, Prev: view.Digest, Time: e.now().UTC(),
 			Compact: &genCompact{ForgetBefore: e.now().Add(-opts.Grace).UTC()}}
 		next := view.clone()
+		if g.Format == RemoteFormat6 && next.Format6 == 0 {
+			next.Format6 = g.Gen
+		}
 		retired := len(next.Retired)
 		next.applyCompact(g)
 		next.Gen = g.Gen
@@ -737,7 +792,7 @@ func (e *Engine) remoteCompact(ctx context.Context, name string, r remote.Remote
 	if cp, err := loadCheckpoint(ctx, r, res.Checkpoint); err != nil {
 		return nil, false, err
 	} else if cp == nil {
-		return res, false, nil // a newer checkpoint: its compaction removes
+		return res, again, nil // a newer checkpoint: its compaction removes
 	}
 	dead, unknown, err := behindCheckpoint(ctx, r, res.Checkpoint, view.Fence)
 	if err != nil {
@@ -758,7 +813,7 @@ func (e *Engine) remoteCompact(ctx context.Context, name string, r remote.Remote
 	if err != nil {
 		return nil, false, err
 	}
-	return res, false, nil
+	return res, again, nil
 }
 
 // behindCheckpoint lists what checkpoint k replaces: the generations

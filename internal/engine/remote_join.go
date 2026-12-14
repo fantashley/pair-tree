@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/fantashley/pair-tree/internal/remote"
 	"github.com/fantashley/pair-tree/internal/store"
@@ -49,6 +50,10 @@ type viewJoin struct {
 	IdentityKind string `json:"identity_kind,omitempty"`
 	Identity     string `json:"identity,omitempty"`
 	Gen          int64  `json:"gen"`
+	// Forgot is the latest time of the retirements of the dropped
+	// project's alias batches that a compaction forgot: a location gc
+	// finds under them counts as retired then.
+	Forgot *time.Time `json:"forgot,omitempty"`
 }
 
 func validProjectID(id string) bool {

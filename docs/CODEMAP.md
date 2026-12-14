@@ -2319,7 +2319,16 @@ Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
   forgets `Retired[key]` for batch and start keys under a deleted
   object (`payloadOwner`) when every retiring generation's time is
   before the cutoff, keeping the latest in `deletedObject.Forgot`
-  (blob retirements stay); gc counts an object under such a key as
+  (blob retirements stay), and, **for a compaction generation of
+  format 6 only** (earlier formats are replayed by versions without
+  this rule; `RemoteCompactOptions.Format`, CLI `--format 6`, writes
+  one before the state asks for it, also on an idle remote and, by a
+  second pass (`again`), after finishing an interrupted earlier one,
+  and that generation is then `Format6`; `TestCompactForgetsByFormat`), the same for the alias
+  batches of a project in `Joined` (`joinedOwner`; #123), keeping the latest in a
+  copy of its `viewJoin` with `Forgot` set (`ckptJoin.forgot`, left
+  out when unset; clones of a view share their joins); gc counts an
+  object under such a key as
   dead, retired then (`remoteView.forgotten`). The checkpoint
   `ckpt/<%012d K>` (`ckptKey`, `ckptBytes(view, history)`: canonical
   bytes through the `ckpt*` structs, members in name order, document

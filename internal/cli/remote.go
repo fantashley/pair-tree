@@ -1333,7 +1333,11 @@ remote first. The generations up to the fence are kept for good.
 
 It also forgets the retirements remote gc recorded for the keys of
 deleted threads and worktrees, once they are older than --grace (24h
-by default).
+by default). A compaction of format 6 forgets those of the alias
+batches of projects joined into others too: a remote is of format 6
+from its first trim-tombstones on, or from a compaction run with
+--format 6, and versions of pair-tree without it then refuse the
+remote, so upgrade every machine first.
 
 --dry-run lists what would be written and removed, writing nothing on
 the remote. On Google Cloud Storage compact needs permission to delete
@@ -1380,7 +1384,7 @@ generations".`,
 				fmt.Fprintf(a.stdout, "generation %d is the remote's fence: older versions of pair-tree no longer read it\n", res.Fence)
 			}
 			if res.Forgot > 0 {
-				fmt.Fprintf(a.stdout, "forgot the retirements of %d %s of deleted objects\n", res.Forgot, plural(res.Forgot, "key", "keys"))
+				fmt.Fprintf(a.stdout, "forgot the retirements of %d %s of deleted objects and joined projects\n", res.Forgot, plural(res.Forgot, "key", "keys"))
 			}
 			if len(res.Deleted) > 0 {
 				gens := 0
@@ -1399,6 +1403,7 @@ generations".`,
 		},
 	}
 	cmd.Flags().DurationVar(&opts.Grace, "grace", engine.DefaultRemoteGCGrace, "forget the retirements of deleted objects' keys older than this")
+	cmd.Flags().IntVar(&opts.Format, "format", 0, "write the compaction in this format if the remote isn't there yet: 6, which also forgets the retirements of joined projects' alias batches, and which older versions of pair-tree refuse")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "report what would be written and removed, writing nothing on the remote")
 	cmd.Flags().IntVar(&opts.Jobs, "jobs", engine.DefaultRemoteJobs, "how many objects to remove at once")
 	return cmd
