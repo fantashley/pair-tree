@@ -551,13 +551,17 @@ func (e *Engine) mismatch(view *remoteView, k string, th map[string]*Thread, wt 
 		}
 		want := want.logs[lk]
 		other := said("has history the remote didn't delete", "has other history than the remote's tombstone")
-		if len(bs) != len(want) {
-			return other, nil
-		}
+		here := make([]viewBatch, len(bs))
 		for i, b := range bs {
-			if b.ID != want[i].ID || b.SHA != want[i].SHA {
-				return other, nil
-			}
+			here[i] = viewBatch{ID: b.ID, SHA: b.SHA}
+		}
+		if slices.Equal(here, want) {
+			continue
+		}
+		// A tombstone trimmed since: the copy may still hold all of
+		// what the remote froze, which stays here whole.
+		if tb := view.Tombstoned[k]; tb == nil || tb.Whole[lk] == "" || wholeDigest(here) != tb.Whole[lk] {
+			return other, nil
 		}
 	}
 	if kind == objWorktree {

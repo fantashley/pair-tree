@@ -1111,7 +1111,15 @@ pushes a tombstoned worktree again (`remote status` shows a copy as
 `tombstoned on the remote`); a new machine gets it only with what needs
 it; and a later `remote delete` removes it once nothing kept does. From
 the first `--tombstone` delete on, a version of Pairtree without
-tombstones refuses the remote. gc runs while other machines
+tombstones refuses the remote. A tombstone keeps its whole history;
+`pair-tree remote trim-tombstones` (`--dry-run` first) cuts each one's
+log after the last state that kept history refers to (a fork's origin,
+a merge's source or base), so the next gc reclaims the rest. States up
+to the cut replay and blame as before; a machine holding the longer
+history keeps it, but can no longer publish anything that refers past
+the cut, so trim once the work that builds on those later states is
+pushed. The first trim makes versions of Pairtree without it refuse the
+remote. gc runs while other machines
 push and pull: it first retires what it will remove, with a new
 generation, then removes it once `--grace` (24 hours by default) has
 passed, so a pull that read the remote just before still finds what it

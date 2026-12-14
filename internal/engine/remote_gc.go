@@ -397,7 +397,12 @@ func (rr *remoteReader) localStart(wt string) ([]byte, error) {
 // each calls fn with every record of the remote's log lk, in order.
 // fetch must have staged what PairDB lacks.
 func (rr *remoteReader) each(lk string, fn func(json.RawMessage) error) error {
-	for _, b := range rr.view.heldLog(lk) {
+	return rr.eachOf(lk, rr.view.heldLog(lk), fn)
+}
+
+// eachOf is each for the batches bs of the log lk.
+func (rr *remoteReader) eachOf(lk string, bs []viewBatch, fn func(json.RawMessage) error) error {
+	for _, b := range bs {
 		var recs []json.RawMessage
 		if lb, ok := rr.local[lk][b.ID]; ok && lb.SHA == b.SHA {
 			if err := readBatches([]localBatch{lb}, func(_ int, rs []json.RawMessage) error {

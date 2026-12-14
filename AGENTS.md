@@ -101,9 +101,10 @@ where each is exactly what was deleted and nothing kept needs it
 worktrees kept history needs is deleted from a remote with those
 worktrees kept as frozen tombstones (`remote delete --tombstone`, #110,
 done; `--apply-deletes` turns a copy that matches a remote tombstone
-into a local one, removing its thread, #119, done; trimming a
-tombstone's log #118, placing a deleted parent's forks on a restricted
-remote #120), and a remote's generations are
+into a local one, removing its thread, #119, done; `remote
+trim-tombstones` cuts each tombstone's log on the remote to what kept
+history refers to, #118, done; placing a deleted parent's forks on a
+restricted remote #120), and a remote's generations are
 compacted behind a checkpoint (`remote compact`, #109, done; gc and
 compaction run by the automatic worker where turned on per remote name
 and machine, `remote maintain NAME --gc --compact`, #115, done; off by
@@ -117,11 +118,11 @@ SURVIVOR`, #117, done; several pairs per run, and an automatic pull
 applying a join where both projects have the same mapping, #121, done;
 previewing the pull after an unapplied join #122, forgetting
 the dropped alias batches' retirements #123). **Never run `remote
-delete`, `remote gc`, `remote compact` or `remote publish-join` against
-the lead's real remotes, and never turn `remote maintain` on in the
+delete`, `remote gc`, `remote compact`, `remote trim-tombstones` or
+`remote publish-join` against the lead's real remotes, and never turn `remote maintain` on in the
 default `$PAIRTREE_HOME`** (the first compaction of a remote makes every
-older binary refuse it, and so do the first `--tombstone` delete and
-the first published join). The rest are
+older binary refuse it, and so do the first `--tombstone` delete, the
+first trim and the first published join). The rest are
 follow-up issues: other backends #84,
 sharing and invites #81, live collaboration #82, plugin commands #83. **Never push or pull
 the default `$PAIRTREE_HOME`** while trying remotes: use temporary

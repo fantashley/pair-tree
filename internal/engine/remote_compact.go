@@ -71,6 +71,7 @@ type ckptState struct {
 	Fence       int64                  `json:"fence,omitempty"`
 	Format4     int64                  `json:"format4,omitempty"`
 	Format5     int64                  `json:"format5,omitempty"`
+	Format6     int64                  `json:"format6,omitempty"`
 	Gen         int64                  `json:"gen"`
 	Joined      map[string]ckptJoin    `json:"joined,omitempty"`
 	Logs        map[string][]viewBatch `json:"logs"`
@@ -94,6 +95,7 @@ type ckptTomb struct {
 	Gen   int64                  `json:"gen"`
 	Logs  map[string][]viewBatch `json:"logs"`
 	Start string                 `json:"start"`
+	Whole map[string]string      `json:"whole,omitempty"`
 }
 
 type ckptDoc map[string]json.RawMessage
@@ -147,7 +149,7 @@ func ckptBytes(v *remoteView, history []string) ([]byte, error) {
 	if int64(len(history)) != v.Gen-1 {
 		return nil, fmt.Errorf("a checkpoint at generation %d needs %d digests, not %d", v.Gen, v.Gen-1, len(history))
 	}
-	st := &ckptState{Gen: v.Gen, Fence: v.Fence, Format4: v.Format4, Format5: v.Format5, Docs: map[string]ckptDoc{}, Logs: nonEmptyLogs(v.Logs), Starts: map[string]string{}, Retired: v.Retired}
+	st := &ckptState{Gen: v.Gen, Fence: v.Fence, Format4: v.Format4, Format5: v.Format5, Format6: v.Format6, Docs: map[string]ckptDoc{}, Logs: nonEmptyLogs(v.Logs), Starts: map[string]string{}, Retired: v.Retired}
 	for k, d := range v.Docs {
 		st.Docs[k] = ckptDocOf(d)
 		if st.Docs[k] == nil {
@@ -190,6 +192,9 @@ func ckptBytes(v *remoteView, history []string) ([]byte, error) {
 		st.Tombstoned = map[string]ckptTomb{}
 		for k, t := range v.Tombstoned {
 			ct := ckptTomb{Doc: ckptDocOf(t.Doc), Gen: t.Gen, Logs: nonEmptyLogs(t.Logs), Start: t.Start}
+			if len(t.Whole) > 0 {
+				ct.Whole = t.Whole
+			}
 			if ct.Doc == nil {
 				ct.Doc = ckptDoc{}
 			}
@@ -215,9 +220,13 @@ func ckptBytes(v *remoteView, history []string) ([]byte, error) {
 }
 
 // ckptFormat is the format of a compaction generation applied to v, and
-// of its checkpoint: 5 once the state has seen a published join, else 4
-// once it has seen a format-4 delete.
+// of its checkpoint: 6 once the state has seen a trim of tombstones,
+// else 5 once it has seen a published join, else 4 once it has seen a
+// format-4 delete.
 func (v *remoteView) ckptFormat() int {
+	if v.Format6 > 0 {
+		return RemoteFormat6
+	}
 	if v.Format5 > 0 {
 		return RemoteFormat5
 	}
@@ -306,7 +315,7 @@ func loadCheckpoint(ctx context.Context, r remote.Remote, k int64) (*checkpoint,
 // generation k, and returns it.
 func parseCheckpoint(k int64, data, gdata []byte) (*checkpoint, error) {
 	var g generation
-	if err := json.Unmarshal(gdata, &g); err != nil || g.Format != RemoteFormat3 && g.Format != RemoteFormat4 && g.Format != RemoteFormat5 || g.Gen != k || g.Compact == nil {
+	if err := json.Unmarshal(gdata, &g); err != nil || g.Format != RemoteFormat3 && g.Format != RemoteFormat4 && g.Format != RemoteFormat5 && g.Format != RemoteFormat6 || g.Gen != k || g.Compact == nil {
 		return nil, fmt.Errorf("%w: generation %d isn't the compaction generation of checkpoint %d", ErrRemoteChanged, k, k)
 	}
 	if sha(data) != g.Compact.Checkpoint {
@@ -323,7 +332,8 @@ func parseCheckpoint(k int64, data, gdata []byte) (*checkpoint, error) {
 	}
 	if o.Format != g.Format || o.Gen != k || o.State == nil || o.State.Gen != k || int64(len(o.History)) != k-1 || o.State.Fence < 1 || o.State.Fence > k ||
 		o.State.ckptFormat() != o.Format || o.State.Format4 >= k || o.State.Format4 == 0 && len(o.State.Tombstoned) > 0 ||
-		o.State.Format5 >= k || o.State.Format5 == 0 && len(o.State.Joined) > 0 || !o.State.joinedSound() {
+		o.State.Format5 >= k || o.State.Format5 == 0 && len(o.State.Joined) > 0 || !o.State.joinedSound() ||
+		o.State.Format6 >= k || !o.State.trimSound() {
 		return nil, fmt.Errorf("%w: checkpoint %d is malformed", ErrRemoteChanged, k)
 	}
 	for _, h := range o.History {

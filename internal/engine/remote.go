@@ -66,6 +66,8 @@ const (
 	remoteView4File = "view-4.json"
 	// remoteView5File caches a view past the first format-5 generation.
 	remoteView5File = "view-5.json"
+	// remoteView6File caches a view past the first format-6 generation.
+	remoteView6File = "view-6.json"
 )
 
 // Errors of remote commands.
@@ -299,6 +301,10 @@ type remoteView struct {
 	// by dropped ID, flat (docs/DESIGN.md, "Publishing a join").
 	Format5 int64                `json:"format5,omitempty"`
 	Joined  map[string]*viewJoin `json:"joined,omitempty"`
+	// Format6 is the remote's first format-6 generation (a trim of
+	// tombstones): from it on, compaction generations and checkpoints
+	// are of format 6 (docs/DESIGN.md, "Trimming tombstones").
+	Format6 int64 `json:"format6,omitempty"`
 }
 
 func newView() *remoteView {
@@ -306,7 +312,7 @@ func newView() *remoteView {
 }
 
 func (v *remoteView) clone() *remoteView {
-	c := &remoteView{Gen: v.Gen, Digest: v.Digest, Fence: v.Fence, Format4: v.Format4, Format5: v.Format5, Joined: maps.Clone(v.Joined), Tombstoned: maps.Clone(v.Tombstoned), Logs: map[string][]viewBatch{}, Docs: map[string]doc{}, Starts: map[string]string{}}
+	c := &remoteView{Gen: v.Gen, Digest: v.Digest, Fence: v.Fence, Format4: v.Format4, Format5: v.Format5, Format6: v.Format6, Joined: maps.Clone(v.Joined), Tombstoned: maps.Clone(v.Tombstoned), Logs: map[string][]viewBatch{}, Docs: map[string]doc{}, Starts: map[string]string{}}
 	for k, b := range v.Logs {
 		c.Logs[k] = slices.Clone(b)
 	}
@@ -351,6 +357,9 @@ type generation struct {
 	// Join is format 5's: a published project join. Such a generation
 	// carries it and at most the survivor's alias log's extension.
 	Join *genJoin `json:"join,omitempty"`
+	// Trimmed is format 6's: the tombstones whose logs it cuts. Such a
+	// generation carries nothing else.
+	Trimmed map[string]genTrim `json:"trimmed,omitempty"`
 }
 
 type genLog struct {
@@ -362,31 +371,36 @@ type genLog struct {
 func (v *remoteView) apply(g *generation, digest string) error {
 	switch g.Format {
 	case RemoteFormat:
-		if len(g.Deleted) > 0 || len(g.Retire) > 0 || g.Compact != nil || len(g.Tombstoned) > 0 || g.Join != nil {
+		if len(g.Deleted) > 0 || len(g.Retire) > 0 || g.Compact != nil || len(g.Tombstoned) > 0 || g.Join != nil || len(g.Trimmed) > 0 {
 			return fmt.Errorf("%w: generation %d of format %d deletes, retires, compacts or joins", ErrRemoteChanged, g.Gen, g.Format)
 		}
 	case RemoteFormat2:
-		if g.Compact != nil || len(g.Tombstoned) > 0 || g.Join != nil {
-			return fmt.Errorf("%w: generation %d of format %d compacts, tombstones or joins", ErrRemoteChanged, g.Gen, g.Format)
+		if g.Compact != nil || len(g.Tombstoned) > 0 || g.Join != nil || len(g.Trimmed) > 0 {
+			return fmt.Errorf("%w: generation %d of format %d compacts, tombstones, joins or trims", ErrRemoteChanged, g.Gen, g.Format)
 		}
-	case RemoteFormat3, RemoteFormat4, RemoteFormat5:
+	case RemoteFormat3, RemoteFormat4, RemoteFormat5, RemoteFormat6:
 		payload := len(g.Logs) + len(g.Docs) + len(g.Starts) + len(g.Retire)
 		switch {
 		case g.Compact != nil:
 			// A compaction generation: of the format the state's
 			// history asks for (4 once it has seen a format-4 delete,
 			// 5 once it has seen a join).
-			if !validSHA(g.Compact.Checkpoint) || payload+len(g.Deleted)+len(g.Tombstoned) > 0 || g.Join != nil || g.Format != v.ckptFormat() {
+			if !validSHA(g.Compact.Checkpoint) || payload+len(g.Deleted)+len(g.Tombstoned)+len(g.Trimmed) > 0 || g.Join != nil || g.Format != v.ckptFormat() {
 				return fmt.Errorf("%w: generation %d of format %d isn't a compaction generation", ErrRemoteChanged, g.Gen, g.Format)
 			}
 		case g.Format == RemoteFormat3:
 			return fmt.Errorf("%w: generation %d of format %d isn't a compaction generation", ErrRemoteChanged, g.Gen, g.Format)
+		case g.Format == RemoteFormat6:
+			// A trim: nothing else.
+			if len(g.Trimmed) == 0 || payload+len(g.Deleted)+len(g.Tombstoned) > 0 || g.Join != nil {
+				return fmt.Errorf("%w: generation %d of format %d isn't a trim", ErrRemoteChanged, g.Gen, g.Format)
+			}
 		case g.Format == RemoteFormat5:
 			// A join: nothing else but the survivor's alias log.
-			if g.Join == nil || len(g.Docs)+len(g.Starts)+len(g.Retire)+len(g.Deleted)+len(g.Tombstoned) > 0 {
+			if g.Join == nil || len(g.Docs)+len(g.Starts)+len(g.Retire)+len(g.Deleted)+len(g.Tombstoned)+len(g.Trimmed) > 0 {
 				return fmt.Errorf("%w: generation %d of format %d isn't a join", ErrRemoteChanged, g.Gen, g.Format)
 			}
-		case payload > 0 || len(g.Deleted)+len(g.Tombstoned) == 0 || g.Join != nil:
+		case payload > 0 || len(g.Deleted)+len(g.Tombstoned) == 0 || g.Join != nil || len(g.Trimmed) > 0:
 			return fmt.Errorf("%w: generation %d of format %d isn't a delete", ErrRemoteChanged, g.Gen, g.Format)
 		}
 	default:
@@ -455,6 +469,9 @@ func (v *remoteView) apply(g *generation, digest string) error {
 	if err := v.applyTombstoned(g); err != nil {
 		return err
 	}
+	if err := v.applyTrimmed(g); err != nil {
+		return err
+	}
 	if err := v.applyDeleted(g); err != nil {
 		return err
 	}
@@ -463,6 +480,9 @@ func (v *remoteView) apply(g *generation, digest string) error {
 	}
 	if g.Format == RemoteFormat5 && v.Format5 == 0 {
 		v.Format5 = g.Gen
+	}
+	if g.Format == RemoteFormat6 && v.Format6 == 0 {
+		v.Format6 = g.Gen
 	}
 	if err := v.applyRetire(g); err != nil {
 		return err
@@ -1256,12 +1276,15 @@ func (e *Engine) saveReceipt(name string, r *receipt) error {
 // first format-2 generation. A view past a fence goes to view-3.json,
 // and the other two are removed first: an older version then replays
 // the generations from the first, and refuses at the fence. A view past
-// a format-4 generation goes to view-4.json the same way, and one past
-// a format-5 generation to view-5.json.
+// a format-4 generation goes to view-4.json the same way, one past a
+// format-5 generation to view-5.json, and one past a format-6
+// generation to view-6.json.
 func (e *Engine) saveView(name string, v *remoteView) {
-	files := []string{remoteViewFile, remoteView2File, remoteView3File, remoteView4File, remoteView5File}
+	files := []string{remoteViewFile, remoteView2File, remoteView3File, remoteView4File, remoteView5File, remoteView6File}
 	file := remoteViewFile
 	switch {
+	case v.Format6 > 0:
+		file = remoteView6File
 	case v.Format5 > 0:
 		file = remoteView5File
 	case v.Format4 > 0:
@@ -1286,7 +1309,7 @@ func (e *Engine) saveView(name string, v *remoteView) {
 		}
 		return true
 	}
-	if (v.Fence > 0 || v.Format4 > 0 || v.Format5 > 0) && !remove() {
+	if (v.Fence > 0 || v.Format4 > 0 || v.Format5 > 0 || v.Format6 > 0) && !remove() {
 		return
 	}
 	p, err := e.remoteFile(name, file)
@@ -1420,7 +1443,7 @@ func (e *Engine) loadView(ctx context.Context, name string, r remote.Remote, rec
 // cachedView returns the cached view of the remote at generation gen
 // with that digest, or nil without one.
 func (e *Engine) cachedView(name string, gen int64, digest string) (*remoteView, error) {
-	for _, file := range []string{remoteView5File, remoteView4File, remoteView3File, remoteView2File, remoteViewFile} {
+	for _, file := range []string{remoteView6File, remoteView5File, remoteView4File, remoteView3File, remoteView2File, remoteViewFile} {
 		p, err := e.remoteFile(name, file)
 		if err != nil {
 			return nil, err

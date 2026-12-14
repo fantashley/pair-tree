@@ -36,6 +36,10 @@ type viewTombstone struct {
 	Gen   int64                  `json:"gen"`
 	Logs  map[string][]viewBatch `json:"logs"`
 	Start string                 `json:"start"`
+	// Whole names, for each log a trim cut, the batch list it had when
+	// it was frozen (wholeDigest): a copy holding all of that is still
+	// the worktree the remote froze.
+	Whole map[string]string `json:"whole,omitempty"`
 }
 
 // isTombstoned reports whether the remote keeps worktree k only as a

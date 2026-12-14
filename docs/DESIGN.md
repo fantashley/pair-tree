@@ -6370,7 +6370,8 @@ through.
 **What a tombstone keeps.** The worktree's start, its complete log as
 the remote holds it (every batch: no cut at the last referenced
 position, so positions, digests, blame and merge bases mean what they
-did; trimming it is issue #118) and its document, with `owner` cleared.
+did, until a person [trims it](#trimming-tombstones)) and its document,
+with `owner` cleared.
 It is **frozen**: a later generation's `logs`, `docs` or `starts` naming
 it change nothing, as for a deleted object. Its edits still credit the
 deleted thread's events by ID, as any credit to a deleted thread does;
@@ -6539,6 +6540,96 @@ create-if-absent generation: nothing else is written on the remote, and
 losing the number means reviewing the set again. Importing a tombstone
 is part of a pull's journal.
 
+#### Trimming tombstones
+
+A tombstone keeps its whole log, though kept history may refer only to
+its first states. `pair-tree remote trim-tombstones [NAME] [--dry-run]
+[--jobs N]` cuts each tombstone's log to what is referred to, so
+[remote gc](#remote-garbage-collection) reclaims the rest. A person
+runs it: no push, delete, gc, compaction or automatic worker does.
+
+**The cut.** For each tombstone, the highest sequence anything the
+remote keeps refers to by position: a worktree's `fork_origin`, an
+edit's or merge record's `src`, a merge `base`, a thread event's
+numbered head (a `heads` entry, or `worktree` at `head`). What refers
+is every live thread and worktree, each tombstone's own `fork_origin`,
+and the records of the batches each tombstone keeps, taken to a fixed
+point (a tombstone's kept batches can refer into another tombstone,
+which then keeps more). The log is cut after the complete batch that
+holds that sequence: no batch is split, so the records after the
+sequence in that batch stay, and what they refer to counts too. A
+tombstone nothing refers into by position (kept for a name, a share)
+keeps its start and its document, and no log. A reference that names a
+sequence past the tombstone's frozen end refuses the trim, naming it:
+that is damage, or an earlier trim made by hand.
+
+Only the end goes. The start, the kept batches (their IDs and digests)
+and every sequence number stay, so every state at or before the cut
+replays as before, with the same blame and merge bases. Nothing is
+replaced by a compacted start. Credits, handovers, ties and alias spans
+need no log (an alias span whose binding commit record was cut stops
+resolving on a machine that holds only the short log, as any alias
+whose record isn't here does).
+
+**The generation** is of **format 6**, and carries nothing else:
+
+```json
+{"format":6,"gen":51,"prev":"…","time":"…",
+ "trimmed":{"w/wt_…":{"logs":{"w/wt_…":{
+   "was":{"batches":9,"sha256":"…"},"batches":4,"sha256":"…"}}}}}
+```
+
+Applying an entry checks that the state holds that worktree as a
+tombstone with its log exactly at `was` (the batch count and the last
+batch's digest), and that its batch number `batches` has that digest
+(`batches` less than `was`'s; 0 with no digest for a log cut to
+nothing); anything else is damage. It then shortens the tombstone's
+batch list, and records, the first time a log is cut, a digest of the
+whole frozen batch list (`whole`, by log: the SHA-256 of each batch's
+ID and digest, in order) next to it, for good. The state records the
+first format-6 generation (`format6`), and from then on every
+compaction generation and checkpoint is of format 6 (the checkpoint's
+`state` carries `format6`, and `whole` in a trimmed tombstone, both
+left out when unset), and the state is cached only as `view-6.json`.
+So a version that doesn't know format 6 refuses the remote from the
+first trim on, also once a compaction has removed that generation.
+
+**Publishing.** The command reads every log of the remote (a restricted
+configuration refuses, as for a delete), plans, and creates the
+generation at the next number, if absent. If another machine took the
+number, it reads the remote again and plans again: what was published
+meanwhile may refer further in. A run that cuts nothing writes nothing.
+Stopped after the generation is created, the trim is done: the next
+command on any machine reads it. The dry run and the result list each
+cut: the batches before and after, the sequence that set it and what
+refers to it.
+
+**Afterwards**, the existing rules read the shorter frozen history:
+
+* **gc** no longer reaches the cut batches, nor the blobs only they
+  named: they are retired and removed under the usual grace.
+* **Push.** A reference at or before the kept end is satisfied as
+  before. One past it (from a machine that still holds the longer log)
+  can't be published to this remote any more: refused when named, else
+  [left out](#left-out-of-a-push). So trim once the machines that work
+  from the tombstone's later states have pushed what they will: a trim
+  never cuts below what the remote already holds a reference to.
+* **Pull.** A machine without a copy imports the kept batches. A copy
+  here that is longer, live or a tombstone, is left as it is, and
+  serves the positions it shares with the remote.
+* **`remote pull --apply-deletes`** accepts, for a worktree the remote
+  tombstoned and then trimmed, a copy that is exactly the kept batches
+  or exactly the whole frozen list (its batch list hashes to `whole`):
+  turning a copy into a tombstone keeps its entire log, so a machine
+  that pulled before the trim still applies the delete. Any other copy
+  keeps its unit, as before.
+* **A later delete** that removes the tombstone records the kept
+  batches as its proof; a longer copy here doesn't match it, and stays.
+
+Left out: replacing a log's beginning with a compacted start, cutting
+inside a batch, trimming a local tombstone, and forgetting the cut
+batches' retirements at a compaction (issue #116).
+
 #### Left out of a push
 
 Local history recorded after a delete can need what it deleted: a fork of
@@ -6674,7 +6765,9 @@ applies a delete, and nor does a plain pull.
   tombstone's portable fields, read through this machine's redirects
   and leaving the owner out of both (a tombstone has none; here it must
   be the unit's thread). The frozen history is the proof: a tombstone
-  has no deletion record. A copy that is behind, ahead or otherwise
+  has no deletion record. Once the remote [trimmed
+  it](#trimming-tombstones), a copy holding exactly the whole list it
+  froze matches too, and keeps all of it. A copy that is behind, ahead or otherwise
   different keeps the whole unit, as does a registered checkout (the
   apply unregisters nothing). A worktree the remote tombstoned that no
   thread owns here, or that a thread the remote keeps owns here, is no
@@ -7277,9 +7370,10 @@ retirements of deleted objects' keys, go with `remote compact`
 ([Compacting the generations](#compacting-the-generations)). A thread
 whose worktrees kept history refers to is deleted with `remote delete
 --tombstone` ([Remote tombstones](#remote-tombstones)), which keeps
-those worktrees' history; trimming it to what is referred to (issue
-#118) and forgetting the retirements of blobs (issue #116) are left to
-later work. The worker of automatic push and pull runs gc and compaction
+those worktrees' history, and `remote trim-tombstones` cuts it to what
+is referred to ([Trimming tombstones](#trimming-tombstones));
+forgetting the retirements of blobs (issue #116) is left to later
+work. The worker of automatic push and pull runs gc and compaction
 where a person turned that on ([Automatic
 maintenance](#automatic-maintenance)).
 
@@ -7685,6 +7779,10 @@ pair-tree remote compact [NAME] [--grace DUR] [--dry-run] [--jobs N]
                                    state and removes the generations
                                    behind it (Compacting the
                                    generations)
+pair-tree remote trim-tombstones [NAME] [--dry-run] [--jobs N]
+                                   cuts each tombstone's log to what
+                                   kept history refers to (Trimming
+                                   tombstones)
 pair-tree remote maintain NAME [--gc] [--compact] [--every DUR] [--grace DUR]
                        | --off     the remote's gc and compaction run by
                                    the automatic worker (Automatic
@@ -7716,8 +7814,7 @@ shared remote needn't refuse other projects' history); sharing threads with othe
 audience, so a generation chain never names what its readers can't read,
 with the backend's own access control); claims that stop two people writing
 one worktree before they diverge; applying a remote delete to the copies
-other machines hold, trimming a remote tombstone's history to what kept
-objects refer to,
+other machines hold,
 forgetting the retirements of blobs (a location for every reachable blob
 in the state), replacing the generations before a fence with stubs (a
 compare-and-replace storage operation), and running remote gc and
@@ -9638,6 +9735,8 @@ pair-tree remote gc [NAME] [--grace DUR] [--dry-run] [--jobs N]
                                         see Remote garbage collection
 pair-tree remote compact [NAME] [--grace DUR] [--dry-run] [--jobs N]
                                         see Compacting the generations
+pair-tree remote trim-tombstones [NAME] [--dry-run] [--jobs N]
+                                        see Trimming tombstones
 pair-tree remote status [NAME]
 
 pair-tree hook claude-code|codex|antigravity   an agent's native hook entry point (stdin JSON)

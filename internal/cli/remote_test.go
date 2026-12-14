@@ -531,6 +531,72 @@ func TestRemoteCompactCLI(t *testing.T) {
 
 // TestRemoteTombstoneCLI: remote delete --tombstone of a forked thread,
 // its listing, status, and a new machine's pull.
+// TestRemoteTrimCLI: trim-tombstones cuts a tombstone's log after the
+// batch its fork starts from, and says what set the cut.
+func TestRemoteTrimCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := repo(t)
+	r.Git("remote", "add", "origin", "https://example.com/team/proj.git")
+	shared := filepath.Join(t.TempDir(), "shared")
+	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "a"))
+	out, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt := strings.TrimSpace(out)
+	out, _ = mustRun(t, "thread", "create", "--title", "to delete", "--worktree", wt)
+	thread := strings.TrimSpace(out)
+	dir := filepath.Join(t.TempDir(), "co")
+	mustRun(t, "worktree", "mount", wt, dir)
+	record := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(name+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		mustRun(t, "sync", dir, "--agent", "claude-code")
+	}
+	record("one.txt")
+	out, _ = mustRun(t, "thread", "fork", thread)
+	fork := strings.Fields(out)[0]
+	record("two.txt")
+	record("three.txt")
+	mustRun(t, "remote", "add", "shared", shared)
+	mustRun(t, "remote", "push", "--all")
+
+	out, _ = mustRun(t, "remote", "trim-tombstones")
+	if !strings.Contains(out, "0 tombstones") || !strings.Contains(out, "nothing to trim") {
+		t.Fatalf("trim without tombstones:\n%s", out)
+	}
+	mustRun(t, "remote", "delete", "--thread", thread, "--tombstone")
+	out, _ = mustRun(t, "remote", "trim-tombstones", "--dry-run")
+	if !strings.Contains(out, "1 tombstone") || !strings.Contains(out, "would cut w/"+wt+" from ") || !strings.Contains(out, "the fork origin of w/") || strings.Contains(out, "wrote generation") {
+		t.Fatalf("dry run:\n%s", out)
+	}
+	out, _ = mustRun(t, "--json", "remote", "trim-tombstones")
+	var res engine.RemoteTrimResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil || res.Gen == 0 || len(res.Trimmed) != 1 || res.Trimmed[0].Key != "w/"+wt || res.Trimmed[0].Batches >= res.Trimmed[0].Was {
+		t.Fatalf("trim: %s (%v)", out, err)
+	}
+	out, _ = mustRun(t, "remote", "trim-tombstones")
+	if !strings.Contains(out, "nothing to trim") {
+		t.Fatalf("trim again:\n%s", out)
+	}
+	mustRun(t, "remote", "gc", "--grace", "0s")
+	out, _ = mustRun(t, "remote", "status")
+	if !strings.Contains(out, "tombstoned on the remote w/"+wt) {
+		t.Fatalf("status:\n%s", out)
+	}
+	mustFail(t, "at least 1", "remote", "trim-tombstones", "--jobs", "0")
+
+	// A new machine gets the fork, which replays from what was kept.
+	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "b"))
+	mustRun(t, "remote", "add", "shared", shared)
+	mustRun(t, "remote", "pull")
+	mustRun(t, "thread", "show", fork)
+	mustFail(t, "", "thread", "show", thread)
+	out, _ = mustRun(t, "remote", "status", "-v")
+	if !strings.Contains(out, "tombstoned on the remote w/"+wt) {
+		t.Fatalf("status there:\n%s", out)
+	}
+}
+
 func TestRemoteTombstoneCLI(t *testing.T) {
 	gittest.Setup(t)
 	r := repo(t)

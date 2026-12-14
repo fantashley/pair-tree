@@ -2495,6 +2495,41 @@ Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
   compaction step with a tombstone's start at a rehomed location, a
   stale writer, restricted remotes, descendants),
   `TestRemoteTombstoneCLI`.
+* Trimming tombstones (#118), `internal/engine/remote_trim.go`; CLI
+  `remote trim-tombstones [NAME] [--dry-run] [--jobs N]`
+  (`remoteTrimCommand`); DESIGN.md, "Trimming tombstones":
+  `RemoteTrim(ctx, name, RemoteTrimOptions{DryRun, Jobs})` →
+  `RemoteTrimResult{Read, Gen, Tombstones, Trimmed []RemoteTrimmed{Key,
+  Log, Was, Batches, Seq, By}}`; `ErrTrimMissing` (a reference past a
+  tombstone's frozen end). It opens the remote through
+  `remoteMaintenance` (unrestricted, an interrupted push settled),
+  reads every held log (`remoteReader.each`, and `eachOf(lk, batches,
+  fn)` for one batch), and plans: `docRefs` (a worktree's
+  `fork_origin`) and `recordRefs` (a record's `src`, merge `base`, an
+  event's numbered heads; returns the record's sequence) emit
+  `posRef{to, seq, why}`; live objects first, then each tombstone's
+  kept batches to a fixed point. **A cut is after a whole batch, and
+  the references of every record that batch keeps count.** Format 6
+  (`RemoteFormat6`): `generation.Trimmed` (`genTrim{Logs}`,
+  `trimPos{Was logPos, Batches, SHA}`), nothing else in the
+  generation; `applyTrimmed` checks both ends and **replaces the
+  `viewTombstone` with a copy** (clones of a view share their
+  tombstones), setting `viewTombstone.Whole[log]` (`wholeDigest` of
+  the batch list as frozen) the first time a log is cut.
+  `remoteView.Format6` (for good): `ckptFormat` is 6 from then on
+  (`ckptState.format6`, `ckptTomb.whole`, left out when unset;
+  `parseCheckpoint` refuses `whole` without `format6` and a null
+  tombstone, `trimSound`), the view is
+  cached only as `view-6.json` (`remoteView6File`). Losing the
+  generation number plans again (`maxRelist` times). `mismatch`
+  (`--apply-deletes`) accepts a copy whose batch list is the kept one
+  or hashes to `Whole`. Steps: `remote-trim-plan` (before the
+  generation), `remote-trim-gen` (after it). Tests:
+  `remote_trim_test.go` (`trimScene`, `machine.trim`; folder and GCS
+  fake: the cut, gc, a new machine, a whole copy applied, a format-6
+  checkpoint; a chain of two tombstones; a lost number and a stop
+  after the generation; refusals; the view's rules),
+  `TestRemoteTrimCLI`.
 
 Web UI (#124), `internal/web` (`server.go`, `pages.go`, `render.go`,
 `templates/*.html`, `static/app.css`, `static/app.js`, all embedded);

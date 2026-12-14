@@ -35,7 +35,7 @@ refuses, naming what diverged, and both histories stay as they were.
 See docs/DESIGN.md, "Remotes".`,
 	}
 	cmd.AddCommand(a.remoteAddCommand(), a.remoteListCommand(), a.remoteRemoveCommand(), a.remoteProjectsCommand(),
-		a.remoteCredentialsCommand(), a.remoteGCSCommand(), a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand(), a.remoteDeleteCommand(), a.remoteGCCommand(), a.remoteCompactCommand(), a.remotePublishJoinCommand(), a.remoteAutoCommand(), a.remoteMaintainCommand(), a.remoteAutoRunCommand())
+		a.remoteCredentialsCommand(), a.remoteGCSCommand(), a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand(), a.remoteDeleteCommand(), a.remoteGCCommand(), a.remoteCompactCommand(), a.remoteTrimCommand(), a.remotePublishJoinCommand(), a.remoteAutoCommand(), a.remoteMaintainCommand(), a.remoteAutoRunCommand())
 	return cmd
 }
 
@@ -1244,6 +1244,74 @@ collection".`,
 	cmd.Flags().DurationVar(&opts.Grace, "grace", engine.DefaultRemoteGCGrace, "keep a retired location this long after the generation that retired it")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "report what would be retired and removed, writing nothing on the remote")
 	cmd.Flags().IntVar(&opts.Jobs, "jobs", engine.DefaultRemoteJobs, "how many objects to download or remove at once")
+	return cmd
+}
+
+func (a *app) remoteTrimCommand() *cobra.Command {
+	var opts engine.RemoteTrimOptions
+	cmd := &cobra.Command{
+		Use:   "trim-tombstones [NAME] [--dry-run] [--jobs N]",
+		Short: "Cut each tombstone's log on a remote to what kept history refers to",
+		Long: `Cut the log of each worktree the remote NAME (the only remote if there
+is one) keeps as a tombstone, after the last batch that anything the
+remote keeps refers into: a fork's origin, an edit's or merge's source,
+a merge base, a thread event's head. A tombstone nothing refers into by
+position keeps its start and no log. Sequence numbers, and every state
+at or before the cut, mean what they did. remote gc then reclaims what
+was cut.
+
+The first trim of a remote makes it unreadable to older versions of
+pair-tree, which stop at the generation it writes: upgrade every
+machine that uses the remote first. A machine whose copy of a trimmed
+worktree is longer keeps it as it is; what it recorded past the cut can
+no longer be referred to on this remote.
+
+--dry-run lists what would be cut, writing nothing on the remote. It
+reads every project's history, so it refuses on a remote this machine
+restricts to some projects. See docs/DESIGN.md, "Trimming tombstones".`,
+		Args: cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if opts.Jobs < 1 {
+				return fmt.Errorf("--jobs must be at least 1")
+			}
+			name, err := a.eng.RemoteName(optName(args))
+			if err != nil {
+				return err
+			}
+			res, err := a.eng.RemoteTrim(cmd.Context(), name, opts)
+			if err != nil {
+				return a.remoteError(err)
+			}
+			if a.json {
+				return a.printJSON(res)
+			}
+			if res.PushPending {
+				fmt.Fprintf(a.stdout, "an interrupted push is waiting: remote trim-tombstones (not --dry-run) settles it first\n")
+			}
+			fmt.Fprintf(a.stdout, "%s at generation %d: %d %s\n", name, res.Read, res.Tombstones, plural(res.Tombstones, "tombstone", "tombstones"))
+			if len(res.Trimmed) == 0 {
+				fmt.Fprintln(a.stdout, "nothing to trim")
+				return nil
+			}
+			cut := "cut"
+			if res.DryRun {
+				cut = "would cut"
+			}
+			for _, t := range res.Trimmed {
+				why := "nothing kept refers into it"
+				if t.Seq > 0 {
+					why = fmt.Sprintf("%s needs sequence %d", t.By, t.Seq)
+				}
+				fmt.Fprintf(a.stdout, "%s %s from %d to %d %s: %s\n", cut, t.Key, t.Was, t.Batches, plural(t.Batches, "batch", "batches"), why)
+			}
+			if res.Gen > 0 {
+				fmt.Fprintf(a.stdout, "wrote generation %d; remote gc reclaims what was cut\n", res.Gen)
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "report what would be cut, writing nothing on the remote")
+	cmd.Flags().IntVar(&opts.Jobs, "jobs", engine.DefaultRemoteJobs, "how many objects to download at once")
 	return cmd
 }
 
