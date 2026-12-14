@@ -172,7 +172,18 @@ type ProjectJoinOptions struct {
 	// view is a dry run's evidence for Remote: the state just read. A
 	// real join reads the remote's cached state under its locks.
 	view *remoteView
+	// auto is set for a join the automatic worker's pull applies: the
+	// caller holds the worker's lock, and the join goes ahead only
+	// where the mappings already consent (planJoin).
+	auto *autoJoin
+	// worker finishes an interrupted join only if the automatic worker
+	// started it (A and B empty): any other refuses.
+	worker bool
 }
+
+// errAutoBusy is JoinProjects' refusal, for a caller finishing the
+// worker's journal, while the worker's lock is held.
+var errAutoBusy = errors.New("the automatic push and pull worker is running: try again when it has finished")
 
 // JoinRemote is a restricted remote's list of projects before and after
 // a join.
@@ -247,6 +258,12 @@ type joinJournal struct {
 	Install json.RawMessage `json:"install,omitempty"`
 	// Remote is the remote whose published join this applies, if one.
 	Remote string `json:"remote,omitempty"`
+	// Worker is set when the automatic worker's pull started the join:
+	// then any command that takes locks finishes it. Continue is the
+	// pull that met the join, queued again under the survivor's new
+	// mapping (Auto) when the mapping is written.
+	Worker   bool         `json:"worker,omitempty"`
+	Continue *AutoRequest `json:"continue,omitempty"`
 }
 
 func (j *joinJournal) result() *ProjectJoin {
@@ -307,21 +324,30 @@ func (e *Engine) JoinProjects(ctx context.Context, opts ProjectJoinOptions) (*Pr
 	e.s.SetJoining(true)
 	defer e.s.SetJoining(false)
 
-	unlockAuto, err := e.s.LockAuto(ctx)
-	if errors.Is(err, store.ErrLockBusy) {
-		return nil, errors.New("the automatic push and pull worker is running: try again when it has finished")
+	if opts.auto == nil {
+		// (The worker's own join holds this lock already.)
+		unlockAuto, err := e.s.LockAuto(ctx)
+		if errors.Is(err, store.ErrLockBusy) {
+			return nil, errAutoBusy
+		}
+		if err != nil {
+			return nil, err
+		}
+		defer unlockAuto()
 	}
-	if err != nil {
-		return nil, err
-	}
-	defer unlockAuto()
 	unlockRemotes, err := e.lockAllRemotes(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer unlockRemotes()
 
-	ex, err := e.s.LockExclusive(ctx, false)
+	// The worker gives up on a busy PairDB before anything is written,
+	// as its transfers do.
+	var wait *AutoConsent
+	if opts.auto != nil {
+		wait = &AutoConsent{GuardWait: opts.auto.guardWait}
+	}
+	ex, err := e.lockExclusive(ctx, wait)
 	if err != nil {
 		return nil, err
 	}
@@ -423,6 +449,8 @@ func (e *Engine) joinHistory(ctx context.Context, ex *store.Locks, opts ProjectJ
 	switch {
 	case j == nil && opts.A == "":
 		return nil, false, ErrNoJoin
+	case opts.worker && !j.Worker:
+		return nil, false, fmt.Errorf("%w: the join of %s into %s", store.ErrJoinPending, j.Dropped, j.Survivor)
 	case j != nil && opts.Remote != "" && j.Remote != opts.Remote:
 		// A pull finishes only the join a pull from its own remote
 		// started, whichever projects it asks for: this journal is
@@ -610,6 +638,11 @@ func (e *Engine) planJoin(ctx context.Context, opts ProjectJoinOptions) (*joinJo
 	if err != nil {
 		return nil, err
 	}
+	if opts.auto != nil {
+		if err := e.autoJoinable(opts, d, s); err != nil {
+			return nil, err
+		}
+	}
 	j := &joinJournal{Op: store.NewID(store.PrefixOp), Dropped: d.ID, Survivor: s.ID, Evidence: evidence, Time: now, Install: install, Remote: opts.Remote}
 	j.Redirect = Redirect{ID: d.ID, Into: s.ID, IdentityKind: d.IdentityKind, Identity: d.Identity, Time: now}
 	repeat := rs[d.ID] != nil
@@ -722,6 +755,12 @@ func (e *Engine) planJoin(ctx context.Context, opts ProjectJoinOptions) (*joinJo
 		return nil, err
 	}
 	switch {
+	case opts.auto != nil && md == nil && ms == nil:
+		return nil, ErrAutoStale // the asking pull's mapping is gone
+	case opts.auto != nil && md == nil && repeat:
+		// The worker joins only two projects that each have a mapping:
+		// one that came back has none, and a person's pull joins it.
+		return nil, autoManual(opts.Remote, d.ID, s.ID, "it came back here without an automatic mapping")
 	case md == nil && ms == nil:
 	case md == nil && repeat:
 		// The survivor's mapping has covered both since the first join.
@@ -738,7 +777,44 @@ func (e *Engine) planJoin(ctx context.Context, opts ProjectJoinOptions) (*joinJo
 		m.ID, m.Project, m.Time, m.Baseline = "am_"+randomHex(8), s.ID, now, nil
 		j.Auto = &m
 	}
+	if a := opts.auto; a != nil {
+		// (Both have a mapping, and they agree: j.Auto is set.) The
+		// pull that met the join follows it, under the new mapping.
+		j.Worker = true
+		j.Continue = &AutoRequest{Mapping: j.Auto.ID, Refs: a.req.Refs, Asked: a.req.Asked, Next: now, Polls: a.req.Polls, Until: a.req.Until}
+	}
 	return j, nil
+}
+
+// autoManual is the refusal of a join the worker doesn't apply by
+// itself and a manual pull does: the transfer is skipped.
+func autoManual(remote, dropped, survivor, why string) error {
+	return fmt.Errorf("%w (%s into %s; %s): run pair-tree remote pull %s to apply it", ErrJoinUnapplied, dropped, survivor, why, remote)
+}
+
+// autoJoinable checks, under a join's locks, what the worker's join
+// needs beyond a person's (opts.auto is set): the pull that asks is
+// still the one its mapping consents to, of one of the two projects,
+// from the remote that published the join. That each of the two has a
+// mapping and that they agree is the join's own rule, checked with the
+// rest: a project that isn't here has none, so the join is refused as
+// a person's would be.
+func (e *Engine) autoJoinable(opts ProjectJoinOptions, d, s *Project) error {
+	a := opts.auto
+	if a.project != d.ID && a.project != s.ID {
+		return autoManual(opts.Remote, d.ID, s.ID, "neither is the project this pull is for")
+	}
+	cur, err := e.AutoMappingOf(a.project)
+	if err != nil {
+		return err
+	}
+	if cur == nil || cur.ID != a.req.Mapping || !cur.Pull || cur.PullAll || cur.Remote != opts.Remote {
+		return ErrAutoStale
+	}
+	if why := e.AutoUsable(cur); why != "" {
+		return fmt.Errorf("%w: %s", ErrAutoStale, why)
+	}
+	return nil
 }
 
 // sameMapping reports whether two projects' mappings agree in
@@ -1146,6 +1222,26 @@ func (e *Engine) joinAuto(ctx context.Context, j *joinJournal) error {
 	}
 	if err := remove(j.Survivor, autoStateFile); err != nil {
 		return err
+	}
+	if j.Continue != nil {
+		// The worker's join: the pull that met it is queued under the
+		// new mapping, due at once. The state goes first: written
+		// without the mapping it is written again, and once the
+		// mapping is there it stands.
+		sp, err := e.autoPath(j.Survivor, autoStateFile)
+		if err != nil {
+			return err
+		}
+		st := &AutoState{Pull: j.Continue, LastPull: &AutoOutcome{
+			Time: j.Time, Outcome: AutoJoined,
+			Message: fmt.Sprintf("joined project %s into %s, as remote %s did; the pull follows", j.Dropped, j.Survivor, j.Remote),
+		}}
+		if err := e.s.WriteJSON(sp, st); err != nil {
+			return err
+		}
+		if err := e.atStep("join-auto-state"); err != nil {
+			return err
+		}
 	}
 	p, err := e.autoPath(j.Survivor, autoMappingFile)
 	if err != nil {

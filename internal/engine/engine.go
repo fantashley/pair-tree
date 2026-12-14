@@ -91,12 +91,12 @@ func isStopped(err error) bool {
 // New returns an engine for s.
 func New(s *store.Store) *Engine {
 	e := &Engine{s: s, Now: time.Now}
-	// Taking locks finishes an automatic pull's journal instead of
-	// refusing (docs/DESIGN.md, "Automatic push and pull"). Not for a
-	// read-only handle, which must write nothing: it refuses as for
-	// any journal.
+	// Taking locks finishes an automatic pull's journal, and a join's
+	// the automatic worker started, instead of refusing
+	// (docs/DESIGN.md, "Automatic push and pull"). Not for a read-only
+	// handle, which must write nothing: it refuses as for any journal.
 	if !s.ReadOnly() {
-		s.SetPullRecovery(e.recoverAutoPull)
+		s.SetPullRecovery(e.recoverAuto)
 	}
 	return e
 }

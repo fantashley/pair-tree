@@ -382,17 +382,26 @@ func (e *Engine) RemotePull(ctx context.Context, name string, opts PullOptions) 
 		if !errors.As(err, &jn) {
 			return res, err
 		}
+		var auto *autoJoin
 		if opts.Auto != nil {
-			// An automatic pull applies no join: skipped.
-			return nil, unappliedAdvice(name, jn.joins)
+			// An automatic pull applies a join only as the worker's
+			// own; otherwise it is skipped.
+			if auto = opts.Auto.join; auto == nil {
+				return nil, unappliedAdvice(name, jn.joins)
+			}
 		}
 		if jn.recovered != "" {
 			recovered = jn.recovered
 		}
-		did, err := e.applyRemoteJoins(ctx, name, jn.joins, opts.DryRun, jn.view)
+		did, err := e.applyRemoteJoins(ctx, name, jn.joins, opts.DryRun, jn.view, auto)
 		joined = append(joined, did...)
 		if err != nil {
 			return nil, err
+		}
+		if auto != nil && len(did) > 0 {
+			// The join queued the pull again, under the mapping it
+			// wrote: this one's consent is gone with the old mapping.
+			return nil, &autoJoined{join: did[0]}
 		}
 		if opts.DryRun {
 			// What the pull would bring in depends on the join: it is
@@ -537,9 +546,11 @@ func (e *Engine) pullFrom(ctx context.Context, name string, c *RemoteConfig, r r
 			return nil, err
 		}
 		if len(js) > 0 {
-			if !opts.DryRun && opts.Auto == nil {
+			if !opts.DryRun && (opts.Auto == nil || opts.Auto.join != nil) {
 				// What was read is saved, so the join's own check reads
-				// it from the cache.
+				// it from the cache. (An automatic pull only where it
+				// may apply the join: its consent was checked under
+				// the remote's lock.)
 				if err := e.upToDate(name, rec, nv, false); err != nil {
 					return nil, err
 				}

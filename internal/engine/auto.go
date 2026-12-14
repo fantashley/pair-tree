@@ -138,6 +138,9 @@ const (
 	AutoOK      = "ok"
 	AutoSkipped = "skipped"
 	AutoFailed  = "failed"
+	// AutoJoined: a pull that applied a join the remote published
+	// instead of pulling; the pull itself is queued again.
+	AutoJoined = "joined"
 )
 
 // AutoOutcome is how a transfer went.
@@ -689,6 +692,32 @@ type AutoConsent struct {
 	// GuardWait bounds the wait for the blob guard held exclusive
 	// (ErrGuardBusy past it).
 	GuardWait time.Duration
+	// join, if set, lets the pull apply a join the remote published,
+	// as the worker's own: see autoJoin.
+	join *autoJoin
+}
+
+// autoJoin is the automatic worker's say for a join its pull applies
+// (docs/DESIGN.md, "Applying a join in an automatic pull"): the
+// project and the request of the pull that met the join, whose mapping
+// must be one of the two the join makes one. The worker holds its own
+// lock.
+type autoJoin struct {
+	project string
+	req     AutoRequest
+	// guardWait bounds the wait for the blob guard before anything is
+	// written.
+	guardWait time.Duration
+}
+
+// autoJoined is what a pull returns, as its error, after it applied a
+// join instead of pulling: the pull is queued again by the join.
+type autoJoined struct {
+	join *ProjectJoin
+}
+
+func (a *autoJoined) Error() string {
+	return fmt.Sprintf("joined project %s into %s, as the remote did; the pull follows", a.join.Dropped, a.join.Survivor)
 }
 
 var (
@@ -718,7 +747,56 @@ func (e *Engine) lockExclusive(ctx context.Context, a *AutoConsent) (*store.Lock
 	return ex, err
 }
 
-// recoverAutoPull is the store's PullRecovery: it finishes an automatic
+// recoverAuto is the store's PullRecovery: it finishes a join's journal
+// the automatic worker started, then an automatic pull's, and refuses
+// for any other journal.
+func (e *Engine) recoverAuto(ctx context.Context) error {
+	if err := e.recoverAutoJoin(ctx); err != nil {
+		return err
+	}
+	return e.recoverAutoPull(ctx)
+}
+
+// autoJoinWait is how long a command waits for a join the worker is
+// applying right now before it refuses.
+var autoJoinWait = 10 * time.Second
+
+// recoverAutoJoin finishes the journal of a join the automatic worker
+// started and didn't finish, replaying its saved plan under the join's
+// own locks. It refuses (ErrJoinPending) for a journal anything else
+// started, and for one whose worker is still running after a wait.
+func (e *Engine) recoverAutoJoin(ctx context.Context) error {
+	deadline := time.Now().Add(autoJoinWait)
+	for {
+		j, err := e.readJoinJournal()
+		if err != nil {
+			// A journal that can't be read refuses as any does.
+			return fmt.Errorf("%w: %v", store.ErrJoinPending, err)
+		}
+		if j == nil {
+			return nil
+		}
+		if !j.Worker {
+			return fmt.Errorf("%w", store.ErrJoinPending)
+		}
+		_, err = e.JoinProjects(ctx, ProjectJoinOptions{worker: true})
+		switch {
+		case err == nil, errors.Is(err, ErrNoJoin):
+			return nil
+		case !errors.Is(err, errAutoBusy):
+			return err
+		case time.Now().After(deadline):
+			return fmt.Errorf("%w: the automatic worker is applying the join of %s into %s that remote %s published; try again when it has finished", store.ErrJoinPending, j.Dropped, j.Survivor, j.Remote)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// recoverAutoPull finishes an automatic
 // pull's journal, holding the journal's remote's lock and the guard
 // exclusive, and refuses (ErrPullPending) for any other journal.
 func (e *Engine) recoverAutoPull(ctx context.Context) error {

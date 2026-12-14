@@ -54,6 +54,18 @@ func (e *Engine) AutoRun(ctx context.Context) error {
 			}
 			unlock, err = e.s.LockAuto(ctx)
 		}
+		if errors.Is(err, store.ErrJoinPending) {
+			// A join's journal refuses every lock, this one included
+			// (the lock is taken, the journal seen, the lock let go).
+			// One a dead worker left is finished here, whenever it is
+			// met: at the first try, or once a worker that was
+			// applying it is gone. One a person started stays, and
+			// this is the refusal.
+			if err := e.recoverAutoJoin(ctx); err != nil {
+				return err
+			}
+			continue
+		}
 		if errors.Is(err, store.ErrLockBusy) {
 			return nil
 		}
@@ -688,6 +700,12 @@ func (e *Engine) autoTransfer(ctx context.Context, project, dir string) error {
 	if isStopped(terr) {
 		return terr
 	}
+	if out == AutoJoined {
+		// The join wrote the survivor's state anew, this pull queued
+		// in it: there is nothing of the old request to record (and
+		// its project may be gone).
+		return nil
+	}
 	if err := e.atStep("auto-record"); err != nil {
 		return err
 	}
@@ -806,8 +824,14 @@ func retryable(err error) bool {
 		return false
 	case errors.As(err, &ref):
 		return ref.onlyBusy()
+	case errors.Is(err, ErrPushIntentHere):
+		// (Wrapped by a join's refusal: a push or a pull settles it.)
+		return true
 	case errors.Is(err, ErrRemoteAhead), errors.Is(err, ErrRemoteChanged), errors.Is(err, ErrForeignIntent),
-		errors.Is(err, ErrNoRemote), errors.Is(err, ErrAutoStale):
+		errors.Is(err, ErrNoRemote), errors.Is(err, ErrAutoStale),
+		errors.Is(err, ErrJoinRefused), errors.Is(err, ErrJoinConflict):
+		// (A join's refusal wants settings changed, and a conflict a
+		// person: no later try passes.)
 		return false
 	}
 	return true
@@ -837,6 +861,11 @@ func (e *Engine) runTransfer(ctx context.Context, m *AutoMapping, req *AutoReque
 	// objects a push refusal named.
 	pull := func(behind []string) (*PullResult, error) {
 		opts := PullOptions{Auto: consent(DirPull)}
+		if dir == DirPull && !m.PullAll {
+			// A fetch's pull of one project applies a join the remote
+			// published, where the mappings consent.
+			opts.Auto.join = &autoJoin{project: m.Project, req: *req, guardWait: autoGuardWait}
+		}
 		if !m.PullAll {
 			opts.Select = PushSelection{Projects: []string{m.Project}}
 			opts.Allow = []string{m.Project}
@@ -857,6 +886,10 @@ func (e *Engine) runTransfer(ctx context.Context, m *AutoMapping, req *AutoReque
 		res, err := pull(nil)
 		if res != nil {
 			held = res.Held
+		}
+		var joined *autoJoined
+		if errors.As(err, &joined) {
+			return AutoJoined, 0, held, nil, nil
 		}
 		if err != nil {
 			return classifyOutcome(err), 0, held, nil, err
@@ -905,9 +938,11 @@ func classifyOutcome(err error) string {
 	var ref *RemoteRefusal
 	switch {
 	case errors.Is(err, ErrGuardBusy), errors.Is(err, ErrPushIntentPending), errors.Is(err, store.ErrPullPending),
-		errors.Is(err, ErrGCBusy), errors.Is(err, ErrJoinUnapplied):
-		// (A join of the remote's not applied here: a manual pull
-		// applies it; automatic transfers never do.)
+		errors.Is(err, ErrGCBusy), errors.Is(err, ErrJoinUnapplied), errors.Is(err, ErrPushIntentHere):
+		// (A join of the remote's not applied here, which the worker
+		// doesn't apply by itself: a manual pull does. A join it would
+		// apply but for a remote's unfinished push: a push or a pull
+		// settles that.)
 		return AutoSkipped
 	case errors.As(err, &ref) && ref.onlyBusy():
 		return AutoSkipped

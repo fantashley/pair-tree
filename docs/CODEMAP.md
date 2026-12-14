@@ -1023,6 +1023,39 @@ publish-join NAME DROPPED SURVIVOR [DROPPED SURVIVOR]… [--dry-run]
   anything is published (a project that came back included), a second
   pair that needs a pull first, each step of a later pair interrupted,
   its state reported, and finished by the same run again, a chain), `TestRemotePublishJoinsCLI`.
+* **A join the worker applies** (#121; DESIGN.md, "Applying a join in
+  an automatic pull"). `runTransfer` gives a fetch's pull of one
+  project `AutoConsent.join` (`autoJoin{project, req, guardWait}`);
+  `pullFrom` then saves what it read before returning `*joinsNeeded`,
+  and `RemotePull` calls `applyRemoteJoins(…, auto)`, which applies one
+  join (`ProjectJoinOptions.auto`) and stops; the pull returns
+  `*autoJoined` as its error, `runTransfer` the outcome `AutoJoined`,
+  and `autoTransfer` records nothing (**the join wrote the survivor's
+  state; the request's project may be gone**). With `auto`,
+  `JoinProjects` doesn't take `LockAuto`, bounds its first wait for the
+  guard, and `planJoin` adds `autoJoinable` (the pull's project is one
+  of the two; its mapping is the request's, pulls, isn't `PullAll`,
+  names this remote, `AutoUsable`: else `ErrAutoStale`) and reads the
+  mapping rule strictly (both nil: stale; a project that came back:
+  `autoManual`, wrapping `ErrJoinUnapplied`). The journal gets `Worker`
+  and `Continue *AutoRequest`; `joinAuto` writes the survivor's state
+  (`Pull: Continue`, `LastPull` `AutoJoined`) **before** the mapping
+  (step `join-auto-state`). `classifyOutcome` skips
+  `ErrPushIntentHere`; `retryable` is false for `ErrJoinRefused` and
+  `ErrJoinConflict` (failed, request dropped). Recovery:
+  `e.recoverAuto` is the store's `PullRecovery` now (`recoverAutoJoin`,
+  then `recoverAutoPull`), and `store.Lock`, `LockExclusive` and
+  `LockGCExclusive` call it for `ErrJoinPending` too
+  (`journalPending`); `recoverAutoJoin` finishes only a `Worker`
+  journal (`ProjectJoinOptions.worker`), waits `autoJoinWait` while the
+  worker's lock is held (`errAutoBusy`), and `AutoRun` calls it
+  whenever `LockAuto` returns `ErrJoinPending`, then takes the lock
+  again. `applyRemoteJoins` with `auto` passes over joins of two other
+  projects (`others`; nothing else to apply: `autoManual`). Tests: `remote_join_auto_test.go` (`publishedScene`,
+  `askPull`, `checkAutoJoined`; both projects' pulls, a chain, every
+  refusal and skip, every step interrupted and finished by the next
+  worker or by a lock, a worker still running, a person's journal left
+  alone).
 
 jj checkouts (#18), `internal/engine/jj.go`; `internal/jjx`:
 

@@ -1025,9 +1025,11 @@ next `remote pull` joins the two projects the same way before it brings
 anything in (refusing where `project join` would, and saying what to
 change), a machine pulling for the first time gets one project, and
 `remote gc` removes the old project's commit alias objects. Nothing
-else publishes a join: not a push, and not automatic push and pull,
-which skip a project with a join waiting until a manual pull has
-applied it. `remote status` lists the remote's joins and the joins made
+else publishes a join: not a push, and not automatic push and pull.
+An automatic pull applies a published join by itself only where both
+projects have the same automatic mapping to that remote, with pull on,
+and then pulls; otherwise it skips the project until a manual pull has
+applied the join, or fails saying which setting to change. `remote status` lists the remote's joins and the joins made
 here that it doesn't hold. The first join published to a remote makes
 older versions of pair-tree refuse it, so upgrade every machine that
 uses the remote first.

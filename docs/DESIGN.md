@@ -462,7 +462,9 @@ advice, as for an interrupted pull). The journal is removed last, after
 the dropped folder.
 
 **Locks.** A join takes the automatic worker's lock without waiting (a
-running worker refuses the join: try again), the lock of every remote
+running worker refuses the join: try again; the worker's own join,
+[Publishing a join](#publishing-a-join), holds it already), the lock
+of every remote
 (by name), then the blob guard exclusive, under which no lock set is
 held anywhere: it plans, writes the journal and does steps 1 to 6.
 Every write of a remote's list (`remote add --only-project`, `remote
@@ -5611,6 +5613,12 @@ below), then repeats until there is nothing to do:
   pull --fork`, `--ours`/`--theirs`, `remote push --project=ID` or
   `remote pull --project=ID` for the crossing project, `remote pull`).
   The next push or fetch asks again.
+* `joined`: a fetch's pull applied a project join the remote published
+  instead of pulling ([Publishing a join](#publishing-a-join), Applying
+  a join in an automatic pull). The join queued the pull again under
+  the mapping it wrote, due at once: the next outcome is that pull's.
+  A join the worker may not apply is `skipped` or `failed` as that
+  section says.
 
 A failure is never an exit code. Each new `failed` (or a `skipped` still
 pending after an hour) is reported once as a warning by the next
@@ -7002,10 +7010,11 @@ only where the pull may write:
   (repeat the join first: `project join DROPPED SURVIVOR`). `remote
   delete`, `remote gc` and `remote compact` name and read no project,
   and go on.
-* **Automatic transfers** never apply a join and never publish one. A
-  transfer with a relevant unapplied join is skipped, with the manual
-  pull as its remedy, reported once like any skipped transfer; other
-  projects' mappings go on.
+* **Automatic transfers** never publish a join, and apply one only
+  where the mappings already consent (Applying a join in an automatic
+  pull, below). Any other transfer with a relevant unapplied join is
+  skipped, with the manual pull as its remedy, reported once like any
+  skipped transfer; other projects' mappings go on.
 * **A fresh machine**, whose pull is whole, applies every join before
   it plans: it gets S's project, the redirect for D, and then S's
   worktrees and its alias log with the history of both. One project.
@@ -7017,6 +7026,75 @@ anything else; a pull from another remote refuses, naming that remote)
 local join and a pull to
 run again; a pull's own journal is finished before either. Until then
 the join's journal stops every other command, as any join's does.
+
+**Applying a join in an automatic pull.** An [automatic
+pull](#automatic-push-and-pull) applies a relevant join itself where
+the person's consent to make one history of the two is already on
+record, as two mappings that say the same:
+
+* The pull is a fetch's, of one project: not a mapping that pulls
+  everything (`--pull-all`: it would apply joins of projects nobody
+  mapped), and not the pull a refused push runs to catch up.
+* The join is applicable (Chains and conflicts, above), and the pull's
+  project is one of its two. A relevant join of two other projects
+  (the pull reached it through a worktree the remote moved) is passed
+  over, for the pull of one of those to apply.
+* Every refusal of the local join stands, and its mapping rule is read
+  strictly: **both** projects have an automatic mapping, the two agree
+  (rule 7 of "Joining two projects"), they name this remote, and pull
+  is on. A project that isn't here has no mapping, so a join that
+  would only write a redirect, or make the survivor's project from the
+  remote's document, gets no exception; neither does a project that
+  came back without one.
+* The pull's own request is still good: its project's mapping is the
+  one the request was made under and still usable (the remote is what
+  the mapping was set up for).
+
+All of it is checked under the join's locks, before the journal is
+written, with the remote's state as the pull just saved it. The worker
+holds its own lock, so the join doesn't take it; it takes every
+remote's lock and the blob guard as any join does, giving up on a busy
+guard as its transfers do (skipped).
+
+What it can't apply ends as the reason says:
+
+* **skipped**, retried later and reported after an hour, where a manual
+  command or just time settles it: a mapping that pulls everything, a
+  dropped project that came back, a busy PairDB, a remote with an
+  unfinished push;
+* **failed**, the request dropped and reported once with the reason,
+  where a setting must change first or the two machines contradict
+  each other, so that neither a later try nor a manual pull alone would
+  pass: one mapping only, two that differ, a remote's list holding one
+  of the two, a conflict.
+
+One join is applied per pull, and the pull itself doesn't go on: its
+consent was the old mapping's, which the join replaces (rule 7 writes
+the survivor's mapping anew, under a new ID, and drops the queued
+requests and cursors of both, pushes included). Dropping the request
+would lose the fetch that met the join, since the new mapping's
+baseline is the repository as it is now. So the journal of a worker's
+join carries the pull (`continue`: its refs, when it was asked, its
+polling window), and rule 7, after removing both states, writes the
+survivor's state with that one request under the new mapping's ID,
+due at once, and the join as the last pull's outcome (`joined`); the
+state first, then the mapping, so a step repeated after a crash writes
+both again or neither. The worker's next pass pulls under the new
+mapping, and reports that pull's outcome. A second join into the same
+project is applied by that pull, the same way.
+
+A worker's journal is marked (`worker`), and unlike a person's it is
+finished without one: nobody watches the worker, and a join's journal
+stops every command, the ones that start the worker included. It is
+finished by the next worker before anything else; by any command that
+takes a lock set or the blob guard alone while holding nothing (a
+sync, a hook, gc), as an automatic pull's journal is; and, as any
+join's, by `pair-tree project join` or a manual pull from its remote.
+Each replays the saved plan under the join's locks and decides nothing
+again. A command that meets the journal while the worker is still
+applying it waits ten seconds for it, then refuses. An unmarked journal
+is left to the person, by the worker too. A read-only command finishes
+nothing.
 
 **Other machines that joined already** find the join applied, pull the
 worktrees' `project` as a field both sides changed alike, and take the
@@ -7047,7 +7125,7 @@ applied here, and this machine's redirects the remote doesn't hold,
 for projects it holds something of (the dropped project's document or
 the survivor's).
 
-Later work: applying a join in an automatic pull (#121); previewing the pull that follows an unapplied
+Later work: previewing the pull that follows an unapplied
 join (#122); forgetting the retirements of the dropped project's alias
 batches at a compaction (#123).
 
@@ -7500,8 +7578,8 @@ forgetting the retirements of blobs (a location for every reachable blob
 in the state), replacing the generations before a fence with stubs (a
 compare-and-replace storage operation), and running remote gc and
 compaction automatically (its own consent per machine and remote, off by
-default); publishing several joins in one run, publishing and applying
-joins automatically, previewing a pull over a join not applied yet, and
+default); publishing joins automatically, previewing a pull over a
+join not applied yet, and
 forgetting the retirements of a joined project's alias batches; and live
 collaboration, which needs notifications that a generation chain alone
 doesn't give.

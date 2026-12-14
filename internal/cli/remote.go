@@ -722,7 +722,9 @@ would write under either: the dropped project's worktrees and commit
 aliases move to the survivor, and the pull then goes on. It refuses
 where project join would (a remote limited to one of the two, automatic
 push and pull set up for one only), saying what to change. --dry-run
-shows that join and stops.
+shows that join and stops. An automatic pull does the same by itself
+only where both projects have the same automatic mapping to this
+remote, with pull on.
 
 An interrupted manual pull, or apply, blocks every other command until a
 pull from the same remote finishes it: a pull from another remote

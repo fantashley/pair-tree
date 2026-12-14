@@ -208,12 +208,13 @@ func (s *Store) lockPath(k LockKey) (string, error) {
 // first in the order, and a process holding it doesn't lock it again.
 func (s *Store) Lock(ctx context.Context, keys ...LockKey) (*Locks, error) {
 	held, err := s.lock(ctx, keys)
-	if err == nil || !errors.Is(err, ErrPullPending) {
+	if err == nil || !journalPending(err) {
 		return held, err
 	}
 	if fn := s.mayRecover(); fn != nil {
-		// Nothing else is held: finish an automatic pull's journal, then
-		// take the locks again (see PullRecovery).
+		// Nothing else is held: finish an automatic pull's journal, or
+		// a join's the automatic worker started, then take the locks
+		// again (see PullRecovery).
 		if rerr := fn(ctx); rerr != nil {
 			return nil, rerr
 		}
@@ -222,9 +223,15 @@ func (s *Store) Lock(ctx context.Context, keys ...LockKey) (*Locks, error) {
 	return held, err
 }
 
-// mayRecover returns the PullRecovery that may finish a pull's journal
-// met while taking locks: the one set, if this handle holds no lock;
-// else nil.
+// journalPending reports whether err is the refusal of a pull's or a
+// join's journal.
+func journalPending(err error) bool {
+	return errors.Is(err, ErrPullPending) || errors.Is(err, ErrJoinPending)
+}
+
+// mayRecover returns the PullRecovery that may finish a journal met
+// while taking locks: the one set, if this handle holds no lock; else
+// nil.
 func (s *Store) mayRecover() PullRecovery {
 	fn := s.recovery.Load()
 	if fn == nil || s.outside.Load() > 0 {
@@ -500,7 +507,7 @@ func unlockClose(f *os.File) error {
 // pull that finishes it). It must be taken holding no other lock.
 func (s *Store) LockExclusive(ctx context.Context, recovering bool) (*Locks, error) {
 	held, err := s.lockExclusive(ctx, recovering)
-	if err == nil || recovering || !errors.Is(err, ErrPullPending) {
+	if err == nil || recovering || !journalPending(err) {
 		return held, err
 	}
 	if fn := s.mayRecover(); fn != nil {
@@ -724,11 +731,12 @@ func (g *GCLock) Release() error {
 // and it must hold no other lock.
 func (s *Store) LockGCExclusive(ctx context.Context) (*GCLock, error) {
 	l, err := s.lockGCExclusive(ctx)
-	if err == nil || !errors.Is(err, ErrPullPending) {
+	if err == nil || !journalPending(err) {
 		return l, err
 	}
-	// An automatic pull's journal is finished here too (see
-	// PullRecovery); any other still refuses.
+	// An automatic pull's journal, and a join's the automatic worker
+	// started, are finished here too (see PullRecovery); any other
+	// still refuses.
 	if fn := s.mayRecover(); fn != nil {
 		if rerr := fn(ctx); rerr != nil {
 			return nil, rerr

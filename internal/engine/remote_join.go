@@ -401,7 +401,10 @@ func unappliedAdvice(name string, js []RemoteJoin) error {
 // (whose state the view cache holds), in an order that lets chains
 // resolve, until nothing changes. With dry it plans the first and
 // stops. What is left unapplied and not applicable is a conflict.
-func (e *Engine) applyRemoteJoins(ctx context.Context, name string, js []RemoteJoin, dry bool, view *remoteView) ([]*ProjectJoin, error) {
+//
+// With auto (the automatic worker's pull) it applies one join, as the
+// worker's own, and stops.
+func (e *Engine) applyRemoteJoins(ctx context.Context, name string, js []RemoteJoin, dry bool, view *remoteView, auto *autoJoin) ([]*ProjectJoin, error) {
 	var out []*ProjectJoin
 	left := slices.Clone(js)
 	for len(left) > 0 {
@@ -418,12 +421,20 @@ func (e *Engine) applyRemoteJoins(ctx context.Context, name string, js []RemoteJ
 			return nil, err
 		}
 		var waiting []RemoteJoin
+		var others []RemoteJoin
 		progress := false
 		for _, j := range left {
 			target := rs.resolve(j.Into)
 			switch {
 			case rs[j.Dropped] != nil && rs.resolve(j.Dropped) == target && !here[j.Dropped]:
 				continue // applied meanwhile (an earlier join took it along)
+			case auto != nil && j.Dropped != auto.project && target != auto.project:
+				// The worker applies only a join of its pull's own
+				// project: another one (the pull reached it through a
+				// worktree the remote moved) is passed over, so it
+				// doesn't stand in the way of one it may apply.
+				others = append(others, j)
+				continue
 			case target == j.Dropped,
 				rs[j.Dropped] != nil && rs.resolve(j.Dropped) != target:
 				// The reverse join here, or a redirect elsewhere: it
@@ -437,7 +448,7 @@ func (e *Engine) applyRemoteJoins(ctx context.Context, name string, js []RemoteJ
 				waiting = append(waiting, j)
 				continue
 			}
-			jo := ProjectJoinOptions{A: j.Dropped, B: target, Remote: name, DryRun: dry}
+			jo := ProjectJoinOptions{A: j.Dropped, B: target, Remote: name, DryRun: dry, auto: auto}
 			if dry {
 				jo.view = view
 			}
@@ -446,7 +457,7 @@ func (e *Engine) applyRemoteJoins(ctx context.Context, name string, js []RemoteJ
 				return out, fmt.Errorf("applying remote %s's join of %s into %s here: %w", name, j.Dropped, j.Into, err)
 			}
 			out = append(out, res)
-			if dry {
+			if dry || auto != nil {
 				return out, nil
 			}
 			progress = true
@@ -461,6 +472,11 @@ func (e *Engine) applyRemoteJoins(ctx context.Context, name string, js []RemoteJ
 				parts = append(parts, fmt.Sprintf("the remote joined %s into %s, this machine %s", j.Dropped, j.Into, local))
 			}
 			return out, fmt.Errorf("%w: %s (pair-tree project list shows the redirects here)", ErrJoinConflict, strings.Join(parts, "; "))
+		}
+		if !progress && len(others) > 0 {
+			// Nothing of the pull's own project to apply, and what is
+			// left isn't the worker's to apply.
+			return out, autoManual(name, others[0].Dropped, others[0].Into, "neither is the project this automatic pull is for")
 		}
 		left = waiting
 	}

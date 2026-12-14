@@ -79,11 +79,13 @@ func (s *Store) writable() error {
 }
 
 // PullRecovery is called when taking a lock set or the blob guard alone
-// meets a pull's journal while the handle holds no other lock. It
-// returns nil if it finished the journal, so the locks are taken again;
-// an error (wrapping ErrPullPending for a journal it leaves) is the
-// refusal. The engine sets it to finish automatic pulls: see
-// docs/DESIGN.md, "Automatic push and pull".
+// meets a pull's journal, or a project join's, while the handle holds
+// no other lock. It returns nil if it finished the journal, so the
+// locks are taken again; an error (wrapping ErrPullPending or
+// ErrJoinPending for a journal it leaves) is the refusal. The engine
+// sets it to finish automatic pulls, and the joins the automatic worker
+// started: see docs/DESIGN.md, "Automatic push and pull" and
+// "Publishing a join".
 type PullRecovery func(ctx context.Context) error
 
 // SetPullRecovery sets the handle's PullRecovery (nil: none). Several

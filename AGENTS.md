@@ -110,8 +110,9 @@ one repository are joined on one machine (`project join`, #106, done;
 it contacts no remote), and a join is published to a remote as a
 format-5 generation that every machine's manual pull applies, so a
 fresh pull yields one project (`remote publish-join NAME DROPPED
-SURVIVOR`, #117, done; several pairs per run done, automatic
-application #121, previewing the pull after an unapplied join #122, forgetting
+SURVIVOR`, #117, done; several pairs per run, and an automatic pull
+applying a join where both projects have the same mapping, #121, done;
+previewing the pull after an unapplied join #122, forgetting
 the dropped alias batches' retirements #123). **Never run `remote
 delete`, `remote gc`, `remote compact` or `remote publish-join` against
 the lead's real remotes** (the first compaction of a remote makes every
