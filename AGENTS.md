@@ -103,8 +103,10 @@ worktrees kept as frozen tombstones (`remote delete --tombstone`, #110,
 done; trimming a tombstone's log #118, `--apply-deletes` making local
 tombstones #119, placing a deleted parent's forks on a restricted
 remote #120), and a remote's generations are
-compacted behind a checkpoint (`remote compact`, #109, done; running gc
-and compaction automatically #115, forgetting blob retirements and
+compacted behind a checkpoint (`remote compact`, #109, done; gc and
+compaction run by the automatic worker where turned on per remote name
+and machine, `remote maintain NAME --gc --compact`, #115, done; off by
+default, never a remote's first compaction; forgetting blob retirements and
 replacing the generations before a fence #116), and two projects of
 one repository are joined on one machine (`project join`, #106, done;
 it contacts no remote), and a join is published to a remote as a
@@ -115,7 +117,8 @@ applying a join where both projects have the same mapping, #121, done;
 previewing the pull after an unapplied join #122, forgetting
 the dropped alias batches' retirements #123). **Never run `remote
 delete`, `remote gc`, `remote compact` or `remote publish-join` against
-the lead's real remotes** (the first compaction of a remote makes every
+the lead's real remotes, and never turn `remote maintain` on in the
+default `$PAIRTREE_HOME`** (the first compaction of a remote makes every
 older binary refuse it, and so do the first `--tombstone` delete and
 the first published join). The rest are
 follow-up issues: other backends #84,

@@ -77,22 +77,36 @@ func (e *Engine) AutoRun(ctx context.Context) error {
 			unlock()
 			return err
 		}
+		worked := false
 		for {
 			did, err := e.autoPass(ctx)
 			if err != nil {
 				unlock()
 				return err
 			}
+			if did {
+				worked = true
+				continue
+			}
+			// No transfer is due: one maintenance operation, if one
+			// is, then the transfers are looked at again.
+			if did, err = e.maintainPass(ctx); err != nil {
+				unlock()
+				return err
+			}
 			if !did {
 				break
 			}
+			worked = true
 		}
 		if err := unlock(); err != nil {
 			return err
 		}
 		// Work a dispatch added while this worker was on its way out,
-		// seeing its lock held, is done by taking the lock again.
-		if due, err := e.autoDue(); err != nil || !due {
+		// seeing its lock held, is done by taking the lock again. (A
+		// turn that found nothing it could do ends the worker, whatever
+		// still looks due.)
+		if due, err := e.autoDue(); err != nil || !due || !worked {
 			return err
 		}
 	}
@@ -135,7 +149,8 @@ func (e *Engine) autoDue() (bool, error) {
 			return true, nil
 		}
 	}
-	return false, nil
+	ops, err := e.maintainDue(now)
+	return len(ops) > 0, err
 }
 
 // autoPass does the work due now, and reports whether it did any.

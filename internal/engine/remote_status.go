@@ -89,6 +89,10 @@ type RemoteStatusResult struct {
 	// (docs/DESIGN.md, "Publishing a join").
 	Joins       []RemoteJoin `json:"joins,omitempty"`
 	Unpublished []RemoteJoin `json:"unpublished,omitempty"`
+	// Maintenance is the remote's automatic maintenance on this
+	// machine, if it has a setting (docs/DESIGN.md, "Automatic
+	// maintenance").
+	Maintenance *MaintenanceStatus `json:"maintenance,omitempty"`
 }
 
 // Counts returns how many objects are in each state other than in sync.
@@ -283,6 +287,9 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 		if j := view.Joined[id]; (j == nil || db.joined.resolve(j.Into) != into) && (hasD || hasS) {
 			res.Unpublished = append(res.Unpublished, RemoteJoin{Dropped: id, Into: into})
 		}
+	}
+	if res.Maintenance, err = e.RemoteMaintenanceStatus(name); err != nil {
+		return nil, err
 	}
 	return res, nil
 }

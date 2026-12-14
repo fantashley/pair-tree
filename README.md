@@ -1138,6 +1138,26 @@ later compactions remove everything between the fence and the newest
 checkpoint. Compaction also forgets what gc recorded about the keys of
 deleted threads and worktrees once it is older than `--grace`.
 
+**Maintaining a remote automatically.** `remote maintain` has the
+worker that does automatic push and pull run gc, compaction or both on
+a remote, every seven days unless `--every` says otherwise:
+
+```console
+$ pair-tree remote maintain shared --gc --compact
+$ pair-tree remote maintain shared          # the setting and its last runs
+$ pair-tree remote maintain shared --off
+```
+
+It is off until you turn it on, for each remote name on each machine,
+and is refused for a remote the machine restricts to some projects. The
+worker starts at a sync, a watch or an agent's hook, and maintains only
+when no push or pull is due. It never finishes an interrupted push or
+pull (a manual one does), keeps a grace of at least 24 hours, and never
+makes a remote's first compaction: run `remote compact` once yourself,
+after updating every machine. A failure is a warning at the next sync,
+once. On Google Cloud Storage, turn it on for the remote name whose
+credentials may delete objects.
+
 **Divergence is never merged silently.** If both machines record in the
 same thread or worktree between a push and a pull, their logs diverge:
 pull refuses, naming them, and changes nothing; each machine keeps its

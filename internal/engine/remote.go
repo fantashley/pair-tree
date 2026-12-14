@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -178,6 +179,13 @@ type RemoteConfig struct {
 	// takes and gives (docs/DESIGN.md, "Restricted remotes"); never
 	// empty. Unset, it is unrestricted.
 	Projects []string `json:"projects,omitempty"`
+	// ConfigID names this configuration for the remote's automatic
+	// maintenance setting, which is good for one ID only
+	// (docs/DESIGN.md, "Automatic maintenance"): RemoteMaintain gives
+	// it, and saveRemote clears it whenever what the setting relies on
+	// changes, so changing that back restores nothing. A version
+	// without it drops it at any write, to the same effect.
+	ConfigID string `json:"config_id,omitempty"`
 	// lost is set for a remote stored as gcs2 whose settings an older
 	// version dropped: it isn't opened until they are set again.
 	lost bool
@@ -790,11 +798,23 @@ func (e *Engine) saveRemote(c *RemoteConfig) error {
 	if err != nil {
 		return err
 	}
+	if c.ConfigID != "" {
+		if old, err := e.remoteRaw(c.Name); err != nil || maintainPins(old) != maintainPins(c) {
+			c.ConfigID = ""
+		}
+	}
 	disk := *c
 	if disk.Kind == RemoteKindGCS && (disk.hasGCSSettings() || disk.lost) {
 		disk.Kind = remoteKindGCS2
 	}
 	return e.s.WriteJSON(p, &disk)
+}
+
+// maintainPins is what a maintenance setting relies on in a remote's
+// configuration: where it is, and that it isn't restricted. Not its
+// credentials.
+func maintainPins(c *RemoteConfig) string {
+	return strings.Join([]string{c.Kind, c.Location(), c.Endpoint, c.UserProject, strconv.FormatBool(len(c.Projects) > 0)}, "\x00")
 }
 
 // ErrGCSSettingsLost is returned for a GCS remote whose endpoint and

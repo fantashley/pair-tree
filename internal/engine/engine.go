@@ -5,6 +5,7 @@ package engine
 
 import (
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/fantashley/pair-tree/internal/ghx"
@@ -21,6 +22,9 @@ type Engine struct {
 	s *store.Store
 	// Now returns the current time. Tests may replace it.
 	Now func() time.Time
+	// maintainSaid holds the maintenance warnings this process gave
+	// that nothing on disk can mark as given.
+	maintainSaid sync.Map
 	// ProcessAlive reports whether a session lease's process is running;
 	// nil means proc.Alive. Tests may replace it.
 	ProcessAlive func(proc.Process) (bool, error)

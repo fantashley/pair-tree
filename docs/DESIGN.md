@@ -7241,8 +7241,10 @@ retirements of deleted objects' keys, go with `remote compact`
 whose worktrees kept history refers to is deleted with `remote delete
 --tombstone` ([Remote tombstones](#remote-tombstones)), which keeps
 those worktrees' history; trimming it to what is referred to (issue
-#118), running gc and compaction automatically (issue #115) and forgetting the
-retirements of blobs (issue #116) are left to later work.
+#118) and forgetting the retirements of blobs (issue #116) are left to
+later work. The worker of automatic push and pull runs gc and compaction
+where a person turned that on ([Automatic
+maintenance](#automatic-maintenance)).
 
 **Backends.** Deleting needs the storage interface's `Delete`; on GCS
 the principal needs `storage.objects.delete` (`roles/storage.objectAdmin`
@@ -7478,6 +7480,106 @@ retirements it would forget and the objects it would delete.
 **Backends.** Compaction needs `Delete`, as gc does (on GCS,
 `storage.objects.delete`).
 
+### Automatic maintenance
+
+`pair-tree remote maintain NAME [--gc] [--compact] [--every DUR]
+[--grace DUR]` lets the worker of [automatic push and
+pull](#automatic-push-and-pull) run `remote gc`, `remote compact` or
+both on one remote name of this machine; `--off` takes it back, and no
+flags show the setting and its last runs. It is off until turned on,
+for each remote name: a project's `remote auto` says a project's
+history may travel, not that a machine may delete objects of a remote
+other projects and machines use.
+
+**The setting** is `remotes/<name>/maintain.json`: an ID, new at every
+write, the operations, the interval (`--every`, 7 days unless given, at
+least 24 hours), the grace (`--grace`, 24 hours, also the least: a
+shorter grace is a person's decision, made by running the command), and
+what the remote was when it was written (its kind, location, endpoint
+and billing project; not its credentials, which a second remote name
+exists to vary). A setting whose remote no longer matches does nothing
+and says so, until it is turned on again; so does one whose remote was
+since [restricted](#restricted-remotes). Changing the remote back
+restores nothing: turning maintenance on gives the remote's
+configuration an ID (`config_id` in `remote.json`), which the setting
+holds, and every write of the configuration that changes one of those
+things, or whether it is restricted, clears it (a version of Pairtree
+that doesn't know the ID drops it at any write). Turning it on is refused for a
+restricted remote, for compaction as well as gc: a machine that sees
+part of a remote doesn't maintain it unasked. Writing a setting removes
+the state of the one before, so its operations are due at once. It
+contacts no remote.
+
+**When it runs.** `remotes/<name>/maintain-state.json` holds, for each
+operation, the time of its next attempt and its last outcome, under the
+setting's ID (a state under another ID is nobody's). An operation with
+no state, or whose time has come, is due. Every dispatch (a sync, a
+watch, a hook: whatever project it is for) starts the worker when
+something is due, reading only local files, and at most once in ten
+minutes for a remote (the start is written in the state first, and
+cleared by the run that records an outcome, so a recorded next attempt
+is when it is tried): a worker that cannot run, or dies before it
+records, leaves the operation due, and a watch dispatches at every
+tick. A state that can't be
+written starts nothing and is a warning, once a process; the worker
+writes the state before it runs an operation too, and passes over a
+remote whose state it can't write, so that one doesn't hold up the
+others. The worker does every
+transfer that is due first; with none left it runs **one** due
+operation (remotes by name, gc before compaction), then looks at the
+transfers again. Its lock, which one worker holds, is the claim: there
+is no claimed mark to go stale. After the run it writes the outcome and
+the next attempt together, under the state lock, if the setting still
+has the ID it started under.
+
+**What a run may do.** An automatic gc or compaction is the manual one
+with these differences:
+
+* It waits at most 30 seconds for the remote name's lock (*skipped*,
+  tried again with the worker's backoff, from a minute up, never past
+  the interval).
+* Under that lock, before the remote is opened, the setting is read
+  again: another ID, or a remote it no longer fits, and nothing runs or
+  is recorded.
+* An interrupted push's intent is left for a manual push or pull to
+  settle, and so is a pull's journal: finishing them is decided by
+  whoever was interrupted (*skipped*, tried again with backoff, and
+  said once, as a warning). While a join's journal waits, nothing is
+  started for maintenance, unless the journal is one a worker left:
+  then the worker is started, at most once in ten minutes, and finishes
+  it as any worker does.
+* A compaction of a remote without a fence is not made (*skipped*,
+  looked at again an interval later): the first compaction makes older
+  versions refuse the remote, which a person decides by running `remote
+  compact` once. The fence is read from the chain the compaction just
+  replayed and checked, not from a cached view; a compaction generation
+  whose checkpoint was never written is a fence, and is finished.
+* A failure that waits for a person (the remote's history doesn't match
+  what this machine read, a restricted remote) is tried again an
+  interval later; any other failure with backoff.
+
+An automatic gc's first retiring generation is format 2, as a manual
+one's is: turning `--gc` on says that every machine using the remote
+must read it.
+
+**Interruption.** A worker that dies before the run leaves the
+operation due. One that dies inside gc or compaction leaves what the
+manual command would ([Remote garbage
+collection](#remote-garbage-collection), [Compacting the
+generations](#compacting-the-generations)): both are finished by
+running again. One that dies before recording leaves the operation due,
+and the next run finds nothing, or little, to do.
+
+**Reporting.** `remote maintain NAME` and `remote status NAME` show the
+setting, why it does nothing if it doesn't, and each operation's last
+outcome and next attempt. A failure, or an outcome that waits for a
+person, is a warning at the next sync, once; the same outcome found
+again an interval later isn't said again. `remote auto` stays a
+project's.
+
+On GCS both operations need `storage.objects.delete`: maintenance is
+turned on for the remote name whose credentials have it.
+
 ### Garbage collection and remotes
 
 Pulled history is ordinary history: gc's roots are unchanged, and gc
@@ -7546,6 +7648,11 @@ pair-tree remote compact [NAME] [--grace DUR] [--dry-run] [--jobs N]
                                    state and removes the generations
                                    behind it (Compacting the
                                    generations)
+pair-tree remote maintain NAME [--gc] [--compact] [--every DUR] [--grace DUR]
+                       | --off     the remote's gc and compaction run by
+                                   the automatic worker (Automatic
+                                   maintenance); with no switch, prints
+                                   the setting and its last runs
 pair-tree remote auto [NAME] [--project[=REF]] [--git-remote R]... [--push] [--pull] [--pull-all]
                        | --off     a project's automatic push and pull
                                    (Automatic push and pull); with no

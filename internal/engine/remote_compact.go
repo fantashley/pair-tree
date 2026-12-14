@@ -475,6 +475,9 @@ type RemoteCompactOptions struct {
 	Grace  time.Duration
 	DryRun bool
 	Jobs   int
+	// auto is set for the automatic worker's run, which makes no
+	// remote's first compaction (ErrNoFence).
+	auto *maintainRun
 }
 
 // RemoteCompactResult is what RemoteCompact did, or with DryRun would
@@ -510,7 +513,7 @@ func (e *Engine) RemoteCompact(ctx context.Context, name string, opts RemoteComp
 	if opts.Grace < 0 {
 		return nil, errors.New("the grace can't be negative")
 	}
-	r, rec, unlock, pending, err := e.remoteMaintenance(ctx, name, opts.DryRun, opts.Jobs, true)
+	r, rec, unlock, pending, err := e.remoteMaintenance(ctx, name, opts.DryRun, opts.Jobs, true, opts.auto)
 	if err != nil {
 		return nil, err
 	}
@@ -626,6 +629,13 @@ func (e *Engine) remoteCompact(ctx context.Context, name string, r remote.Remote
 		return nil, false, err
 	}
 	view := rp.view
+	if opts.auto != nil && view.Fence == 0 {
+		// The chain as just read and checked holds no compaction
+		// generation: the first is a person's to make. (One whose
+		// checkpoint was never written is a fence all the same, and
+		// is finished below.)
+		return nil, false, ErrNoFence
+	}
 	res := &RemoteCompactResult{Remote: name, Read: view.Gen, DryRun: opts.DryRun, Checkpoint: rp.newest, Fence: view.Fence}
 	// 2. The compaction generation: an interrupted one to finish, else
 	// a new one when generations follow the newest checkpoint.

@@ -35,7 +35,7 @@ refuses, naming what diverged, and both histories stay as they were.
 See docs/DESIGN.md, "Remotes".`,
 	}
 	cmd.AddCommand(a.remoteAddCommand(), a.remoteListCommand(), a.remoteRemoveCommand(), a.remoteProjectsCommand(),
-		a.remoteCredentialsCommand(), a.remoteGCSCommand(), a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand(), a.remoteDeleteCommand(), a.remoteGCCommand(), a.remoteCompactCommand(), a.remotePublishJoinCommand(), a.remoteAutoCommand(), a.remoteAutoRunCommand())
+		a.remoteCredentialsCommand(), a.remoteGCSCommand(), a.remotePushCommand(), a.remotePullCommand(), a.remoteStatusCommand(), a.remoteDeleteCommand(), a.remoteGCCommand(), a.remoteCompactCommand(), a.remotePublishJoinCommand(), a.remoteAutoCommand(), a.remoteMaintainCommand(), a.remoteAutoRunCommand())
 	return cmd
 }
 
@@ -950,6 +950,11 @@ remote and writes nothing.`,
 			}
 			for _, j := range res.Unpublished {
 				fmt.Fprintf(a.stdout, "joined here, not on the remote: project %s into %s (pair-tree remote publish-join %s %s %s publishes it)\n", j.Dropped, j.Into, name, j.Dropped, j.Into)
+			}
+			if res.Maintenance != nil {
+				var b strings.Builder
+				writeMaintenance(&b, res.Maintenance)
+				fmt.Fprint(a.stdout, b.String())
 			}
 			return nil
 		},

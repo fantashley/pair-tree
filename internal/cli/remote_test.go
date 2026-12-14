@@ -775,3 +775,60 @@ func TestRemotePublishJoinsCLI(t *testing.T) {
 		t.Fatalf("b's projects:\n%s", out)
 	}
 }
+
+func TestRemoteMaintainCLI(t *testing.T) {
+	gittest.Setup(t)
+	r := gittest.Init(t)
+	r.Write("a.txt", "a\n", 0o644)
+	r.Commit("one")
+	r.Git("remote", "add", "origin", "https://example.com/o/r")
+	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "a"))
+	mustRun(t, "adopt", r.Dir)
+	mustRun(t, "remote", "add", "shared", filepath.Join(t.TempDir(), "shared"))
+	mustRun(t, "remote", "push", "--all")
+
+	out, _ := mustRun(t, "remote", "maintain", "shared")
+	if !strings.Contains(out, "is off") {
+		t.Fatalf("before:\n%s", out)
+	}
+	mustFail(t, "at most every 24h", "remote", "maintain", "shared", "--gc", "--every", "1h")
+	mustFail(t, "at least 24h", "remote", "maintain", "shared", "--gc", "--grace", "1h")
+	mustFail(t, "--gc, --compact or both", "remote", "maintain", "shared", "--every", "48h")
+	mustFail(t, "--off takes no other flag", "remote", "maintain", "shared", "--off", "--gc")
+	mustFail(t, "no such remote", "remote", "maintain", "nope", "--gc")
+
+	out, _ = mustRun(t, "remote", "maintain", "shared", "--gc", "--compact", "--every", "72h")
+	for _, want := range []string{"automatic gc and compaction of shared every 3 days, with a grace of 24h0m0s", "gc: not run yet", "compaction: not run yet"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("on: no %q in\n%s", want, out)
+		}
+	}
+	// The worker, as a sync would start it.
+	mustRun(t, "remote", "auto-run")
+	out, _ = mustRun(t, "remote", "maintain", "shared")
+	for _, want := range []string{"last gc: ok", "next gc: in ", "last compaction: skipped", "never been compacted", "pair-tree remote compact shared"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("after a run: no %q in\n%s", want, out)
+		}
+	}
+	out, _ = mustRun(t, "remote", "status", "shared")
+	if !strings.Contains(out, "automatic gc and compaction of shared") || !strings.Contains(out, "last gc: ok") {
+		t.Fatalf("status:\n%s", out)
+	}
+	out, _ = mustRun(t, "--json", "remote", "maintain", "shared")
+	var st engine.MaintenanceStatus
+	if err := json.Unmarshal([]byte(out), &st); err != nil || st.Setting == nil || !st.Setting.GC || st.GC == nil || st.GC.Last.Outcome != engine.AutoOK || st.Compact == nil || !st.Compact.Last.Person {
+		t.Fatalf("json: %s (%v)", out, err)
+	}
+	// The first compaction is a person's; then the worker's are.
+	mustRun(t, "remote", "compact", "shared")
+
+	out, _ = mustRun(t, "remote", "maintain", "shared", "--off")
+	if !strings.Contains(out, "is off") {
+		t.Fatalf("off:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "status", "shared")
+	if strings.Contains(out, "automatic") {
+		t.Fatalf("status after off:\n%s", out)
+	}
+}

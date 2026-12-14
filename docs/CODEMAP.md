@@ -2349,6 +2349,58 @@ Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
   cached view, a checkpoint read across a compaction (`getHook`),
   skipped objects across a checkpoint), `TestRemoteCompactCLI`.
 
+* Automatic maintenance (#115; DESIGN.md, "Automatic maintenance"),
+  `internal/engine/remote_maintain.go`, CLI `internal/cli/maintain.go`
+  (`remote maintain`, `writeMaintenance`, also printed by `remote
+  status`). `RemoteMaintenance` is `remotes/<name>/maintain.json`
+  (`maintainFile`; ID `mt_…`, the remote's kind, location, endpoint and
+  user project as pins, `GC`, `Compact`, `Every`, `Grace`);
+  `MaintenanceState` is `maintain-state.json` (`Setting` = the ID; a
+  `MaintenanceRun{Next, Attempts, Last}` per operation, `OpGC`,
+  `OpCompact`). `e.RemoteMaintain(ctx, name, MaintainOptions{GC,
+  Compact, Every, Grace, Off})` writes or removes both under the remote
+  name's lock and `LockAutoState`, contacting no remote;
+  `e.MaintenanceOf`, `e.RemoteMaintenanceStatus` (also
+  `RemoteStatusResult.Maintenance`), `e.MaintainUsable` /
+  `maintainUsable(c, m)` (pins match, remote unrestricted, and
+  `RemoteConfig.ConfigID` is the one the setting holds: `saveRemote`
+  clears it when `maintainPins` change, so a change undone restores
+  nothing). `maintainDispatch` starts the worker at most once per
+  remote and `maintainRestart`, writing `MaintenanceState.Started`
+  first; `maintainPass` writes it too before running, and passes over
+  a remote whose state can't be written; the run that records clears
+  it. Behind a join's journal nothing is started, except, through
+  `startForJoin` (stamp `locks/maintain-join-start.json`), for a
+  journal a worker left.
+  `maintainDue(now)` lists due operations from local files;
+  `maintainDispatch` (called by `AutoDispatch`, which now starts the
+  worker for maintenance whatever the project) returns the warnings
+  (`maintainReport`, once per outcome) and whether any is due;
+  `autoDue` counts maintenance too. `AutoRun` calls
+  `maintainPass` when `autoPass` did nothing: one operation, through
+  `RemoteGCOptions.auto` / `RemoteCompactOptions.auto` (a
+  `*maintainRun{id, lockWait}`), then `updateMaintainState` records
+  outcome and next attempt together if the setting's ID is unchanged
+  (`classifyMaintenance`: skipped or failed, waits for a person or
+  not). **The worker's lock is the claim: no claimed mark is written.**
+  `remoteMaintenance(…, auto)` is the automatic entry: `maintainSession`
+  (the name's lock within `maintainLockWait`, else `ErrMaintainBusy`;
+  the setting read again under it, `ErrMaintainStale`, before the
+  remote is opened), a restricted remote refused for compaction too,
+  an intent left alone (`ErrPushIntentPending`, never `finishPush`).
+  `remoteCompact` returns `ErrNoFence` for an automatic run when the
+  replayed view has no fence. **An automatic run must never settle an
+  intent, finish a person's journal, make a first compaction or run
+  with a grace under `MinMaintainGrace`.** Steps `maintain-run`,
+  `maintain-record` (and gc's and compaction's own). Tests:
+  `remote_maintain_test.go` (`clock`, `maintain`, `maintenanceOf`,
+  `autoRun`, `stopAtStep`: the setting's rules, gc due and not due on
+  folder and GCS fake, no fence then compaction, an intent, a journal
+  and a busy lock left alone, a setting replaced, turned off or
+  restricted after it was chosen, every step interrupted, transfers
+  first, a fence without its checkpoint, two machines maintaining one
+  remote), `TestRemoteMaintainCLI`.
+
 * Remote tombstones (#110), `internal/engine/remote_tombstone.go`
   (the rest in `remote_gc.go`, `remote.go`, `remote_pull.go`,
   `remote_select.go`, `remote_leftout.go`); CLI `remote delete …

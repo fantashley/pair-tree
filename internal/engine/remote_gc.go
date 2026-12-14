@@ -505,8 +505,13 @@ func (r *RemoteDeleteRefusal) Unwrap() error { return ErrRemoteRefused }
 // remoteMaintenance opens the remote named name for a delete or gc: its
 // lock, an unrestricted configuration, no pull journal, an interrupted
 // push settled (or, with dryRun, reported), and the remote's state.
-func (e *Engine) remoteMaintenance(ctx context.Context, name string, dryRun bool, jobs int, restricted bool) (r remote.Remote, rec *receipt, unlock func() error, pending bool, err error) {
-	c, r, unlock, err := e.remoteSession(ctx, name)
+//
+// With auto (the automatic worker's run) it waits only so long for the
+// lock, checks the setting again under it, refuses a restricted remote
+// whatever the operation, and leaves an interrupted push's intent
+// alone (ErrPushIntentPending) instead of settling it.
+func (e *Engine) remoteMaintenance(ctx context.Context, name string, dryRun bool, jobs int, restricted bool, auto *maintainRun) (r remote.Remote, rec *receipt, unlock func() error, pending bool, err error) {
+	c, r, unlock, err := e.maintainSession(ctx, name, auto)
 	if err != nil {
 		return nil, nil, nil, false, err
 	}
@@ -514,7 +519,7 @@ func (e *Engine) remoteMaintenance(ctx context.Context, name string, dryRun bool
 		unlock()
 		return nil, nil, nil, false, err
 	}
-	if len(c.Projects) > 0 && !restricted {
+	if len(c.Projects) > 0 && (!restricted || auto != nil) {
 		return fail(fmt.Errorf("%s: %w", name, ErrRemoteRestricted))
 	}
 	if j, err := e.readJournal(); err != nil {
@@ -531,6 +536,13 @@ func (e *Engine) remoteMaintenance(ctx context.Context, name string, dryRun bool
 			return fail(err)
 		}
 		pending = in != nil
+	} else if auto != nil {
+		// Whoever was interrupted settles it: a manual push or pull.
+		if in, err := e.livePushIntent(name, rec); err != nil {
+			return fail(err)
+		} else if in != nil {
+			return fail(ErrPushIntentPending)
+		}
 	} else if rec, err = e.finishPush(ctx, name, r, rec, jobs); err != nil {
 		return fail(err)
 	}
@@ -544,7 +556,7 @@ func (e *Engine) RemoteDelete(ctx context.Context, name string, opts RemoteDelet
 	if len(opts.Threads)+len(opts.Worktrees) == 0 {
 		return nil, errors.New("name a thread or worktree to delete")
 	}
-	r, rec, unlock, pending, err := e.remoteMaintenance(ctx, name, opts.DryRun, opts.Jobs, false)
+	r, rec, unlock, pending, err := e.remoteMaintenance(ctx, name, opts.DryRun, opts.Jobs, false, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -836,6 +848,8 @@ type RemoteGCOptions struct {
 	Grace  time.Duration
 	DryRun bool
 	Jobs   int
+	// auto is set for the automatic worker's run.
+	auto *maintainRun
 }
 
 // RemoteGCKept is a dead object the grace keeps.
@@ -873,7 +887,7 @@ func (e *Engine) RemoteGC(ctx context.Context, name string, opts RemoteGCOptions
 	if opts.Grace < 0 {
 		return nil, errors.New("the grace can't be negative")
 	}
-	r, rec, unlock, pending, err := e.remoteMaintenance(ctx, name, opts.DryRun, opts.Jobs, false)
+	r, rec, unlock, pending, err := e.remoteMaintenance(ctx, name, opts.DryRun, opts.Jobs, false, opts.auto)
 	if err != nil {
 		return nil, err
 	}

@@ -483,8 +483,23 @@ func autoSignature(ctx context.Context, repo *gitx.Repo, common string, m *AutoM
 // tick do for the project of a checkout at dir, after releasing their
 // locks: notice that its remote-tracking refs moved and start the worker
 // when there is work. A project without a mapping costs one missing-file
-// stat. It returns warnings to show: failures not reported yet.
+// stat, and the remotes one directory listing. It returns warnings to
+// show: failures not reported yet.
+//
+// It also reports and starts what is due of the remotes' automatic
+// maintenance, which belongs to no project: any dispatch does.
 func (e *Engine) AutoDispatch(ctx context.Context, project, dir string) []string {
+	warnings, due := e.maintainDispatch(ctx)
+	warnings = append(warnings, e.autoDispatch(ctx, project, dir)...)
+	if due {
+		if err := e.startAuto(ctx); err != nil {
+			warnings = append(warnings, fmt.Sprintf("starting the automatic push and pull worker: %v", err))
+		}
+	}
+	return warnings
+}
+
+func (e *Engine) autoDispatch(ctx context.Context, project, dir string) []string {
 	project = e.operationalProject(project)
 	p, err := e.autoPath(project, autoMappingFile)
 	if err != nil {
