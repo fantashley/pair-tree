@@ -147,6 +147,10 @@ type pullJournal struct {
 	// Remove are an apply's (Op opApplyDeletes) folders to remove, as
 	// object keys, in order (docs/DESIGN.md, "Applying a delete here").
 	Remove []string `json:"remove,omitempty"`
+	// Tombstone are the worktrees an apply (Op opApplyTombstones) turns
+	// into tombstones, each with its document as it is to be written,
+	// before anything is removed.
+	Tombstone []journalTomb `json:"tombstone,omitempty"`
 	// ID names an apply, recorded in the receipt once it finished.
 	ID string `json:"id,omitempty"`
 }
@@ -166,9 +170,10 @@ func (j pullJournal) MarshalJSON() ([]byte, error) {
 	w := journalWire{journalAlias: (*journalAlias)(&j)}
 	var err error
 	switch {
-	case j.Op == opApplyDeletes:
-		// A string, which a version that doesn't know the apply refuses.
-		w.Logs, err = json.Marshal(opApplyDeletes)
+	case isApply(j.Op):
+		// A string, which a version that doesn't know the apply, or
+		// this kind of apply, refuses.
+		w.Logs, err = json.Marshal(j.Op)
 	case j.Staged:
 		logs := j.Logs
 		if logs == nil {
@@ -198,7 +203,7 @@ func (j *pullJournal) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(logs, &op); err != nil {
 			return err
 		}
-		if op != opApplyDeletes || j.Op != opApplyDeletes {
+		if !isApply(op) || j.Op != op || (len(j.Tombstone) > 0) != (op == opApplyTombstones) {
 			return fmt.Errorf("a pull journal of an unknown kind %q", op)
 		}
 	case logs[0] == '{':
@@ -910,7 +915,7 @@ func (e *Engine) recoverPullFrom(ctx context.Context, name string, onlyAuto bool
 	if err != nil {
 		return false, err
 	}
-	if j.Op == opApplyDeletes {
+	if isApply(j.Op) {
 		// The journal's own rename may not be durable yet.
 		if err := store.SyncDir(filepath.Dir(e.s.PullPendingPath())); err != nil {
 			return false, err

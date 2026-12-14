@@ -2286,7 +2286,28 @@ Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
   refusals, an old cached view, each step interrupted, a journal a
   crash brought back after a reimport, a restriction found under the
   lock, a dry run's pull changes, an adopt intent, history of a
-  worktree already gone), `TestRemoteDeleteGCCLI`.
+  worktree already gone), `TestRemoteDeleteGCCLI`. **Tombstones**
+  (#119): `DeleteUnit.Tombstoned` are a deleted thread's worktrees the
+  view holds as tombstones (`members()` = those + `keys()`, which
+  stays what is removed); `mismatch` checks such a member against
+  `viewTombstone` (`Logs`, `Start`, `Doc` with `owner` left out of both
+  sides) instead of a deletion proof; `planApply`'s edges carry their
+  `needKind` and `needed(ed)` decides (`going`: removed; `freezing`:
+  becomes a tombstone; a freezing target is kept only by a need that
+  isn't `needReplay`/`needName`; a freezing source needs only
+  `needReplay`; `needParent` into a unit with a tombstone passes when
+  `sameFork`: the view holds the thread with an equal `parent`). The
+  journal then has `Op` and wire `logs` `opApplyTombstones`
+  (`"apply-deletes-tombstones"`, `isApply`), and
+  `pullJournal.Tombstone` (`journalTomb{Key, Doc}`: `worktree.json` as
+  it will be); `UnmarshalJSON` refuses marks that disagree with each
+  other or with the list. `finishApply` writes the documents (step
+  `remote-apply-tombstone`) before any removal. **A journal that
+  rewrites a document must not be readable by a version that only
+  removes.** Tests: `remote_apply_tomb_test.go` (`frozenUnits`: apply
+  on folder and GCS fake, a copy behind, recorded since, a checkout, a
+  local-only fork, each step interrupted, the journal's marks),
+  `TestRemoteTombstoneCovered`.
 
 * Remote compaction (#109), `internal/engine/remote_compact.go`; CLI
   `remote compact [NAME] [--grace DUR] [--dry-run] [--jobs N]`;

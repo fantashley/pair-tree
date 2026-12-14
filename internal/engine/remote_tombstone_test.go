@@ -657,13 +657,14 @@ func TestRemoteTombstoneCovered(t *testing.T) {
 	if _, err := b.e.Thread(s.f); err != nil {
 		t.Fatal(err)
 	}
-	// --apply-deletes keeps the unit: its worktree is tombstoned there,
-	// not deleted.
+	// --apply-deletes does here what the remote did: the thread goes,
+	// its worktree stays as a tombstone.
 	res := b.applyDeletes(t, false)
-	if why := keptWhy(t, res, s.tk); !strings.Contains(why, "tombstoned on the remote") {
-		t.Fatalf("why: %q (%+v)", why, res.Kept)
+	if len(res.Kept) != 0 || len(res.Applied) != 1 || !slices.Equal(res.Applied[0].Tombstoned, []string{s.w}) {
+		t.Fatalf("applied %+v, kept %+v", res.Applied, res.Kept)
 	}
-	here(t, b, s.t, s.w)
+	gone(t, b, s.t)
+	isLocalTombstone(t, b, s.w, a)
 }
 
 // TestRemoteTombstoneInterrupted: the delete's one step, and each step

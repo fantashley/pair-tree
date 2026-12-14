@@ -19,6 +19,21 @@ import (
 // deletes (docs/DESIGN.md, "Applying a delete here").
 const opApplyDeletes = "apply-deletes"
 
+// opApplyTombstones is the op of an apply that also rewrites worktrees
+// as tombstones: a version that only knows removals refuses to read it,
+// instead of removing a thread and leaving its worktree owned.
+const opApplyTombstones = "apply-deletes-tombstones"
+
+// isApply reports whether op is a pull journal's op for an apply.
+func isApply(op string) bool { return op == opApplyDeletes || op == opApplyTombstones }
+
+// journalTomb is a worktree an apply turns into a tombstone: its key
+// and worktree.json as it is to be written.
+type journalTomb struct {
+	Key string          `json:"key"`
+	Doc json.RawMessage `json:"doc"`
+}
+
 // ErrApplyNotWhole is returned for --apply-deletes on anything but a
 // manual whole pull of a remote this machine doesn't restrict.
 var ErrApplyNotWhole = errors.New("--apply-deletes needs a whole pull (no selection) of a remote this machine doesn't restrict, run by hand")
@@ -28,12 +43,26 @@ var ErrApplyNotWhole = errors.New("--apply-deletes needs a whole pull (no select
 type DeleteUnit struct {
 	Thread    string   `json:"thread,omitempty"`
 	Worktrees []string `json:"worktrees,omitempty"`
-	Why       []string `json:"why,omitempty"`
+	// Tombstoned are the worktrees of the unit the remote keeps as
+	// tombstones: applied, they stay here as tombstones too.
+	Tombstoned []string `json:"tombstoned,omitempty"`
+	Why        []string `json:"why,omitempty"`
 	// Checkouts are the folders of its registered checkouts.
 	Checkouts []string `json:"checkouts,omitempty"`
 }
 
-// keys returns the unit's object keys: its worktrees, then its thread.
+// members returns every object of the unit: the worktrees that become
+// tombstones, then what is removed.
+func (u *DeleteUnit) members() []string {
+	var out []string
+	for _, w := range u.Tombstoned {
+		out = append(out, worktreeKey(w))
+	}
+	return append(out, u.keys()...)
+}
+
+// keys returns the keys of what the unit removes: its worktrees, then
+// its thread.
 func (u *DeleteUnit) keys() []string {
 	var out []string
 	for _, w := range u.Worktrees {
@@ -103,6 +132,21 @@ func (e *Engine) applyDeletes(ctx context.Context, name string, res *PullResult,
 	j := &pullJournal{Remote: name, Gen: view.Gen, Digest: view.Digest, Op: opApplyDeletes, ID: store.NewID(store.PrefixOp)}
 	for _, u := range applied {
 		j.Remove = append(j.Remove, u.keys()...)
+		// The documents as they will be: finishing replays them, and
+		// plans nothing again.
+		for _, id := range u.Tombstoned {
+			w, err := e.Worktree(id)
+			if err != nil {
+				return err
+			}
+			w.Tombstone, w.Owner, w.Checkouts = true, "", nil
+			data, err := json.MarshalIndent(w, "", "  ")
+			if err != nil {
+				return err
+			}
+			j.Tombstone = append(j.Tombstone, journalTomb{Key: worktreeKey(id), Doc: append(data, '\n')})
+			j.Op = opApplyTombstones
+		}
 	}
 	if err := e.atStep("remote-apply-plan"); err != nil {
 		return err
@@ -161,6 +205,33 @@ func (e *Engine) finishApply(name string, rec *receipt, j *pullJournal) error {
 			return err
 		}
 		return e.s.RemoveFile(e.s.PullPendingPath())
+	}
+	// The documents first: a worktree is a tombstone before the thread
+	// that owned it goes.
+	for _, tb := range j.Tombstone {
+		kind, id, err := parseObjectKey(tb.Key)
+		if err != nil {
+			return err
+		}
+		if kind != objWorktree {
+			return fmt.Errorf("an apply can't make a tombstone of %s", tb.Key)
+		}
+		path, err := e.worktreePath(id, WorktreeFile)
+		if err != nil {
+			return err
+		}
+		// The worktree is there: the journal kept every writer out, and
+		// an apply removes none it rewrites. One that isn't stops the
+		// apply before it is recorded done.
+		if _, err := os.Lstat(path); err != nil {
+			return fmt.Errorf("the apply's tombstone %s: %w", tb.Key, err)
+		}
+		if err := e.atStep("remote-apply-tombstone"); err != nil {
+			return err
+		}
+		if err := e.s.WriteFile(path, tb.Doc, 0o644); err != nil {
+			return err
+		}
 	}
 	for _, k := range j.Remove {
 		kind, id, err := parseObjectKey(k)
@@ -235,7 +306,11 @@ func (e *Engine) planApply(view *remoteView, changing map[string]bool) (applied,
 			}
 			u := &DeleteUnit{Thread: id}
 			for _, w := range wts {
-				if w.Owner == id && !w.Tombstone {
+				switch {
+				case w.Owner != id || w.Tombstone:
+				case view.isTombstoned(worktreeKey(w.ID)):
+					u.Tombstoned = append(u.Tombstoned, w.ID)
+				default:
 					u.Worktrees = append(u.Worktrees, w.ID)
 				}
 			}
@@ -253,13 +328,14 @@ func (e *Engine) planApply(view *remoteView, changing map[string]bool) (applied,
 		}
 	}
 	for _, u := range units {
-		for _, k := range u.keys() {
+		for _, k := range u.members() {
 			unitOf[k] = u
 		}
 	}
-	// Each member must be deleted on the remote and match what was.
+	// Each member must be deleted on the remote, or kept there as a
+	// tombstone, and match what was deleted or frozen.
 	for _, u := range units {
-		for _, k := range u.keys() {
+		for _, k := range u.members() {
 			if changing[k] {
 				u.keep("%s: the pull changes it first, so whether it goes is decided after the pull", k)
 			}
@@ -274,19 +350,24 @@ func (e *Engine) planApply(view *remoteView, changing map[string]bool) (applied,
 	// Nothing kept may need a unit: every object here that isn't in a
 	// unit still going is kept, and keeping a unit keeps its members, to
 	// a fixed point.
-	type edge struct{ from, to, why string }
+	type edge struct {
+		from, to, why string
+		kind          needKind
+	}
 	var edges []edge
-	emit := func(from, to string, _ needKind, why string) {
+	emit := func(from, to string, kind needKind, why string) {
 		if unitOf[to] != nil && from != to {
-			edges = append(edges, edge{from, to, why})
+			edges = append(edges, edge{from, to, why, kind})
 		}
 	}
+	thDocs := map[string]doc{}
 	for i := range threads {
 		t := &threads[i]
 		d, err := threadDoc(t)
 		if err != nil {
 			return nil, nil, err
 		}
+		thDocs[threadKey(t.ID)] = d
 		docNeeds(threadKey(t.ID), d, emit)
 		log, err := e.eventsLog(t.ID)
 		if err != nil {
@@ -311,9 +392,48 @@ func (e *Engine) planApply(view *remoteView, changing map[string]bool) (applied,
 			return nil, nil, err
 		}
 	}
-	going := func(k string) bool {
+	// applying: its unit still goes; going: it is removed then;
+	// freezing: it stays then, as a tombstone.
+	applying := func(k string) bool {
 		u := unitOf[k]
 		return u != nil && len(u.Why) == 0
+	}
+	freezes := map[string]bool{}
+	for _, u := range units {
+		for _, w := range u.Tombstoned {
+			freezes[worktreeKey(w)] = true
+		}
+	}
+	going := func(k string) bool { return applying(k) && !freezes[k] }
+	freezing := func(k string) bool { return applying(k) && freezes[k] }
+	// sameFork: the remote keeps the thread from as a fork of the same
+	// parent as the copy here, so its parent may stay an ID here as it
+	// does there.
+	sameFork := func(from string) bool {
+		rd, ok := view.Docs[from]
+		ld := thDocs[from]
+		if !ok || ld == nil {
+			return false
+		}
+		rp, lp := rd["parent"], ld["parent"]
+		return !isNull(rp) && !isNull(lp) && docEqual(doc{"parent": rp}, doc{"parent": lp})
+	}
+	// needed says whether the need ed, of something that stays, keeps
+	// the unit of ed.to (docs/DESIGN.md, "Applying a delete here").
+	needed := func(ed edge) bool {
+		if freezing(ed.from) {
+			// A tombstone needs what it replays from, and no event of
+			// the owner it lost.
+			return ed.kind == needReplay && going(ed.to)
+		}
+		if freezing(ed.to) {
+			// Replay and names are what a tombstone is kept for.
+			return ed.kind != needReplay && ed.kind != needName
+		}
+		if ed.kind == needParent && len(unitOf[ed.to].Tombstoned) > 0 && sameFork(ed.from) {
+			return false
+		}
+		return true
 	}
 	// Only what is here (tombstones included) can need anything.
 	exists := func(k string) bool {
@@ -329,7 +449,7 @@ func (e *Engine) planApply(view *remoteView, changing map[string]bool) (applied,
 	for changed := true; changed; {
 		changed = false
 		for _, ed := range edges {
-			if exists(ed.from) && !going(ed.from) && going(ed.to) {
+			if exists(ed.from) && !going(ed.from) && applying(ed.to) && needed(ed) {
 				unitOf[ed.to].keep("needed: %s", ed.why)
 				changed = true
 			}
@@ -382,15 +502,29 @@ func (e *Engine) checkMatch(view *remoteView, k string, th map[string]*Thread, w
 // mismatch says how the copy here of k differs from what the remote
 // deleted, or "" if it doesn't.
 func (e *Engine) mismatch(view *remoteView, k string, th map[string]*Thread, wt map[string]*Worktree) (string, error) {
-	d, ok := view.Deleted[k]
-	if !ok {
-		if view.isTombstoned(k) {
-			return "is tombstoned on the remote, not deleted (thread delete its owner here)", nil
-		}
-		return "isn't deleted on the remote", nil
+	// what the copy must be: what the remote deleted, or what it keeps
+	// frozen as a tombstone.
+	var want struct {
+		logs  map[string][]viewBatch
+		start string
+		doc   doc
 	}
-	if d.Proof == nil || !d.Proof.OK {
+	frozen := false
+	if tb, ok := view.Tombstoned[k]; ok {
+		frozen = true
+		want.logs, want.start, want.doc = tb.Logs, tb.Start, tb.Doc
+	} else if d, ok := view.Deleted[k]; !ok {
+		return "isn't deleted on the remote", nil
+	} else if d.Proof == nil || !d.Proof.OK {
 		return "has no record of what the remote deleted", nil
+	} else {
+		want.logs, want.start, want.doc = d.Proof.Logs, d.Proof.Start, d.Proof.Doc
+	}
+	said := func(deleted, tombstoned string) string {
+		if frozen {
+			return tombstoned
+		}
+		return deleted
 	}
 	kind, id, _ := parseObjectKey(k)
 	var local doc
@@ -415,13 +549,14 @@ func (e *Engine) mismatch(view *remoteView, k string, th map[string]*Thread, wt 
 		if err != nil {
 			return "", err
 		}
-		want := d.Proof.Logs[lk]
+		want := want.logs[lk]
+		other := said("has history the remote didn't delete", "has other history than the remote's tombstone")
 		if len(bs) != len(want) {
-			return "has history the remote didn't delete", nil
+			return other, nil
 		}
 		for i, b := range bs {
 			if b.ID != want[i].ID || b.SHA != want[i].SHA {
-				return "has history the remote didn't delete", nil
+				return other, nil
 			}
 		}
 	}
@@ -434,11 +569,18 @@ func (e *Engine) mismatch(view *remoteView, k string, th map[string]*Thread, wt 
 		if err != nil {
 			return "", err
 		}
-		if sha(data) != d.Proof.Start {
+		if sha(data) != want.start {
 			return "starts from another state than the remote's", nil
 		}
 	}
-	proof := d.Proof.Doc
+	proof := want.doc
+	if frozen {
+		// A tombstone has no owner; whose the copy is here is the
+		// unit's business.
+		local, proof = maps.Clone(local), maps.Clone(proof)
+		delete(local, "owner")
+		delete(proof, "owner")
+	}
 	if kind == objWorktree {
 		// A project a join moved since is the same project: both sides
 		// are read through this machine's redirects (the proof stays as
@@ -453,7 +595,7 @@ func (e *Engine) mismatch(view *remoteView, k string, th map[string]*Thread, wt 
 		}
 	}
 	if !docEqual(local, proof) {
-		return "has fields changed since the delete", nil
+		return said("has fields changed since the delete", "has other fields than the remote's tombstone"), nil
 	}
 	return "", nil
 }
@@ -463,7 +605,7 @@ func (e *Engine) mismatch(view *remoteView, k string, th map[string]*Thread, wt 
 func (e *Engine) checkApplyBusy(units []*DeleteUnit, threads []Thread, wts []Worktree) error {
 	member := map[string]*DeleteUnit{}
 	for _, u := range units {
-		for _, k := range u.keys() {
+		for _, k := range u.members() {
 			member[k] = u
 		}
 	}
@@ -472,7 +614,7 @@ func (e *Engine) checkApplyBusy(units []*DeleteUnit, threads []Thread, wts []Wor
 		thByID[threads[i].ID] = &threads[i]
 	}
 	for _, u := range units {
-		for _, id := range u.Worktrees {
+		for _, id := range slices.Concat(u.Tombstoned, u.Worktrees) {
 			var w *Worktree
 			for i := range wts {
 				if wts[i].ID == id {
@@ -534,7 +676,7 @@ func (e *Engine) checkApplyBusy(units []*DeleteUnit, threads []Thread, wts []Wor
 	}
 	// Unfinished adopts and workspace forks naming a member worktree.
 	for _, u := range units {
-		for _, id := range u.Worktrees {
+		for _, id := range slices.Concat(u.Tombstoned, u.Worktrees) {
 			rec, err := e.findForkAdd(func(r *workspaceRecord) bool { return r.Fork.Worktree == id || r.Fork.FromWorktree == id })
 			if err != nil {
 				return err

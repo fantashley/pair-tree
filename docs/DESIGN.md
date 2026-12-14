@@ -6509,9 +6509,10 @@ is one no earlier version made. A view past `format4` is cached only as
     selection that leaves it out.
 * **`remote pull --apply-deletes`** is unchanged for what was deleted:
   the deletion records, their positions and proofs mean what they did.
-  A unit owning a worktree the remote tombstoned stays, reported with
-  that reason (`thread delete` it here; turning a matching copy into a
-  tombstone by the apply is issue #119).
+  A unit owning a worktree the remote tombstoned is applied by removing
+  its thread and keeping that worktree as a tombstone here, when the
+  copy is exactly what the remote froze ([Applying a delete
+  here](#applying-a-delete-here), Tombstones).
 * **[Restricted remotes](#restricted-remotes).** Delete stays for
   unrestricted configurations. A tombstone's project is checked before
   its history satisfies a reference. A thread the remote keeps whose
@@ -6662,8 +6663,22 @@ applies a delete, and nor does a plain pull.
 * **Units.** A deleted thread here and every worktree it owns here are
   one **unit**: each of them must be deleted on the remote and match,
   else the whole unit stays. A deleted worktree no thread owns here is a
-  unit of its own. A unit is removed whole or kept whole: the apply
-  makes no tombstones.
+  unit of its own. A unit is applied whole or kept whole.
+* **Tombstones.** A worktree of a deleted thread's unit that the
+  remote keeps as a [tombstone](#remote-tombstones) doesn't keep the
+  unit: applied, it stays here as a tombstone too (no owner, hidden
+  from lists, its history whole), which is what `thread delete` would
+  have made of it. Its copy must be exactly what the remote froze: the
+  tombstone's start digest, each log holding exactly the frozen
+  batches (IDs and digests, in order, nothing after), and the
+  tombstone's portable fields, read through this machine's redirects
+  and leaving the owner out of both (a tombstone has none; here it must
+  be the unit's thread). The frozen history is the proof: a tombstone
+  has no deletion record. A copy that is behind, ahead or otherwise
+  different keeps the whole unit, as does a registered checkout (the
+  apply unregisters nothing). A worktree the remote tombstoned that no
+  thread owns here, or that a thread the remote keeps owns here, is no
+  unit and stays; so does a copy already a tombstone here.
 * **Busy units stay.** A unit stays, reported with the reason, while
   any of these holds: a worktree of it has a registered checkout here
   (a folder someone set up to work in: `thread delete` it by hand,
@@ -6694,6 +6709,19 @@ applies a delete, and nor does a plain pull.
   stays while its deleted child does, a local fork recorded since the
   delete (left out of pushes, above) keeps the unit it forked from, and
   the units removed are exactly a set nothing kept refers to.
+
+  A worktree that becomes a tombstone is judged by what a tombstone is
+  for. What stays may need it for replay (a `fork_origin`, a `src`, a
+  merge `base`) and may name it in events; a kept thread's `shares`
+  naming it still keeps the unit. Once a tombstone it stays here, so
+  it needs what it replays from: a member that would be removed keeps
+  the unit if the frozen worktree forks or merges from it. It needs no
+  event of the owner it loses (an ownership change, a revert's
+  thread). And in a unit with such a worktree, a kept thread whose
+  `parent` is the unit's thread doesn't keep it when the remote holds
+  that thread too, with the same `parent`: the parent stays an ID
+  there, and so here. A fork only this machine has keeps the unit. If
+  the unit stays, its worktrees are kept objects like any other.
 * **Applying** happens under the blob guard taken exclusive (as a pull
   applies), with the remote's lock held: no lock set is held elsewhere
   while it plans and writes, so nothing can be recorded in, or start to
@@ -6705,7 +6733,14 @@ applies a delete, and nor does a plain pull.
   removed: each thread and worktree folder, in the order removed
   (worktrees first, then their thread). Its `logs` is the string `"apply-deletes"`, which
   earlier versions refuse to read, so they change nothing until a
-  version that knows it finishes it. Then each folder is removed
+  version that knows it finishes it. An apply that makes tombstones
+  also lists them (`tombstone`), each with its `worktree.json` as it
+  will be (the tombstone mark set, no owner), and its `op` and `logs`
+  are `"apply-deletes-tombstones"` instead: a version that knows only
+  removals refuses it, where it would otherwise remove the thread and
+  leave the worktree owned by nothing that exists. Each listed
+  document is written first, replacing the worktree's (so a worktree
+  is a tombstone before its thread goes). Then each folder is removed
   (renamed aside, fsynced, deleted: `RemoveTree`), the projects' commit
   indexes catch up as after `thread delete`; then the remote's receipt
   records the journal's ID as done (`applied`), and only then is the
@@ -6713,7 +6748,8 @@ applies a delete, and nor does a plain pull.
 * **An interrupted apply** is finished as any pull's journal is: by the
   next manual `remote pull` of that remote that isn't a dry run (with or
   without `--apply-deletes`), before anything else, holding the same
-  locks: it removes each listed folder that is still there or whose
+  locks: it writes each listed document again, then removes each
+  listed folder that is still there or whose
   renamed-aside leftover is (the journal blocked every other writer
   since, so neither can have been made again), records it done, then
   removes the journal. A journal whose ID the receipt already records
@@ -6722,7 +6758,8 @@ applies a delete, and nor does a plain pull.
   is only removed. An
   automatic pull doesn't finish it (it refuses, as for a manual pull's
   journal). A dry run finishes nothing and applies nothing.
-* **Reporting.** The result lists the removed units and the kept copies
+* **Reporting.** The result lists the removed units (with the
+  worktrees each keeps as tombstones) and the kept copies
   with their reasons (checkout paths, and what needs a unit, included);
   `--dry-run` lists the same from a snapshot and writes nothing, except
   that a unit with an object the pull itself would change first (a

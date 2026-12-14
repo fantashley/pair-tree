@@ -712,7 +712,9 @@ create a worktree in a clone of it, then mount the pulled worktrees.
 worktrees the remote deleted, where each copy is exactly what was
 deleted, nobody works in it (no checkout, live session, open tool or
 unfinished operation), and nothing kept here needs it. A thread goes
-with the worktrees it owns here, or stays with them. It lists what it
+with the worktrees it owns here, or stays with them; a worktree of it
+that the remote keeps as a tombstone (remote delete --tombstone) stays
+here as a tombstone too, when it is exactly what the remote froze. It lists what it
 removed and what it kept, and why; with --dry-run it only lists them.
 Only for a whole pull of a remote this machine doesn't restrict.
 
@@ -839,7 +841,9 @@ Objects are downloaded --jobs at a time (16 by default).`,
 
 // printApplied prints what --apply-deletes removed (or would) and kept.
 func (a *app) printApplied(res *engine.PullResult) {
-	unit := func(u engine.DeleteUnit) string {
+	// tombstones says what becomes, or is, of the worktrees the remote
+	// keeps as tombstones.
+	unit := func(u engine.DeleteUnit, tombstones string) string {
 		var keys []string
 		if u.Thread != "" {
 			keys = append(keys, "t/"+u.Thread)
@@ -847,17 +851,29 @@ func (a *app) printApplied(res *engine.PullResult) {
 		for _, w := range u.Worktrees {
 			keys = append(keys, "w/"+w)
 		}
-		return strings.Join(keys, ", ")
+		out := strings.Join(keys, ", ")
+		for i, w := range u.Tombstoned {
+			if i == 0 {
+				out += "; " + tombstones + ": "
+			} else {
+				out += ", "
+			}
+			out += "w/" + w
+		}
+		return out
 	}
-	verb := "removed here, deleted on the remote"
+	// What the remote keeps as a tombstone stays here as one.
+	verb, tombstones := "removed here, deleted on the remote", "kept as a tombstone, as on the remote"
 	if res.DryRun {
-		verb = "would remove here, deleted on the remote"
+		verb, tombstones = "would remove here, deleted on the remote", "would keep as a tombstone, as on the remote"
 	}
 	for _, u := range res.Applied {
-		fmt.Fprintf(a.stdout, "%s: %s\n", verb, unit(u))
+		fmt.Fprintf(a.stdout, "%s: %s\n", verb, unit(u, tombstones))
 	}
 	for _, u := range res.Kept {
-		fmt.Fprintf(a.stdout, "kept here, deleted on the remote: %s\n", unit(u))
+		// A kept unit's worktrees are as they were: live, and its
+		// thread's.
+		fmt.Fprintf(a.stdout, "kept here, deleted on the remote: %s\n", unit(u, "left as it is here, a tombstone on the remote"))
 		for _, why := range u.Why {
 			fmt.Fprintf(a.stdout, "  %s\n", why)
 		}

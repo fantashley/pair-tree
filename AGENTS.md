@@ -100,8 +100,9 @@ where each is exactly what was deleted and nothing kept needs it
 (`remote pull --apply-deletes`, #107, done), and a thread whose
 worktrees kept history needs is deleted from a remote with those
 worktrees kept as frozen tombstones (`remote delete --tombstone`, #110,
-done; trimming a tombstone's log #118, `--apply-deletes` making local
-tombstones #119, placing a deleted parent's forks on a restricted
+done; `--apply-deletes` turns a copy that matches a remote tombstone
+into a local one, removing its thread, #119, done; trimming a
+tombstone's log #118, placing a deleted parent's forks on a restricted
 remote #120), and a remote's generations are
 compacted behind a checkpoint (`remote compact`, #109, done; gc and
 compaction run by the automatic worker where turned on per remote name

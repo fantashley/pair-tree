@@ -545,6 +545,12 @@ func TestRemoteTombstoneCLI(t *testing.T) {
 	fork := strings.Fields(out)[0]
 	mustRun(t, "remote", "add", "shared", shared)
 	mustRun(t, "remote", "push", "--all")
+	// Another machine has it all, and no checkout.
+	homeA, homeC := os.Getenv("PAIRTREE_HOME"), filepath.Join(t.TempDir(), "c")
+	t.Setenv("PAIRTREE_HOME", homeC)
+	mustRun(t, "remote", "add", "shared", shared)
+	mustRun(t, "remote", "pull")
+	t.Setenv("PAIRTREE_HOME", homeA)
 
 	mustFail(t, "forked from w/"+wt, "remote", "delete", "--thread", thread)
 	mustFail(t, "or pass --tombstone", "remote", "delete", "--thread", thread)
@@ -568,6 +574,41 @@ func TestRemoteTombstoneCLI(t *testing.T) {
 		t.Fatalf("push:\n%s", out)
 	}
 	mustRun(t, "remote", "gc", "--grace", "0s")
+
+	// With a checkout the unit stays, and its worktree is said to be
+	// what it is here: live.
+	mustRun(t, "worktree", "mount", wt, filepath.Join(t.TempDir(), "co"))
+	out, _ = mustRun(t, "remote", "pull", "--apply-deletes")
+	if !strings.Contains(out, "kept here, deleted on the remote: t/"+thread+"; left as it is here, a tombstone on the remote: w/"+wt) ||
+		!strings.Contains(out, "w/"+wt+" has a checkout at") || strings.Contains(out, "kept as a tombstone") {
+		t.Fatalf("apply with a checkout:\n%s", out)
+	}
+	mustRun(t, "thread", "show", thread)
+
+	// Without one, the apply does here what the remote did: the thread
+	// goes, its worktree stays as a tombstone.
+	t.Setenv("PAIRTREE_HOME", homeC)
+	out, _ = mustRun(t, "remote", "pull", "--apply-deletes", "--dry-run")
+	if !strings.Contains(out, "would remove here, deleted on the remote: t/"+thread+"; would keep as a tombstone, as on the remote: w/"+wt) {
+		t.Fatalf("dry apply:\n%s", out)
+	}
+	mustRun(t, "thread", "show", thread)
+	out, _ = mustRun(t, "--json", "remote", "pull", "--apply-deletes")
+	var pulled engine.PullResult
+	if err := json.Unmarshal([]byte(out), &pulled); err != nil || len(pulled.Applied) != 1 || pulled.Applied[0].Thread != thread || len(pulled.Applied[0].Tombstoned) != 1 || pulled.Applied[0].Tombstoned[0] != wt {
+		t.Fatalf("apply: %s (%v)", out, err)
+	}
+	mustFail(t, "", "thread", "show", thread)
+	mustRun(t, "thread", "show", fork)
+	out, _ = mustRun(t, "worktree", "list")
+	if strings.Contains(out, wt) {
+		t.Fatalf("the tombstone is listed:\n%s", out)
+	}
+	out, _ = mustRun(t, "remote", "pull", "--apply-deletes")
+	if strings.Contains(out, "deleted on the remote") {
+		t.Fatalf("applied twice:\n%s", out)
+	}
+	t.Setenv("PAIRTREE_HOME", homeA)
 
 	// A new machine gets the fork and the tombstone.
 	t.Setenv("PAIRTREE_HOME", filepath.Join(t.TempDir(), "b"))
