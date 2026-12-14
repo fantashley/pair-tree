@@ -286,35 +286,62 @@ func unlinkDir(root *os.Root, name string) {
 // with symbolic links resolved), that is inside PairDB, a checkout or
 // a Git or jj repository.
 func (e *Engine) exportPlace(ctx context.Context, parent, dir string) error {
+	kind, where, err := e.placeIn(ctx, parent)
+	if err != nil {
+		return err
+	}
+	switch kind {
+	case placePairDB:
+		return fmt.Errorf("%w: %s is inside PairDB (%s)", ErrExportDir, dir, where)
+	case placeCheckout:
+		return fmt.Errorf("%w: %s is inside the checkout %s, whose next sync would record the files as changes", ErrExportDir, dir, where)
+	case placeJJ, placeGit:
+		return fmt.Errorf("%w: %s is inside the %s %s, which a command run there would find", ErrExportDir, dir, kind, where)
+	}
+	return nil
+}
+
+// What placeIn finds around a folder.
+const (
+	placePairDB   = "PairDB"
+	placeJJ       = "jj repository"
+	placeCheckout = "checkout"
+	placeGit      = "Git repository"
+)
+
+// placeIn says what the folder at (symbolic links resolved) is inside:
+// PairDB, a jj repository, a checkout or a Git repository (a working
+// tree, a bare repository or a Git directory), and where that is; ""
+// when it is outside them all.
+func (e *Engine) placeIn(ctx context.Context, at string) (kind, where string, err error) {
 	// PairDB by what it is: on a file system that ignores case, two
 	// spellings are one folder.
 	root, err := os.Stat(e.s.Root())
 	if err != nil {
-		return err
+		return "", "", err
 	}
-	for at := parent; ; at = filepath.Dir(at) {
-		if fi, err := os.Stat(at); err != nil {
-			return err
+	for up := at; ; up = filepath.Dir(up) {
+		if fi, err := os.Stat(up); err != nil {
+			return "", "", err
 		} else if os.SameFile(root, fi) {
-			return fmt.Errorf("%w: %s is inside PairDB (%s)", ErrExportDir, dir, e.s.Root())
+			return placePairDB, e.s.Root(), nil
 		}
-		if _, err := os.Stat(filepath.Join(at, ".jj", "repo")); err == nil {
-			return fmt.Errorf("%w: %s is inside the jj repository %s, which a command run there would find", ErrExportDir, dir, at)
+		if _, err := os.Stat(filepath.Join(up, ".jj", "repo")); err == nil {
+			return placeJJ, up, nil
 		}
-		if at == filepath.Dir(at) {
+		if up == filepath.Dir(up) {
 			break
 		}
 	}
-	if _, ref, err := e.FindCheckout(parent); err == nil {
-		return fmt.Errorf("%w: %s is inside the checkout %s, whose next sync would record the files as changes", ErrExportDir, dir, ref.Path)
+	if _, ref, err := e.FindCheckout(at); err == nil {
+		return placeCheckout, ref.Path, nil
 	} else if !errors.Is(err, ErrNotCheckout) {
-		return err
+		return "", "", err
 	}
-	// A working tree, a bare repository, or inside a Git directory.
-	if gitDir, err := gitx.GitDir(ctx, parent); err == nil {
-		return fmt.Errorf("%w: %s is inside the Git repository %s, which a command run there would find", ErrExportDir, dir, gitDir)
+	if gitDir, err := gitx.GitDir(ctx, at); err == nil {
+		return placeGit, gitDir, nil
 	} else if !errors.Is(err, gitx.ErrNotRepo) {
-		return err
+		return "", "", err
 	}
-	return nil
+	return "", "", nil
 }

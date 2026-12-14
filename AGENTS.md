@@ -43,6 +43,13 @@ us record our own work, so they come before 5, 7, 8 and 9.
 
 With the MVP done, issues labelled `roadmap` are in scope.
 
+**Model-backed commands** (#15): `thread show --format
+summarize|highlights` is built on a provider the lead sets per project
+(`pair-tree llm set`); `thread ask` is the second slice. **Never set a
+provider in the default `$PAIRTREE_HOME`, and never pass `--send`
+there**: which command the project's conversations go to is the lead's
+decision. `--preview` sends nothing and is safe anywhere.
+
 **Agent integrations** (#19, #22): the design is settled in DESIGN.md,
 [Agent integrations](docs/DESIGN.md#agent-integrations): one hook core
 acting on contract events, native adapters (`pair-tree hook AGENT`) and
@@ -361,7 +368,7 @@ forks; Shared worktrees; New conversations; PairDB remotes, first slice of
 Parallel transfers; Automatic push and pull; Pull selections; Staged pulls;
 On-demand local history; Restricted remotes; Project spellings; Project
 names and roots; Remote deletes and remote gc; Web UI; Exports; Thread
-notes; Edit notes; Review threads.
+notes; Edit notes; Review threads; Model-backed commands.
 
 ## How to work
 

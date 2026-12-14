@@ -81,12 +81,7 @@ func NewRootCommand(stdout, stderr io.Writer) *cobra.Command {
 			if cmd.Name() == "help" || cmd.Annotations[opensStore] != "" {
 				return nil
 			}
-			s, err := store.OpenDefault()
-			if err != nil {
-				return err
-			}
-			a.eng = newEngine(s)
-			return nil
+			return a.openDefault()
 		},
 	}
 	root.CompletionOptions.DisableDefaultCmd = true
@@ -94,8 +89,18 @@ func NewRootCommand(stdout, stderr io.Writer) *cobra.Command {
 	root.SetErr(stderr)
 	root.PersistentFlags().BoolVar(&a.json, "json", false, "print machine-readable JSON")
 	root.AddCommand(a.adoptCommand(), a.projectCommand(), a.worktreeCommand(), a.threadCommand(), a.syncCommand(), a.watchCommand(), a.addCommand(), a.statusCommand(), a.resolveCommand(),
-		a.blameCommand(), a.commitCommand(), a.serveCommand(), a.gcCommand(), a.remoteCommand(), a.sessionCommand(), a.workspaceCommand(), a.hookCommand())
+		a.blameCommand(), a.commitCommand(), a.serveCommand(), a.gcCommand(), a.remoteCommand(), a.sessionCommand(), a.workspaceCommand(), a.llmCommand(), a.hookCommand())
 	return root
+}
+
+// openDefault opens PairDB ($PAIRTREE_HOME), creating what is missing.
+func (a *app) openDefault() error {
+	s, err := store.OpenDefault()
+	if err != nil {
+		return err
+	}
+	a.eng = newEngine(s)
+	return nil
 }
 
 // printJSON writes v to stdout as indented JSON.

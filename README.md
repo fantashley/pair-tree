@@ -463,6 +463,8 @@ at any point of the conversation are known.
 | `thread create [--title T] [--prompt P] [--worktree WT]` | Make a thread, optionally owning a worktree and starting with a prompt. |
 | `thread list [--archived]` | List threads, most recently updated first, with their checkouts' folders (`--json` and `thread show` name the worktrees). A thread with no title yet shows its folder's name, as `(greeter)`. |
 | `thread show [T] [--format transcript\|messages\|prose\|json] [--messages A-B] [--all]` | Show the conversation; `--all` includes events a revert hid. |
+| `thread show [T] --format summarize\|highlights [--preview\|--send]` | Have a language model summarize the conversation, through a command you chose (below). |
+| `llm set [--project REF] --name NAME -- EXECUTABLE [ARGS…]`, `llm show`, `llm unset` | Choose the command a project's conversations may be sent to, on this machine. |
 | `thread append [T] --role user\|agent [TEXT]` | Add a message (a `user` message syncs first). |
 | `thread note [T] [--kind LABEL] [--ref REF] [TEXT]` | Record something from outside Pairtree that shaped the work (below). |
 | `thread review start [T] [--at EVENT] [--guide FILE\|-]` | Start a review of a thread: a fork with a guide and verdicts (below). |
@@ -517,6 +519,31 @@ $ pair-tree thread review apply thread_x2v0c1hd8r4e#9
 merged wt_p0m4k8s1tq7z (seq 3) into wt_ddu26z81abp8 at seq 44, base wt_ddu26z81abp8 (seq 41): 1 edit
 M cache.go
 ```
+
+`thread show --format summarize` (or `highlights`) has a language model
+write about a conversation. Pairtree knows no model: it hands a request
+to a command you set for the project on this machine, and prints what
+the command prints. The command can be a local model's command line, an
+agent's command line in a mode that only prints text, or a script of
+yours that calls a hosted model; what it does with the request is up to
+it, so choose one you trust with the project's conversations, and keep
+it outside every repository (a tracked script could be replaced by an
+update). Until you
+set one, nothing is sent anywhere, and nothing in a repository can set
+it.
+
+```console
+$ pair-tree llm set --name "my model" -- ~/bin/summarize-with-my-model
+$ pair-tree thread show --format summarize --preview   # the exact request; sends nothing
+$ pair-tree thread show --format summarize             # shows the request, asks, then sends
+```
+
+The request holds the text of the thread's messages by you and by
+agents (the latest that fit `--max-bytes`, each cut to
+`--excerpt-bytes`): no notes, nothing a revert hid, no files, no names.
+Without a terminal to ask on, `--send` is needed. The answer is printed
+as text, each `THREAD#EVENT` it cites is checked against what was sent,
+and nothing is stored.
 
 `thread search` matches words against titles and messages, and takes
 qualifiers: `title:`, `body:`, `model:`, `repo:`, `is:archived`, `after:DATE`,

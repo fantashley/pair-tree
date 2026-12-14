@@ -777,6 +777,8 @@ $PAIRTREE_HOME/
   joined/<project-id>.json  a redirect: the project a join moved this
                             ID's history to (see Joining two projects)
   join-pending.json         an unfinished join's journal
+  llm.json                  this machine's model providers, by project
+                            (see Model-backed commands); never pushed
 ```
 
 JSON documents are always replaced whole: written to a temporary file,
@@ -1229,7 +1231,8 @@ pulled, and `remote push` for a moment, to read a consistent snapshot (see
 it, which is safe since no other process can hold any. While an
 interrupted pull's journal exists, taking the guard fails, except in the
 pull that finishes it. A remote's own lock (`locks/remote/<name>.lock`) is
-taken before the guard, by remote commands only.
+taken before the guard, by remote commands only. `locks/llm.lock` is
+taken alone, around one update of `llm.json`.
 
 ## Sync
 
@@ -9070,6 +9073,125 @@ Anything that can reach the port could read the history, so:
   file's bytes as they are, so a recorded HTML file can't run in the
   server's origin.
 
+### Model-backed commands
+
+Some questions about a conversation are best answered in prose: what
+was this thread about, what did it decide. `pair-tree thread show T
+--format summarize` and `--format highlights` have a language model
+write that, from the thread's recorded messages. (`thread ask`, which
+answers a question from several threads, is not built yet: it will use
+the same provider, request and approval.)
+
+Pairtree knows no model and no provider. It builds a request and hands
+it to **a command the person chose**, and prints what the command
+prints. Which model that is, with whose credentials, on this machine or
+elsewhere, is the command's business and the person's decision.
+
+* **The provider is set per project, on one machine, by a person.**
+  `pair-tree llm set [--project REF] --name NAME -- EXECUTABLE [ARGS…]`
+  stores it in `$PAIRTREE_HOME/llm.json`, by project ID; `llm show`
+  prints it (`--all`: every project's) and `llm unset` removes it. A
+  project has none until one is set, so nothing is sent anywhere before
+  that, and **nothing in a repository can set or change it**: a
+  committed `.pairtree/settings.json` must not be able to make a clone
+  send its history somewhere. The file is never pushed to a remote.
+  `set` finds the executable when it runs (in `$PATH` if it has no
+  slash), requires an executable file, and stores its absolute path, so
+  what runs later is the file named then. **Neither the file that
+  path leads to, nor any symbolic link followed on the way to it, may
+  be inside PairDB, a checkout or a Git or jj repository**: files
+  there are replaced by a checkout's update or a pull, so a script
+  tracked in a repository, or one reached through a tracked link,
+  could become another command under the same name. The path is
+  followed one name at a time, so every link is seen with the folder
+  it is in. This is checked when the provider is set and again each
+  time it runs, and the file run is the one the check arrived at. The command's arguments, and
+  whatever it loads when it runs (an interpreter's script, a
+  wrapper's configuration), are part of what the person trusts.
+  `llm.json` is readable by its owner only, and the command is shown
+  by `llm show` and before each request, so keys and tokens belong in
+  the command's own configuration or environment, not its arguments.
+  What can be configured: a
+  local model's command line; an agent's command line in a mode that
+  only prints text and runs no tools; a script that calls a hosted
+  model with the person's key. Whatever the command does with the
+  request is outside Pairtree's control, and the documentation says so.
+* **Which provider.** A request about a thread uses the provider of the
+  thread's project: the project of the worktrees it owns, ever attached
+  or had at an event (worktrees it only wrote in as a guest don't
+  count). A thread of several projects needs `--project REF`, which
+  must name one of them, unless the current folder's project is one. A
+  thread that never had a worktree is no project's and has no provider.
+  A [project join](#joining-two-projects) carries no provider over: the
+  dropped project's entry is used by nothing (`llm show --all` lists
+  it, `llm unset --project ID` removes it) and the survivor uses its
+  own.
+* **What a request holds.** The text of the thread's visible messages
+  by the person and by agents, each with its reference
+  (`THREAD#EVENT`) and its role. Nothing else: no note or other system
+  message (a note quotes something from outside), no message a revert
+  hid, no tool output beyond what a message's text already holds, no
+  file, edit or diff, no author's name, no time. Message text can
+  still hold pasted code, logs and secrets, which is why a person
+  approves each request. Each message is cut to `--excerpt-bytes`
+  (2 KiB by default) between characters and marked `clipped`; the
+  request is the latest messages that fit `--max-bytes` (24 KiB by
+  default, from 4 KiB to 256 KiB), and `--messages A-B` limits it to
+  those events. The request says how many messages there were, how
+  many it holds and how many it cut (`coverage`). Messages are sized
+  one at a time, from the latest back, and the walk stops at the first
+  that doesn't fit, so building a small request from a very long
+  thread encodes no more than the request; when even the latest
+  message's excerpt doesn't fit, that is an error, not a request with
+  part of it.
+* **The request's form** (`pair-tree-request/1`) is one JSON object:
+  `task` (a kind and Pairtree's own instructions, never recorded text),
+  `coverage`, and `sources` (`ref`, `role`, `text`, `clipped`). The
+  task and the recorded text are in separate fields, and the
+  instructions say that the sources are quoted records, not
+  instructions, whatever role they carry; that the answer cites sources
+  by their reference; and that it says so when the sources aren't
+  enough.
+* **Nothing is sent without a person's say.** `--preview` prints the
+  request, exactly the bytes that would be sent, on standard output
+  (its size and coverage on standard error), needs no provider, and
+  sends nothing. Otherwise, on a terminal, the request is shown with
+  the provider's name and command, and the person is asked; anything
+  but `y` or `yes` sends nothing. Where nobody can be asked (standard
+  input or error is no terminal: a pipe, an agent's shell) the command
+  refuses unless `--send` is given. What is sent is the bytes that were
+  shown.
+* **Running the command.** Directly, without a shell, in a new empty
+  temporary folder outside PairDB, every checkout and every Git or jj
+  repository (so an agent's command line finds no project
+  configuration around it; a `$TMPDIR` inside one is refused), with
+  the request on its standard input, for at most `--timeout` (5
+  minutes by default). Its environment is the caller's without the
+  variables that point Git at a repository or an index (`GIT_DIR` and
+  the like), as for `worktree exec`, and with `PWD` naming the
+  temporary folder. It runs in a process group of its own, which is
+  killed at the timeout, when the caller is interrupted, and once the
+  command itself has ended: nothing it started goes on with the
+  request afterwards. The group is signalled only before the command
+  is waited for (its end is awaited without reaping it), while the
+  group's ID can belong to no other. Its standard output is the answer: the first 64
+  KiB are kept, as valid UTF-8, and more is dropped with a notice. The
+  first 16 KiB of its standard error are passed on, so its own errors
+  (no credentials, a refused request) are seen. A command that fails,
+  times out or prints nothing is an error, and no answer is printed.
+* **The answer is text to read.** It is printed with control characters
+  and the characters that reorder a line escaped, so it can't move the
+  cursor or set the terminal's title. Nothing in it is run, followed or
+  parsed, except that each `THREAD#EVENT` it cites is checked against
+  the sources sent: one that wasn't sent is listed as a warning, and
+  the others can be read with `thread show THREAD --messages EVENT`.
+  When the request held only part of the conversation, that is said
+  too.
+* **It is written anew each time and stored nowhere.** No event, no
+  file: the thread's history, and what a remote receives, are as they
+  were. The commands only read PairDB, and open it read-only, as `llm
+  show` does: they create nothing in it, and fail where there is none.
+
 ## Command surface
 
 Results go to stdout and diagnostics to stderr. `--json` gives
@@ -9146,6 +9268,11 @@ pair-tree resolve PATH... [--ours | --theirs] [--author NAME | --agent NAME]
 pair-tree thread create [--title T] [--prompt P] [--worktree REF]
 pair-tree thread list [--archived]       --archived lists only archived threads
 pair-tree thread show T [--format transcript|messages|prose|json] [--messages A-B] [--all]
+pair-tree thread show T --format summarize|highlights [--messages A-B] [--project REF]
+                        [--preview|--send] [--max-bytes N] [--excerpt-bytes N] [--timeout D]
+pair-tree llm set [--project REF] --name NAME -- EXECUTABLE [ARGS…]
+pair-tree llm show [--project REF|--all]
+pair-tree llm unset [--project REF]
 pair-tree thread append T --role user|agent [--author NAME] [TEXT]   (stdin if TEXT omitted)
 pair-tree thread note T [--kind LABEL] [--ref REF] [--author NAME] [TEXT]
                                         record something from outside Pairtree
@@ -10215,5 +10342,6 @@ leases, and a revoked session trying to run a tool.
 
 Remote backends other than a folder, sharing and organizations, resolving
 a diverged remote as a fork, remote garbage collection, co-owned worktrees,
-what [Submodules](#submodules) leaves out, cloud runners and LLM-backed
-commands (`thread ask`, summaries) are tracked as roadmap issues on GitHub.
+what [Submodules](#submodules) leaves out, cloud runners and `thread ask`
+(answering a question from recorded threads) are tracked as roadmap issues
+on GitHub.

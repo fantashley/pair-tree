@@ -2931,3 +2931,76 @@ start|guide|verdict|apply|show` (`internal/cli/review.go`); DESIGN.md,
   the last verdict; a copied verdict; the reviewed thread detached),
   `TestReviewApplyNone`; `TestThreadReviewCLI`,
   `TestThreadReviewApplyCLI`.
+
+## Model-backed commands
+
+Summaries by a language model (#15, first slice; `thread ask` isn't
+built), `internal/engine/llm.go`; CLI `llm set|show|unset` and `thread
+show --format summarize|highlights` (`internal/cli/llm.go`,
+`tty_linux.go`, `tty_darwin.go`); DESIGN.md, "Model-backed commands":
+
+* Providers: `$PAIRTREE_HOME/llm.json` (`store.LLMPath`, `llmFile`: by
+  project ID), updated under `store.LockLLM` (`locks/llm.lock`, taken
+  alone), written by `writeLLM` with mode 0600. `LLMProvider{Name,
+  Argv}`; `e.SetLLMProvider(ctx, project, name, argv)` (finds the
+  executable now, stores an absolute path), `e.llmExecutable` (it
+  follows the path one name at a time; **every link's folder and the
+  final file's must be outside PairDB, checkouts and Git or jj
+  repositories, and the file executable:
+  `ErrLLMExecutable`; called by set and by every run, which executes
+  the resolved file**; `e.placeIn` in export.go says what a folder is
+  inside, for it and for `exportPlace`), `e.LLMProviderOf(project)`
+  (`ErrNoLLM`; `check` refuses a stored entry without an absolute
+  command), `e.LLMProviders()`, `e.UnsetLLMProvider` (the ID as
+  written). **Nothing in a repository and no remote sets a provider; a
+  project join carries none over.**
+* `e.ThreadProjects(thread)`: the projects of the worktrees a thread
+  owns, attached or had at an event (`tiedWorktrees` without guests).
+* `e.ThreadLLMRequest(ctx, thread, LLMRequestOptions{Kind, From, To,
+  MaxBytes, ExcerptBytes})` → `*LLMRequest{Format, Task, Coverage,
+  Sources, Bytes}`: **only visible user and agent message text, with
+  `THREAD#EVENT` and role**; `clipUTF8`; the latest sources that fit:
+  from the last event back, each sized alone (`LLMSource.size`, an
+  upper bound) against what the empty request leaves, stopping at the
+  first that doesn't fit, so **nothing larger than the limit is ever
+  encoded**. `ErrNothingToSend`. The
+  task's text is `llmRules` plus `llmTasks[kind]`: Pairtree's own,
+  never recorded text. It reads only.
+* `e.AskLLM(ctx, provider, request, timeout)` → `*LLMAnswer{Text,
+  Truncated, Stderr, StderrTruncated, Unknown}`: runs argv directly in
+  a new temporary folder that `exportPlace` accepts (outside PairDB,
+  checkouts and repositories), `req.Bytes` on stdin, `gitx.Env()`
+  plus `PWD` as its environment, output through `capped` writers
+  (`LLMAnswerBytes`, `LLMStderrBytes`; never blocks the command), **in
+  a process group of its own that is killed on cancellation, at the
+  timeout and when the command has ended, always before `cmd.Wait`
+  reaps it** (`awaitExit` in `procwait_linux.go`, `waitid` with
+  `WNOWAIT`, and `procwait_darwin.go`, a kqueue `NOTE_EXIT`; if it
+  fails the group is killed all the same and its error returned;
+  `Cancel` does nothing once `waited` is set); `citationRE` finds the citations no source has.
+  A failure returns the answer so far with the error.
+* CLI: `thread show` and `llm show` open PairDB themselves
+  (`opensStore`): **the two model formats and `llm show` with
+  `a.openReadOnly()`**, the other formats with `a.openDefault()`.
+  `showModel` (thread.go sends the two formats there before any
+  other format's work): `--preview` writes `req.Bytes` to stdout and
+  the notice to stderr; else `threadProvider` picks the project
+  (`--project`, the only one, or the current folder's among several);
+  without `--send` it asks on `askTerminal()` (nil unless stdin and
+  stderr are terminals, `unix.IoctlGetTermios`; a variable tests
+  replace) after writing the request to stderr. `termText` escapes
+  what is printed from the command (`commandLine` for its argv).
+  `modelFlags.set` refuses the flags with other formats; `--all` is
+  refused with these two.
+* Tests: `TestLLMProvider` (executables in a repository or a
+  checkout, links into and out of one, the file's mode),
+  `TestThreadLLMRequest` (what is left out, clipping, the latest that
+  fit, text that grows when encoded, a range, reading only),
+  `TestAskLLM` (exact stdin, the folder, caps on both streams, invalid
+  UTF-8, failure, silence, timeout, a child left running, `GIT_DIR`, a
+  link retargeted into a repository, cancellation, `$TMPDIR` in a
+  repository);
+  `TestThreadShowByModel` (no provider, no terminal, declined,
+  approved with the previewed bytes, `--send`, `--json`, escapes,
+  citations, other projects, a failing provider, a tracked script,
+  nothing created in or as PairDB, unset, history unchanged). They run shell scripts as providers: no network.

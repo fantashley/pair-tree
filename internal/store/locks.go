@@ -639,6 +639,12 @@ func (s *Store) LockAutoState(ctx context.Context) (func() error, error) {
 	return s.gated(s.lockOutside(ctx, filepath.Join(s.root, "locks", "auto-state.lock"), "auto-state", true))
 }
 
+// LockLLM takes the lock around one update of the model providers
+// (locks/llm.lock). It is taken alone.
+func (s *Store) LockLLM(ctx context.Context) (func() error, error) {
+	return s.gated(s.lockOutside(ctx, filepath.Join(s.root, "locks", "llm.lock"), "llm", true))
+}
+
 // releaseGuard ends a shared hold of the blob guard.
 func (s *Store) releaseGuard() error {
 	s.guard.mu.Lock()

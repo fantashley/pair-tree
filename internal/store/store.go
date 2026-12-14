@@ -405,6 +405,13 @@ func (s *Store) JoinPendingPath() string {
 	return filepath.Join(s.root, "join-pending.json")
 }
 
+// LLMPath returns the path of this machine's model providers
+// (llm.json): which command each project's conversations may be sent
+// to. It is never pushed to a remote.
+func (s *Store) LLMPath() string {
+	return filepath.Join(s.root, "llm.json")
+}
+
 // SetJoining says whether this handle is running a project join, whose
 // locks pass the gate of the join's journal.
 func (s *Store) SetJoining(on bool) { s.joining.Store(on) }

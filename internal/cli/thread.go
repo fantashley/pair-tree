@@ -188,13 +188,17 @@ const (
 	formatMessages   = "messages"
 	formatProse      = "prose"
 	formatJSON       = "json"
+	// A model writes these two (llm.go).
+	formatSummarize  = engine.LLMSummarize
+	formatHighlights = engine.LLMHighlights
 )
 
 func (a *app) threadShowCommand() *cobra.Command {
 	var format, messages string
 	var all bool
+	var model modelFlags
 	cmd := &cobra.Command{
-		Use:   "show [T] [--format transcript|messages|prose|json] [--messages A-B] [--all]",
+		Use:   "show [T] [--format transcript|messages|prose|json|summarize|highlights] [--messages A-B] [--all]",
 		Short: "Show a thread's conversation",
 		Long: `Show thread T's events. Events are numbered 1, 2, 3… in the order they
 were recorded.
@@ -206,12 +210,37 @@ Formats:
   messages    the messages only, each under a numbered header
   prose       the messages only, as "Role (author): text" paragraphs
   json        the thread and its events (also --json)
+  summarize   a summary written by a language model: what was asked
+              for, what was done, what is left open
+  highlights  the key decisions and results, written by a model
 
 --messages A-B shows only events A to B (A-, -B and A work too). A revert
 hides the events after the one it went back to; --all shows them, marked
-as hidden.`,
+as hidden.
+
+summarize and highlights hand a request to the command you chose for
+the thread's project on this machine (pair-tree llm set); without one
+they send nothing. The request holds the text of the thread's messages
+by the person and by agents, each cut to --excerpt-bytes, the latest
+that fit --max-bytes: no notes or other system messages, nothing a
+revert hid, no files, no edits, no names. --preview prints exactly that
+request and sends nothing. Otherwise the request is shown and you are
+asked before it is sent; where nobody can be asked (no terminal),
+--send is needed. The answer is printed as text: nothing in it is run
+or recorded, and each THREAD#EVENT it cites is checked against what
+was sent. It is written anew each time and stored nowhere.`,
 		Args: cobra.MaximumNArgs(1),
+		// The formats a model writes only read PairDB, and open it so.
+		Annotations: map[string]string{opensStore: "yes"},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			byModel := format == formatSummarize || format == formatHighlights
+			open := a.openDefault
+			if byModel {
+				open = a.openReadOnly
+			}
+			if err := open(); err != nil {
+				return err
+			}
 			arg := ""
 			if len(args) > 0 {
 				arg = args[0]
@@ -220,19 +249,28 @@ as hidden.`,
 			if err != nil {
 				return err
 			}
-			if a.json {
+			if a.json && !byModel {
 				format = formatJSON
 			}
 			switch format {
-			case formatTranscript, formatMessages, formatProse, formatJSON:
+			case formatTranscript, formatMessages, formatProse, formatJSON, formatSummarize, formatHighlights:
 			default:
-				return fmt.Errorf("--format %q: want transcript, messages, prose or json", format)
+				return fmt.Errorf("--format %q: want transcript, messages, prose, json, summarize or highlights", format)
 			}
 			var from, to int64 = 1, 1 << 62
 			if messages != "" {
 				if from, to, err = parseRange(messages); err != nil {
 					return err
 				}
+			}
+			if byModel {
+				if all {
+					return fmt.Errorf("--format %s never sends what a revert hid: give it without --all", format)
+				}
+				return a.showModel(cmd, id, format, from, to, &model)
+			}
+			if flag := model.set(cmd); flag != "" {
+				return fmt.Errorf("%s goes with --format summarize or highlights", flag)
 			}
 			t, err := a.eng.Thread(id)
 			if err != nil {
@@ -351,7 +389,8 @@ as hidden.`,
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&format, "format", formatTranscript, "transcript, messages, prose or json")
+	cmd.Flags().StringVar(&format, "format", formatTranscript, "transcript, messages, prose, json, summarize or highlights")
+	model.add(cmd)
 	cmd.Flags().StringVar(&messages, "messages", "", "only events A to B (A-B, A-, -B or A)")
 	cmd.Flags().BoolVar(&all, "all", false, "include events a revert hid")
 	return cmd
