@@ -9078,9 +9078,9 @@ Anything that can reach the port could read the history, so:
 Some questions about a conversation are best answered in prose: what
 was this thread about, what did it decide. `pair-tree thread show T
 --format summarize` and `--format highlights` have a language model
-write that, from the thread's recorded messages. (`thread ask`, which
-answers a question from several threads, is not built yet: it will use
-the same provider, request and approval.)
+write that, from the thread's recorded messages, and `pair-tree thread
+ask QUESTION` has one answer a question from what a project's threads
+said.
 
 Pairtree knows no model and no provider. It builds a request and hands
 it to **a command the person chose**, and prints what the command
@@ -9187,6 +9187,40 @@ elsewhere, is the command's business and the person's decision.
   the others can be read with `thread show THREAD --messages EVENT`.
   When the request held only part of the conversation, that is said
   too.
+* **`thread ask QUESTION`** answers from several threads. What is
+  sent is chosen here, without a model:
+  * The project is the current folder's, or `--project REF`; its
+    provider is the one used. The threads searched are those that own,
+    attached or had one of the project's worktrees (as above: guest
+    edits don't count), archived ones aside; `--thread T` (repeatable)
+    limits the search to the threads named, which must be the
+    project's, archived or not.
+  * The words searched for are the question's significant words: in
+    lower case, three characters or more, not among the commonest
+    English words, each once, at most 32. `--terms WORDS` gives others
+    when those find the wrong things. A message matches when its text
+    holds a word, case ignored.
+  * Matching messages are ranked by how many different words they
+    hold, the most recent first among equals. In that order each is
+    taken with the message before and the message after it in its
+    thread, from at most `--threads` threads (8), while they fit the
+    request. A match that doesn't fit is passed over for the next, and
+    a thread counts among the few only once it gives a source. A
+    matching message is cut to `--excerpt-bytes` around the first word
+    found in it, wherever that is in the text as recorded and however
+    the message came to be taken; other neighbours are cut from their
+    start. The sources are then put thread by thread, each in its own
+    order.
+  * The request is the same form with `task.kind` `ask`, the question
+    in `task.question` (the person's words now, never recorded text)
+    and a `coverage` that names the project, how many threads were
+    searched, the words, how many messages matched and how many
+    excerpts are sent. Only the same kinds of text go in it.
+  * With no message found, the command says which words found nothing,
+    suggests `--terms`, and runs no command, provider or not.
+  * Preview, approval, the run, the answer and its citations are as
+    for the summaries; under the answer it says that it was written
+    from what a search found, not from every conversation.
 * **It is written anew each time and stored nowhere.** No event, no
   file: the thread's history, and what a remote receives, are as they
   were. The commands only read PairDB, and open it read-only, as `llm
@@ -9269,6 +9303,8 @@ pair-tree thread create [--title T] [--prompt P] [--worktree REF]
 pair-tree thread list [--archived]       --archived lists only archived threads
 pair-tree thread show T [--format transcript|messages|prose|json] [--messages A-B] [--all]
 pair-tree thread show T --format summarize|highlights [--messages A-B] [--project REF]
+                        [--preview|--send] [--max-bytes N] [--excerpt-bytes N] [--timeout D]
+pair-tree thread ask QUESTION [--project REF] [--thread T]… [--terms WORDS] [--threads N]
                         [--preview|--send] [--max-bytes N] [--excerpt-bytes N] [--timeout D]
 pair-tree llm set [--project REF] --name NAME -- EXECUTABLE [ARGS…]
 pair-tree llm show [--project REF|--all]
@@ -10342,6 +10378,5 @@ leases, and a revoked session trying to run a tool.
 
 Remote backends other than a folder, sharing and organizations, resolving
 a diverged remote as a fork, remote garbage collection, co-owned worktrees,
-what [Submodules](#submodules) leaves out, cloud runners and `thread ask`
-(answering a question from recorded threads) are tracked as roadmap issues
-on GitHub.
+what [Submodules](#submodules) leaves out and cloud runners are tracked as
+roadmap issues on GitHub.

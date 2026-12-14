@@ -294,6 +294,7 @@ func (e *Engine) ThreadProjects(thread string) ([]string, error) {
 const (
 	LLMSummarize  = "summarize"
 	LLMHighlights = "highlights"
+	LLMAsk        = "ask"
 )
 
 // The request's limits, in bytes of the serialized request.
@@ -331,6 +332,9 @@ var llmTasks = map[string]string{
 type LLMTask struct {
 	Kind         string `json:"kind"`
 	Instructions string `json:"instructions"`
+	// Question is what the person asked, for LLMAsk: their words now,
+	// not recorded text.
+	Question string `json:"question,omitempty"`
 }
 
 // LLMSource is one recorded message, or the start of one.
@@ -343,10 +347,16 @@ type LLMSource struct {
 
 // LLMCoverage says how much of what was asked about the sources hold.
 type LLMCoverage struct {
-	Thread string `json:"thread"`
-	// Messages is how many messages could have been sent, Sent how
-	// many are among the sources (the latest ones), and Clipped how
-	// many of those were cut short.
+	// Thread is the thread a request is about; for LLMAsk, Project is
+	// the project whose threads were searched, Threads how many of
+	// them, and Terms the words searched for.
+	Thread  string   `json:"thread,omitempty"`
+	Project string   `json:"project,omitempty"`
+	Threads int      `json:"threads,omitempty"`
+	Terms   []string `json:"terms,omitempty"`
+	// Messages is how many messages could have been sent (for LLMAsk,
+	// how many hold one of the terms), Sent how many are among the
+	// sources, and Clipped how many of those were cut short.
 	Messages int `json:"messages"`
 	Sent     int `json:"sent"`
 	Clipped  int `json:"clipped"`
@@ -372,6 +382,23 @@ type LLMRequestOptions struct {
 	// MaxBytes caps the serialized request (0: LLMDefaultBytes) and
 	// ExcerptBytes each source's text (0: LLMDefaultExcerpt).
 	MaxBytes, ExcerptBytes int
+}
+
+// llmLimits returns a request's limits: the defaults for 0.
+func llmLimits(limit, excerpt int) (int, int, error) {
+	if limit == 0 {
+		limit = LLMDefaultBytes
+	}
+	if excerpt == 0 {
+		excerpt = LLMDefaultExcerpt
+	}
+	if limit < LLMMinBytes || limit > LLMMaxBytes {
+		return 0, 0, fmt.Errorf("a request is %d to %d bytes at most, not %d", LLMMinBytes, LLMMaxBytes, limit)
+	}
+	if excerpt < 64 || excerpt > limit {
+		return 0, 0, fmt.Errorf("an excerpt is 64 bytes to the request's %d at most, not %d", limit, excerpt)
+	}
+	return limit, excerpt, nil
 }
 
 // clipUTF8 returns the start of s that fits n bytes, cut between
@@ -407,18 +434,9 @@ func (e *Engine) ThreadLLMRequest(ctx context.Context, thread string, opts LLMRe
 	if !ok {
 		return nil, fmt.Errorf("unknown request kind %q", opts.Kind)
 	}
-	limit, excerpt := opts.MaxBytes, opts.ExcerptBytes
-	if limit == 0 {
-		limit = LLMDefaultBytes
-	}
-	if excerpt == 0 {
-		excerpt = LLMDefaultExcerpt
-	}
-	if limit < LLMMinBytes || limit > LLMMaxBytes {
-		return nil, fmt.Errorf("a request is %d to %d bytes at most, not %d", LLMMinBytes, LLMMaxBytes, limit)
-	}
-	if excerpt < 64 || excerpt > limit {
-		return nil, fmt.Errorf("an excerpt is 64 bytes to the request's %d at most, not %d", limit, excerpt)
+	limit, excerpt, err := llmLimits(opts.MaxBytes, opts.ExcerptBytes)
+	if err != nil {
+		return nil, err
 	}
 	events, err := e.EventsContext(ctx, thread)
 	if err != nil {
@@ -473,9 +491,19 @@ func (e *Engine) ThreadLLMRequest(ctx context.Context, thread string, opts LLMRe
 		req.Sources = append(req.Sources, s)
 	}
 	slices.Reverse(req.Sources)
+	if err := req.seal(limit, true); err != nil {
+		return nil, fmt.Errorf("%w with excerpts of %d", err, excerpt)
+	}
+	return req, nil
+}
+
+// seal counts and encodes a request whose sources were chosen within
+// limit. Should it pass the limit all the same, sources are dropped
+// from the start (oldest), or from the end.
+func (req *LLMRequest) seal(limit int, oldest bool) error {
 	for {
 		if len(req.Sources) == 0 {
-			return nil, fmt.Errorf("not one message fits a request of %d bytes with excerpts of %d", limit, excerpt)
+			return fmt.Errorf("not one message fits a request of %d bytes", limit)
 		}
 		req.Coverage.Sent, req.Coverage.Clipped = len(req.Sources), 0
 		for _, s := range req.Sources {
@@ -484,14 +512,18 @@ func (e *Engine) ThreadLLMRequest(ctx context.Context, thread string, opts LLMRe
 			}
 		}
 		if err := req.encode(); err != nil {
-			return nil, err
+			return err
 		}
 		if len(req.Bytes) <= limit {
-			return req, nil
+			return nil
 		}
-		// The sizes above are upper bounds, so this is never reached;
-		// if it were, the limit still holds.
-		req.Sources = req.Sources[1:]
+		// The sizes the sources were chosen by are upper bounds, so
+		// this is never reached; if it were, the limit still holds.
+		if oldest {
+			req.Sources = req.Sources[1:]
+		} else {
+			req.Sources = req.Sources[:len(req.Sources)-1]
+		}
 	}
 }
 

@@ -43,9 +43,9 @@ us record our own work, so they come before 5, 7, 8 and 9.
 
 With the MVP done, issues labelled `roadmap` are in scope.
 
-**Model-backed commands** (#15): `thread show --format
-summarize|highlights` is built on a provider the lead sets per project
-(`pair-tree llm set`); `thread ask` is the second slice. **Never set a
+**Model-backed commands** (#15, done): `thread show --format
+summarize|highlights` and `thread ask QUESTION` hand a request to a
+provider the lead sets per project (`pair-tree llm set`). **Never set a
 provider in the default `$PAIRTREE_HOME`, and never pass `--send`
 there**: which command the project's conversations go to is the lead's
 decision. `--preview` sends nothing and is safe anywhere.

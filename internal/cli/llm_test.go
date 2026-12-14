@@ -202,3 +202,65 @@ func TestThreadShowByModel(t *testing.T) {
 		t.Errorf("the thread has %d events:\n%s", n, out)
 	}
 }
+
+// TestThreadAsk: thread ask searches the project's threads here, sends
+// what it found only with a provider and an approval, and prints the
+// answer.
+func TestThreadAsk(t *testing.T) {
+	gittest.Setup(t)
+	t.Setenv("USER", "someone")
+	answering(t, "")
+	r := repo(t)
+	out, _ := mustRun(t, "worktree", "create", r.Dir)
+	wt := strings.TrimSpace(out)
+	out, _ = mustRun(t, "thread", "create", "--title", "cache", "--worktree", wt)
+	thread := strings.TrimSpace(out)
+	mustRun(t, "thread", "append", thread, "--role", "user", "--author", "Ann", "Bound the cache")
+	mustRun(t, "thread", "append", thread, "--role", "agent", "--author", "claude-code", "Bounded the cache at 64 MiB")
+	tmp := t.TempDir()
+	got := filepath.Join(tmp, "stdin")
+	exe := filepath.Join(tmp, "model")
+	if err := os.WriteFile(exe, []byte("#!/bin/sh\ncat > "+got+"\necho 'At 64 MiB ("+thread+"#3).'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Outside every project a project must be named.
+	t.Chdir(tmp)
+	mustFail(t, "--project", "thread", "ask", "how", "large", "is", "the", "cache?", "--preview")
+	t.Chdir(r.Dir)
+	preview, errs := mustRun(t, "thread", "ask", "how large is the cache?", "--preview")
+	var req engine.LLMRequest
+	if err := json.Unmarshal([]byte(preview), &req); err != nil || req.Task.Kind != "ask" || req.Task.Question != "how large is the cache?" || len(req.Sources) != 2 {
+		t.Fatalf("preview: %v\n%s", err, preview)
+	}
+	if !strings.Contains(errs, " bytes: 2 excerpts from 1 of project ") || !strings.Contains(errs, "'s 1 thread, found by: large cache; nothing was sent") {
+		t.Errorf("preview notice: %q", errs)
+	}
+	// Nothing found: nothing to send, with or without a provider.
+	mustFail(t, "holds any of: zeppelin", "thread", "ask", "what about the zeppelin?", "--send")
+	mustFail(t, "no model provider is configured", "thread", "ask", "how large is the cache?", "--send")
+	mustRun(t, "llm", "set", "--name", "my model", "--", exe)
+	mustFail(t, "not a terminal", "thread", "ask", "how large is the cache?")
+	if _, err := os.Stat(got); err == nil {
+		t.Fatal("the provider ran without approval")
+	}
+	answering(t, "y\n")
+	out, errs = mustRun(t, "thread", "ask", "how", "large", "is", "the", "cache?")
+	if data, err := os.ReadFile(got); err != nil || string(data) != preview {
+		t.Fatalf("the provider read %q, %v", data, err)
+	}
+	if out != "At 64 MiB ("+thread+"#3).\n" || !strings.Contains(errs, "answered from what a search found") || !strings.Contains(errs, "pair-tree thread show THREAD --messages EVENT") {
+		t.Errorf("answer: %q\n%s", out, errs)
+	}
+	// From elsewhere, by --project; other words; --json.
+	answering(t, "")
+	t.Chdir(tmp)
+	out, _ = mustRun(t, "--json", "thread", "ask", "what was decided?", "--project", r.Dir, "--terms", "bounded, MiB", "--thread", thread, "--threads", "1", "--send")
+	var res modelResult
+	if err := json.Unmarshal([]byte(out), &res); err != nil || res.Kind != "ask" || res.Thread != "" || res.Coverage.Messages != 1 || len(res.Coverage.Terms) != 2 || res.Answer == nil {
+		t.Fatalf("json: %v\n%s", err, out)
+	}
+	mustFail(t, "--terms: give the words", "thread", "ask", "what?", "--project", r.Dir, "--terms", " , ", "--preview")
+	mustFail(t, "--threads: at least 1", "thread", "ask", "cache?", "--project", r.Dir, "--threads", "0", "--preview")
+	mustFail(t, "give one", "thread", "ask", "cache?", "--project", r.Dir, "--preview", "--send")
+}

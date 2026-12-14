@@ -71,10 +71,10 @@ func commandLine(argv []string) string {
 func (a *app) llmCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "llm",
-		Short: "Choose the command a project's conversations may be sent to for summaries",
+		Short: "Choose the command a project's conversations may be sent to for summaries and answers",
 		Long: `Commands that need a language model (pair-tree thread show --format
-summarize or highlights) hand a request to a command you choose, per
-project, on this machine. Pairtree knows no model and no provider: the
+summarize or highlights, pair-tree thread ask) hand a request to a
+command you choose, per project, on this machine. Pairtree knows no model and no provider: the
 command reads the request (JSON) on its standard input and prints the
 answer on its standard output. It can be a local model's command line,
 an agent's command line in a mode that only prints text and runs no
@@ -259,13 +259,15 @@ type modelFlags struct {
 	timeout       time.Duration
 }
 
-func (f *modelFlags) add(cmd *cobra.Command) {
-	cmd.Flags().BoolVar(&f.preview, "preview", false, "summarize, highlights: print the request and send nothing")
-	cmd.Flags().BoolVar(&f.send, "send", false, "summarize, highlights: send the request without asking")
-	cmd.Flags().StringVar(&f.project, "project", "", "summarize, highlights: the project whose provider is used, when the thread has several")
-	cmd.Flags().IntVar(&f.maxBytes, "max-bytes", 0, fmt.Sprintf("summarize, highlights: the request's size limit (default %d, at most %d)", engine.LLMDefaultBytes, engine.LLMMaxBytes))
-	cmd.Flags().IntVar(&f.excerptBytes, "excerpt-bytes", 0, fmt.Sprintf("summarize, highlights: how much of each message is sent (default %d)", engine.LLMDefaultExcerpt))
-	cmd.Flags().DurationVar(&f.timeout, "timeout", 0, fmt.Sprintf("summarize, highlights: how long the provider's command may run (default %s)", engine.LLMDefaultTimeout))
+// add defines the flags; of names the formats they go with, for a
+// command that has others, and project says what --project is.
+func (f *modelFlags) add(cmd *cobra.Command, of, project string) {
+	cmd.Flags().BoolVar(&f.preview, "preview", false, of+"print the request and send nothing")
+	cmd.Flags().BoolVar(&f.send, "send", false, of+"send the request without asking")
+	cmd.Flags().StringVar(&f.project, "project", "", of+project)
+	cmd.Flags().IntVar(&f.maxBytes, "max-bytes", 0, fmt.Sprintf("%sthe request's size limit (default %d, at most %d)", of, engine.LLMDefaultBytes, engine.LLMMaxBytes))
+	cmd.Flags().IntVar(&f.excerptBytes, "excerpt-bytes", 0, fmt.Sprintf("%show much of each message is sent (default %d)", of, engine.LLMDefaultExcerpt))
+	cmd.Flags().DurationVar(&f.timeout, "timeout", 0, fmt.Sprintf("%show long the provider's command may run (default %s)", of, engine.LLMDefaultTimeout))
 }
 
 // set reports which of the flags were given, for a format that takes
@@ -311,9 +313,9 @@ func (a *app) threadProvider(cmd *cobra.Command, thread, ref string) (string, *e
 	return id, p, err
 }
 
-// modelResult is what a model-written format prints as JSON.
+// modelResult is what a model-backed command prints as JSON.
 type modelResult struct {
-	Thread   string             `json:"thread"`
+	Thread   string             `json:"thread,omitempty"`
 	Kind     string             `json:"kind"`
 	Project  string             `json:"project"`
 	Provider string             `json:"provider"`
@@ -322,13 +324,23 @@ type modelResult struct {
 	Answer   *engine.LLMAnswer  `json:"answer"`
 }
 
+// modelRun is a request on its way to a provider.
+type modelRun struct {
+	req *engine.LLMRequest
+	// what describes the request in a line: its size and what it holds.
+	what string
+	// part says the request holds only part of what was asked about,
+	// which is said again under the answer.
+	part string
+	// provider picks the project and its provider; check, if set, is
+	// what a preview still verifies.
+	provider func() (string, *engine.LLMProvider, error)
+	thread   string
+}
+
 // showModel is thread show --format summarize|highlights: it builds the
-// request, shows it (--preview) or has the person approve it, hands it
-// to the project's provider and prints the answer.
+// request about the thread and sends it (sendModel).
 func (a *app) showModel(cmd *cobra.Command, thread, kind string, from, to int64, f *modelFlags) error {
-	if f.preview && f.send {
-		return errors.New("--preview sends nothing and --send sends without asking: give one")
-	}
 	if to == 1<<62 {
 		to = 0
 	}
@@ -337,33 +349,48 @@ func (a *app) showModel(cmd *cobra.Command, thread, kind string, from, to int64,
 		return err
 	}
 	c := req.Coverage
-	what := fmt.Sprintf("%d bytes: %d of thread %s's %d %s", len(req.Bytes), c.Sent, thread, c.Messages, plural(c.Messages, "message", "messages"))
+	r := modelRun{req: req, thread: thread, provider: func() (string, *engine.LLMProvider, error) { return a.threadProvider(cmd, thread, f.project) }}
+	r.what = fmt.Sprintf("%d bytes: %d of thread %s's %d %s", len(req.Bytes), c.Sent, thread, c.Messages, plural(c.Messages, "message", "messages"))
 	if c.Sent < c.Messages {
-		what = fmt.Sprintf("%d bytes: the latest %d of thread %s's %d messages", len(req.Bytes), c.Sent, thread, c.Messages)
+		r.what = fmt.Sprintf("%d bytes: the latest %d of thread %s's %d messages", len(req.Bytes), c.Sent, thread, c.Messages)
 	}
 	if c.Clipped > 0 {
-		what += fmt.Sprintf(", %d cut short", c.Clipped)
+		r.what += fmt.Sprintf(", %d cut short", c.Clipped)
 	}
+	if c.Sent < c.Messages || c.Clipped > 0 {
+		r.part = "written from part of the conversation"
+	}
+	return a.sendModel(cmd, f, r)
+}
+
+// sendModel shows a request (--preview) or has the person approve it,
+// hands it to the project's provider and prints the answer.
+func (a *app) sendModel(cmd *cobra.Command, f *modelFlags, r modelRun) error {
+	if f.preview && f.send {
+		return errors.New("--preview sends nothing and --send sends without asking: give one")
+	}
+	req := r.req
 	if f.preview {
+		// A project named for nothing is still a mistake to say.
 		if f.project != "" {
-			if _, _, err := a.threadProvider(cmd, thread, f.project); err != nil && !errors.Is(err, engine.ErrNoLLM) {
+			if _, _, err := r.provider(); err != nil && !errors.Is(err, engine.ErrNoLLM) {
 				return err
 			}
 		}
 		if _, err := a.stdout.Write(req.Bytes); err != nil {
 			return err
 		}
-		a.diag("%s; nothing was sent", what)
+		a.diag("%s; nothing was sent", r.what)
 		return nil
 	}
-	project, p, err := a.threadProvider(cmd, thread, f.project)
+	project, p, err := r.provider()
 	if err != nil {
 		if errors.Is(err, engine.ErrNoLLM) {
 			return fmt.Errorf("%w; --preview prints the request without one", err)
 		}
 		return err
 	}
-	to2 := fmt.Sprintf("%s (%s)", printable(p.Name), commandLine(p.Argv))
+	to := fmt.Sprintf("%s (%s)", printable(p.Name), commandLine(p.Argv))
 	if !f.send {
 		in := askTerminal()
 		if in == nil {
@@ -373,13 +400,13 @@ func (a *app) showModel(cmd *cobra.Command, thread, kind string, from, to int64,
 		if _, err := a.stderr.Write(req.Bytes); err != nil {
 			return err
 		}
-		fmt.Fprintf(a.stderr, "%s\nSend this to %s? [y/N] ", what, to2)
+		fmt.Fprintf(a.stderr, "%s\nSend this to %s? [y/N] ", r.what, to)
 		line, _ := bufio.NewReader(in).ReadString('\n')
 		if ans := strings.ToLower(strings.TrimSpace(line)); ans != "y" && ans != "yes" {
 			return errors.New("not sent")
 		}
 	} else {
-		a.diag("sending %s to %s", what, to2)
+		a.diag("sending %s to %s", r.what, to)
 	}
 	ans, err := a.eng.AskLLM(cmd.Context(), p, req, f.timeout)
 	if ans != nil && ans.Stderr != "" {
@@ -394,7 +421,8 @@ func (a *app) showModel(cmd *cobra.Command, thread, kind string, from, to int64,
 	if a.json {
 		ans.Text = termText(ans.Text)
 		ans.Stderr = termText(ans.Stderr)
-		if err := a.printJSON(modelResult{thread, kind, project, p.Name, c, len(req.Bytes), ans}); err != nil {
+		res := modelResult{Thread: r.thread, Kind: req.Task.Kind, Project: project, Provider: p.Name, Coverage: req.Coverage, Bytes: len(req.Bytes), Answer: ans}
+		if err := a.printJSON(res); err != nil {
 			return err
 		}
 	} else if _, err := io.WriteString(a.stdout, withNewline(termText(ans.Text))); err != nil {
@@ -403,14 +431,103 @@ func (a *app) showModel(cmd *cobra.Command, thread, kind string, from, to int64,
 	if ans.Truncated {
 		a.diag("the answer was longer than %d bytes: the rest was dropped", engine.LLMAnswerBytes)
 	}
-	if c.Sent < c.Messages || c.Clipped > 0 {
-		a.diag("written from part of the conversation (%s)", what)
+	if r.part != "" {
+		a.diag("%s (%s)", r.part, r.what)
 	}
 	for _, u := range ans.Unknown {
 		a.diag("the answer cites %s, which was not among the messages sent", u)
 	}
-	if strings.Contains(ans.Text, thread+"#") {
-		a.diag("check a citation THREAD#EVENT with: pair-tree thread show THREAD --messages EVENT")
+	for _, s := range req.Sources {
+		if strings.Contains(ans.Text, s.Ref) {
+			a.diag("check a citation THREAD#EVENT with: pair-tree thread show THREAD --messages EVENT")
+			break
+		}
 	}
 	return nil
+}
+
+func (a *app) threadAskCommand() *cobra.Command {
+	var f modelFlags
+	var terms string
+	var threads []string
+	var maxThreads int
+	cmd := &cobra.Command{
+		Use:   "ask QUESTION [--project REF] [--thread T]… [--terms WORDS] [--preview|--send]",
+		Short: "Answer a question from a project's recorded conversations, by a language model",
+		Long: `Answer QUESTION from what was said in the threads of a project: the
+current folder's, or --project (a project ID or a folder in a clone).
+
+The search is done here, without a model: the question's significant
+words (or --terms, a list of words of your choosing) are looked for in
+the messages, by the person and by agents, of the project's threads
+that aren't archived (--thread limits it to the threads named). The
+messages holding the most of the words come first, the most recent
+first among equals; each is taken with the message before and after
+it, from at most --threads threads, until the request is full. With
+nothing found, the command says so and sends nothing.
+
+What is found goes, as a request, to the command you chose for the
+project on this machine (pair-tree llm set), under the rules of thread
+show --format summarize: only message text, each excerpt cut to
+--excerpt-bytes around the word found; --preview prints the exact
+request and sends nothing; otherwise you are shown it and asked, or
+give --send where nobody can be asked. The answer is printed as text,
+the THREAD#EVENT it cites are checked against what was sent, and
+nothing is stored.`,
+		Args:        cobra.MinimumNArgs(1),
+		Annotations: map[string]string{opensStore: "yes"},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if err := a.openReadOnly(); err != nil {
+				return err
+			}
+			var project string
+			var err error
+			if f.project != "" {
+				project, err = a.projectRef(cmd, f.project)
+			} else if project, err = a.eng.ProjectOfFolder(cmd.Context(), "."); err != nil {
+				err = fmt.Errorf("the current folder is in no project (%w): run it in a clone, or name the project with --project", err)
+			}
+			if err != nil {
+				return err
+			}
+			opts := engine.AskOptions{Project: project, Question: strings.Join(args, " "), Threads: threads, MaxThreads: maxThreads, MaxBytes: f.maxBytes, ExcerptBytes: f.excerptBytes}
+			if cmd.Flags().Changed("terms") {
+				opts.Terms = strings.FieldsFunc(terms, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+				if len(opts.Terms) == 0 {
+					return errors.New("--terms: give the words to search by")
+				}
+			}
+			if cmd.Flags().Changed("threads") && maxThreads < 1 {
+				return errors.New("--threads: at least 1")
+			}
+			req, err := a.eng.AskLLMRequest(cmd.Context(), opts)
+			if err != nil {
+				return err
+			}
+			c := req.Coverage
+			from := map[string]bool{}
+			for _, s := range req.Sources {
+				id, _, _ := strings.Cut(s.Ref, "#")
+				from[id] = true
+			}
+			r := modelRun{req: req, provider: func() (string, *engine.LLMProvider, error) {
+				p, err := a.eng.LLMProviderOf(project)
+				return project, p, err
+			}}
+			r.what = fmt.Sprintf("%d bytes: %d %s from %d of project %s's %d %s, found by: %s", len(req.Bytes), c.Sent, plural(c.Sent, "excerpt", "excerpts"),
+				len(from), project, c.Threads, plural(c.Threads, "thread", "threads"), printable(strings.Join(c.Terms, " ")))
+			if c.Clipped > 0 {
+				r.what += fmt.Sprintf(", %d cut short", c.Clipped)
+			}
+			r.part = "answered from what a search found, not from every conversation"
+			// --project is the project searched, checked above.
+			f.project = ""
+			return a.sendModel(cmd, &f, r)
+		},
+	}
+	f.add(cmd, "", "the project whose threads are searched: an ID or a folder in a clone (default: the current folder's)")
+	cmd.Flags().StringVar(&terms, "terms", "", "the words to search by, instead of the question's")
+	cmd.Flags().StringArrayVar(&threads, "thread", nil, "search only this thread (may be repeated)")
+	cmd.Flags().IntVar(&maxThreads, "threads", 0, fmt.Sprintf("how many threads the excerpts may come from (default %d)", engine.DefaultAskThreads))
+	return cmd
 }

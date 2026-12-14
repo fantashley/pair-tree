@@ -464,6 +464,7 @@ at any point of the conversation are known.
 | `thread list [--archived]` | List threads, most recently updated first, with their checkouts' folders (`--json` and `thread show` name the worktrees). A thread with no title yet shows its folder's name, as `(greeter)`. |
 | `thread show [T] [--format transcript\|messages\|prose\|json] [--messages A-B] [--all]` | Show the conversation; `--all` includes events a revert hid. |
 | `thread show [T] --format summarize\|highlights [--preview\|--send]` | Have a language model summarize the conversation, through a command you chose (below). |
+| `thread ask QUESTION [--project REF] [--terms WORDS] [--preview\|--send]` | Have a language model answer a question from a project's conversations (below). |
 | `llm set [--project REF] --name NAME -- EXECUTABLE [ARGS…]`, `llm show`, `llm unset` | Choose the command a project's conversations may be sent to, on this machine. |
 | `thread append [T] --role user\|agent [TEXT]` | Add a message (a `user` message syncs first). |
 | `thread note [T] [--kind LABEL] [--ref REF] [TEXT]` | Record something from outside Pairtree that shaped the work (below). |
@@ -544,6 +545,16 @@ agents (the latest that fit `--max-bytes`, each cut to
 Without a terminal to ask on, `--send` is needed. The answer is printed
 as text, each `THREAD#EVENT` it cites is checked against what was sent,
 and nothing is stored.
+
+`thread ask` answers a question from several conversations. It searches
+the project's threads here, for the question's words (or `--terms`),
+and sends only the messages found, each with the one before and after
+it, under the same rules:
+
+```console
+$ pair-tree thread ask "why is the blame cache bounded at 64 MiB?" --preview
+$ pair-tree thread ask "why is the blame cache bounded at 64 MiB?"
+```
 
 `thread search` matches words against titles and messages, and takes
 qualifiers: `title:`, `body:`, `model:`, `repo:`, `is:archived`, `after:DATE`,

@@ -2934,10 +2934,11 @@ start|guide|verdict|apply|show` (`internal/cli/review.go`); DESIGN.md,
 
 ## Model-backed commands
 
-Summaries by a language model (#15, first slice; `thread ask` isn't
-built), `internal/engine/llm.go`; CLI `llm set|show|unset` and `thread
-show --format summarize|highlights` (`internal/cli/llm.go`,
-`tty_linux.go`, `tty_darwin.go`); DESIGN.md, "Model-backed commands":
+Summaries and answers by a language model (#15),
+`internal/engine/llm.go`, `llm_ask.go`; CLI `llm set|show|unset`,
+`thread show --format summarize|highlights` and `thread ask`
+(`internal/cli/llm.go`, `tty_linux.go`, `tty_darwin.go`); DESIGN.md,
+"Model-backed commands":
 
 * Providers: `$PAIRTREE_HOME/llm.json` (`store.LLMPath`, `llmFile`: by
   project ID), updated under `store.LockLLM` (`locks/llm.lock`, taken
@@ -2979,6 +2980,23 @@ show --format summarize|highlights` (`internal/cli/llm.go`,
   fails the group is killed all the same and its error returned;
   `Cancel` does nothing once `waited` is set); `citationRE` finds the citations no source has.
   A failure returns the answer so far with the error.
+* `e.AskLLMRequest(ctx, AskOptions{Project, Question, Terms, Threads,
+  MaxThreads, MaxBytes, ExcerptBytes})`: `AskTerms(question)`
+  (`askStop`); every unarchived thread of the project (`tiedWorktrees`
+  without guests; a named thread may be archived and must be the
+  project's) is scanned for sendable messages holding a term; hits
+  are ranked by distinct terms, then time; each is taken with its
+  neighbours (`clipAround` for any message that is a hit, at
+  `unlowered`'s place in the recorded text, `clipUTF8` for the
+  others) where `LLMSource.size` fits, a hit that doesn't being
+  passed over, from at most `MaxThreads` threads that gave a source;
+  sources
+  are sorted thread by thread. `LLMTask.Question`, `LLMCoverage{
+  Project, Threads, Terms}`. `llmLimits` and `LLMRequest.seal` are
+  shared with `ThreadLLMRequest`. No hit: `ErrNothingToSend`.
+* CLI: `sendModel(cmd, flags, modelRun{req, what, part, provider,
+  thread})` is the one path from a request to an answer (preview,
+  approval, run, printing) for `showModel` and `threadAskCommand`.
 * CLI: `thread show` and `llm show` open PairDB themselves
   (`opensStore`): **the two model formats and `llm show` with
   `a.openReadOnly()`**, the other formats with `a.openDefault()`.
@@ -3003,4 +3021,7 @@ show --format summarize|highlights` (`internal/cli/llm.go`,
   `TestThreadShowByModel` (no provider, no terminal, declined,
   approved with the previewed bytes, `--send`, `--json`, escapes,
   citations, other projects, a failing provider, a tracked script,
-  nothing created in or as PairDB, unset, history unchanged). They run shell scripts as providers: no network.
+  nothing created in or as PairDB, unset, history unchanged);
+  `TestAskLLMRequest` (ranking, neighbours, order, what is left out,
+  other projects, archived and named threads, terms, limits, nothing
+  found), `TestClipAround`, `TestThreadAsk`. They run shell scripts as providers: no network.

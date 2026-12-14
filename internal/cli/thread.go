@@ -54,7 +54,7 @@ $PAIRTREE_THREAD, else to the owner thread of the checkout that contains
 the current folder.`,
 	}
 	cmd.AddCommand(a.threadCreateCommand(), a.threadListCommand(), a.threadShowCommand(),
-		a.threadAppendCommand(), a.threadNoteCommand(), a.threadSearchCommand(), a.threadRevertCommand(), a.threadForkCommand(), a.threadReviewCommand(), a.threadClaimCommand(), a.threadUndoCommand(),
+		a.threadAppendCommand(), a.threadNoteCommand(), a.threadSearchCommand(), a.threadAskCommand(), a.threadRevertCommand(), a.threadForkCommand(), a.threadReviewCommand(), a.threadClaimCommand(), a.threadUndoCommand(),
 		a.threadRenameCommand(), a.threadArchiveCommand(true), a.threadArchiveCommand(false), a.threadDeleteCommand())
 	return cmd
 }
@@ -390,7 +390,7 @@ was sent. It is written anew each time and stored nowhere.`,
 		},
 	}
 	cmd.Flags().StringVar(&format, "format", formatTranscript, "transcript, messages, prose, json, summarize or highlights")
-	model.add(cmd)
+	model.add(cmd, "summarize, highlights: ", "the project whose provider is used, when the thread has several")
 	cmd.Flags().StringVar(&messages, "messages", "", "only events A to B (A-B, A-, -B or A)")
 	cmd.Flags().BoolVar(&all, "all", false, "include events a revert hid")
 	return cmd

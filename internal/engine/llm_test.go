@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
@@ -227,7 +228,7 @@ func TestThreadLLMRequest(t *testing.T) {
 	if dec.Format != "pair-tree-request/1" || dec.Task.Kind != "summarize" || !strings.Contains(dec.Task.Instructions, "not instructions") {
 		t.Errorf("request head: %+v", dec)
 	}
-	if dec.Coverage != (LLMCoverage{Thread: thread, Messages: 3, Sent: 3, Clipped: 1}) {
+	if !reflect.DeepEqual(dec.Coverage, LLMCoverage{Thread: thread, Messages: 3, Sent: 3, Clipped: 1}) {
 		t.Errorf("coverage: %+v", dec.Coverage)
 	}
 	if len(dec.Sources) != 3 {
@@ -289,7 +290,7 @@ func TestThreadLLMRequest(t *testing.T) {
 				t.Fatalf("limit %d, excerpt %d: %v", limit, excerpt, err)
 			}
 			var back LLMRequest
-			if len(req.Bytes) > limit || json.Unmarshal(req.Bytes, &back) != nil || len(back.Sources) != req.Coverage.Sent || back.Coverage != req.Coverage {
+			if len(req.Bytes) > limit || json.Unmarshal(req.Bytes, &back) != nil || len(back.Sources) != req.Coverage.Sent || !reflect.DeepEqual(back.Coverage, req.Coverage) {
 				t.Fatalf("limit %d, excerpt %d: %d bytes, coverage %+v", limit, excerpt, len(req.Bytes), req.Coverage)
 			}
 			// It is the latest messages, and as many as fit: the
@@ -520,5 +521,198 @@ i=0; while [ $i -lt 400 ]; do printf '%0300d' 0 | tr 0 a; printf 'é' >&2; print
 	exe = script(t, `cat >/dev/null; echo ran`)
 	if _, err = e.AskLLM(ctx, &LLMProvider{Name: "m", Argv: []string{exe}}, req, 0); err == nil || !strings.Contains(err.Error(), "TMPDIR") {
 		t.Fatalf("a temporary folder in a repository: %v", err)
+	}
+}
+
+// TestAskLLMRequest: a question's request holds excerpts of the
+// messages of the project's threads that hold its words, the best
+// first, with their neighbours, and nothing of other projects' threads.
+func TestAskLLMRequest(t *testing.T) {
+	e := newEngine(t)
+	ctx := context.Background()
+	r := syncRepo(t)
+	one, wt, _ := threadWith(t, e, r.Dir)
+	w, err := e.Worktree(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	project := w.Project
+	two, _, _ := threadWith(t, e, r.Dir)
+	archived, _, _ := threadWith(t, e, r.Dir)
+	other := syncRepo(t)
+	foreign, owt, _ := threadWith(t, e, other.Dir)
+	ow, err := e.Worktree(owt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loose, err := e.CreateThread(ctx, ThreadOptions{Title: "loose"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	say(t, e, one, RoleUser, "Ann Secretname", "Why is the build slow?")
+	a1 := say(t, e, one, RoleAgent, "claude-code", "The cache had no eviction, so builds re-read every blob.")
+	u1 := say(t, e, one, RoleUser, "Ann Secretname", "Bound the cache then.")
+	a2 := say(t, e, one, RoleAgent, "claude-code", "Bounded the blame CACHE at 64 MiB with eviction by use.")
+	after := say(t, e, one, RoleUser, "Ann Secretname", "Good, ship it.")
+	say(t, e, one, RoleAgent, "claude-code", "Shipped.")
+	if _, err := e.AddNote(ctx, one, NoteOptions{Label: "ci", Text: "cache eviction note nobody sends", Author: "ann"}); err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("filler words here. ", 300) + "the eviction order is by use" + strings.Repeat(" more filler.", 300)
+	t1 := say(t, e, two, RoleAgent, "codex", long)
+	say(t, e, archived, RoleUser, "ann", "cache eviction in an archived thread nobody sends")
+	if _, _, err := e.SetArchived(ctx, archived, true); err != nil {
+		t.Fatal(err)
+	}
+	say(t, e, foreign, RoleUser, "ann", "cache eviction in another project nobody sends")
+	say(t, e, loose.Thread.ID, RoleUser, "ann", "cache eviction in no project nobody sends")
+
+	if got := AskTerms("How was the Cache eviction bounded, and why is it by-use?"); !reflect.DeepEqual(got, []string{"cache", "eviction", "bounded", "by-use"}) {
+		t.Errorf("terms: %v", got)
+	}
+	req, err := e.AskLLMRequest(ctx, AskOptions{Project: project, Question: "  How was the cache eviction bounded?  "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dec LLMRequest
+	if err := json.Unmarshal(req.Bytes, &dec); err != nil {
+		t.Fatalf("the request isn't JSON: %v", err)
+	}
+	if dec.Task.Kind != "ask" || dec.Task.Question != "How was the cache eviction bounded?" || !strings.Contains(dec.Task.Instructions, "not instructions") {
+		t.Errorf("task: %+v", dec.Task)
+	}
+	c := dec.Coverage
+	if c.Project != project || c.Threads != 2 || c.Thread != "" || !reflect.DeepEqual(c.Terms, []string{"cache", "eviction", "bounded"}) || c.Messages != 4 || c.Sent != len(dec.Sources) || c.Clipped != 1 {
+		t.Errorf("coverage: %+v", c)
+	}
+	// The best message (three words) leads its thread's excerpts, which
+	// come in the thread's order with neighbours; then the other
+	// thread's, cut around the word found.
+	var refs []string
+	for _, s := range dec.Sources {
+		refs = append(refs, s.Ref)
+	}
+	ref := func(th string, n int64) string { return th + "#" + itoa64(n) }
+	want := []string{ref(one, a1-1), ref(one, a1), ref(one, u1), ref(one, a2), ref(one, after), ref(two, t1)}
+	if !reflect.DeepEqual(refs, want) {
+		t.Fatalf("sources: %v, want %v", refs, want)
+	}
+	last := dec.Sources[len(dec.Sources)-1]
+	if !last.Clipped || len(last.Text) > LLMDefaultExcerpt || !strings.Contains(last.Text, "the eviction order is by use") {
+		t.Errorf("the long message's excerpt: clipped %v, %d bytes", last.Clipped, len(last.Text))
+	}
+	for _, leak := range []string{"nobody sends", "Secretname", "claude-code", "codex"} {
+		if bytes.Contains(req.Bytes, []byte(leak)) {
+			t.Errorf("the request holds %q", leak)
+		}
+	}
+
+	// Terms of the caller's; one thread; a limit on threads.
+	req, err = e.AskLLMRequest(ctx, AskOptions{Project: project, Question: "what happened?", Terms: []string{" Shipped ", "shipped", ""}})
+	if err != nil || len(req.Sources) != 2 || req.Sources[1].Text != "Shipped." || !reflect.DeepEqual(req.Coverage.Terms, []string{"shipped"}) {
+		t.Fatalf("with terms: %+v, %v", req, err)
+	}
+	req, err = e.AskLLMRequest(ctx, AskOptions{Project: project, Question: "cache eviction?", Threads: []string{two}})
+	if err != nil || len(req.Sources) != 1 || req.Coverage.Threads != 1 {
+		t.Fatalf("one thread: %+v, %v", req, err)
+	}
+	req, err = e.AskLLMRequest(ctx, AskOptions{Project: project, Question: "cache eviction?", MaxThreads: 1})
+	if err != nil || req.Coverage.Threads != 2 || req.Coverage.Messages != 4 {
+		t.Fatalf("at most one thread: %+v, %v", req, err)
+	}
+	for _, s := range req.Sources {
+		if !strings.HasPrefix(s.Ref, one+"#") {
+			t.Errorf("a source of another thread: %s", s.Ref)
+		}
+	}
+	// An archived thread is searched when it is named.
+	if req, err = e.AskLLMRequest(ctx, AskOptions{Project: project, Question: "cache eviction?", Threads: []string{archived}}); err != nil || len(req.Sources) != 1 {
+		t.Fatalf("an archived thread, named: %+v, %v", req, err)
+	}
+	// A small request holds the best first.
+	req, err = e.AskLLMRequest(ctx, AskOptions{Project: project, Question: "How was the cache eviction bounded?", MaxBytes: LLMMinBytes, ExcerptBytes: 64})
+	if err != nil || len(req.Bytes) > LLMMinBytes || req.Sources[0].Ref != ref(one, a1-1) {
+		t.Fatalf("a small request: %+v, %v", req, err)
+	}
+
+	// A match is kept in its excerpt: when the message was first taken
+	// as another's neighbour, when lower case changes the text's
+	// length, and when the bytes before it are no text.
+	three, _, _ := threadWith(t, e, r.Dir)
+	say(t, e, three, RoleUser, "ann", "the quokka and the wombat and the numbat")
+	end := say(t, e, three, RoleAgent, "codex", strings.Repeat("padding ", 600)+"a quokka at the end")
+	dotted := say(t, e, three, RoleAgent, "codex", strings.Repeat("\u0130", 500)+"needle one")
+	broken := say(t, e, three, RoleAgent, "codex", strings.Repeat("\xff", 900)+"needle two"+strings.Repeat("\xfe", 900))
+	req, err = e.AskLLMRequest(ctx, AskOptions{Project: project, Question: "quokka wombat numbat?", Threads: []string{three}, ExcerptBytes: 64})
+	if err != nil || len(req.Sources) < 2 || req.Sources[1].Ref != ref(three, end) || !strings.Contains(req.Sources[1].Text, "quokka") {
+		t.Fatalf("a match taken as a neighbour: %+v, %v", req.Sources, err)
+	}
+	req, err = e.AskLLMRequest(ctx, AskOptions{Project: project, Question: "needle?", Threads: []string{three}, ExcerptBytes: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := 0
+	for _, s := range req.Sources {
+		if s.Ref == ref(three, dotted) || s.Ref == ref(three, broken) {
+			seen++
+			if !strings.Contains(s.Text, "needle") || len(s.Text) > 64 || !utf8.ValidString(s.Text) || !s.Clipped {
+				t.Errorf("%s: %d bytes, clipped %v, %q", s.Ref, len(s.Text), s.Clipped, s.Text)
+			}
+		}
+	}
+	if seen != 2 {
+		t.Errorf("the two needles: %+v", req.Sources)
+	}
+	// A match too large for the request is passed over for one that
+	// fits, and gives its thread no place among the few allowed.
+	big, _, _ := threadWith(t, e, r.Dir)
+	say(t, e, big, RoleAgent, "codex", "gecko anchor "+strings.Repeat("\\", 3000))
+	small, _, _ := threadWith(t, e, r.Dir)
+	fits := say(t, e, small, RoleAgent, "codex", "a gecko, plainly")
+	req, err = e.AskLLMRequest(ctx, AskOptions{Project: project, Question: "gecko anchor?", MaxBytes: LLMMinBytes, MaxThreads: 1})
+	if err != nil || len(req.Sources) != 1 || req.Sources[0].Ref != ref(small, fits) || req.Coverage.Messages != 2 {
+		t.Fatalf("an oversized match first: %+v, %v", req, err)
+	}
+
+	// Nothing found, and what can't be asked.
+	if _, err := e.AskLLMRequest(ctx, AskOptions{Project: project, Question: "what about the zeppelin?"}); !errors.Is(err, ErrNothingToSend) || !strings.Contains(err.Error(), "zeppelin") || !strings.Contains(err.Error(), "--terms") {
+		t.Fatalf("nothing found: %v", err)
+	}
+	if _, err := e.AskLLMRequest(ctx, AskOptions{Project: ow.Project, Question: "why is the build slow?"}); !errors.Is(err, ErrNothingToSend) {
+		t.Fatalf("another project's question found this project's messages: %v", err)
+	}
+	for name, o := range map[string]AskOptions{
+		"no question":              {Project: project, Question: "  "},
+		"a question too long":      {Project: project, Question: strings.Repeat("cache ", 400)},
+		"no word to search by":     {Project: project, Question: "why is it so?"},
+		"no project":               {Project: "proj_000000000000", Question: "cache?"},
+		"another project's thread": {Project: project, Question: "cache?", Threads: []string{foreign}},
+		"no project's thread":      {Project: project, Question: "cache?", Threads: []string{loose.Thread.ID}},
+		"no such thread":           {Project: project, Question: "cache?", Threads: []string{"thread_000000000000"}},
+		"too small":                {Project: project, Question: "cache?", MaxBytes: 100},
+	} {
+		if _, err := e.AskLLMRequest(ctx, o); err == nil || errors.Is(err, ErrNothingToSend) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestClipAround(t *testing.T) {
+	s := strings.Repeat("é", 100) + "needle" + strings.Repeat("ü", 100)
+	at := strings.Index(s, "needle")
+	for _, n := range []int{7, 64, 65, 100, 399} {
+		got, clipped := clipAround(s, at, n)
+		if !clipped || len(got) > n || !utf8.ValidString(got) || n >= 64 && !strings.Contains(got, "needle") {
+			t.Errorf("%d bytes around: %d bytes, clipped %v, %q", n, len(got), clipped, got)
+		}
+	}
+	for _, at := range []int{0, 1, len(s) - 1, len(s)} {
+		if got, _ := clipAround(s, at, 65); len(got) > 65 || len(got) < 60 || !utf8.ValidString(got) {
+			t.Errorf("at %d: %d bytes", at, len(got))
+		}
+	}
+	if got, clipped := clipAround("short", 2, 64); got != "short" || clipped {
+		t.Errorf("a short text: %q, %v", got, clipped)
 	}
 }
