@@ -693,3 +693,35 @@ func TestRemotePullIdleTurnFile(t *testing.T) {
 	b.pull(t)
 	sameHistory(t, a, b)
 }
+
+// TestPullStagePutReplacesDamaged: an object already staged under a
+// digest its bytes don't give (an earlier attempt's, damaged) is written
+// anew, not trusted; a fork start staged before is checked again.
+func TestPullStagePutReplacesDamaged(t *testing.T) {
+	st := &pullStage{dir: filepath.Join(t.TempDir(), "remote", stagingFolder), counts: map[string]int{}, parsed: map[string]bool{}, blobs: map[string]bool{}, synced: map[string]bool{}}
+	data := []byte(`{"seq":0}`)
+	digest := sha(data)
+	p := st.objectPath(digest)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte("damaged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.putObject(data); err != nil || got != digest {
+		t.Fatalf("put: %s %v", got, err)
+	}
+	if got, ok, err := st.readObject(digest); err != nil || !ok || string(got) != string(data) {
+		t.Fatalf("staged %q %v %v", got, ok, err)
+	}
+	// A journal naming a fork start staged earlier, now damaged, isn't
+	// spooled.
+	if err := os.WriteFile(p, []byte("damaged again"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e := newEngine(t)
+	j := &pullJournal{Forks: []journalFork{{Key: "w/wt_x", StartSHA: digest}}}
+	if err := e.spool(st, j); !errors.Is(err, errUnstaged) {
+		t.Fatalf("spool of a damaged staged start: %v", err)
+	}
+}

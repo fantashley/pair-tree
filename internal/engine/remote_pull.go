@@ -1169,6 +1169,11 @@ func (e *Engine) spool(st *pullStage, j *pullJournal) error {
 				return err
 			}
 			jf.Start, jf.StartSHA = nil, digest
+		} else if jf.StartSHA != "" {
+			// Staged by an earlier spool: it must still be whole.
+			if _, err := st.start(jf.StartSHA); err != nil {
+				return fmt.Errorf("the start of fork %s: %w", jf.Key, err)
+			}
 		}
 	}
 	for wt, digest := range j.StartRefs {

@@ -387,7 +387,11 @@ func (st *pullStage) syncAbove() error {
 func (st *pullStage) putObject(data []byte) (string, error) {
 	digest := sha(data)
 	p := st.objectPath(digest)
-	if lexists(p) {
+	// One already there is kept only if it is whole: readObject removes
+	// a damaged one (an earlier attempt's), which is then written anew.
+	if _, ok, err := st.readObject(digest); err != nil {
+		return "", err
+	} else if ok {
 		return digest, nil
 	}
 	f, err := st.temp()
