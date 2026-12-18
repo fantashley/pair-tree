@@ -285,6 +285,22 @@ func TestUndoCollisions(t *testing.T) {
 			t.Fatalf("undo: %+v", u)
 		}
 	})
+	t.Run("case the head had", func(t *testing.T) {
+		sc := newUndoScene(t)
+		if caseInsensitive(sc.dir) {
+			t.Skip("the test folder's file system ignores letter case")
+		}
+		write(t, sc.dir, "Dir/a.txt", "a\n", 0o644)
+		write(t, sc.dir, "dir/b.txt", "b\n", 0o644)
+		doSync(t, sc.e, sc.dir, SyncOptions{Author: "Ann"})
+		sc.guestEdits(t, guestOp{path: "Dir/a.txt", data: text("guest\n")})
+		if u := sc.undo(t, UndoOptions{}); len(u.Refused) > 0 || u.Batch == "" {
+			t.Fatalf("undo: %+v", u)
+		}
+		if got := read(t, sc.dir, "Dir/a.txt"); got != "a\n" {
+			t.Errorf("Dir/a.txt: %q", got)
+		}
+	})
 	t.Run("nested", func(t *testing.T) {
 		sc := newUndoScene(t)
 		sc.guestEdits(t, guestOp{path: "dir/sub/b"})
@@ -503,4 +519,26 @@ func TestUndoRefusals(t *testing.T) {
 			t.Fatalf("undo: %+v", u)
 		}
 	})
+}
+
+// TestUndoSkipsOwnWorktree: a thread that attached a worktree after
+// editing it as a guest undoes its guest edits elsewhere: that one is
+// its own (reverted, not undone), unless --worktree names it.
+func TestUndoSkipsOwnWorktree(t *testing.T) {
+	sc := newUndoScene(t)
+	e, ctx := sc.e, context.Background()
+	sc.guestEdits(t, guestOp{path: "new.txt", data: text("new\n")})
+	if _, _, err := e.Detach(ctx, sc.wt, sc.owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.Attach(ctx, sc.wt, sc.guest); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.UndoGuestEdits(ctx, sc.guest, UndoOptions{Author: "Ann"})
+	if err != nil || len(res.Worktrees) != 0 {
+		t.Fatalf("undo: %+v %v", res, err)
+	}
+	if _, err := e.UndoGuestEdits(ctx, sc.guest, UndoOptions{Author: "Ann", Worktree: sc.wt}); !errors.Is(err, ErrOwnWorktree) {
+		t.Fatalf("undo --worktree of its own: %v", err)
+	}
 }

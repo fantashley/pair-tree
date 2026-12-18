@@ -384,7 +384,7 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 		if rec, _, err := e.readWorkspaceRecord(target); err != nil {
 			return nil, err
 		} else if rec == nil || rec.Fork == nil {
-			if _, _, err := e.forkSource(dir); err != nil {
+			if _, _, err := e.forkSource(src.Dir); err != nil {
 				return nil, err
 			}
 		}
@@ -501,7 +501,7 @@ func (e *Engine) WorkspaceAdd(ctx context.Context, opts WorkspaceAddOptions) (*W
 		if opts.Fork {
 			// The fork is planned, and the record written, holding the
 			// forked thread's locks.
-			warnings, err := e.planWorkspaceFork(ctx, dir, target, base, func(f *workspaceFork) error {
+			warnings, err := e.planWorkspaceFork(ctx, src.Dir, target, base, func(f *workspaceFork) error {
 				rec.Fork = f
 				if w, err := e.Worktree(f.FromWorktree); err == nil {
 					rec.Project = w.Project
@@ -1309,8 +1309,10 @@ func (e *Engine) WorkspaceRemove(ctx context.Context, path string, opts Workspac
 			keys = append(keys, store.CheckoutLock(rec.Checkout))
 		}
 		if rec != nil && rec.Op == workspaceAdd && rec.Fork != nil {
-			// A cancel removes the fork's folder while unpublished.
-			keys = append(keys, store.ThreadLock(rec.Fork.Thread))
+			// A cancel removes the fork's folder while unpublished, and
+			// the adopt it planned (with its worktree's folder while
+			// unpublished).
+			keys = append(keys, store.ThreadLock(rec.Fork.Thread), store.WorktreeLock(rec.Fork.Worktree))
 		}
 		w, _, err := e.CheckoutAt(path)
 		if errors.Is(err, ErrNotFound) {
@@ -1404,7 +1406,10 @@ func (e *Engine) WorkspaceRemove(ctx context.Context, path string, opts Workspac
 				if warning != "" {
 					out.Warnings = append(out.Warnings, warning)
 				}
-				return err
+				if err != nil {
+					return err
+				}
+				return e.dropForkAdopt(path, rec.Fork.Worktree)
 			}
 			there, err := exists(path)
 			if err != nil {

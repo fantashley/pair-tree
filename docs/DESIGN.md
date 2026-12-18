@@ -2198,8 +2198,9 @@ pair-tree thread undo T [--since EVENT] [--worktree W] [--edit SEQ]... [--author
   after event `EVENT` (an edit's batch time later than the event's, the
   rule revert uses for its `guests`; every one without `--since`), or
   only the sequences `--edit` names (with `--worktree`). Undo edits
-  themselves are never selected. A worktree `T` owns is refused: revert
-  it instead.
+  themselves are never selected. A worktree `T` owns (attached after
+  `T` edited it as a guest) is skipped without `--worktree`, and
+  refused when `--worktree` names it: revert it instead.
 * **Walk.** For each path a selected edit touches (a rename touches its
   `from` and its path), the path's edits are walked back from the
   head. An undo edit of `T` (one with `undo`) marks the edits it lists
@@ -3603,7 +3604,12 @@ folder; `--json` adds `thread` (F) and `forked_from` (T and the event).
   published F is left as it is, with W if W was published (owned by F,
   with or without a checkout): F's conversation may be in use, and a
   warning names `pair-tree thread delete F`. The cancel never deletes
-  a published thread.
+  a published thread. It also removes the folder's adopt intent when
+  that names W (with W's folder while W is unpublished, under W's
+  lock), so the same add can run again; an intent naming another
+  worktree isn't the add's and stays. An add run again whose fork's W is
+  published with no intent (a cancel that removed it, then stopped or
+  was refused) resumes W as if the intent were there.
 * **Remove.** Removing the finished workspace is unchanged: F and W
   stay as history (`thread show F`, blame), and the remove refuses while
   a session holds a live lease on F, as for any owner. `thread delete F`

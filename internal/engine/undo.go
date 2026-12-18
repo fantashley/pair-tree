@@ -113,7 +113,9 @@ func (e *Engine) UndoGuestEdits(ctx context.Context, thread string, opts UndoOpt
 				continue
 			}
 			// A tombstoned worktree is history: nothing to write back.
-			if w, err := e.Worktree(g.Worktree); err != nil || w.Tombstone {
+			// One the thread owns now (attached after it edited there as
+			// a guest) is undone by reverting the thread.
+			if w, err := e.Worktree(g.Worktree); err != nil || w.Tombstone || w.Owner == thread {
 				continue
 			}
 			wts = append(wts, g.Worktree)
@@ -650,19 +652,36 @@ func (e *Engine) checkUndoResult(w *Worktree, m, next Manifest, restored, change
 			out = append(out, UndoRefusal{Path: r, Reason: "the result would have paths below " + r + ", which isn't a folder"})
 		}
 	}
-	spellings := map[string]map[string]bool{}
-	for p := range next {
-		for _, a := range append(ancestors(p), p) {
-			k := foldName(a)
-			if spellings[k] == nil {
-				spellings[k] = map[string]bool{}
+	spellingsOf := func(m Manifest) map[string]map[string]bool {
+		out := map[string]map[string]bool{}
+		for p := range m {
+			for _, a := range append(ancestors(p), p) {
+				k := foldName(a)
+				if out[k] == nil {
+					out[k] = map[string]bool{}
+				}
+				out[k][a] = true
 			}
-			spellings[k][a] = true
 		}
+		return out
+	}
+	spellings, before := spellingsOf(next), spellingsOf(m)
+	// A collision is refused only if the head didn't already have it:
+	// the result spells a name in a way the head didn't.
+	added := func(k string) bool {
+		if len(spellings[k]) < 2 {
+			return false
+		}
+		for a := range spellings[k] {
+			if !before[k][a] {
+				return true
+			}
+		}
+		return false
 	}
 	for _, p := range restored {
 		for _, a := range append(ancestors(p), p) {
-			if len(spellings[foldName(a)]) > 1 {
+			if added(foldName(a)) {
 				out = append(out, UndoRefusal{Path: p, Reason: "the result would have paths spelled alike but for letter case at " + a})
 				break
 			}

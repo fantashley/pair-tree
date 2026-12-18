@@ -1363,7 +1363,12 @@ Workspace forks (#70), `internal/engine/workspace_fork.go`; hooks'
   with `findForkAdd`), and
   SessionStart in or below the folder waits for the add
   (`PendingForkAdd`, `WaitForAdd`). A cancel (`workspace remove --force`)
-  removes F only while unpublished (`dropDraftFork`).
+  removes F only while unpublished (`dropDraftFork`), and the folder's
+  adopt intent naming W, with W's folder while unpublished
+  (`dropForkAdopt`; the remove's plan takes W's lock); `adoptHeld`
+  resumes a fork's published W that no intent names. `forkSource`
+  takes the repository's top level and refuses a checkout around it (a
+  nested repository isn't the checkout's).
 * The first session bound to a fork as its checkout's owner (no session
   record names the thread) gets `forkContext` (workspace or forked
   worktree wording, by `ForkOrigin`); after a revert,

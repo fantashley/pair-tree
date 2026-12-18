@@ -47,10 +47,15 @@ var ErrWorkspaceForking = errors.New("a `workspace add --fork` of it is unfinish
 // maxForkPaths bounds the paths the fork's system note lists.
 const maxForkPaths = 50
 
-// forkSource finds the checkout around dir and its worktree's owner,
-// the thread a workspace fork forks.
-func (e *Engine) forkSource(dir string) (*Worktree, *CheckoutRef, error) {
-	w, ref, err := e.FindCheckout(dir)
+// forkSource finds the checkout that is the repository top, the one
+// the workspace is added to, and its worktree's owner, the thread a
+// workspace fork forks. A checkout around top (top is a repository
+// nested in it) isn't top's.
+func (e *Engine) forkSource(top string) (*Worktree, *CheckoutRef, error) {
+	w, ref, err := e.FindCheckout(top)
+	if err == nil && !samePath(ref.Path, top, top) {
+		err = fmt.Errorf("%s is a repository of its own inside checkout %s at %s: %w", top, ref.ID, ref.Path, ErrNotFound)
+	}
 	if errors.Is(err, ErrNotFound) {
 		return nil, nil, fmt.Errorf("--fork forks the thread of the checkout here: %w", err)
 	}
@@ -64,7 +69,7 @@ func (e *Engine) forkSource(dir string) (*Worktree, *CheckoutRef, error) {
 }
 
 // planWorkspaceFork plans the fork of the thread owning the checkout
-// around dir into the workspace target, starting at base, and calls
+// that is the repository top dir into the workspace target, starting at base, and calls
 // write with the plan, all holding that thread's locks: it syncs the
 // thread's checkouts first, as forking now does. It returns warnings.
 // The caller holds target's folder lock.
@@ -279,6 +284,34 @@ func (e *Engine) dropDraftFork(f *workspaceFork) (warning string, err error) {
 		return "", err
 	}
 	return "", nil
+}
+
+// dropForkAdopt removes the adopt of the folder path that a cancelled
+// `workspace add --fork` planned with its fork's worktree wt, and that
+// worktree's folder while unpublished, so the folder can be added
+// again. An adopt planning another worktree isn't the add's: it stays.
+// The caller holds the folder's lock and wt's.
+func (e *Engine) dropForkAdopt(path, wt string) error {
+	intentPath, err := e.s.AdoptPath(store.FolderKey(path))
+	if err != nil {
+		return err
+	}
+	intent, ok, err := e.readAdoptIntent(intentPath, path)
+	if err != nil || !ok || intent.Worktree != wt {
+		return err
+	}
+	if _, err := e.Worktree(wt); errors.Is(err, ErrNotFound) {
+		dir, err := e.s.WorktreeDir(wt)
+		if err != nil {
+			return err
+		}
+		if err := e.s.RemoveTree(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	return e.s.RemoveFile(intentPath)
 }
 
 // forkAddOf returns the folder of an unfinished `workspace add --fork`

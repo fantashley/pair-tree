@@ -127,6 +127,18 @@ func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo, as adoptAs) (*A
 		return out, nil
 	}
 
+	synthetic := false // an intent no file holds
+	if as.worktree != "" && !hasIntent {
+		// A fork's worktree published with no intent naming it: a
+		// cancel of the add removed the intent and stopped, refused or
+		// was abandoned for this retry. It is resumed as if the intent
+		// were there (resumeAdopt checks it is still the add's).
+		if _, err := e.Worktree(as.worktree); err == nil {
+			intent, hasIntent, synthetic = adoptIntent{Path: top, Worktree: as.worktree, Project: as.project, Time: e.now()}, true, true
+		} else if !errors.Is(err, ErrNotFound) {
+			return nil, err
+		}
+	}
 	reuse := false
 	if as.worktree != "" && hasIntent && intent.Worktree != as.worktree {
 		return nil, fmt.Errorf("%s: an adopt of it planned worktree %s, not the fork's %s; `pair-tree workspace remove --force %s` cancels the add", top, intent.Worktree, as.worktree, top)
@@ -166,8 +178,10 @@ func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo, as adoptAs) (*A
 	if hasIntent {
 		// The interrupted adopt may have stopped before its intent was
 		// durable: make it so before anything relies on it.
-		if err := store.SyncDir(filepath.Dir(intentPath)); err != nil {
-			return nil, err
+		if !synthetic {
+			if err := store.SyncDir(filepath.Dir(intentPath)); err != nil {
+				return nil, err
+			}
 		}
 		var warning string
 		reuse, warning, err = e.resumeAdopt(ctx, repo, intent, as.owner, as.project)

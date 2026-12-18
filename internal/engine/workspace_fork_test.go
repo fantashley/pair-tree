@@ -289,7 +289,7 @@ func TestWorkspaceAddForkInterrupted(t *testing.T) {
 // Cancelling an add with a fork removes the fork while no one but the
 // add has seen it, and leaves a published one.
 func TestWorkspaceAddForkCancel(t *testing.T) {
-	for _, step := range []string{"workspace-fork-events", "workspace-fork-thread", "workspace-adopt", "register"} {
+	for _, step := range []string{"workspace-fork-events", "workspace-fork-thread", "workspace-adopt", "adopt-intent", "start", "worktree", "adopt-mount", "register"} {
 		t.Run(step, func(t *testing.T) {
 			sc := newForkScene(t, false)
 			e, ctx := sc.e, context.Background()
@@ -309,7 +309,7 @@ func TestWorkspaceAddForkCancel(t *testing.T) {
 				t.Fatal(err)
 			}
 			checkGone(t, e, sc.r.Dir, dir, "")
-			published := step == "workspace-adopt" || step == "register"
+			published := step != "workspace-fork-events" && step != "workspace-fork-thread"
 			left := strings.Contains(strings.Join(rm.Warnings, "\n"), "thread delete "+f)
 			if left != published {
 				t.Errorf("warnings %q", rm.Warnings)
@@ -330,6 +330,15 @@ func TestWorkspaceAddForkCancel(t *testing.T) {
 			}
 			if _, err := e.Thread(sc.thread); err != nil {
 				t.Errorf("T: %v", err)
+			}
+			// The same add works again: the cancelled one left no adopt
+			// of the folder planned.
+			add, err := e.WorkspaceAdd(ctx, WorkspaceAddOptions{Dir: sc.r.Dir, Name: "f", Fork: true})
+			if err != nil {
+				t.Fatalf("add again: %v", err)
+			}
+			if add.Path != dir {
+				t.Errorf("added at %s", add.Path)
 			}
 		})
 	}
@@ -455,4 +464,55 @@ func TestWorkspaceAddForkGuards(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A repository nested in a checkout, not adopted itself, has no thread
+// to fork: the checkout around it isn't its.
+func TestWorkspaceAddForkNestedRepo(t *testing.T) {
+	sc := newForkScene(t, false)
+	ctx := context.Background()
+	nested := gittest.Init(t)
+	nested.Write("n.txt", "n\n", 0o644)
+	nested.Commit("nested")
+	inner := filepath.Join(sc.r.Dir, "inner")
+	if err := os.Rename(nested.Dir, inner); err != nil {
+		t.Fatal(err)
+	}
+	_, err := sc.e.WorkspaceAdd(ctx, WorkspaceAddOptions{Dir: inner, Name: "f", Fork: true})
+	if !errors.Is(err, ErrNotFound) || !strings.Contains(err.Error(), "--fork") {
+		t.Fatalf("add --fork in a nested repository: %v", err)
+	}
+	if _, err := os.Lstat(inner + "-f"); !errors.Is(err, os.ErrNotExist) {
+		t.Error("the folder was made")
+	}
+}
+
+// A cancel of an add stopped after its fork's worktree was published,
+// itself stopped (or refused) before it recorded the remove, leaves the
+// add to finish: run again, it resumes that worktree.
+func TestWorkspaceAddForkCancelStopped(t *testing.T) {
+	sc := newForkScene(t, false)
+	e, ctx := sc.e, context.Background()
+	dir := sc.r.Dir + "-f"
+	opts := WorkspaceAddOptions{Dir: sc.r.Dir, Name: "f", Fork: true}
+	stopAt(e, "adopt-mount")
+	if _, err := e.WorkspaceAdd(ctx, opts); !errors.Is(err, errCrash) {
+		t.Fatal(err)
+	}
+	rec, _, err := e.readWorkspaceRecord(dir)
+	if err != nil || rec == nil || rec.Fork == nil {
+		t.Fatalf("record %+v %v", rec, err)
+	}
+	stopAt(e, "workspace-remove-record")
+	if _, err := e.WorkspaceRemove(ctx, dir, WorkspaceRemoveOptions{Cwd: sc.r.Dir, Force: true}); !errors.Is(err, errCrash) {
+		t.Fatalf("remove: %v", err)
+	}
+	e.step = nil
+	add, err := e.WorkspaceAdd(ctx, opts)
+	if err != nil {
+		t.Fatalf("add again: %v", err)
+	}
+	if add.Thread != rec.Fork.Thread || add.Worktree != rec.Fork.Worktree {
+		t.Errorf("added %+v, planned %+v", add, rec.Fork)
+	}
 }
