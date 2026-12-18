@@ -36,6 +36,10 @@ const (
 // AgentTools are the names of the tool that launches a subagent.
 var AgentTools = map[string]bool{"Agent": true, "Task": true}
 
+// ResumeTool is the tool that sends a stopped subagent a message,
+// resuming it.
+const ResumeTool = "SendMessage"
+
 // ClaudeCode is the claude-code adapter: Claude Code's process is found
 // among the hook's ancestors, any new session from it takes over the
 // lease of the one it ran before, and SessionEnd, which Claude Code
@@ -294,8 +298,18 @@ func transcriptFallback(text, transcript, failure string) func(func(string, ...a
 }
 
 // agentLaunched reads, from the Agent tool's tool_response, the subagent
-// it launched, if it names one.
+// it launched, if it names one; from SendMessage's, the subagent it
+// resumed (Claude Code 2.1.351: resumedAgentId), in the background.
 func agentLaunched(in *Input) *Launched {
+	if in.ToolName == ResumeTool && len(in.ToolResponse) > 0 {
+		var r struct {
+			ResumedAgentID string `json:"resumedAgentId"`
+		}
+		if json.Unmarshal(in.ToolResponse, &r) != nil || r.ResumedAgentID == "" {
+			return nil
+		}
+		return &Launched{Subagent: r.ResumedAgentID, Background: true, Resumed: true}
+	}
 	if !AgentTools[in.ToolName] || len(in.ToolResponse) == 0 {
 		return nil
 	}

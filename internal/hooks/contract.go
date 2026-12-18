@@ -156,6 +156,10 @@ type Launched struct {
 	// Background says it runs in the background; false, that it ran in
 	// the foreground and has finished.
 	Background bool `json:"background"`
+	// Resumed says the tool resumed a subagent that had stopped rather
+	// than launching one (with Background): see docs/DESIGN.md,
+	// "Subagents", on resumed subagents.
+	Resumed bool `json:"resumed,omitempty"`
 }
 
 // Result is the hook core's answer to an event, empty when there is
@@ -253,6 +257,14 @@ func (ev *Event) Validate() error {
 		case OutcomeCompleted, OutcomeFailed, OutcomeSkipped, OutcomeUnknown:
 		default:
 			return fmt.Errorf("tool.end outcome %q: completed, failed, skipped or unknown", ev.Outcome)
+		}
+	}
+	if l := ev.Launched; l != nil {
+		if ev.Event != EventToolEnd {
+			return fmt.Errorf("%s: launched is for tool.end", ev.Event)
+		}
+		if l.Resumed && !l.Background {
+			return fmt.Errorf("tool.end: a resumed subagent runs in the background")
 		}
 	}
 	return nil

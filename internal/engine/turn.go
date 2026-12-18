@@ -81,6 +81,20 @@ func (t *Turn) RememberTopLevel(id string, sa Subagent) {
 	}
 }
 
+// ForgotTopLevelHas reports whether subagent id of session s is in
+// ForgotTopLevel, without taking it.
+func (t *Turn) ForgotTopLevelHas(id string, s *Session) bool {
+	if s == nil {
+		return false
+	}
+	for _, f := range t.ForgotTopLevel {
+		if f.ID == id && f.Session == s.ID && f.Agent == s.Agent {
+			return true
+		}
+	}
+	return false
+}
+
 // TakeForgotTopLevel reports whether subagent id of session s was the
 // main agent's when ExpireSubagents forgot it, and if so drops it from
 // ForgotTopLevel: the caller records it again, TopLevel, and saves t.
@@ -208,6 +222,9 @@ type Subagent struct {
 	// prompt and turn's end.
 	LegacyChecked int64 `json:"legacy_checked,omitempty"`
 	Legacy        bool  `json:"legacy,omitempty"`
+	// ResumedBy is the call of the tool whose end last resumed it (a
+	// resumed launched), so a replay of that end changes nothing.
+	ResumedBy string `json:"resumed_by,omitempty"`
 }
 
 // Running reports whether the subagent hasn't stopped since it started.

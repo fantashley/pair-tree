@@ -226,11 +226,13 @@ func TestStopBackgroundTasksRecovered(t *testing.T) {
 }
 
 // A forgotten main-agent subagent its lifecycle hooks record again
-// before any launch explains it (a late SubagentStop, a SubagentStart)
-// stays remembered as the main agent's: the provisional record is pruned
-// as before at the next prompt (so stopped records stay bounded), and
-// its tools recover it as the main agent's, so a Stop whose list leaves
-// it out stops it.
+// before any launch explains it stays remembered as the main agent's. A
+// late SubagentStop's provisional record is pruned as before at the
+// next prompt (so stopped records stay bounded), and its tools recover
+// it as the main agent's. A SubagentStart is a new run (a resume): it
+// resolves the prompt it names and records it again as a running
+// background subagent of that turn, the main agent's (#141). Either
+// way a Stop whose list leaves it out stops it.
 func TestStopBackgroundTasksLifecycleRecovered(t *testing.T) {
 	for _, via := range []string{SubagentStop, SubagentStart} {
 		t.Run(via, func(t *testing.T) {
@@ -260,8 +262,13 @@ func TestStopBackgroundTasksLifecycleRecovered(t *testing.T) {
 			}
 			e.prompt("s1", "and?")
 			tu = e.turn(thread)
-			if _, ok := tu.Subagents["sub1"]; ok || len(tu.ForgotTopLevel) != 1 || tu.ForgotTopLevel[0].ID != "sub1" {
-				t.Fatalf("sub1 after the prompt: %+v, forgot %+v", tu.Subagents, tu.ForgotTopLevel)
+			if via == SubagentStop {
+				if _, ok := tu.Subagents["sub1"]; ok || len(tu.ForgotTopLevel) != 1 || tu.ForgotTopLevel[0].ID != "sub1" {
+					t.Fatalf("sub1 after the prompt: %+v, forgot %+v", tu.Subagents, tu.ForgotTopLevel)
+				}
+			} else if sa, ok := tu.Subagents["sub1"]; !ok || !sa.Running() || !sa.Background || !sa.TopLevel ||
+				sa.Event != firstPrompt(t, e, thread) || len(tu.ForgotTopLevel) != 0 {
+				t.Fatalf("sub1 after its start and the prompt: %+v (%v), forgot %+v", sa, ok, tu.ForgotTopLevel)
 			}
 			e.subTool("s1", "p1", "sub1", "toolu_again", PreToolUse)
 			e.subTool("s1", "p1", "sub1", "toolu_again", PostToolUse)

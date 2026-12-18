@@ -1601,6 +1601,15 @@ func (h *handler) toolEnd(held *store.Locks, s *engine.Session, t *engine.Thread
 	if kept {
 		return nil
 	}
+	if l := h.ev.Launched; l != nil && l.Resumed {
+		// Before the window closes: when it opened tells the earlier
+		// run's stop from the resumed run's (see resumed), and a retry
+		// after an interruption still finds it.
+		if err := h.launched(held, s, t); err != nil {
+			return err
+		}
+		return h.closeWindow(held, s, t)
+	}
 	if err := h.closeWindow(held, s, t); err != nil {
 		return err
 	}
@@ -1758,6 +1767,9 @@ func (h *handler) launched(held *store.Locks, s *engine.Session, t *engine.Threa
 		}
 		return nil
 	}
+	if l.Resumed {
+		return h.resumed(held, s, t, turn, sa, l.Subagent)
+	}
 	// The main agent's tool (one naming no subagent) launched it.
 	top := h.ev.Subagent == ""
 	if sa != nil && sa.Background && sa.Report == "" {
@@ -1788,6 +1800,73 @@ func (h *handler) launched(held *store.Locks, s *engine.Session, t *engine.Threa
 		return h.recordReport(held, t.ID, turn, l.Subagent, sa, sa.Report)
 	}
 	turn.Subagents[l.Subagent] = *sa
+	return h.eng.SaveTurnHeld(held, t.ID, turn)
+}
+
+// resumed records that a tool (SendMessage) resumed a subagent that had
+// stopped: it runs in the background. A record with an event keeps it
+// (the run's start moves it); a provisional one, or none, takes the
+// turn of the prompt the tool's own hook names, else the open turn, else
+// no turn, and a report it held, the earlier run's, is dropped.
+// top_level comes only from the record or forgot_top_level, never from
+// the tool's caller. A stop recorded before the tool's window opened
+// (the earlier run's) is undone: the resumed run is running. One after
+// it is the resumed run's own (a late result), and stays. With no
+// window (its tool.start missed, or the window abandoned), nothing
+// tells them apart, and the resume, which succeeded, wakes it. Called
+// before the tool's window closes.
+func (h *handler) resumed(held *store.Locks, s *engine.Session, t *engine.Thread, turn *engine.Turn, sa *engine.Subagent, id string) error {
+	if h.ad.SubagentOwnTurns {
+		return nil
+	}
+	if sa != nil && h.ev.Call != "" && sa.ResumedBy == h.ev.Call {
+		// A replay of the end that resumed it: it only finishes
+		// recording a report an interrupted one left held.
+		if !sa.Running() && sa.Report != "" && (sa.Event > 0 || sa.NoTurn) {
+			return h.recordReport(held, t.ID, turn, id, sa, sa.Report)
+		}
+		return nil
+	}
+	if sa == nil || sa.Event <= 0 && !sa.NoTurn {
+		ev, err := h.promptEvent(turn, s, t.ID, h.ev.Turn)
+		if err != nil {
+			return err
+		}
+		if ev <= 0 {
+			ev = h.launcherEvent(turn, s)
+		}
+		if sa == nil {
+			now := h.now()
+			sa = &engine.Subagent{Session: s.ID, Agent: h.agentName(), Lease: s.Lease.ID, Started: now, Seen: &now,
+				TopLevel: turn.TakeForgotTopLevel(id, s)}
+		}
+		if ev > 0 {
+			sa.Event, sa.PromptID = ev, h.eventPromptID(turn, s, t.ID, ev)
+		} else {
+			sa.Event, sa.PromptID, sa.NoTurn = 0, "", true
+		}
+		sa.Report = ""
+	}
+	sa.Background = true
+	w, open := turn.Windows[h.ev.Call]
+	open = open && h.ev.Call != ""
+	if sa.Stopped == nil || !open || sa.Stopped.Before(w.Opened) {
+		// A new run: the earlier run's report is no longer its latest,
+		// as at a start.
+		now := h.now()
+		sa.Stopped, sa.Seen = nil, &now
+		sa.Report, sa.ReportBatch, sa.ReportSum = "", "", ""
+	}
+	sa.ResumedBy = h.ev.Call
+	if turn.Subagents == nil {
+		turn.Subagents = map[string]engine.Subagent{}
+	}
+	if !sa.Running() && sa.Report != "" && (sa.Event > 0 || sa.NoTurn) {
+		// The resumed run stopped before this result, its report held
+		// while it wasn't known as background: it is now.
+		return h.recordReport(held, t.ID, turn, id, sa, sa.Report)
+	}
+	turn.Subagents[id] = *sa
 	return h.eng.SaveTurnHeld(held, t.ID, turn)
 }
 
@@ -1857,9 +1936,31 @@ func (h *handler) subagentStart(held *store.Locks, s *engine.Session, t *engine.
 		sa.Stopped, sa.Report, sa.ReportBatch, sa.ReportSum = nil, "", "", ""
 		now := h.now()
 		sa.Seen = &now
+		// A resumed run is credited to the turn that resumed it: the
+		// prompt the start names (docs/DESIGN.md, "Subagents", resumed
+		// subagents). A provisional record (a stop made it, no event)
+		// resolves its prompt the same way.
+		if !h.ad.SubagentOwnTurns && h.ev.Turn != "" && (sa.Background || sa.Event <= 0 && !sa.NoTurn) &&
+			(h.ev.Turn != sa.PromptID || sa.Event <= 0) {
+			ev, err := h.promptEvent(turn, s, t.ID, h.ev.Turn)
+			if err != nil {
+				return err
+			}
+			if ev > 0 {
+				sa.PromptID, sa.Event, sa.NoTurn, sa.Legacy, sa.LegacyChecked = h.ev.Turn, ev, false, false, 0
+			}
+		}
 		if sa.Event <= 0 && !sa.NoTurn {
 			sa.Event = h.launcherEvent(turn, s)
 			h.startedLaunch(turn, s, sa)
+			if sa.Event > 0 && !h.ad.SubagentOwnTurns {
+				sa.PromptID = h.eventPromptID(turn, s, t.ID, sa.Event)
+			}
+		}
+		if sa.TopLevel && (sa.Event > 0 || sa.NoTurn) {
+			// A forgotten main-agent subagent whose run has its turn
+			// again: only background ones are forgotten as top_level.
+			sa.Background = true
 		}
 		if h.ev.Background {
 			sa.Background = true
@@ -1872,6 +1973,13 @@ func (h *handler) subagentStart(held *store.Locks, s *engine.Session, t *engine.
 	}
 	sa := &engine.Subagent{Session: s.ID, Agent: h.agentName(), Type: h.ev.Type,
 		PromptID: h.ev.Turn, Event: h.launcherEvent(turn, s), Background: h.ev.Background, Lease: s.Lease.ID, Started: h.now(), Model: h.ev.Model}
+	if sa.Event <= 0 && !h.ad.SubagentOwnTurns && h.ev.Turn != "" {
+		// A forgotten subagent resumed after the turn that resumed it
+		// closed: the prompt its start names.
+		if sa.Event, err = h.promptEvent(turn, s, t.ID, h.ev.Turn); err != nil {
+			return err
+		}
+	}
 	launches := len(turn.Launches)
 	h.startedLaunch(turn, s, sa)
 	if sa.Event <= 0 && !sa.NoTurn {
@@ -1883,9 +1991,45 @@ func (h *handler) subagentStart(held *store.Locks, s *engine.Session, t *engine.
 	if turn.Subagents == nil {
 		turn.Subagents = map[string]engine.Subagent{}
 	}
-	sa.TopLevel = turn.TakeForgotTopLevel(id, s)
+	if sa.TopLevel = turn.TakeForgotTopLevel(id, s); sa.TopLevel {
+		sa.Background = true
+	}
 	turn.Subagents[id] = *sa
 	return h.eng.SaveTurnHeld(held, t.ID, turn)
+}
+
+// promptEvent resolves an agent's prompt ID to the event of the turn it
+// opened: the open turn's, when it is s's and has that prompt, else the
+// thread's message recording it; 0 if neither.
+func (h *handler) promptEvent(turn *engine.Turn, s *engine.Session, thread, promptID string) (int64, error) {
+	if promptID == "" {
+		return 0, nil
+	}
+	if o := turn.Open; o != nil && o.Session == s.ID && o.Agent == s.Agent && o.Prompt > 0 && o.PromptID == promptID {
+		return o.Prompt, nil
+	}
+	return h.eng.PromptEvent(thread, promptID)
+}
+
+// eventPromptID returns the prompt ID that goes with event ev of s, so a
+// record's prompt and event always agree: the event's own prompt, as
+// the hook names it, the open turn's, or a subagent's of s credited to
+// it; "" if none says.
+func (h *handler) eventPromptID(turn *engine.Turn, s *engine.Session, thread string, ev int64) string {
+	if h.ev.Turn != "" {
+		if pe, err := h.eng.PromptEvent(thread, h.ev.Turn); err == nil && pe == ev {
+			return h.ev.Turn
+		}
+	}
+	if o := turn.Open; o != nil && o.Session == s.ID && o.Agent == s.Agent && o.Prompt == ev && o.PromptID != "" {
+		return o.PromptID
+	}
+	for id := range turn.Subagents {
+		if sa := turn.Subagent(id, s); sa != nil && sa.Event == ev && sa.PromptID != "" {
+			return sa.PromptID
+		}
+	}
+	return ""
 }
 
 // startedLaunch takes, for an agent whose subagents name no launch
@@ -2038,10 +2182,15 @@ func (h *handler) recoverSubagent(turn *engine.Turn, s *engine.Session, thread s
 	if _, other := turn.Subagents[id]; other && sa == nil {
 		return false, nil // another session's or lease's
 	}
-	if o := turn.Open; o != nil && o.Session == s.ID && o.Agent == s.Agent && o.PromptID == h.ev.Turn {
-		return false, nil // the open turn's own
+	// The open turn's own subagent is a foreground one, unless it is
+	// known as a forgotten background subagent of the main agent's
+	// (resumed in that turn): in forgot_top_level, or a top_level
+	// provisional record.
+	known := sa != nil && sa.TopLevel || sa == nil && turn.ForgotTopLevelHas(id, s)
+	if o := turn.Open; !known && o != nil && o.Session == s.ID && o.Agent == s.Agent && o.PromptID == h.ev.Turn {
+		return false, nil
 	}
-	ev, err := h.eng.PromptEvent(thread, h.ev.Turn)
+	ev, err := h.promptEvent(turn, s, thread, h.ev.Turn)
 	if err != nil || ev <= 0 {
 		return false, err
 	}

@@ -429,6 +429,33 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   there (`Subagent.Legacy`, `LegacyChecked` = the event looked up), so
   the thread's events (`readPromptIDs`, a var tests count) are read at
   most once per subagent (#97).
+  Resumed subagents (#141): the hooks' `promptEvent(turn, s, thread,
+  promptID)` resolves a prompt ID to the open turn's event (s's, same
+  prompt) else `PromptEvent`. `subagentStart` re-keys a retained
+  background or provisional record to the prompt its start names
+  (`PromptID` and `Event` together; `NoTurn`, `Legacy`,
+  `LegacyChecked` cleared; a `TopLevel` one becomes `Background`), and
+  a start with no record falls back to `promptEvent` when
+  `launcherEvent` finds none; a record taking `TakeForgotTopLevel` at
+  a start is `Background`. Tools and stops never re-key.
+  `recoverSubagent` resolves an open turn's prompt only for an ID in
+  `forgot_top_level` (`Turn.ForgotTopLevelHas`, not consuming) or a
+  `TopLevel` provisional record. Contract `Launched.Resumed`
+  (`resumed`, only with `background`); Claude Code's `SendMessage`
+  (`ResumeTool`) `PostToolUse` with `resumedAgentId` maps to it
+  (`agentLaunched`), handled by `resumed`: a record with an event
+  keeps it; a provisional one or none takes `promptEvent` of the tool's
+  hook, else `launcherEvent`, else no turn (`NoTurn`), its held report
+  dropped, `TopLevel` only from `forgot_top_level`. `toolEnd` runs it
+  before closing the tool's window: a stop recorded before the window
+  opened, or with no window, is undone, with the earlier run's
+  `Report`/`ReportBatch`/`ReportSum`; a later one stays (a late
+  result), and a report it then holds is recorded.
+  `engine.Subagent.ResumedBy` (`resumed_by`) keeps the resuming call,
+  so a replay of its end is a no-op. `eventPromptID` keeps a record's `PromptID` the one that
+  goes with its event (the hook's prompt, the open turn's, or a
+  subagent's credited to it). Tests: `resume_test.go`,
+  `TestHandbackResumed` (retained and pruned).
   End signal (#98): the contract's `turn.end` takes `running_subagents`
   (`*[]string`; nil: the agent doesn't say), filled from Claude Code's
   `Stop` `background_tasks` (`runningSubagents`, `BackgroundTask`: a

@@ -210,11 +210,22 @@ func TestHandbackRecorded(t *testing.T) {
 // (#98) whose background subagent writes sub.txt, hands back, is
 // resumed by SendMessage in the turn its hand-back opened, rewrites the
 // file and hands back again. The resumed run sends a SubagentStart of
-// its own, and its hooks name the resuming turn's prompt, not the
-// launching one. The design credits a resumed background subagent's
-// edits to the turn that first launched it, and so does this record:
-// both hand-backs are recorded, each opening a turn.
+// its own, and its hooks name the resuming turn's prompt. Its run is
+// credited to the turn that resumed it (#141): the first write to the
+// launching turn, the second to the first hand-back's; both hand-backs
+// are recorded, each opening a turn. With prune, the record is
+// forgotten before the resume, as ExpireSubagents forgets one (dropped,
+// remembered in forgot_top_level), and the run is credited the same
+// way.
 func TestHandbackResumed(t *testing.T) {
+	for _, prune := range []bool{false, true} {
+		t.Run(map[bool]string{false: "retained", true: "pruned"}[prune], func(t *testing.T) {
+			testHandbackResumed(t, prune)
+		})
+	}
+}
+
+func testHandbackResumed(t *testing.T, prune bool) {
 	e := newEnv(t)
 	ins := payloads(t, "handback-resumed.jsonl", e.repo.Dir)
 	const sub = "a6bfcaf182dafa784"
@@ -226,6 +237,21 @@ func TestHandbackResumed(t *testing.T) {
 			handbacks = append(handbacks, p)
 			thread = e.owner()
 		}
+		if prune && in["hook_event_name"] == PreToolUse && in["tool_name"] == ResumeTool {
+			// Forget the stopped subagent before it is resumed.
+			tu := e.turn(thread)
+			sa, ok := tu.Subagents[sub]
+			if !ok || sa.Running() || !sa.TopLevel {
+				t.Fatalf("before the resume, the subagent is %+v (%v)", sa, ok)
+			}
+			delete(tu.Subagents, sub)
+			tu.RememberTopLevel(sub, sa)
+			err := e.eng.Store().WithLocks(context.Background(), func() ([]store.LockKey, error) { return e.eng.ThreadLocks(thread) },
+				func(held *store.Locks) error { return e.eng.SaveTurnHeld(held, thread, tu) })
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		if in["hook_event_name"] == "SessionEnd" {
 			if sa, ok := e.turn(thread).Subagents[sub]; ok {
 				before = &sa
@@ -236,13 +262,20 @@ func TestHandbackResumed(t *testing.T) {
 		t.Fatalf("%d hand-backs in the fixture", len(handbacks))
 	}
 	first := firstPrompt(t, e, thread)
-	// Both runs' writes are recorded, each credited to the launching turn.
+	var resuming int64
+	for _, ev := range e.events(thread) {
+		if ev.Kind == engine.EventMessage && ev.Text == handbacks[0] {
+			resuming = ev.Seq
+		}
+	}
+	// Each run's write is recorded, credited to the turn that launched
+	// or resumed it.
 	if eds := e.edits()["sub.txt"]; len(eds) != 2 {
 		t.Errorf("sub.txt has %d edits, want 2: %+v", len(eds), eds)
 	} else {
-		for _, ed := range eds {
-			if ed.Event == nil || *ed.Event != first {
-				t.Errorf("an edit of sub.txt is credited to %v, want the launching turn %d", ed.Event, first)
+		for i, want := range []int64{first, resuming} {
+			if ed := eds[i]; ed.Event == nil || *ed.Event != want {
+				t.Errorf("edit %d of sub.txt is credited to %v, want %d", i, ed.Event, want)
 			}
 		}
 	}
@@ -261,7 +294,7 @@ func TestHandbackResumed(t *testing.T) {
 	if len(systems) != 2 || systems[0] != handbacks[0] || systems[1] != handbacks[1] {
 		t.Errorf("claude-code's system messages %q", systems)
 	}
-	if before == nil || before.Running() || !before.Background || before.Event != first {
+	if before == nil || before.Running() || !before.Background || !before.TopLevel || before.Event != resuming {
 		t.Errorf("before the session's end, the subagent is %+v", before)
 	}
 }
