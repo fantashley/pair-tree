@@ -479,7 +479,8 @@ func (st *pullStage) fetchObject(ctx context.Context, r remote.Remote, key, loc,
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		return fmt.Errorf("reading %s: %w", what, err)
+		// (A resumed read can find the object gone mid-body.)
+		return notFound(key, loc, fmt.Errorf("reading %s: %w", what, err))
 	}
 	if hex.EncodeToString(h.Sum(nil)) != digest {
 		return fmt.Errorf("%w: %s doesn't match its digest", ErrRemoteChanged, what)
@@ -562,7 +563,7 @@ func (st *pullStage) fetchBlob(ctx context.Context, r remote.Remote, h, loc stri
 		case t.werr != nil:
 			return fmt.Errorf("staging blob %s: %w", h, t.werr)
 		case t.rerr != nil:
-			return fmt.Errorf("reading blob %s: %w", h, t.rerr)
+			return notFound(blobKey(h), loc, fmt.Errorf("reading blob %s: %w", h, t.rerr))
 		}
 		return fmt.Errorf("%w: blob %s is damaged (%v)", ErrRemoteChanged, h, err)
 	}

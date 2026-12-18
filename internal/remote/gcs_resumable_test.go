@@ -177,6 +177,24 @@ func TestGCSResumableProgress(t *testing.T) {
 	}
 }
 
+// TestGCSResumableQueryNotAFailure: the status query after a failed
+// chunk that finds nothing kept counts no failure of its own, so a
+// chunk failing as many times as the attempts allow, less one, still
+// goes through.
+func TestGCSResumableQueryNotAFailure(t *testing.T) {
+	retry := fastRetry
+	retry.Attempts = 3
+	s, g, data := sessionScene(t, retry, smallChunks)
+	s.Inject(gcsfake.Fault{Op: gcsfake.OpChunk, Status: 503, Times: 2})
+	if created, err := g.PutIfAbsent(context.Background(), "k", bytes.NewReader(data)); err != nil || !created {
+		t.Fatalf("put = %v, %v", created, err)
+	}
+	if q := s.Count(gcsfake.OpQuery); q != 2 {
+		t.Fatalf("%d status queries, want 2", q)
+	}
+	wantStored(t, s, "k", data, unit)
+}
+
 // TestGCSResumableSettle: how a session's outcome is settled when it
 // isn't plainly created.
 func TestGCSResumableSettle(t *testing.T) {

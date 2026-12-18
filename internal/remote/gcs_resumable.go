@@ -310,13 +310,17 @@ func (u *upload) confirmed(rng string) step {
 		return finished(false, fmt.Errorf("gcs put %s: the upload session reports %d bytes persisted, past the %d sent", u.name, next, u.sent))
 	}
 	progress := next > u.off
+	// A status query's answer that nothing more was kept isn't a
+	// failure of its own: the failure that led to the query was counted
+	// already, and the next request sends the chunk again.
+	asked := u.query
 	u.off = next
 	u.query = false
 	switch {
 	case u.off == u.sp.size:
 		u.query = true
 		return failed(errUnsettled)
-	case !progress:
+	case !progress && !asked:
 		return failed(errNoProgress)
 	}
 	return step{}
