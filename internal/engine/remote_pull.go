@@ -1771,6 +1771,11 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 		plan.docs = append(plan.docs, k)
 	}
 	if err := settle.unused(); err != nil {
+		// A refusal says why first: a spec it made unused (one that names
+		// an owner conflict, say, which only a split settles) is no news.
+		if !ref.empty() {
+			return nil, nil, ref
+		}
 		return nil, nil, err
 	}
 	if sp != nil {

@@ -1756,6 +1756,7 @@ func (s *settler) side(k, field string) (string, error) {
 			continue
 		}
 		if side != "" && side != sp.side {
+			sp.used = true
 			return "", fmt.Errorf("both --ours and --theirs name it")
 		}
 		side, sp.used = sp.side, true

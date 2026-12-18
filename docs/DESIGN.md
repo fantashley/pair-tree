@@ -5057,8 +5057,9 @@ or is rewritten:
   their checkout. A guest window or suspect in a member worktree refuses
   the split (busy).
 * `head.json` of every worktree whose log is cut or rewritten, and its
-  project's `commits.jsonl` and `commits-index.json`, are removed: the
-  logs' offsets change, so they are rebuilt.
+  project's `commits-index.json`, are removed: the logs' offsets change,
+  so they are rebuilt (with no index, `commits.jsonl` is rebuilt from
+  the logs too).
 
 **Checks before writing.** Besides pull's own (busy, blobs, references,
 replay): each member worktree's `start.json` has the remote's start digest

@@ -296,6 +296,13 @@ func TestRemoteSplitOwnerConflict(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "--fork") {
 		t.Fatalf("--theirs owner: %v", err)
 	}
+	// A spec that settles nothing, on a pull an owner conflict refuses:
+	// the refusal is what is reported.
+	_, err = b.e.RemotePull(ctx, "shared", PullOptions{Theirs: []string{"all"}})
+	var refusal *RemoteRefusal
+	if !errors.As(err, &refusal) || strings.Contains(err.Error(), "no conflicting field") {
+		t.Fatalf("--theirs all on an owner conflict: %v", err)
+	}
 	res := b.pullWith(t, PullOptions{Fork: true})
 	wf := forkOf(t, res, worktreeKey(wt))
 	// b's thread is only here: it isn't forked, it is rewritten to name
@@ -387,6 +394,12 @@ func TestRemoteSettleFields(t *testing.T) {
 		if _, err := b.e.RemotePull(ctx, "shared", bad); err == nil {
 			t.Errorf("pull %+v: no error", bad)
 		}
+	}
+	// Both sides naming the field: the refusal says so, not that a spec
+	// settled nothing.
+	_, err := b.e.RemotePull(ctx, "shared", PullOptions{Ours: []string{"all"}, Theirs: []string{thread + ".title"}})
+	if err == nil || !strings.Contains(err.Error(), "both --ours and --theirs name it") || strings.Contains(err.Error(), "no conflicting field") {
+		t.Errorf("--ours all --theirs T.title: %v", err)
 	}
 	// A spec on a pull with nothing new settles nothing: an error.
 	if _, err := a.e.RemotePull(ctx, "shared", PullOptions{Ours: []string{"all"}}); err == nil {
