@@ -273,6 +273,9 @@ project.`,
 			if err != nil {
 				return err
 			}
+			if cmd.Flags().Changed("url") && opts.URL == "" {
+				return errors.New("--url is empty: give the URL, or --remove to forget the endpoint")
+			}
 			var l *engine.ProjectLookup
 			if opts.SSH || opts.URL != "" || opts.Remove {
 				l, err = a.eng.SetProjectEndpoint(cmd.Context(), dir, opts)

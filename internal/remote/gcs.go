@@ -553,6 +553,14 @@ func transientErr(err error) bool {
 	if errors.As(err, &re) && re.Response != nil && re.Response.StatusCode < 500 {
 		return false
 	}
+	// An impersonation refusal (IAM Credentials' 4xx, but for a timeout
+	// or throttling), which isn't a RetrieveError.
+	var te *TokenError
+	if errors.As(err, &te) {
+		if n := te.refusedStatus(); n >= 400 && n < 500 && !retryableStatus(n) {
+			return false
+		}
+	}
 	return true
 }
 

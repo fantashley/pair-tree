@@ -3,6 +3,8 @@ package engine
 import (
 	"context"
 	"errors"
+	"io/fs"
+	"os"
 	"os/exec"
 	"slices"
 	"strings"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/fantashley/pair-tree/internal/gittest"
 	"github.com/fantashley/pair-tree/internal/gitx"
+	"github.com/fantashley/pair-tree/internal/store"
 )
 
 // spelled makes a repository whose origin is url.
@@ -89,6 +92,12 @@ func TestProjectAmbiguous(t *testing.T) {
 	}
 	if _, err := e.AdoptFolder(ctx, r.Dir); !errors.Is(err, ErrProjectAmbiguous) {
 		t.Fatalf("ambiguous adopt: %v", err)
+	}
+	// It leaves no pending adopt behind.
+	if p, err := e.s.AdoptPath(store.FolderKey(r.Dir)); err != nil {
+		t.Fatal(err)
+	} else if _, err := os.Stat(p); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the refused adopt left its intent: %v", err)
 	}
 	if _, err := e.CreateWorktree(ctx, CreateOptions{Repo: r.Dir, Project: "proj_000000000000"}); !errors.Is(err, ErrNotCandidate) {
 		t.Fatalf("a foreign --project: %v", err)

@@ -72,6 +72,7 @@ func TestCanonicalRemote(t *testing.T) {
 		"", "/srv/repo", "../repo", "./a:b", "file:///srv/repo", "file://host/srv/repo",
 		"me@example.com:repo", "example.com:~me/repo", // relative off a forge
 		"https://example.com/r?x=1", "https://example.com/r#f", "https://example.com/r?",
+		"https://github.com/o/r#", "ssh://git@github.com/o/r#",
 		"foo::https://example.com/r", "ext::ssh host", "ftp://example.com/r",
 		"https:///r", "git@github.com:", "git@github.com:/", "https://github.com/",
 		"ssh://example.com:abc/r", "host name:repo",

@@ -72,7 +72,8 @@ func ParseRemoteURL(raw string) (RemoteURL, bool) {
 			return RemoteURL{}, false
 		}
 		u, err := url.Parse(raw)
-		if err != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || u.Opaque != "" || u.Host == "" {
+		// (A bare "#" leaves Fragment empty: it is refused as a bare "?".)
+		if err != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery || strings.Contains(raw, "#") || u.Opaque != "" || u.Host == "" {
 			return RemoteURL{}, false
 		}
 		// The path as written: everything from the first "/" after the

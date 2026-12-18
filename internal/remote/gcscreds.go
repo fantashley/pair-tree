@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -333,7 +334,27 @@ type TokenError struct {
 var oauthErrorCodes = []string{"invalid_request", "invalid_client", "invalid_grant",
 	"unauthorized_client", "unsupported_grant_type", "invalid_scope", "access_denied"}
 
-var impersonateStatus = regexp.MustCompile(`status code (\d+)`)
+// impersonateStatus is how the impersonation's own answer says its
+// status: the first "oauth2/google: " the error holds starts it, so a
+// source token's failure quoted after it ("unable to generate access
+// token: ...") can't be read for one.
+var impersonateStatus = regexp.MustCompile(`^oauth2/google: status code (\d{3}): `)
+
+// impersonationStatus returns the status of the impersonation answer err
+// says, or 0.
+func impersonationStatus(err error) int {
+	text := err.Error()
+	i := strings.Index(text, "oauth2/google: ")
+	if i < 0 {
+		return 0
+	}
+	m := impersonateStatus.FindStringSubmatch(text[i:])
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return n
+}
 
 func (e *TokenError) Error() string {
 	var why string
@@ -362,8 +383,8 @@ func (e *TokenError) Error() string {
 		// A transport failure: the URL and the cause, no body.
 		why = ue.Error()
 	default:
-		if m := impersonateStatus.FindStringSubmatch(e.err.Error()); m != nil {
-			why = "refused (HTTP " + m[1] + ")"
+		if n := impersonationStatus(e.err); n != 0 {
+			why = fmt.Sprintf("refused (HTTP %d)", n)
 		} else {
 			why = "failed"
 		}
@@ -372,3 +393,13 @@ func (e *TokenError) Error() string {
 }
 
 func (e *TokenError) Unwrap() error { return e.err }
+
+// refusedStatus returns the HTTP status of an impersonation refusal,
+// which comes back as a plain error saying it, or 0.
+func (e *TokenError) refusedStatus() int {
+	var re *oauth2.RetrieveError
+	if errors.As(e.err, &re) {
+		return 0
+	}
+	return impersonationStatus(e.err)
+}

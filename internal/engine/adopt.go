@@ -174,6 +174,16 @@ func (e *Engine) adoptHeld(ctx context.Context, repo *gitx.Repo, as adoptAs) (*A
 				return nil, err
 			}
 		}
+	} else if !hasIntent {
+		// A folder that finds no single project is refused before an
+		// intent is written, so it leaves no pending adopt.
+		look, _, err := e.folderLookup(ctx, repo)
+		if err != nil {
+			return nil, err
+		}
+		if len(look.Ambiguous) > 0 {
+			return nil, look.ambiguousError()
+		}
 	}
 	if hasIntent {
 		// The interrupted adopt may have stopped before its intent was

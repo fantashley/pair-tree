@@ -25,6 +25,9 @@ func TestProjectEndpointCLI(t *testing.T) {
 	if !strings.Contains(out, "endpoint: https://github.com/o/r (url)") || !strings.Contains(out, "canonical: https://github.com/o/r") {
 		t.Fatalf("set: %q", out)
 	}
+	if code, _, stderr := run(t, "project", "endpoint", r.Dir, "--url", ""); code == 0 || !strings.Contains(stderr, "--url is empty") {
+		t.Fatalf("an empty --url: %d %q", code, stderr)
+	}
 	if code, _, stderr := run(t, "project", "endpoint", r.Dir, "--url", "x", "--remove"); code == 0 || !strings.Contains(stderr, "none of the others") && !strings.Contains(stderr, "were all set") {
 		t.Fatalf("two flags: %d %q", code, stderr)
 	}
