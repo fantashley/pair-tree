@@ -598,15 +598,18 @@ func (e *Engine) guestStatusOf(w *Worktree, co string, st *CheckoutStatus) error
 	if st.Guests, err = e.GuestWindowsAt(w, co); err != nil {
 		return err
 	}
+	st.Dirty = slices.Contains(g.Dirty, co)
 	for _, key := range slices.Sorted(maps.Keys(g.Suspects)) {
 		if su := g.Suspects[key]; su.Checkout == co {
 			if live, err := e.suspectLive(su); err != nil {
 				return err
 			} else if live {
 				st.Suspects = append(st.Suspects, su)
+			} else {
+				// The next sync retires a dead suspect into Dirty.
+				st.Dirty = true
 			}
 		}
 	}
-	st.Dirty = slices.Contains(g.Dirty, co)
 	return nil
 }

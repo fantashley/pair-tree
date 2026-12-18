@@ -538,6 +538,12 @@ func TestLockRemote(t *testing.T) {
 	if _, err := other.LockRemote(short, "shared"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("second holder: %v", err)
 	}
+	// An uncontended lock isn't taken with a context already done.
+	done, stop := context.WithCancel(ctx)
+	stop()
+	if _, err := s.LockRemote(done, "idle"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled context: %v", err)
+	}
 	if _, err := s.LockRemote(ctx, "Bad Name"); err == nil {
 		t.Fatal("a bad name locked")
 	}

@@ -51,7 +51,9 @@ func conflictStatuses(m Manifest) []ConflictStatus {
 	for _, p := range conflictPaths(m) {
 		c := m[p]
 		cs := ConflictStatus{Path: p, Kind: c.Kind}
-		if c.Kind != ConflictText && c.Theirs != nil && c.Theirs.Type != TypeGitlink {
+		// Theirs is shown only where its disk form writes something: a
+		// gitlink, or a tree of nothing but gitlinks, writes nothing.
+		if c.Kind != ConflictText && len(DiskForm(p, c).Theirs) > 0 {
 			cs.Theirs = TheirsPath(p)
 		}
 		oid := func(ent *Entry) string {

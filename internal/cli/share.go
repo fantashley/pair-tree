@@ -85,7 +85,8 @@ others wrote there.
 
 --since EVENT undoes only the edits recorded after T's event EVENT (the
 ones a revert to EVENT lists as left); --worktree W only those in W;
---edit SEQ (with --worktree, repeatable) only those records.
+--edit SEQ (with --worktree, repeatable, not with --since) only those
+records.
 
 Where others changed a path after T did, their later edits are replayed
 onto the path as it was before T's, so their changes stay; where they

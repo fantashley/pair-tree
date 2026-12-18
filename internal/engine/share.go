@@ -121,6 +121,9 @@ func (e *Engine) ClaimCheckout(ctx context.Context, thread, dir string) (*Claime
 	}
 	var res *Claimed
 	err = e.s.WithLocks(ctx, func() ([]store.LockKey, error) {
+		if err := e.atStep("claim-lock"); err != nil {
+			return nil, err
+		}
 		return store.SortLockKeys([]store.LockKey{store.CheckoutLock(ref.ID), store.ThreadLock(thread)}), nil
 	}, func(held *store.Locks) error {
 		t, err := e.Thread(thread)
@@ -133,6 +136,14 @@ func (e *Engine) ClaimCheckout(ctx context.Context, thread, dir string) (*Claime
 		co, err := e.Checkout(ref.ID)
 		if err != nil {
 			return err
+		}
+		// It may have been unregistered while the locks were awaited.
+		w, err := e.Worktree(co.Worktree)
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(w.Checkouts, func(c CheckoutRef) bool { return c.ID == ref.ID }) {
+			return fmt.Errorf("the checkout at %s isn't one of %s's any more", ref.Path, co.Worktree)
 		}
 		ok, err := e.Shares(t, co.Worktree)
 		if err != nil {

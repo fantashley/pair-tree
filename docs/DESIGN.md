@@ -2202,7 +2202,8 @@ pair-tree thread undo T [--since EVENT] [--worktree W] [--edit SEQ]... [--author
   history, with no checkout to write back), the edits with `thread` = `T` and `guest: true` recorded
   after event `EVENT` (an edit's batch time later than the event's, the
   rule revert uses for its `guests`; every one without `--since`), or
-  only the sequences `--edit` names (with `--worktree`). Undo edits
+  only the sequences `--edit` names (with `--worktree`, and never with
+  `--since`, which it would leave unused: the pair is refused). Undo edits
   themselves are never selected. A worktree `T` owns (attached after
   `T` edited it as a guest) is skipped without `--worktree`, and
   refused when `--worktree` names it: revert it instead.

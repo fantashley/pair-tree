@@ -576,6 +576,9 @@ func (s *Store) lockOutside(ctx context.Context, p, id string, wait bool) (func(
 	if err := s.writable(); err != nil {
 		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return nil, err
 	}

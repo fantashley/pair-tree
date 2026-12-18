@@ -1391,7 +1391,9 @@ Shared worktrees (#12), `internal/engine/share.go`, `undo.go`;
 * **Claims**: `claims/<checkout>.json` (`store.ClaimPath`, top-level
   `claims/`), `Claim{Thread, Checkout, Time, Expires}`, `ClaimTTL` (10m,
   a var), `e.ClaimCheckout(ctx, F, dir)` (checkout + F locks;
-  `ErrNotShared`), `ClaimAt`, `RemoveClaimHeld` (checkout lock);
+  `ErrNotShared`; under them it refuses a checkout its worktree no
+  longer lists, an unregister stopped before deleting its record;
+  `Engine.step` point `claim-lock` runs before the locks are taken), `ClaimAt`, `RemoveClaimHeld` (checkout lock);
   `CheckoutStatus.Claim`; `removeCheckoutRecords` removes claims too.
   Hooks: `bind` calls `bindShared` first: an unexpired claim (or, for a
   replacing session in the same process and checkout, the shared fork

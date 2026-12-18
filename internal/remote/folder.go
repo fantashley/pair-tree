@@ -67,7 +67,7 @@ func CreateFolder(dir string) (*Folder, error) {
 		return nil, err
 	}
 	for _, e := range ents {
-		if e.Name() != folderObjects && e.Name() != folderTemp {
+		if e.Name() != folderObjects && e.Name() != folderTemp || !e.IsDir() {
 			return nil, fmt.Errorf("%s isn't empty: %w", abs, ErrNotRemote)
 		}
 	}

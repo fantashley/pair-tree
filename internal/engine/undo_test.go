@@ -332,6 +332,9 @@ func TestUndoSelection(t *testing.T) {
 	if _, err := sc.e.UndoGuestEdits(ctx, sc.guest, UndoOptions{Edits: []int64{1}}); err == nil {
 		t.Fatal("--edit without --worktree")
 	}
+	if _, err := sc.e.UndoGuestEdits(ctx, sc.guest, UndoOptions{Worktree: sc.wt, Edits: []int64{1}, Since: &ap.Event.Seq}); err == nil || !strings.Contains(err.Error(), "--since and --edit") {
+		t.Fatalf("--since with --edit: %v", err)
+	}
 	if _, err := sc.e.UndoGuestEdits(ctx, sc.guest, UndoOptions{Worktree: sc.wt, Edits: []int64{u.Edits[0].Seq}}); err == nil {
 		t.Fatal("undid an undo edit")
 	}
@@ -457,6 +460,39 @@ func TestSharedFork(t *testing.T) {
 	if _, err := e.ClaimCheckout(ctx, sc.guest, sc.dir); !errors.Is(err, ErrNotShared) {
 		t.Fatalf("claim by a thread that doesn't share: %v", err)
 	}
+	// A checkout unregistered while the claim waited for its locks
+	// (the unregister stopped before deleting its record) isn't
+	// claimed.
+	w, err := e.Worktree(sc.wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wtPath, err := e.worktreePath(sc.wt, WorktreeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.RemoveFile(mustClaimPath(t, e, c.Claim.Checkout)); err != nil {
+		t.Fatal(err)
+	}
+	e.step = func(name string) error {
+		if name == "claim-lock" {
+			unlisted := *w
+			unlisted.Checkouts = nil
+			return e.s.WriteJSON(wtPath, &unlisted)
+		}
+		return nil
+	}
+	_, err = e.ClaimCheckout(ctx, fork.ID, sc.dir)
+	e.step = nil
+	if err == nil || !strings.Contains(err.Error(), "any more") {
+		t.Fatalf("claim of an unlisted checkout: %v", err)
+	}
+	if got, err := e.ClaimAt(c.Claim.Checkout); err != nil || got != nil {
+		t.Fatalf("an unlisted checkout's claim: %+v %v", got, err)
+	}
+	if err := e.s.WriteJSON(wtPath, w); err != nil {
+		t.Fatal(err)
+	}
 
 	// Its revert leaves the shared worktree alone.
 	sc.guest = fork.ID
@@ -541,4 +577,13 @@ func TestUndoSkipsOwnWorktree(t *testing.T) {
 	if _, err := e.UndoGuestEdits(ctx, sc.guest, UndoOptions{Author: "Ann", Worktree: sc.wt}); !errors.Is(err, ErrOwnWorktree) {
 		t.Fatalf("undo --worktree of its own: %v", err)
 	}
+}
+
+func mustClaimPath(t *testing.T, e *Engine, co string) string {
+	t.Helper()
+	p, err := e.s.ClaimPath(co)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
 }

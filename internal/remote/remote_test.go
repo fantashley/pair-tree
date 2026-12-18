@@ -42,6 +42,19 @@ func TestFolderCreate(t *testing.T) {
 	if _, err := remote.OpenFolder(other); !errors.Is(err, remote.ErrNotRemote) {
 		t.Fatalf("OpenFolder(non-remote) = %v", err)
 	}
+	// So is one holding a file named as a remote's folders are.
+	for _, name := range []string{"o", "tmp"} {
+		d := filepath.Join(dir, "file-"+name)
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, name), nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := remote.CreateFolder(d); !errors.Is(err, remote.ErrNotRemote) {
+			t.Fatalf("CreateFolder over a file %s = %v", name, err)
+		}
+	}
 	// A missing folder is created, private, and opens again.
 	p := filepath.Join(dir, "a", "b")
 	f, err := remote.CreateFolder(p)

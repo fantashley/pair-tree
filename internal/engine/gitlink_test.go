@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -145,6 +146,15 @@ func TestMergeEntryGitlinks(t *testing.T) {
 	st := conflictStatuses(Manifest{"sub": conflict})
 	if len(st) != 1 || st[0].Theirs != "" || st[0].Commits == nil || st[0].Commits.Theirs != c.OID {
 		t.Errorf("status: %+v", st)
+	}
+	// Nor is a tree of nothing but gitlinks: status shows no theirs.
+	tree := Entry{Type: TypeTree, Tree: Manifest{"inner": c}}
+	conflict = Entry{Type: TypeConflict, Kind: ConflictType, Ours: &b, Theirs: &tree}
+	if d := DiskForm("sub", conflict); len(d.Theirs) != 0 {
+		t.Errorf("disk form of a gitlink tree: %+v", d)
+	}
+	if st := conflictStatuses(Manifest{"sub": conflict}); len(st) != 1 || st[0].Theirs != "" {
+		t.Errorf("status of a gitlink tree: %+v", st)
 	}
 }
 
@@ -901,18 +911,25 @@ func TestGitlinkMountLiteralPath(t *testing.T) {
 	c1 := child.Commit("one")
 	proj := gittest.Init(t)
 	proj.Write("a.txt", "a\n", 0o644)
-	for _, p := range []string{"s[u]b"} {
+	// sub, which the pattern s[u]b would match, sits beside it with no
+	// source: setting s[u]b up mustn't touch it.
+	for _, p := range []string{"s[u]b", "sub"} {
 		proj.Git("-c", "protocol.file.allow=always", "submodule", "add", "-q", child.Dir, p)
 	}
-	proj.Commit("a sub")
+	proj.Commit("two subs")
+	proj.Git("submodule", "deinit", "-q", "-f", "sub")
 	ad := adoptFolder(t, e, proj.Dir)
 	m := mount(t, e, MountOptions{Worktree: ad.Worktree.ID, Dir: filepath.Join(tempDir(t), "b")})
-	for _, p := range []string{"s[u]b"} {
-		if got := git(t, filepath.Join(m.Path, p), "rev-parse", "HEAD"); got != c1 {
-			t.Errorf("%s at %s", p, got)
-		}
+	if got := git(t, filepath.Join(m.Path, "s[u]b"), "rev-parse", "HEAD"); got != c1 {
+		t.Errorf("s[u]b at %s", got)
 	}
-	if w := strings.Join(m.Warnings, "\n"); w != "" {
+	if out, err := exec.Command("git", "-C", m.Path, "config", "--get", "submodule.sub.url").Output(); err == nil {
+		t.Errorf("sub's url was set: %s", out)
+	}
+	if names, err := os.ReadDir(filepath.Join(m.Path, "sub")); err != nil || len(names) != 0 {
+		t.Errorf("sub: %v, %v", names, err)
+	}
+	if w := strings.Join(m.Warnings, "\n"); strings.Contains(w, "s[u]b") || !strings.Contains(w, "sub") {
 		t.Errorf("warnings: %s", w)
 	}
 }

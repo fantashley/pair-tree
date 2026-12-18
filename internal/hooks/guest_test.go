@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -317,6 +318,10 @@ func TestGuestAbandoned(t *testing.T) {
 	// Its process gone: the suspect is replaced by the dirty mark, whose
 	// sync is unknown; the next is the person's.
 	e.setAlive(proc1, false)
+	// Status, before the sync that retires it, shows the checkout dirty.
+	if st, err := e.eng.Status(ctx, g.repo.Dir); err != nil || len(st.Suspects) != 0 || !st.Dirty {
+		t.Fatalf("status with a dead suspect: %+v %v", st, err)
+	}
 	g.repo.Write("last.txt", "x\n", 0o644)
 	if _, err := e.eng.Sync(ctx, g.repo.Dir, engine.SyncOptions{Author: "Test Author"}); err != nil {
 		t.Fatal(err)
@@ -708,5 +713,34 @@ func TestGuestEndSharedWindows(t *testing.T) {
 	ed := e.lastEdit(g.wt, "new.txt")
 	if ed.Thread != thread || !ed.Guest || ed.Author.Model != engine.CommonModel([]string{"local", "guest"}) {
 		t.Fatalf("guest edit: %+v", ed)
+	}
+}
+
+// TestGuestFallbackEndAfterRelease: an end whose start recorded nothing,
+// arriving after the session's lease was released, still finds its
+// guest targets and syncs them, as it does while the lease is held (the
+// lease is taken again for its sync).
+func TestGuestFallbackEndAfterRelease(t *testing.T) {
+	for _, release := range []bool{false, true} {
+		t.Run(fmt.Sprintf("release=%v", release), func(t *testing.T) {
+			e := newEnv(t)
+			g := e.guestRepo(false)
+			e.bindContract("s1")
+			e.mustEvent(map[string]any{"event": EventPrompt, "session": "s1", "turn": "p1", "text": "go"})
+			if release {
+				s := e.contractSession("s1")
+				s.Lease = nil
+				if err := e.eng.SaveSession(s); err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := g.repo.Path("new.txt")
+			g.repo.Write("new.txt", "x\n", 0o644)
+			e.mustEvent(map[string]any{"event": EventToolEnd, "session": "s1", "call": "c1", "tool": "write",
+				"outcome": OutcomeCompleted, "paths": []string{path}, "scoped": true})
+			if len(e.editsOf(g.wt)["new.txt"]) == 0 {
+				t.Fatal("the end didn't sync its guest checkout")
+			}
+		})
 	}
 }

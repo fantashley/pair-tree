@@ -456,3 +456,48 @@ func TestCommitAliasModeOnly(t *testing.T) {
 		t.Errorf("mode only: %v", err)
 	}
 }
+
+// A commit placed at the follow depth, where the commits it rewrote
+// aren't followed, is cached for that depth only: a shallower visit in
+// the same blame follows them.
+func TestBlameFollowDepthNotCached(t *testing.T) {
+	sc := newRewriteScene(t)
+	sc.r.Git("merge", "-q", "--squash", "topic")
+	squash := sc.r.Commit("work (#1)")
+	old := maxFollowDepth
+	maxFollowDepth = 1
+	t.Cleanup(func() { maxFollowDepth = old })
+	b := sc.e.newBlamer(context.Background())
+	if _, _, _, err := b.revision(sc.projFile, sc.base); err != nil {
+		t.Fatal(err)
+	}
+	cut, err := b.commitFile(squash, "f.txt", 1)
+	if err != nil {
+		t.Fatal(err)
+	} else if cut != nil && len(cut.attrs) > 13 && cut.attrs[13].o != nil && cut.attrs[13].o.edit != nil {
+		t.Fatalf("followed at the follow depth")
+	}
+	// At the same depth it is cached.
+	if got, ok := b.filesAt[depthKey{squash, "f.txt", 1}]; !ok || got != cut {
+		t.Fatalf("not cached for its depth: %v %p", ok, got)
+	}
+	if _, ok := b.files[[2]string{squash, "f.txt"}]; ok {
+		t.Fatal("cached for every depth")
+	}
+	// A caller placed from that cached entry met the cut too: it isn't
+	// cached for every depth either.
+	cuts := b.cuts
+	if _, err := b.commitFile(squash, "f.txt", 1); err != nil {
+		t.Fatal(err)
+	}
+	if b.cuts == cuts {
+		t.Fatal("a hit in the depth's cache hid its cut")
+	}
+	cf, err := b.commitFile(squash, "f.txt", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cf == nil || len(cf.attrs) < 15 || cf.attrs[13].o == nil || cf.attrs[13].o.edit == nil {
+		t.Fatalf("a shallower visit didn't follow the squash: %+v", cf)
+	}
+}

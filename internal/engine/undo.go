@@ -85,6 +85,9 @@ func (e *Engine) UndoGuestEdits(ctx context.Context, thread string, opts UndoOpt
 	if len(opts.Edits) > 0 && opts.Worktree == "" {
 		return nil, errors.New("--edit needs --worktree: sequences are a worktree's")
 	}
+	if len(opts.Edits) > 0 && opts.Since != nil {
+		return nil, errors.New("--since and --edit can't be given together: --edit names the records to undo")
+	}
 	var since time.Time
 	if opts.Since != nil && *opts.Since != 0 {
 		events, err := e.Events(thread)

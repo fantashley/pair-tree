@@ -231,7 +231,11 @@ Prints the new thread's ID.`,
 			a.diag("forked %s at #%d as %s: %d %s copied", id, res.Thread.Parent.Event, res.Thread.ID,
 				res.Events, plural(res.Events, "event", "events"))
 			if share {
-				a.diag("it shares %s", strings.Join(res.Thread.Shares, ", "))
+				if len(res.Thread.Shares) == 0 {
+					a.diag("it shares no worktrees: %s has none", id)
+				} else {
+					a.diag("it shares %s", strings.Join(res.Thread.Shares, ", "))
+				}
 				if claimed != nil {
 					a.reportClaim(claimed)
 				}

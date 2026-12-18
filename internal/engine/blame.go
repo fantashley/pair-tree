@@ -181,7 +181,15 @@ type blamer struct {
 	gitBlobs  map[string]gitBlob
 	revs      map[[2]string][]revLine
 	revBusy   map[[2]string]bool
-	files     map[[2]string]*commitFile
+	// cuts counts the commits placed at maxFollowDepth, where the
+	// commits they rewrote weren't followed. A result whose placing met
+	// none holds at any depth (revs, files); one that met one holds only
+	// for its depth (revsAt, filesAt), so a shallower visit places it
+	// again, following further.
+	cuts    int
+	revsAt  map[depthKey][]revLine
+	filesAt map[depthKey]*commitFile
+	files   map[[2]string]*commitFile
 	// commitTimes are committer times git blame reported.
 	commitTimes map[string]time.Time
 
@@ -320,6 +328,7 @@ func (e *Engine) newBlamer(ctx context.Context) *blamer {
 		events: map[string][]Event{}, entries: map[blameKey]*Entry{},
 		rewritten: map[string][]rewriteSource{}, gitBlobs: map[string]gitBlob{},
 		revs: map[[2]string][]revLine{}, revBusy: map[[2]string]bool{}, files: map[[2]string]*commitFile{},
+		revsAt: map[depthKey][]revLine{}, filesAt: map[depthKey]*commitFile{},
 		commitTimes: map[string]time.Time{},
 	}
 }
@@ -1410,11 +1419,16 @@ func (b *blamer) revLines(commit, path string, depth int) ([]revLine, error) {
 	if rl, ok := b.revs[key]; ok {
 		return rl, nil
 	}
+	if rl, ok := b.revsAt[depthKey{commit, path, depth}]; ok {
+		b.cuts++ // its placing met a cut, which holds for the caller too
+		return rl, nil
+	}
 	if b.revBusy[key] {
 		return nil, nil
 	}
 	b.revBusy[key] = true
 	defer delete(b.revBusy, key)
+	cuts := b.cuts
 	gb, err := b.repo.Blame(b.ctx, commit, path, nil)
 	if err != nil {
 		return nil, err
@@ -1448,8 +1462,18 @@ func (b *blamer) revLines(commit, path string, depth int) ([]revLine, error) {
 			rl[i].attr = lineAttr{&lineOrigin{status: BlameGitOnly, commit: bc}, i}
 		}
 	}
-	b.revs[key] = rl
+	if b.cuts == cuts {
+		b.revs[key] = rl
+	} else {
+		b.revsAt[depthKey{commit, path, depth}] = rl
+	}
 	return rl, nil
+}
+
+// depthKey is a commit's file at a follow depth.
+type depthKey struct {
+	commit, path string
+	depth        int
 }
 
 // commitFile is a commit's file, line by line: where each line comes
@@ -1476,11 +1500,20 @@ func (b *blamer) commitFile(commit, path string, depth int) (*commitFile, error)
 	if cf, ok := b.files[key]; ok {
 		return cf, nil
 	}
+	if cf, ok := b.filesAt[depthKey{commit, path, depth}]; ok {
+		b.cuts++ // its placing met a cut, which holds for the caller too
+		return cf, nil
+	}
+	cuts := b.cuts
 	cf, err := b.placeCommitFile(commit, path, depth)
 	if err != nil {
 		return nil, err
 	}
-	b.files[key] = cf
+	if b.cuts == cuts {
+		b.files[key] = cf
+	} else {
+		b.filesAt[depthKey{commit, path, depth}] = cf
+	}
 	return cf, nil
 }
 
@@ -1496,7 +1529,9 @@ func (b *blamer) placeCommitFile(commit, path string, depth int) (*commitFile, e
 		return &commitFile{attrs: fb.attrs, follow: make([]*BlameFollow, len(fb.attrs))}, nil
 	}
 	var cf *commitFile
-	if depth < maxFollowDepth && b.idx != nil {
+	if b.idx != nil && depth >= maxFollowDepth {
+		b.cuts++
+	} else if b.idx != nil {
 		if cf, err = b.inferredFile(commit, path, depth); err != nil {
 			return nil, err
 		}

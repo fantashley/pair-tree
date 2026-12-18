@@ -50,4 +50,12 @@ func TestSharedForkCLI(t *testing.T) {
 		t.Fatalf("undo: %q", out)
 	}
 	mustFail(t, "--edit needs --worktree", "thread", "undo", fork, "--edit", "1")
+	mustFail(t, "--since and --edit", "thread", "undo", fork, "--worktree", wt, "--edit", "1", "--since", "0")
+
+	// A thread with no worktrees has none to share.
+	out, _ = mustRun(t, "thread", "create", "--title", "bare")
+	bare := strings.TrimSpace(out)
+	if _, errs = mustRun(t, "thread", "fork", bare, "--share"); !strings.Contains(errs, "it shares no worktrees") {
+		t.Fatalf("fork --share of a bare thread: %q", errs)
+	}
 }

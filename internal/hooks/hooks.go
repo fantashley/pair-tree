@@ -312,7 +312,9 @@ func (h *handler) dispatch() error {
 	case EventToolStart:
 		return h.toolStart()
 	case EventToolEnd:
-		if s, err := h.session(); err == nil && s != nil && s.Lease != nil && s.Handover == "" {
+		// As at its start: a session whose lease was released takes one
+		// again for the sync, so its targets are found too.
+		if s, err := h.session(); err == nil && s != nil && s.Thread != "" && s.Unbound == "" && s.Handover == "" {
 			if err := h.prepareTargets(s, false, false); err != nil {
 				h.warn("%v", err)
 			}
