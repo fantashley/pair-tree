@@ -13,7 +13,9 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -123,7 +125,8 @@ func (s *Server) URL() string { return "http://" + s.addr + "/" + s.token + "/" 
 
 // HTTPServer returns an http.Server for the UI, which logs nothing.
 func (s *Server) HTTPServer() *http.Server {
-	return &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: 64 << 10}
+	return &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: 64 << 10,
+		ErrorLog: log.New(io.Discard, "", 0)}
 }
 
 const csp = "default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
@@ -148,9 +151,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// The same origin: the host this request named, not another name
 	// of the listener.
-	if o := r.Header.Get("Origin"); o != "" && o != "http://"+r.Host {
-		plain(w, http.StatusForbidden)
-		return
+	// (Every Origin header: an empty one first doesn't hide another.)
+	for _, o := range r.Header.Values("Origin") {
+		if o != "" && o != "http://"+r.Host {
+			plain(w, http.StatusForbidden)
+			return
+		}
 	}
 	// The raw path: no cleaning, so nothing is redirected before the
 	// token is checked.

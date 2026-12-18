@@ -177,14 +177,14 @@ func (e *Engine) sharedForkNote(thread string, at int64, events []Event, shares 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Forked from thread %s at #%d as a shared fork: this conversation stops at #%d, but the shared files are as they are now, not as they were then.", thread, at, at)
 	for _, wt := range shares {
-		now, err := e.PeekHead(wt)
-		if err != nil {
-			return "", err
-		}
 		h, ok := then[wt]
 		if !ok {
 			fmt.Fprintf(&b, "\nWorktree %s wasn't thread %s's at #%d.", wt, thread, at)
 			continue
+		}
+		now, err := e.PeekHead(wt)
+		if err != nil {
+			return "", err
 		}
 		old, err := e.StateAt(wt, h)
 		if err != nil {

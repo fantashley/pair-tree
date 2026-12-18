@@ -609,7 +609,7 @@ func (rq *request) file(wt string) {
 	p := rq.q.Get("path")
 	ref := engine.StateRef{Worktree: wt, Seq: seq}
 	body := fileBody{State: rq.stateInfo(v, w, seq, "file", "path", p), Path: p,
-		TreeURL: s.stateURL(v, "tree", wt, seq, "dir", strings.TrimSuffix(path.Dir(p), "."))}
+		TreeURL: s.stateURL(v, "tree", wt, seq, "dir", parentDir(p))}
 	var warnings []string
 	err := rq.withGuard(func() error {
 		files, _, err := s.eng.StateFiles(ref)
@@ -1506,4 +1506,13 @@ func (rq *request) thread(id string) {
 	body.Empty = len(body.Items) == 0 && !body.Missing
 	rq.watchThread(v, th)
 	rq.render(http.StatusOK, "thread", title, []link{{Text: "Threads", URL: s.u("threads")}, {Text: title}}, v.Warnings, body)
+}
+
+// parentDir returns the folder holding the file at p ("" at the top),
+// keeping a folder name that ends in a dot.
+func parentDir(p string) string {
+	if d := path.Dir(p); d != "." {
+		return d
+	}
+	return ""
 }

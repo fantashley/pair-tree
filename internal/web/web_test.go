@@ -836,3 +836,34 @@ func TestProjectNames(t *testing.T) {
 		t.Errorf("the breadcrumbs use the long name:\n%s", tree)
 	}
 }
+
+// TestOriginHeaders: an empty Origin header first doesn't hide a
+// foreign one after it.
+func TestOriginHeaders(t *testing.T) {
+	sc := newScene(t)
+	sc.serve()
+	req, err := http.NewRequest(http.MethodGet, sc.http.URL+sc.srv.u(""), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header["Origin"] = []string{"", "http://evil.example"}
+	res, err := sc.http.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden {
+		t.Errorf("an empty Origin, then a foreign one: %d", res.StatusCode)
+	}
+	if sc.srv.HTTPServer().ErrorLog == nil {
+		t.Error("net/http's errors go to the default logger")
+	}
+}
+
+func TestParentDir(t *testing.T) {
+	for p, want := range map[string]string{"main.go": "", "a/main.go": "a", "v1./main.go": "v1.", "a/b./c": "a/b."} {
+		if got := parentDir(p); got != want {
+			t.Errorf("parentDir(%q) = %q, want %q", p, got, want)
+		}
+	}
+}

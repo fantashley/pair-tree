@@ -273,6 +273,16 @@ func (e *Engine) forkHeld(ctx context.Context, held *store.Locks, thread, id str
 		}
 	}
 	t := &Thread{ID: id, Title: title, Parent: &ThreadParent{Thread: thread, Event: at}, Created: e.now(), Shares: shares}
+	// A shared fork at an earlier event says its files are today's: the
+	// note is made before anything is published, so a failure leaves
+	// nothing.
+	var note string
+	if opts.Share && at < last {
+		var err error
+		if note, err = e.sharedForkNote(thread, at, events, shares); err != nil {
+			return nil, err
+		}
+	}
 	if err := e.atStep("fork-thread"); err != nil {
 		return nil, err
 	}
@@ -304,11 +314,7 @@ func (e *Engine) forkHeld(ctx context.Context, held *store.Locks, thread, id str
 		}
 	}
 	// A shared fork at an earlier event says its files are today's.
-	if opts.Share && at < last {
-		note, err := e.sharedForkNote(thread, at, events, shares)
-		if err != nil {
-			return res, err
-		}
+	if note != "" {
 		evs = append(evs, &Event{Kind: EventMessage, Role: RoleSystem, Author: "pair-tree", Text: note})
 	}
 	if rv := opts.review; rv != nil {

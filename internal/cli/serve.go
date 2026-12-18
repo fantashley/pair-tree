@@ -69,8 +69,21 @@ request to anywhere else.`,
 			done := make(chan error, 1)
 			go func() { done <- hs.Serve(ln) }()
 			if open {
+				// The opener's failure is said only while serving: never
+				// after the command returned.
+				var mu sync.Mutex
+				serving := true
+				defer func() {
+					mu.Lock()
+					serving = false
+					mu.Unlock()
+				}()
 				cleanup, err := openBrowser(srv.URL(), func(err error) {
-					a.diag("warning: the browser's opener failed (%v): open the URL above", err)
+					mu.Lock()
+					defer mu.Unlock()
+					if serving {
+						a.diag("warning: the browser's opener failed (%v): open the URL above", err)
+					}
 				})
 				if err != nil {
 					a.diag("warning: couldn't open a browser (%v): open the URL above", err)

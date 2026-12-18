@@ -348,6 +348,41 @@ func TestRemoteFieldsMerge(t *testing.T) {
 	}
 }
 
+// TestRemotePullGuestJoin: a live session of another thread that joined
+// a worktree the pull changes refuses it as busy; once a revert revoked
+// the session (its lease still fresh), the pull goes on.
+func TestRemotePullGuestJoin(t *testing.T) {
+	a, b, _ := twoMachines(t)
+	wt, thread, coA := a.start(t)
+	a.push(t)
+	b.pull(t)
+	_, other, _ := b.start(t)
+	a.work(t, thread, coA, "x.txt", "x\n")
+	a.push(t)
+	now := b.e.now()
+	sess := &Session{ID: "s1", Agent: "codex", Thread: other, Bound: now, Started: now,
+		Lease:  &Lease{ID: "l1", Seen: now},
+		Guests: []GuestJoin{{Checkout: "co_x", Worktree: wt, Lease: "l1", Joined: now}}}
+	if err := b.e.SaveSession(sess); err != nil {
+		t.Fatal(err)
+	}
+	_, err := b.e.RemotePull(context.Background(), "shared", PullOptions{})
+	var ref *RemoteRefusal
+	if !errors.As(err, &ref) || !slices.ContainsFunc(ref.Busy, func(s string) bool { return strings.Contains(s, "session s1 joined it") }) {
+		t.Fatalf("pull under a live guest join: %v", err)
+	}
+	th, err := b.e.Thread(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	th.Epoch = sess.Epoch + 1
+	if err := b.e.saveThread(th); err != nil {
+		t.Fatal(err)
+	}
+	b.pull(t)
+	sameHistory(t, a, b)
+}
+
 func TestRemotePullRefusesBusy(t *testing.T) {
 	a, b, _ := twoMachines(t)
 	_, thread, coA := a.start(t)

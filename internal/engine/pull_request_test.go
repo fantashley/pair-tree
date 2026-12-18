@@ -342,19 +342,28 @@ func TestAliasPullRequestMissingCommits(t *testing.T) {
 	sc.gh.pr["commits"] = 3
 	sc.gh.pr["head"].(map[string]any)["sha"] = ghost
 	sc.gh.pr["merge_commit_sha"] = strings.Repeat("cd", 20)
-	sc.gh.pr["base"].(map[string]any)["ref"] = "main it's"
+	sc.gh.pr["base"].(map[string]any)["ref"] = "release/it's"
 	before := sc.r.Git("count-objects", "-v")
 	_, err := sc.alias(PullRequestAliasOptions{})
 	var me *PRCommitsMissingError
 	if !errors.As(err, &me) || !errors.Is(err, ErrPRCommitsMissing) {
 		t.Fatalf("got %v", err)
 	}
-	want := []string{"git fetch -- upstream refs/pull/1/head", `git fetch -- upstream 'refs/heads/main it'\''s'`}
+	want := []string{"git fetch -- upstream refs/pull/1/head", `git fetch -- upstream 'refs/heads/release/it'\''s'`}
 	if !slices.Equal(me.Commands, want) || len(me.Missing) != 2 {
 		t.Errorf("missing %+v", me)
 	}
 	if after := sc.r.Git("count-objects", "-v"); after != before {
 		t.Errorf("objects changed: %s\n%s", before, after)
+	}
+	// A base that isn't a plain branch name isn't shown: the merge
+	// commit is fetched instead.
+	for _, bad := range []string{"", "main:refs/heads/x", "a b", "-x", "a\nb", "a\x1b[31m", "topic/.hidden", "a.lock/b", ".x"} {
+		sc.gh.pr["base"].(map[string]any)["ref"] = bad
+		_, err := sc.alias(PullRequestAliasOptions{})
+		if !errors.As(err, &me) || me.Commands[len(me.Commands)-1] != "git fetch -- upstream "+strings.Repeat("cd", 20) {
+			t.Errorf("base %q: %v", bad, err)
+		}
 	}
 }
 

@@ -2230,12 +2230,17 @@ func (e *Engine) checkPullBusy(db *localDB, nv *remoteView, j *pullJournal, ref 
 		if len(joined) == 0 {
 			continue
 		}
-		live, err := e.leaseLive(s.Lease)
+		// A revoked or unbound session's joins hold nothing.
+		th, err := e.sessionThread(s)
+		if err != nil {
+			return err
+		}
+		st, err := e.LeaseState(s, th)
 		if err != nil {
 			return err
 		}
 		for _, g := range joined {
-			if live && changedWT[g.Worktree] {
+			if st == LeaseLive && changedWT[g.Worktree] {
 				ref.Busy = append(ref.Busy, fmt.Sprintf("%s (session %s joined it)", g.Worktree, s.ID))
 			}
 		}

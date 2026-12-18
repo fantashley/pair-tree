@@ -10,6 +10,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/fantashley/pair-tree/internal/ghx"
 	"github.com/fantashley/pair-tree/internal/gitx"
@@ -295,7 +297,13 @@ func (e *Engine) AliasPullRequest(ctx context.Context, dir string, opts PullRequ
 	}
 	if !have[pr.MergeCommit] {
 		missing.Missing = append(missing.Missing, pr.MergeCommit)
-		missing.Commands = append(missing.Commands, fmt.Sprintf("git fetch -- %s %s", remote, shellQuote("refs/heads/"+pr.Base.Ref)))
+		// The base branch is GitHub's text: named only if it is a plain
+		// branch name (else the merge commit itself is fetched).
+		what := pr.MergeCommit
+		if plainBranch(pr.Base.Ref) {
+			what = shellQuote("refs/heads/" + pr.Base.Ref)
+		}
+		missing.Commands = append(missing.Commands, fmt.Sprintf("git fetch -- %s %s", remote, what))
 	}
 	if len(missing.Missing) > 0 {
 		return nil, missing
@@ -581,4 +589,27 @@ func fileKind(m fs.FileMode) string {
 		return "a device"
 	}
 	return "a special file"
+}
+
+// plainBranch reports whether name is a branch name safe to show in a
+// command: not empty, not an option, and without a refspec's colon,
+// whitespace, control characters or the characters Git refuses in
+// names.
+func plainBranch(name string) bool {
+	if name == "" || strings.HasPrefix(name, "-") || strings.HasPrefix(name, "/") || strings.HasSuffix(name, "/") ||
+		strings.HasSuffix(name, ".") || strings.HasSuffix(name, ".lock") || strings.Contains(name, "..") ||
+		strings.Contains(name, "//") || strings.Contains(name, "@{") || !utf8.ValidString(name) {
+		return false
+	}
+	for _, part := range strings.Split(name, "/") {
+		if strings.HasPrefix(part, ".") || strings.HasSuffix(part, ".lock") {
+			return false
+		}
+	}
+	for _, r := range name {
+		if r <= ' ' || r == 0x7f || unicode.IsSpace(r) || unicode.IsControl(r) || strings.ContainsRune(":~^?*[\\", r) {
+			return false
+		}
+	}
+	return true
 }

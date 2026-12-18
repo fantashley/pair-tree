@@ -281,6 +281,16 @@ func TestSharedForkAt(t *testing.T) {
 	if events, err := e.Events(g.Thread.ID); err != nil || int64(len(events)) != last || events[len(events)-1].Role == RoleSystem {
 		t.Fatalf("at the last event: %+v %v", events, err)
 	}
+	// A share the thread didn't own then is named, without reading its
+	// head: one deleted meanwhile doesn't fail the fork.
+	owned, err := e.Events(sc.owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gone := "wt_aaaaaaaaaaaa"
+	if note, err := e.sharedForkNote(sc.owner, first, owned, []string{gone}); err != nil || !strings.Contains(note, "Worktree "+gone+" wasn't") {
+		t.Fatalf("note for a share not owned then: %q %v", note, err)
+	}
 }
 
 // TestSharedForkAtInterrupted stops a shared fork at an earlier event
