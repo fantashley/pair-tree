@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -308,6 +309,29 @@ func TestRemoteGCSSettingsLost(t *testing.T) {
 	}
 	if c, _ := a.e.Remote("shared"); !c.SettingsLost() {
 		t.Fatal("not reported lost")
+	}
+	// Automatic transfers don't run on it: a mapping made before it had
+	// settings is unusable, no new one is made, and its error isn't
+	// retried.
+	if c, _ := a.e.Remote("shared"); a.e.AutoUsable(&AutoMapping{Remote: "shared", RemoteKind: RemoteKindGCS, RemoteLocation: c.Location()}) == "" {
+		t.Fatal("a mapping on the lost remote is usable")
+	}
+	if _, err := a.e.AutoConfigure(ctx, AutoOptions{Project: "p", Remote: "shared", Push: true}); !errors.Is(err, ErrGCSSettingsLost) {
+		t.Fatalf("a mapping made on the lost remote: %v", err)
+	}
+	if retryable(fmt.Errorf("push: %w", ErrGCSSettingsLost)) {
+		t.Fatal("lost settings retried")
+	}
+	// Nor does automatic maintenance: it can't be turned on (it can be
+	// turned off), and a setting made before is skipped.
+	if _, err := a.e.RemoteMaintain(ctx, "shared", MaintainOptions{GC: true}); !errors.Is(err, ErrGCSSettingsLost) {
+		t.Fatalf("maintenance turned on for the lost remote: %v", err)
+	}
+	if _, err := a.e.RemoteMaintain(ctx, "shared", MaintainOptions{Off: true}); err != nil {
+		t.Fatalf("maintenance turned off: %v", err)
+	}
+	if c, _ := a.e.Remote("shared"); a.e.MaintainUsable(&RemoteMaintenance{Remote: "shared", RemoteConfig: c.ConfigID, RemoteKind: autoKind(c), RemoteLocation: c.Location()}) == "" {
+		t.Fatal("maintenance of the lost remote is usable")
 	}
 	// A partial change leaves it lost.
 	for _, set := range []GCSSettings{{UserProject: str(billedProject)}, {Endpoint: str("")}, {Endpoint: str(""), DiscardIntent: true}} {

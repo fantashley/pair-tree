@@ -858,7 +858,7 @@ func retryable(err error) bool {
 		// (Wrapped by a join's refusal: a push or a pull settles it.)
 		return true
 	case errors.Is(err, ErrRemoteAhead), errors.Is(err, ErrRemoteChanged), errors.Is(err, ErrForeignIntent),
-		errors.Is(err, ErrNoRemote), errors.Is(err, ErrAutoStale),
+		errors.Is(err, ErrNoRemote), errors.Is(err, ErrAutoStale), errors.Is(err, ErrGCSSettingsLost),
 		errors.Is(err, ErrJoinRefused), errors.Is(err, ErrJoinConflict):
 		// (A join's refusal wants settings changed, and a conflict a
 		// person: no later try passes.)

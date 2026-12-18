@@ -995,8 +995,17 @@ func TestRemoteReverts(t *testing.T) {
 	}
 
 	// Both sides adding one is merged as their union.
-	if merged, conflicts, _ := merge3(doc{"reverts": json.RawMessage(`[1]`)}, doc{"reverts": json.RawMessage(`[1,3]`)}, doc{"reverts": json.RawMessage(`[1,2]`)}); len(conflicts) != 0 || string(merged["reverts"]) != `[1,2,3]` {
+	// The remote's value is agreed: the merged union pushed over it
+	// overwrites nothing (else every later push is refused as behind).
+	merged, conflicts, agreed := merge3(doc{"reverts": json.RawMessage(`[1]`)}, doc{"reverts": json.RawMessage(`[1,3]`)}, doc{"reverts": json.RawMessage(`[1,2]`)})
+	if len(conflicts) != 0 || string(merged["reverts"]) != `[1,2,3]` {
 		t.Fatalf("merge3: %s %v", merged["reverts"], conflicts)
+	}
+	if string(agreed["reverts"]) != `[1,2]` {
+		t.Fatalf("agreed reverts %s, want the remote's [1,2]", agreed["reverts"])
+	}
+	if _, _, agreed := merge3(nil, doc{"reverts": json.RawMessage(`[3]`)}, doc{"reverts": json.RawMessage(`[2]`)}); string(agreed["reverts"]) != `[2]` {
+		t.Fatalf("agreed reverts from none %s, want [2]", agreed["reverts"])
 	}
 }
 

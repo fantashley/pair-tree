@@ -711,7 +711,10 @@ func merge3(base, local, rem doc) (merged doc, conflicts []string, agreed doc) {
 			merged[k] = m
 		}
 		a := b
-		if fieldEqual(m, r) {
+		if fieldEqual(m, r) || k == unionField && !fieldEqual(l, r) && !fieldEqual(l, b) && !fieldEqual(r, b) {
+			// The remote's value is what was merged in (a union holds
+			// all of it): pushing the merged value over it is no
+			// overwrite.
 			a = r
 		}
 		if !isNull(a) {

@@ -233,6 +233,9 @@ func (e *Engine) MaintainUsable(m *RemoteMaintenance) string {
 }
 
 func maintainUsable(c *RemoteConfig, m *RemoteMaintenance) string {
+	if c.lost {
+		return fmt.Sprintf("remote %s: %v", c.Name, ErrGCSSettingsLost)
+	}
 	if autoKind(c) != m.RemoteKind || c.Location() != m.RemoteLocation {
 		return fmt.Sprintf("remote %s is now %s, not %s, which automatic maintenance was turned on for: run pair-tree remote maintain %s again", c.Name, c.Location(), m.RemoteLocation, c.Name)
 	}
@@ -295,6 +298,8 @@ func (e *Engine) RemoteMaintain(ctx context.Context, name string, opts MaintainO
 			return nil, errors.New("say what to run: --gc, --compact or both")
 		case len(c.Projects) > 0:
 			return nil, fmt.Errorf("%s: %w", name, ErrRemoteRestricted)
+		case c.lost:
+			return nil, fmt.Errorf("remote %s: %w", name, ErrGCSSettingsLost)
 		}
 		if opts.Every == 0 {
 			opts.Every = DefaultMaintainEvery

@@ -255,6 +255,9 @@ func (e *Engine) AutoUsable(m *AutoMapping) string {
 	if err != nil {
 		return fmt.Sprintf("this PairDB has no remote %s", m.Remote)
 	}
+	if c.lost {
+		return fmt.Sprintf("remote %s: %v", m.Remote, ErrGCSSettingsLost)
+	}
 	if autoKind(c) != m.RemoteKind || c.Location() != m.RemoteLocation {
 		return fmt.Sprintf("remote %s is now %s, not %s, which the mapping was set up for: run pair-tree remote auto again", m.Remote, c.Location(), m.RemoteLocation)
 	}
@@ -308,6 +311,9 @@ func (e *Engine) AutoConfigure(ctx context.Context, opts AutoOptions) (*AutoMapp
 		var err error
 		if cfg, err = e.Remote(opts.Remote); err != nil {
 			return nil, err
+		}
+		if cfg.lost {
+			return nil, fmt.Errorf("remote %s: %w", cfg.Name, ErrGCSSettingsLost)
 		}
 		m = &AutoMapping{
 			ID: "am_" + randomHex(8), Project: opts.Project,
