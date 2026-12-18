@@ -778,20 +778,75 @@ func TestRemoteCompactForgets(t *testing.T) {
 		t.Fatalf("finishing: %+v", res)
 	}
 
-	// An upload arriving late under a forgotten key is dead, retired at
-	// the time the compaction kept: a longer grace keeps it, and no
-	// generation retires it again.
+	// An object at a forgotten key itself (an upload arriving late, or
+	// a payload the delete left that no generation retired, when the
+	// retirements forgotten were from before the delete) is retired
+	// again, from now: the grace holds from then, not from the time
+	// the compaction kept.
 	late := batchKey(threadKey(d.t1), "b_late0000late")
 	if _, err := r.PutIfAbsent(ctx, late, strings.NewReader(`{"batch":"b_late0000late","records":[]}`)); err != nil {
 		t.Fatal(err)
 	}
-	gc = a.remoteGC(t, RemoteGCOptions{Grace: 24 * time.Hour})
-	if gc.Gen != 0 || len(gc.Retired) != 0 || len(gc.Kept) != 1 || gc.Kept[0].Key != late || !gc.Kept[0].Until.Equal(retiredAt.Add(24*time.Hour)) {
-		t.Fatalf("gc within a longer grace: %+v", gc)
+	if at, ok := freshView(t, r).forgotten(late); !ok || !at.Equal(retiredAt) {
+		t.Fatalf("forgotten at %v %v, want %v", at, ok, retiredAt)
 	}
-	gc = a.remoteGC(t, RemoteGCOptions{Grace: time.Hour})
-	if gc.Gen != 0 || !slices.Equal(gc.Deleted, []string{late}) {
+	// An older rehomed copy of the key keeps the time the compaction
+	// kept, also once the key itself is retired again.
+	rehomed := rehomeKey(3, late)
+	if _, err := r.PutIfAbsent(ctx, rehomed, strings.NewReader(`{"batch":"b_late0000late","records":[]}`)); err != nil {
+		t.Fatal(err)
+	}
+	for pass := 0; pass < 2; pass++ {
+		gc = a.remoteGC(t, RemoteGCOptions{Grace: 24 * time.Hour})
+		if len(gc.Deleted) != 0 || len(gc.Kept) != 2 {
+			t.Fatalf("gc %d within the grace: %+v", pass, gc)
+		}
+		for _, k := range gc.Kept {
+			want := retiredAt.Add(24 * time.Hour)
+			if k.Key == late {
+				want = now.Add(24 * time.Hour)
+			}
+			if !k.Until.Equal(want) {
+				t.Fatalf("gc %d keeps %s until %v, want %v", pass, k.Key, k.Until, want)
+			}
+		}
+		if (pass == 0) != (gc.Gen != 0) || pass == 0 && !slices.Equal(gc.Retired, []string{late}) {
+			t.Fatalf("gc %d retires: %+v", pass, gc)
+		}
+	}
+	now = now.Add(25 * time.Hour)
+	gc = a.remoteGC(t, RemoteGCOptions{Grace: 24 * time.Hour})
+	if gc.Gen != 0 || !slices.Equal(gc.Deleted, []string{rehomed, late}) {
 		t.Fatalf("gc past the grace: %+v", gc)
+	}
+
+	// A key of the deleted object retired since, whose retirement is
+	// kept, moves to a rehomed location: an object there is its
+	// current one, retired from now, though the owner's other
+	// retirements were forgotten.
+	sib := batchKey(threadKey(d.t1), "b_sib00000sib0")
+	if _, err := r.PutIfAbsent(ctx, sib, strings.NewReader(`{"batch":"b_sib00000sib0","records":[]}`)); err != nil {
+		t.Fatal(err)
+	}
+	gc = a.remoteGC(t, RemoteGCOptions{Grace: 24 * time.Hour})
+	if !slices.Equal(gc.Retired, []string{sib}) {
+		t.Fatalf("gc retiring the sibling: %+v", gc)
+	}
+	cur := freshView(t, r).loc(sib)
+	if cur == sib {
+		t.Fatalf("the sibling's retirement didn't move it")
+	}
+	if _, err := r.PutIfAbsent(ctx, cur, strings.NewReader(`{"batch":"b_sib00000sib0","records":[]}`)); err != nil {
+		t.Fatal(err)
+	}
+	gc = a.remoteGC(t, RemoteGCOptions{Grace: 24 * time.Hour})
+	if slices.Contains(gc.Deleted, cur) || !slices.Contains(gc.Retired, cur) {
+		t.Fatalf("gc of the sibling's current location: %+v", gc)
+	}
+	now = now.Add(25 * time.Hour)
+	gc = a.remoteGC(t, RemoteGCOptions{Grace: 24 * time.Hour})
+	if !slices.Contains(gc.Deleted, sib) || !slices.Contains(gc.Deleted, cur) {
+		t.Fatalf("gc of the sibling past the grace: %+v", gc)
 	}
 	b.pull(t)
 	b.push(t)

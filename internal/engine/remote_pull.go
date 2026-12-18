@@ -767,7 +767,7 @@ func (e *Engine) pullHeld(ctx context.Context, ex *store.Locks, name string, nv 
 	plan.journal.Auto = opts.Auto != nil
 	res.Appended, res.Imported, res.Docs, res.Skipped, res.Blobs = plan.appended, plan.imported, plan.docs, plan.skipped, len(plan.blobs)
 	res.Settled, res.Aliases = plan.settled, plan.aliases
-	if res.Duplicates, err = e.projectDuplicates(nv, append([]string{}, plan.imported...)); err != nil {
+	if res.Duplicates, err = e.projectDuplicates(nv, append([]string{}, plan.imported...), true); err != nil {
 		return false, err
 	}
 	if sp := plan.split; sp != nil {

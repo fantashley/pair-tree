@@ -596,6 +596,11 @@ func TestProjectJoinComesBack(t *testing.T) {
 		if res := a.pull(t); len(res.Imported) != 0 {
 			t.Fatalf("a pull after the join imported %v", res.Imported)
 		}
+		// The remote still holds the dropped project (the join isn't
+		// published), but it isn't here again: status reports nothing.
+		if st, err := a.e.RemoteStatus(ctx, "shared"); err != nil || len(st.Duplicates) != 0 {
+			t.Fatalf("status after the join: duplicates %+v %v", st.Duplicates, err)
+		}
 
 		// b, which hasn't joined, removes the alias under the old ID:
 		// only the alias log changes on the remote.
