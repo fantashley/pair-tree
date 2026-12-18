@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/fantashley/pair-tree/internal/gitx"
 	"github.com/fantashley/pair-tree/internal/remote"
 	"github.com/fantashley/pair-tree/internal/store"
 )
@@ -764,13 +765,56 @@ func portableIdentity(kind, identity string) bool {
 	if kind != IdentityRemote || identity == "" || filepath.IsAbs(identity) || strings.HasPrefix(identity, "/") {
 		return false
 	}
-	if u, err := url.Parse(identity); err == nil && u.Scheme != "" {
-		return u.Scheme != "file" && u.Host != ""
+	if strings.Contains(identity, "://") {
+		u, err := url.Parse(identity)
+		return err == nil && u.Scheme != "" && u.Scheme != "file" && u.Host != ""
 	}
-	// host:path, as Git takes it: a colon before any slash.
-	colon := strings.IndexByte(identity, ':')
+	// host:path, as Git takes it: a colon before any slash, after a
+	// plain host name. Git's TRANSPORT::ADDRESS (a remote helper, which
+	// may name a command or a local path) never is.
+	if gitx.IsRemoteHelper(identity) {
+		return false
+	}
+	from := 0
+	if i := strings.Index(identity, "]:"); i >= 0 && strings.Contains(identity[:i], "[") {
+		// An IPv6 address in brackets: the colon after them.
+		from = i + 1
+	}
+	colon := strings.IndexByte(identity[from:], ':')
+	if colon < 0 {
+		return false
+	}
+	colon += from
 	slash := strings.IndexByte(identity, '/')
-	return colon > 0 && (slash < 0 || colon < slash)
+	if colon == 0 || slash >= 0 && slash < colon || colon == len(identity)-1 {
+		return false
+	}
+	if colon == 1 {
+		// A drive letter (C:/repo, C:repo): a local path on Windows.
+		return false
+	}
+	return plainHost(identity[:colon])
+}
+
+// plainHost reports whether s is a host name (or an IPv6 address in
+// brackets), optionally after a user name: letters, digits, '.', '-'
+// and '_' only.
+func plainHost(s string) bool {
+	if i := strings.LastIndexByte(s, '@'); i >= 0 {
+		s = s[i+1:]
+	}
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") && len(s) > 2 {
+		return strings.Trim(s[1:len(s)-1], "0123456789abcdefABCDEF:.") == ""
+	}
+	if s == "" || strings.HasPrefix(s, "-") {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-' || r == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // Portable documents of local objects.

@@ -700,13 +700,24 @@ func TestRemoteRemoteChangedRefused(t *testing.T) {
 
 func TestPortableIdentity(t *testing.T) {
 	for id, want := range map[string]bool{
-		"https://example.com/a.git": true,
-		"ssh://git@host/a.git":      true,
-		"git@github.com:o/r.git":    true,
-		"/home/me/mirror.git":       false,
-		"file:///srv/a.git":         false,
-		"":                          false,
-		"relative/path":             false,
+		"https://example.com/a.git":                true,
+		"ssh://git@host/a.git":                     true,
+		"git@github.com:o/r.git":                   true,
+		"github.com:o/r.git":                       true,
+		"[::1]:o/r.git":                            true,
+		"host:r":                                   true,
+		"ext::git upload-pack /private/mirror.git": false,
+		"2helper::/private/mirror.git":             false,
+		"foo::https://example.com/r":               false,
+		"github.com:":                              false,
+		"-oProxyCommand=x:o/r":                     false,
+		"host name:o/r":                            false,
+		"C:/repo":                                  false, // a drive letter on Windows
+		"c:repo":                                   false,
+		"/home/me/mirror.git":                      false,
+		"file:///srv/a.git":                        false,
+		"":                                         false,
+		"relative/path":                            false,
 	} {
 		if got := portableIdentity(IdentityRemote, id); got != want {
 			t.Errorf("portableIdentity(%q) = %v", id, got)
@@ -962,5 +973,65 @@ func TestRemotePullOwnerMerged(t *testing.T) {
 	}
 	if h, err := b.e.Head(wt); err != nil || h.Manifest["x.txt"].Type == "" {
 		t.Errorf("the edit wasn't pulled: %v", err)
+	}
+}
+
+// TestRemoteIdentityPublishedLater: a machine that pulled a project
+// before its identity was published (no identity here, none agreed)
+// never pushes it away, and its next pull fills it in.
+func TestRemoteIdentityPublishedLater(t *testing.T) {
+	a, b, _ := twoMachines(t)
+	wt, _, _ := a.start(t)
+	a.push(t)
+	b.pull(t)
+	w, err := a.e.Worktree(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid := w.Project
+	p, err := b.e.Project(pid)
+	if err != nil || p.Identity != testOrigin {
+		t.Fatalf("pulled project: %+v %v", p, err)
+	}
+	// As if pulled before identities were published.
+	p.Identity = ""
+	if err := b.e.writeProject(p); err != nil {
+		t.Fatal(err)
+	}
+	rec := b.receipt(t)
+	delete(rec.Agreed[projectKey(pid)], "identity")
+	if err := b.e.saveReceipt("shared", rec); err != nil {
+		t.Fatal(err)
+	}
+	remoteIdentity := func() string {
+		t.Helper()
+		return docString(b.view(t).Docs[projectKey(pid)], "identity")
+	}
+	if _, err := b.e.RemotePush(context.Background(), "shared", PushOptions{}); err != nil && !errors.Is(err, ErrRemoteAhead) {
+		t.Fatalf("push: %v", err)
+	}
+	if got := remoteIdentity(); got != testOrigin {
+		t.Fatalf("the push took the identity away: %q", got)
+	}
+	b.pull(t)
+	if p, err := b.e.Project(pid); err != nil || p.Identity != testOrigin {
+		t.Fatalf("after the pull: %+v %v", p, err)
+	}
+	b.push(t)
+	if got := remoteIdentity(); got != testOrigin {
+		t.Fatalf("after the pull's push: %q", got)
+	}
+	// Already agreed (an older binary pulled it, and wrote none here): a
+	// pull with nothing else to bring still fills it in.
+	p.Identity = ""
+	if err := b.e.writeProject(p); err != nil {
+		t.Fatal(err)
+	}
+	if docString(b.receipt(t).Agreed[projectKey(pid)], "identity") != testOrigin {
+		t.Fatal("the identity isn't agreed")
+	}
+	b.pull(t)
+	if p, err := b.e.Project(pid); err != nil || p.Identity != testOrigin {
+		t.Fatalf("after the pull with it agreed: %+v %v", p, err)
 	}
 }

@@ -793,7 +793,28 @@ func (db *localDB) localDocFor(k string, rem doc) (doc, error) {
 			d["owner"] = o
 		}
 	}
+	if kind == objProject {
+		if _, ok := remoteIdentityFor(id, d, rem); ok {
+			// A project pulled before its identity was published has
+			// none here: it never says the identity is gone.
+			d["identity"] = rem["identity"]
+		}
+	}
 	return d, nil
+}
+
+// remoteIdentityFor returns the remote's identity of project id, when
+// the local document d has none and that identity, of d's kind, derives
+// the project's ID.
+func remoteIdentityFor(id string, d, rem doc) (string, bool) {
+	if docString(d, "identity") != "" || rem == nil {
+		return "", false
+	}
+	kind, ident := docString(rem, "identity_kind"), docString(rem, "identity")
+	if ident == "" || kind != docString(d, "identity_kind") || ProjectID(kind, ident) != id {
+		return "", false
+	}
+	return ident, true
 }
 
 func (e *Engine) planPush(db *localDB, view *remoteView, rec *receipt, pub *publication) (*pushPlan, error) {

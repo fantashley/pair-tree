@@ -1772,7 +1772,23 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 			}
 		}
 		newRec.Agreed[k] = agreed
-		if docEqual(merged, local) || kind == objProject {
+		if kind == objProject {
+			// A project's fields don't change here, but for an identity
+			// it lacks, published since it was pulled, which derives
+			// its ID: it takes that.
+			if db.lacksIdentity(id, merged) {
+				q := *db.projects[id]
+				q.Identity = docString(merged, "identity")
+				out, err := json.Marshal(&q)
+				if err != nil {
+					return nil, nil, err
+				}
+				j.Docs = append(j.Docs, journalDoc{Key: k, Doc: out})
+				plan.docs = append(plan.docs, k)
+			}
+			continue
+		}
+		if docEqual(merged, local) {
 			continue
 		}
 		out, err := db.updatedObject(k, merged)

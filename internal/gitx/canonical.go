@@ -32,6 +32,10 @@ var sshForges = map[string]string{
 // remoteHelper matches a remote helper's transport::address.
 var remoteHelper = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9+.-]*::`)
 
+// IsRemoteHelper reports whether a remote URL is Git's
+// TRANSPORT::ADDRESS, which runs a remote helper.
+func IsRemoteHelper(raw string) bool { return remoteHelper.MatchString(raw) }
+
 var defaultPorts = map[string]string{"ssh": "22", "git": "9418", "http": "80", "https": "443"}
 
 // RemoteURL is a remote URL taken apart, as CanonicalRemote reads it.

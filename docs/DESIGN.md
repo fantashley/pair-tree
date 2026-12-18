@@ -4224,9 +4224,20 @@ A remote holds what history needs, in a form that names no local folder:
   is derived, so two machines that record clones of one Git remote agree
   on both from the start. The identity is published only when it names a
   network location (a URL with a host, other than `file:`, or
-  `host:path`); a project identified by its folder, or by a Git remote that
+  `host:path` with a plain host name, not a drive letter, and not Git's
+  `TRANSPORT::ADDRESS`); a project identified by its folder, or by a Git remote that
   is a local path (`origin` set to `../mirror.git` is stored as an absolute
-  path), publishes its `identity_kind` only.
+  path), publishes its `identity_kind` only. A project pulled without its
+  identity (one published since, as `host:path` identities were not at
+  first) takes the remote's when that identity, of its kind, derives its
+  ID: its document then has it (so a push never publishes it gone), and
+  the pull writes it into the local project, its only field a pull
+  changes (a pull with nothing else to bring still does). While a machine
+  running an older binary, which publishes no `host:path` identity,
+  shares the remote, its push can publish such a project's document
+  without it, and the next push of a newer machine publishes it again:
+  one more document change, nothing lost (an identity only says what
+  the ID was derived from), until that machine is upgraded.
 
 Nothing else leaves the machine: checkout records and a worktree's list of
 checkouts, `guests.json`, a project's `root`, `remotes` and `created`, a

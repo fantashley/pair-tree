@@ -30,14 +30,32 @@ func (db *localDB) behind(nv *remoteView, rec *receipt, k string, logs bool) boo
 	if !db.has(k) {
 		return !agreed
 	}
-	if kind, _, _ := parseObjectKey(k); logs || kind != objProject {
+	kind, id, _ := parseObjectKey(k)
+	if logs || kind != objProject {
 		for _, lk := range logsOf(k) {
 			if !batchPrefix(nv.Logs[lk], db.logs[lk]) {
 				return true
 			}
 		}
 	}
+	if kind == objProject && db.lacksIdentity(id, rem) {
+		// An identity published since it was pulled, which a pull
+		// writes here, whatever the agreed one.
+		return true
+	}
 	return !agreed || !docEqual(rec.Agreed[k], rem)
+}
+
+// lacksIdentity reports whether the local project id has no identity and
+// the remote's document rem gives one of its kind that derives its ID:
+// one a pull fills in.
+func (db *localDB) lacksIdentity(id string, rem doc) bool {
+	p := db.projects[id]
+	if p == nil || p.Identity != "" {
+		return false
+	}
+	ident := docString(rem, "identity")
+	return ident != "" && docString(rem, "identity_kind") == p.IdentityKind && ProjectID(p.IdentityKind, ident) == id
 }
 
 // behindSet returns every object the remote has that is behind here, and

@@ -1574,7 +1574,12 @@ DESIGN.md, "Remotes":
   bytes, `logs{key:{from, batches[{id,sha256}]}}`, `docs` = portable
   fields, `starts`) is the only commit point; `remoteView` replays them
   (cached in `remotes/<name>/view.json`). Portable fields: `worktreeFields`,
-  `threadFields`, `projectFields` (identity only when `portableIdentity`).
+  `threadFields`, `projectFields` (identity only when `portableIdentity`:
+  a URL with a host, or `host:path` with a plain host, never Git's
+  `TRANSPORT::ADDRESS` or a drive letter). **A local project without an
+  identity takes the remote's in `localDocFor` when it derives the ID
+  (`remoteIdentityFor`), and pull writes that into the project: the
+  only project field a pull changes.**
   Everything else (checkouts, sessions, leases, turn.json, claims,
   intents, `reserved_by`, tombstones, roots) stays local.
 * `remotes/<name>/remote.json` (`RemoteConfig`), `receipt.json`
