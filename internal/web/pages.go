@@ -1357,10 +1357,8 @@ func (rq *request) turnDiff(thread, rawEvent string) {
 		body.Note, err = tooLarge, nil
 	}
 	if err != nil {
-		if rq.q.Get("fragment") != "" {
-			// A fragment's failure is said in place, briefly.
-			rq.q.Del("fragment")
-		}
+		// A fragment's failure is said in place, briefly (the message
+		// page's fragment).
 		rq.failErr(err)
 		return
 	}

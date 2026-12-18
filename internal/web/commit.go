@@ -291,7 +291,6 @@ func (rq *request) commitDiff(project, commit string) {
 		body.Note, err = "The commit's parent isn't in a repository here (a shallow clone): there is nothing to compare with.", nil
 	}
 	if err != nil {
-		rq.q.Del("fragment")
 		rq.failErr(err)
 		return
 	}

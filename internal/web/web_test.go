@@ -659,6 +659,22 @@ func TestBusy(t *testing.T) {
 	if status, _ := sc.get(sc.srv.u("w/"+sc.wt+"/tree", "seq", "2")); status != http.StatusServiceUnavailable {
 		t.Errorf("a folder while gc holds the guard: %d", status)
 	}
+	// A turn's diff loaded into its fold says so in place: the message's
+	// fragment, not a whole page.
+	var diffs int
+	for _, l := range links(sc.page(sc.srv.u(fmt.Sprintf("t/%s/turn/%d", sc.thread, sc.promptSeq(prompt2)), "fragment", "1"))) {
+		if !strings.Contains(l, "/diff") {
+			continue
+		}
+		diffs++
+		status, body := sc.get(l + "&fragment=1")
+		if status != http.StatusServiceUnavailable || !strings.Contains(body, "PairDB is busy") || strings.Contains(strings.ToLower(body), "<!doctype") {
+			t.Errorf("a turn's diff fragment while gc holds the guard: %d\n%s", status, body)
+		}
+	}
+	if diffs == 0 {
+		t.Error("the turn has no diff to load")
+	}
 	sc.page(sc.srv.u("t/"+sc.thread), prompt2)
 	sc.page(sc.srv.u(""), "Projects")
 	if err := gc.Release(); err != nil {

@@ -427,6 +427,9 @@ func TestOpenReadOnly(t *testing.T) {
 	if _, err := ro.Lock(ctx); !errors.Is(err, ErrNeverWritten) {
 		t.Errorf("the guard of an empty folder: %v", err)
 	}
+	if _, err := ro.LockRemote(ctx, "shared"); !errors.Is(err, ErrReadOnly) {
+		t.Errorf("a remote's lock: %v", err)
+	}
 	if ents, _ := os.ReadDir(dir); len(ents) != 0 {
 		t.Errorf("a read-only handle made %v", ents)
 	}
