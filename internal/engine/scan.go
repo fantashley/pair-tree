@@ -158,10 +158,18 @@ func (e *Engine) scan(ctx context.Context, in scanInput) (*scanned, error) {
 	tracked := map[string]bool{} // exempt from the size limit
 	var gitPaths []string
 	index := map[string]gitx.IndexFile{} // gitlinks in the index
+	var nested []string                  // untracked nested repositories
 	for _, f := range files {
 		p := f.Path
 		if f.Mode == gitx.ModeGitlink && in.gitlinks {
 			index[p] = f
+			continue
+		}
+		if f.Mode == "" && strings.HasSuffix(p, "/") && in.gitlinks {
+			// A nested repository Git doesn't track: left alone,
+			// unless it is a submodule the index no longer holds
+			// (readGitlinks decides, so it is excluded after).
+			nested = append(nested, strings.TrimSuffix(p, "/"))
 			continue
 		}
 		if f.Mode == "" && strings.HasSuffix(p, "/") || f.Mode == gitx.ModeGitlink {
@@ -216,6 +224,11 @@ func (e *Engine) scan(ctx context.Context, in scanInput) (*scanned, error) {
 		}
 		if walkErr != nil {
 			return nil, walkErr
+		}
+	}
+	for _, p := range nested {
+		if _, ok := sc.gitlinks[p]; !ok {
+			sc.excluded[p] = true
 		}
 	}
 	// Git lists the files a nested repository's folder holds if the outer

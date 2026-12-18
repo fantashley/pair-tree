@@ -827,3 +827,92 @@ func TestWritebackSkippedDeletionKept(t *testing.T) {
 	}
 	wantSynced(t, e, w.ID, b)
 }
+
+// A submodule taken out of the index but left checked out (git rm
+// --cached) is listed by Git as an untracked nested repository: it is
+// still read as a submodule, at the commit checked out there.
+func TestGitlinkUnstagedStillRead(t *testing.T) {
+	e := newEngine(t)
+	proj, _, c1 := submoduleProject(t)
+	ad := adoptFolder(t, e, proj.Dir)
+	proj.Git("rm", "-q", "--cached", "sub")
+	if res := doSync(t, e, proj.Dir, SyncOptions{IfChanged: true}); !res.UpToDate {
+		t.Errorf("unstaging was recorded: %+v", res.Batches)
+	}
+	wantGitlink(t, headOf(t, e, ad.Worktree.ID).Manifest, "sub", c1)
+	c2 := subCommit(t, proj.Dir, "lib.txt", "two\n")
+	doSync(t, e, proj.Dir, SyncOptions{})
+	wantGitlink(t, headOf(t, e, ad.Worktree.ID).Manifest, "sub", c2)
+}
+
+// A .gitmodules that is a link is never followed, and one Git can't
+// read doesn't stop the mount: its submodules are left uninitialized.
+func TestGitlinkMountBadGitmodules(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		bad  func(t *testing.T, proj *gittest.Repo)
+	}{
+		{"link", func(t *testing.T, proj *gittest.Repo) {
+			target := filepath.Join(tempDir(t), "outside")
+			data, err := os.ReadFile(proj.Path(".gitmodules"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(target, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			remove(t, proj.Dir, ".gitmodules")
+			if err := os.Symlink(target, proj.Path(".gitmodules")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"malformed", func(t *testing.T, proj *gittest.Repo) {
+			proj.Write(".gitmodules", "[submodule \"sub\"\n\tpath = sub\n", 0o644)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEngine(t)
+			proj, _, _ := submoduleProject(t)
+			tc.bad(t, proj)
+			if tc.name != "link" {
+				// Git checks out no commit holding a link there:
+				// the link is only in what the worktree records.
+				proj.Git("add", ".gitmodules")
+				proj.Commit("bad .gitmodules")
+			}
+			ad := adoptFolder(t, e, proj.Dir)
+			m := mount(t, e, MountOptions{Worktree: ad.Worktree.ID, Dir: filepath.Join(tempDir(t), "b")})
+			if !strings.Contains(strings.Join(m.Warnings, "\n"), "reading .gitmodules") {
+				t.Errorf("warnings: %v", m.Warnings)
+			}
+			if _, err := os.Stat(filepath.Join(m.Path, "sub", ".git")); err == nil {
+				t.Error("sub was set up")
+			}
+		})
+	}
+}
+
+// A submodule whose path Git would read as a pattern (s[u]b matches
+// only "sub") is set up at that path.
+func TestGitlinkMountLiteralPath(t *testing.T) {
+	e := newEngine(t)
+	child := gittest.Init(t)
+	child.Write("lib.txt", "one\n", 0o644)
+	c1 := child.Commit("one")
+	proj := gittest.Init(t)
+	proj.Write("a.txt", "a\n", 0o644)
+	for _, p := range []string{"s[u]b"} {
+		proj.Git("-c", "protocol.file.allow=always", "submodule", "add", "-q", child.Dir, p)
+	}
+	proj.Commit("a sub")
+	ad := adoptFolder(t, e, proj.Dir)
+	m := mount(t, e, MountOptions{Worktree: ad.Worktree.ID, Dir: filepath.Join(tempDir(t), "b")})
+	for _, p := range []string{"s[u]b"} {
+		if got := git(t, filepath.Join(m.Path, p), "rev-parse", "HEAD"); got != c1 {
+			t.Errorf("%s at %s", p, got)
+		}
+	}
+	if w := strings.Join(m.Warnings, "\n"); w != "" {
+		t.Errorf("warnings: %s", w)
+	}
+}

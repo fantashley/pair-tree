@@ -3309,7 +3309,11 @@ up (its theirs side is not), as are gitlinks in a subtree side:
   from `.gitmodules`, the submodule's `origin` is set to that URL, and
   `git submodule absorbgitdirs` moves its repository into the clone's
   `.git/modules/NAME` with relative links, so the rename onto `DIR` keeps
-  it working. Its own submodules aren't initialized.
+  it working. Its own submodules aren't initialized. Paths are given to
+  Git literally (`--literal-pathspecs`). A `.gitmodules` that isn't a
+  regular file (a link is never followed) or that Git can't read leaves
+  every submodule uninitialized, with one warning; the checkout is
+  made all the same.
 * A gitlink without a `.gitmodules` entry, whose commit no source has,
   or whose setup fails, is left uninitialized, with a warning naming the
   path and the commit (`git submodule update --init PATH` sets it up

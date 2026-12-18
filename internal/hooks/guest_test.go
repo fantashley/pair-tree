@@ -606,8 +606,16 @@ func TestGuestRunningThenLateEnd(t *testing.T) {
 	if ed := e.lastEdit(g.wt, "late.txt"); ed.Author != unknownAuthor {
 		t.Fatalf("late.txt: %+v", ed)
 	}
-	if gs, _ := e.eng.Guests(g.wt); len(gs.Suspects) != 0 {
-		t.Fatalf("guest suspect left: %+v", gs.Suspects)
+	if gs, _ := e.eng.Guests(g.wt); len(gs.Suspects) != 0 || len(gs.Dirty) != 0 {
+		t.Fatalf("guest suspect or dirty mark left: %+v", gs)
+	}
+	// Its late end synced what it wrote: the next edit is the person's.
+	g.repo.Write("person.txt", "x\n", 0o644)
+	if _, err := e.eng.Sync(context.Background(), g.repo.Dir, engine.SyncOptions{Author: "Test Author"}); err != nil {
+		t.Fatal(err)
+	}
+	if ed := e.lastEdit(g.wt, "person.txt"); ed.Author != personAuthor {
+		t.Fatalf("after the late end: %+v", ed)
 	}
 }
 
@@ -675,5 +683,30 @@ func TestGuestSettleInterruptedOtherHook(t *testing.T) {
 		"paths": []string{g.repo.Path("other.txt")}, "scoped": true})
 	if ed := e.lastEdit(g.wt, "person.txt"); ed.Author != unknownAuthor {
 		t.Fatalf("person.txt: %+v", ed)
+	}
+}
+
+// TestGuestEndSharedWindows: a tool's end in a guest checkout where
+// another window of the same session is open credits the session as
+// its windows there say: their common model and the turn they share.
+func TestGuestEndSharedWindows(t *testing.T) {
+	e := newEnv(t)
+	g := e.guestRepo(false)
+	thread := e.bindContract("s1")
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s1", "turn": "p1", "text": "go"})
+	e.mustEvent(map[string]any{"event": EventToolStart, "session": "s1", "call": "c0", "tool": "bash", "model": "local",
+		"cwd": g.repo.Dir})
+	rel, err := filepath.Rel(e.repo.Dir, g.repo.Path("new.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mustEvent(map[string]any{"event": EventToolStart, "session": "s1", "call": "c1", "tool": "write", "model": "guest",
+		"paths": []string{rel}, "scoped": true})
+	g.repo.Write("new.txt", "x\n", 0o644)
+	e.mustEvent(map[string]any{"event": EventToolEnd, "session": "s1", "call": "c1", "tool": "write", "model": "guest",
+		"outcome": OutcomeCompleted, "paths": []string{rel}, "scoped": true})
+	ed := e.lastEdit(g.wt, "new.txt")
+	if ed.Thread != thread || !ed.Guest || ed.Author.Model != engine.CommonModel([]string{"local", "guest"}) {
+		t.Fatalf("guest edit: %+v", ed)
 	}
 }

@@ -83,10 +83,18 @@ func (r *Repo) SetIndexGitlinks(ctx context.Context, links []IndexGitlink) error
 }
 
 // SubmoduleNames reads a .gitmodules file and returns each submodule's
-// name by its path. A missing file has none.
+// name by its path. A missing file has none; anything there but a
+// regular file (a link is never followed) is an error.
 func SubmoduleNames(ctx context.Context, file string) (map[string]string, error) {
-	if _, err := os.Lstat(file); errors.Is(err, os.ErrNotExist) {
+	fi, err := os.Lstat(file)
+	if errors.Is(err, os.ErrNotExist) {
 		return map[string]string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(file))
 	}
 	out, err := run(ctx, filepath.Dir(file), "config", "--null", "--file", file, "--get-regexp", `^submodule\..*\.path$`)
 	if err != nil {
@@ -114,7 +122,7 @@ func SubmoduleNames(ctx context.Context, file string) (map[string]string, error)
 // (resolving a relative one against the default remote), and returns that
 // URL.
 func (r *Repo) InitSubmodule(ctx context.Context, path, name string) (string, error) {
-	if _, err := run(ctx, r.Dir, "submodule", "--quiet", "init", "--", path); err != nil {
+	if _, err := run(ctx, r.Dir, "--literal-pathspecs", "submodule", "--quiet", "init", "--", path); err != nil {
 		return "", err
 	}
 	url, ok, err := r.Config(ctx, "submodule."+name+".url")
@@ -130,7 +138,7 @@ func (r *Repo) InitSubmodule(ctx context.Context, path, name string) (string, er
 // AbsorbGitDir moves the repository of the submodule at path into the
 // superproject's .git/modules, linked with relative paths.
 func (r *Repo) AbsorbGitDir(ctx context.Context, path string) error {
-	_, err := run(ctx, r.Dir, "submodule", "--quiet", "absorbgitdirs", "--", path)
+	_, err := run(ctx, r.Dir, "--literal-pathspecs", "submodule", "--quiet", "absorbgitdirs", "--", path)
 	return err
 }
 

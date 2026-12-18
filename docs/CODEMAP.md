@@ -1257,7 +1257,9 @@ Guest checkouts (#67), `internal/engine/guest.go`, `guest_join.go`;
   `SettleGuestHeld(…, SettleMode)`: `SettleClose`, `SettleKeep` (a kept
   background window), `SettleSuspect` (a running end whose window can't
   stay: guest suspects, plus the session's own suspect with the targets,
-  `AddSuspectHeld`).
+  `AddSuspectHeld`). A claimed window's sync leaves author, model and
+  turn to `decideGuests` (the session's windows on that checkout), and
+  a suspect's late end marks the checkout dirty only if its sync failed.
 * Attribution: `SyncHeld` → `decideGuests` (fast path when no guest
   window, suspect or dirty mark is in play) → `writerView`/`writer`
   (`owns`: same session under a lease its windows opened under);

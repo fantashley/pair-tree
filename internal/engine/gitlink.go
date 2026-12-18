@@ -237,7 +237,12 @@ func (e *Engine) setupSubmodules(ctx context.Context, clone, proj *gitx.Repo, w 
 	}
 	names, err := gitx.SubmoduleNames(ctx, filepath.Join(clone.Dir, ".gitmodules"))
 	if err != nil {
-		return nil, fmt.Errorf("reading .gitmodules: %w", err)
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		// The checkout is made all the same, its submodules left
+		// uninitialized (docs/DESIGN.md, "Submodules").
+		return append(warnings, fmt.Sprintf("the submodules aren't set up: reading .gitmodules: %v", err)), nil
 	}
 	gitDir, err := clone.GitPath(ctx, ".")
 	if err != nil {

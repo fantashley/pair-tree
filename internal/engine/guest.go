@@ -833,10 +833,11 @@ func (e *Engine) SettleGuestHeld(ctx context.Context, held *store.Locks, thread 
 		}
 	}
 	if claimed {
-		// Credited as its guest window says, not as its own thread's
-		// other windows would.
-		ev := gw.Turn
-		opts.Agent, opts.Model, opts.Event, opts.InTurn = gw.Agent, gw.Model, &ev, false
+		// Credited as the session's windows on this checkout say (its
+		// writer in decideGuests: their common model, the turn they
+		// share, or the person's for a person's tool with none open),
+		// not as its own thread's other windows would.
+		opts.Agent, opts.Model, opts.Author, opts.Event, opts.InTurn = "", "", "", nil, false
 	} else {
 		// Its start recorded nothing here: what it wrote is no one's.
 		// The guest's context stays, so a failure marks the checkout
@@ -862,7 +863,7 @@ func (e *Engine) SettleGuestHeld(ctx context.Context, held *store.Locks, thread 
 		}
 		return res, err
 	}
-	if rerr := e.settleGuestKeyHeld(held, ref.Worktree, key); rerr != nil && err == nil {
+	if rerr := e.settleGuestKeyHeld(held, ref.Worktree, key, err == nil); rerr != nil && err == nil {
 		err = rerr
 	}
 	return res, err
@@ -886,14 +887,14 @@ const (
 const maxGuestSettled = 64
 
 // settleGuestKeyHeld removes the guest window (or suspect) key and
-// remembers it settled, in one write. The caller holds the worktree's
-// lock.
-func (e *Engine) settleGuestKeyHeld(held *store.Locks, wt, key string) error {
+// remembers it settled, in one write; synced says its late end's sync
+// of the checkout succeeded. The caller holds the worktree's lock.
+func (e *Engine) settleGuestKeyHeld(held *store.Locks, wt, key string, synced bool) error {
 	g, err := e.Guests(wt)
 	if err != nil {
 		return err
 	}
-	if su, ok := g.Suspects[key]; ok && !slices.Contains(g.Dirty, su.Checkout) {
+	if su, ok := g.Suspects[key]; ok && !synced && !slices.Contains(g.Dirty, su.Checkout) {
 		// What it wrote before it stopped may not be synced yet.
 		g.Dirty = append(g.Dirty, su.Checkout)
 	}
