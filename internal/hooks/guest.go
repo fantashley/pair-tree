@@ -97,9 +97,10 @@ func (h *handler) prepareTargets(s *engine.Session, adopt, joins bool) error {
 }
 
 // guestKeys returns the locks the hook takes for its guest checkouts,
-// besides its thread's: those its event targets, and those its thread's
-// windows list.
-func (h *handler) guestKeys(thread string) ([]store.LockKey, error) {
+// besides its thread's: those its event targets, those its thread's
+// windows and suspects list, and those its call's earlier end left
+// unsettled.
+func (h *handler) guestKeys(thread string, s *engine.Session) ([]store.LockKey, error) {
 	refs := map[engine.GuestRef]bool{}
 	for _, t := range h.targets {
 		refs[t.GuestRef] = true
@@ -116,6 +117,18 @@ func (h *handler) guestKeys(thread string) ([]store.LockKey, error) {
 	for _, su := range turn.Suspects {
 		for _, ref := range su.Guests {
 			refs[ref] = true
+		}
+	}
+	// Those an earlier end of its call failed to settle, which its
+	// retried end settles.
+	if s != nil && h.ev.Call != "" {
+		key := s.Agent + "/" + s.ID + "/" + h.ev.Call
+		for _, u := range turn.Unsettled {
+			if u.Call == key {
+				for _, ref := range u.Guests {
+					refs[ref] = true
+				}
+			}
 		}
 	}
 	var keys []store.LockKey
@@ -248,8 +261,10 @@ func (h *handler) recordGuests(held *store.Locks, s *engine.Session, thread, key
 // if it is still open, and the event's own targets) may have written
 // in, crediting the session where its guest window is still recorded,
 // and removes those windows, keeps them, or replaces them with suspects
-// as mode says.
-func (h *handler) settleGuests(held *store.Locks, s *engine.Session, thread, call string, w *engine.Window, opts engine.SyncOptions, mode engine.SettleMode) {
+// as mode says. It fails only if, closing, it couldn't record the
+// targets it failed to settle: then the call's window and suspect,
+// which list them, must stay.
+func (h *handler) settleGuests(held *store.Locks, s *engine.Session, thread, call string, w *engine.Window, opts engine.SyncOptions, mode engine.SettleMode) error {
 	refs := map[engine.GuestRef]bool{}
 	var order []engine.GuestRef
 	add := func(ref engine.GuestRef) {
@@ -271,13 +286,23 @@ func (h *handler) settleGuests(held *store.Locks, s *engine.Session, thread, cal
 		if done, err := h.eng.GuestSettled(thread, s.Agent, s.ID, call); err != nil {
 			h.warn("%v", err)
 		} else if done {
-			return
+			return nil
+		}
+		// An end that failed to settle some targets: those, now that its
+		// window and suspect are gone.
+		left, unsettled, err := h.eng.GuestUnsettled(thread, s.Agent, s.ID, call)
+		if err != nil {
+			h.warn("%v", err)
 		}
 		su, err := h.eng.SuspectOf(thread, s.Agent, s.ID, call)
 		if err != nil {
 			h.warn("%v", err)
 		}
-		if su != nil {
+		if unsettled {
+			for _, ref := range left {
+				add(ref)
+			}
+		} else if su != nil {
 			for _, ref := range su.Guests {
 				add(ref)
 			}
@@ -292,10 +317,12 @@ func (h *handler) settleGuests(held *store.Locks, s *engine.Session, thread, cal
 		lease = s.Lease.ID
 	}
 	opts.InTurn = true
+	var failed []engine.GuestRef
 	for _, ref := range order {
 		res, err := h.eng.SettleGuestHeld(h.ctx, held, thread, ref, s.Agent, s.ID, call, lease, opts, mode)
 		if err != nil {
 			h.warn("syncing checkout %s after the tool: %v", ref.Checkout, err)
+			failed = append(failed, ref)
 			continue
 		}
 		if res == nil {
@@ -307,10 +334,17 @@ func (h *handler) settleGuests(held *store.Locks, s *engine.Session, thread, cal
 		}
 	}
 	if mode == engine.SettleClose && len(order) > 0 {
-		if err := h.eng.MarkGuestSettledHeld(held, thread, s.Agent, s.ID, call); err != nil {
+		// Those it failed to settle are kept for a retried end, as its
+		// window and suspect go: if they can't be, its caller keeps
+		// those instead.
+		if err := h.eng.MarkGuestSettledHeld(held, thread, s.Agent, s.ID, call, failed, s.Lease); err != nil {
+			if len(failed) > 0 {
+				return fmt.Errorf("keeping the guest checkouts the tool's end failed to sync: %w", err)
+			}
 			h.warn("%v", err)
 		}
 	}
+	return nil
 }
 
 // dropGuests removes the guest windows of the session's window w (call)

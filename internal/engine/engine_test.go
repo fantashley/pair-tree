@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1046,4 +1048,100 @@ func testPutBlob(e *Engine, data []byte) (string, error) {
 	}
 	defer held.Release()
 	return e.s.PutBlob(held, data)
+}
+
+// TestSettleGuestKeyFailed: a guest key whose sync failed is removed
+// but not remembered settled, so a retried end syncs the checkout again;
+// one that synced is remembered.
+func TestSettleGuestKeyFailed(t *testing.T) {
+	e := newEngine(t)
+	r := gittest.Init(t)
+	r.Write("a.txt", "a\n", 0o644)
+	r.Commit("one")
+	wt := create(t, e, CreateOptions{Repo: r.Dir}).Worktree.ID
+	held, err := e.s.Lock(context.Background(), store.WorktreeLock(wt))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	g := &Guests{Windows: map[string]GuestWindow{
+		"k1": {Checkout: "co_1", Call: "c1"},
+		"k2": {Checkout: "co_1", Call: "c2"},
+	}}
+	if err := e.saveGuestsHeld(held, wt, g); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.settleGuestKeyHeld(held, wt, "k1", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.settleGuestKeyHeld(held, wt, "k2", true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := e.Guests(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Windows) != 0 || !slices.Equal(got.Settled, []string{"k2"}) {
+		t.Fatalf("guests %+v", got)
+	}
+}
+
+// TestUnsettledCalls: a call's end that failed some guest targets keeps
+// them, however many such calls there are, until its retry settles them
+// or its session's process is gone.
+func TestUnsettledCalls(t *testing.T) {
+	e := newEngine(t)
+	thread := newThread(t, e)
+	held, err := e.s.Lock(context.Background(), store.ThreadLock(thread))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Release()
+	ref := GuestRef{Worktree: "wt_1", Checkout: "co_1"}
+	live := &Lease{ID: "l1", Seen: e.now()}
+	for i := range maxSettled + 6 {
+		if err := e.MarkGuestSettledHeld(held, thread, "a", "s1", fmt.Sprintf("c%d", i), []GuestRef{ref}, live); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.MarkGuestSettledHeld(held, thread, "a", "s2", "x", []GuestRef{ref}, &Lease{ID: "l2", Seen: e.now().Add(-2 * LeaseFallback)}); err != nil {
+		t.Fatal(err)
+	}
+	tu, err := e.Turn(thread)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tu.Unsettled) != maxSettled+7 || len(tu.Settled) != 0 {
+		t.Fatalf("kept %d, settled %v", len(tu.Unsettled), tu.Settled)
+	}
+	// The stopped session's goes; the live one's stay.
+	if pruned, err := e.pruneSuspects(tu); err != nil || !pruned || len(tu.Unsettled) != maxSettled+6 ||
+		slices.ContainsFunc(tu.Unsettled, func(u UnsettledCall) bool { return u.Call == "a/s2/x" }) {
+		t.Fatalf("pruned %v %v: %d left", pruned, err, len(tu.Unsettled))
+	}
+	// A PID-less session whose lease later hooks renewed keeps its call,
+	// though the copy kept with it went stale.
+	old := Lease{ID: "l3", Seen: e.now().Add(-2 * LeaseFallback)}
+	if err := e.MarkGuestSettledHeld(held, thread, "a", "s3", "y", []GuestRef{ref}, &old); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.SaveSession(&Session{ID: "s3", Agent: "a", Lease: &Lease{ID: "l3", Seen: e.now()}}); err != nil {
+		t.Fatal(err)
+	}
+	if tu, err = e.Turn(thread); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.pruneSuspects(tu); err != nil || !slices.ContainsFunc(tu.Unsettled, func(u UnsettledCall) bool { return u.Call == "a/s3/y" }) {
+		t.Fatalf("a renewed session's call pruned: %v", err)
+	}
+	// A retry that settles them moves the call to Settled.
+	if err := e.MarkGuestSettledHeld(held, thread, "a", "s1", "c0", nil, live); err != nil {
+		t.Fatal(err)
+	}
+	if left, ok, err := e.GuestUnsettled(thread, "a", "s1", "c0"); err != nil || ok || left != nil {
+		t.Fatalf("c0 still unsettled: %v %v %v", left, ok, err)
+	}
+	if ok, err := e.GuestSettled(thread, "a", "s1", "c0"); err != nil || !ok {
+		t.Fatalf("c0 not settled: %v %v", ok, err)
+	}
 }

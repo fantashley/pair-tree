@@ -51,6 +51,11 @@ type Turn struct {
 	// were settled (at most maxSettled), so a repeated tool.end syncs
 	// none of their guest checkouts.
 	Settled []string `json:"settled,omitempty"`
+	// Unsettled are the thread's tool calls whose ends failed to settle
+	// some of their guest windows: the targets left, which a retried
+	// tool.end settles, kept until then or until the session's process
+	// is gone. A call is in Settled or here, never both.
+	Unsettled []UnsettledCall `json:"unsettled,omitempty"`
 	// ForgotTopLevel are the latest subagents ExpireSubagents forgot that
 	// were known to be the main agent's (TopLevel), at most
 	// MaxStoppedSubagents, oldest first: one recorded again when it
@@ -646,7 +651,7 @@ func (e *Engine) SaveTurnHeld(held *store.Locks, thread string, t *Turn) error {
 	if err != nil {
 		return err
 	}
-	if t.Open == nil && len(t.Windows) == 0 && t.Closing == nil && len(t.Subagents) == 0 && len(t.Launches) == 0 && len(t.Suspects) == 0 && len(t.Settled) == 0 && len(t.ForgotTopLevel) == 0 {
+	if t.Open == nil && len(t.Windows) == 0 && t.Closing == nil && len(t.Subagents) == 0 && len(t.Launches) == 0 && len(t.Suspects) == 0 && len(t.Settled) == 0 && len(t.Unsettled) == 0 && len(t.ForgotTopLevel) == 0 {
 		return e.s.RemoveFile(p)
 	}
 	return e.s.WriteJSON(p, t)
@@ -1179,7 +1184,7 @@ func (e *Engine) SyncThreadHeld(ctx context.Context, held *store.Locks, thread s
 	// Every checkout synced: what the thread's stopped suspects wrote is
 	// recorded, so they go.
 	if len(failed) == 0 {
-		if t, err := e.Turn(thread); err == nil && len(t.Suspects) > 0 {
+		if t, err := e.Turn(thread); err == nil && (len(t.Suspects) > 0 || len(t.Unsettled) > 0) {
 			if pruned, err := e.pruneSuspects(t); err != nil {
 				return results, failed, err
 			} else if pruned {

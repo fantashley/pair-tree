@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -657,6 +658,83 @@ func TestGuestSettleInterrupted(t *testing.T) {
 		"outcome": OutcomeCompleted, "paths": []string{path}, "scoped": true})
 	if ed := e.lastEdit(g.wt, "person.txt"); ed.Guest || ed.Thread == thread {
 		t.Fatalf("person.txt credited to the finished call: %+v", ed)
+	}
+}
+
+// TestGuestSettleFailedRetried: an end that failed to settle a target
+// known only from its start (a shell's folder) keeps it, though its
+// window and suspect go; its retried end, naming no paths, settles it.
+func TestGuestSettleFailedRetried(t *testing.T) {
+	e := newEnv(t)
+	g := e.guestRepo(false)
+	thread := e.bindContract("s1")
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s1", "turn": "p1", "text": "go"})
+	e.mustEvent(map[string]any{"event": EventToolStart, "session": "s1", "call": "c1", "tool": "bash", "cwd": g.repo.Dir})
+	g.repo.Write("new.txt", "x\n", 0o644)
+	e.eng.Fail = func(name string) error {
+		if name == "guest-settle" {
+			return errors.New("injected")
+		}
+		return nil
+	}
+	e.event(map[string]any{"event": EventToolEnd, "session": "s1", "call": "c1", "tool": "bash", "outcome": OutcomeCompleted})
+	e.eng.Fail = nil
+	tu := e.turn(thread)
+	if _, open := tu.Windows["c1"]; open || len(tu.Unsettled) != 1 || len(tu.Unsettled[0].Guests) != 1 ||
+		slices.Contains(tu.Settled, testAgent+"/s1/c1") {
+		t.Fatalf("after the failed end: windows %v, unsettled %+v, settled %v", tu.Windows, tu.Unsettled, tu.Settled)
+	}
+	if gs, _ := e.eng.Guests(g.wt); len(gs.Windows) != 1 || len(gs.Settled) != 0 {
+		t.Fatalf("the failed target: %+v", gs)
+	}
+	e.mustEvent(map[string]any{"event": EventToolEnd, "session": "s1", "call": "c1", "tool": "bash", "outcome": OutcomeCompleted})
+	tu = e.turn(thread)
+	if len(tu.Unsettled) != 0 || !slices.Contains(tu.Settled, testAgent+"/s1/c1") {
+		t.Fatalf("after the retry: unsettled %+v, settled %v", tu.Unsettled, tu.Settled)
+	}
+	if gs, _ := e.eng.Guests(g.wt); len(gs.Windows) != 0 || len(gs.Settled) != 1 {
+		t.Fatalf("the retried target: %+v", gs)
+	}
+	// Settled: a repeated end syncs nothing there, and the next edit is
+	// the person's.
+	g.repo.Write("person.txt", "x\n", 0o644)
+	e.mustEvent(map[string]any{"event": EventToolEnd, "session": "s1", "call": "c1", "tool": "bash", "outcome": OutcomeCompleted})
+	if _, err := e.eng.Sync(context.Background(), g.repo.Dir, engine.SyncOptions{Author: "Test Author"}); err != nil {
+		t.Fatal(err)
+	}
+	if ed := e.lastEdit(g.wt, "person.txt"); ed.Author != personAuthor {
+		t.Fatalf("person.txt: %+v", ed)
+	}
+}
+
+// TestGuestSettleUnrecorded: an end that failed to settle a target and
+// then to record it keeps its window, which lists it, so its retried
+// pathless end still settles it.
+func TestGuestSettleUnrecorded(t *testing.T) {
+	e := newEnv(t)
+	g := e.guestRepo(false)
+	thread := e.bindContract("s1")
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s1", "turn": "p1", "text": "go"})
+	e.mustEvent(map[string]any{"event": EventToolStart, "session": "s1", "call": "c1", "tool": "bash", "cwd": g.repo.Dir})
+	g.repo.Write("new.txt", "x\n", 0o644)
+	e.eng.Fail = func(name string) error {
+		if name == "guest-settle" || name == "guest-unsettled" {
+			return errors.New("injected")
+		}
+		return nil
+	}
+	e.event(map[string]any{"event": EventToolEnd, "session": "s1", "call": "c1", "tool": "bash", "outcome": OutcomeCompleted})
+	e.eng.Fail = nil
+	if tu := e.turn(thread); len(tu.Windows["c1"].Guests) != 1 || len(tu.Unsettled) != 0 {
+		t.Fatalf("after the unrecorded failure: windows %v, unsettled %+v", tu.Windows, tu.Unsettled)
+	}
+	e.mustEvent(map[string]any{"event": EventToolEnd, "session": "s1", "call": "c1", "tool": "bash", "outcome": OutcomeCompleted})
+	tu := e.turn(thread)
+	if _, open := tu.Windows["c1"]; open || len(tu.Unsettled) != 0 || !slices.Contains(tu.Settled, testAgent+"/s1/c1") {
+		t.Fatalf("after the retry: windows %v, unsettled %+v, settled %v", tu.Windows, tu.Unsettled, tu.Settled)
+	}
+	if gs, _ := e.eng.Guests(g.wt); len(gs.Windows) != 0 || len(gs.Settled) != 1 {
+		t.Fatalf("the retried target: %+v", gs)
 	}
 }
 

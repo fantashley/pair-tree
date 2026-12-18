@@ -1870,8 +1870,18 @@ target as `unknown`, crediting nothing there. A call whose guest windows
 were settled is remembered (the guest thread's `turn.json` keeps its
 last 64 settled calls, `settled`, each `agent/session/call`), so a repeated `tool.end` syncs none
 of its guest targets (its own thread's checkouts sync again, as at any
-repeated end); so is each target it settled (`guests.json` keeps its
-last 64 settled keys, `settled`, written with the window's removal), so
+repeated end). An end that failed to settle some targets (their sync or
+its record failed) isn't remembered settled: it keeps those targets
+instead (`unsettled`, each call with its targets and its session's
+lease), since its window and suspect go as at any end, and a retried
+end, whatever paths it names, settles them and is then remembered. A
+call is kept there until then, or until its session's process is gone
+(no retry can come; dropped as a stopped suspect is), never cut by a
+count; if the end can't record them, it fails before its window and
+suspect go, so a retry still finds them there. So is
+each target it settled (`guests.json` keeps its last 64 settled keys,
+`settled`, written with the window's removal; one whose sync failed
+isn't kept, so a retry syncs it again, crediting no one), so
 an end interrupted between targets, resumed, syncs only those left; and
 before its sync an end marks the guest window `ending`, so an end
 retried after a stop between that sync and the settlement credits

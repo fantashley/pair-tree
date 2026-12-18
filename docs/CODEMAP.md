@@ -1250,7 +1250,16 @@ Guest checkouts (#67), `internal/engine/guest.go`, `guest_join.go`;
   (`ClearSuspectHeld`). `Turn.Settled` remembers the last 64
   `agent/session/call`s whose guest windows settled (`GuestSettled`,
   `MarkGuestSettledHeld`), so a repeated end syncs no guest target;
-  `Guests.Settled` keeps the last 64 settled guest keys, written with
+  an end that failed some targets is kept in `Turn.Unsettled` with them
+  instead (`UnsettledCall`, `GuestUnsettled`; `MarkGuestSettledHeld`'s
+  `failed`), which a retried end settles and locks (`guestKeys`, by the
+  full `agent/session/call`); **never cut by a count: only a retry or
+  `pruneSuspects` (its lease's process gone, judged by the session's
+  lease now while it is the same one: `unsettledLive`) removes one, and
+  `settleGuests` fails, before the window closes, if it can't record
+  them** (`Engine.Fail` point `guest-unsettled`);
+  `Guests.Settled` keeps the last 64 settled guest keys whose sync
+  succeeded, written with
   the window's removal (`settleGuestKeyHeld`), and `GuestWindow.Ending`
   is set before an end's sync, so a retried end credits nothing
   (`Engine.Fail` point `guest-settle` stops between them).

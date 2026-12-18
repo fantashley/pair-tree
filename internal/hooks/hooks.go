@@ -438,7 +438,7 @@ func (h *handler) withThreadLocks(thread string, fn func(*store.Locks) error) er
 			}
 			keys = append(keys, more...)
 		}
-		guests, err := h.guestKeys(thread)
+		guests, err := h.guestKeys(thread, s)
 		if err != nil {
 			return nil, err
 		}
@@ -1646,7 +1646,9 @@ func (h *handler) toolEnd(held *store.Locks, s *engine.Session, t *engine.Thread
 	case h.ev.Running:
 		mode = engine.SettleSuspect
 	}
-	h.settleGuests(held, s, t.ID, h.ev.Call, own, opts, mode)
+	if err := h.settleGuests(held, s, t.ID, h.ev.Call, own, opts, mode); err != nil {
+		return err
+	}
 	if mode == engine.SettleSuspect && own != nil && len(own.Guests) > 0 {
 		// Its window closes, but its tool runs on: its own suspect
 		// keeps its targets, so its late end settles them.
@@ -2644,7 +2646,9 @@ func (h *handler) endBackground(held *store.Locks, s *engine.Session, thread, pr
 	// Their guest checkouts, settled before their windows close.
 	for _, id := range ids {
 		w := turn.Windows[id]
-		h.settleGuests(held, s, thread, id, &w, opts, engine.SettleClose)
+		if err := h.settleGuests(held, s, thread, id, &w, opts, engine.SettleClose); err != nil {
+			return err
+		}
 	}
 	if turn, err = h.eng.Turn(thread); err != nil {
 		return err

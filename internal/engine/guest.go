@@ -694,9 +694,10 @@ func guestsOpenError(wt string, g *Guests) error {
 }
 
 // pruneSuspects drops the thread's suspects whose process is gone, and
-// reports whether it dropped any.
+// its unsettled calls whose session's process is (no retry of their
+// end can come), and reports whether it dropped any.
 func (e *Engine) pruneSuspects(t *Turn) (bool, error) {
-	n := len(t.Suspects)
+	n, m := len(t.Suspects), len(t.Unsettled)
 	var keep []Suspect
 	for _, su := range t.Suspects {
 		live, err := e.suspectLive(su)
@@ -707,8 +708,37 @@ func (e *Engine) pruneSuspects(t *Turn) (bool, error) {
 			keep = append(keep, su)
 		}
 	}
-	t.Suspects = keep
-	return len(keep) != n, nil
+	var left []UnsettledCall
+	for _, u := range t.Unsettled {
+		live, err := e.unsettledLive(u)
+		if err != nil {
+			return false, err
+		}
+		if live {
+			left = append(left, u)
+		}
+	}
+	t.Suspects, t.Unsettled = keep, left
+	return len(keep) != n || len(left) != m, nil
+}
+
+// unsettledLive reports whether an unsettled call's end may still be
+// retried: its session's process still runs. The session's lease now,
+// if it is still the one the end ran under, is what says so (its Seen
+// is renewed by later hooks, as the copy kept with the call isn't).
+func (e *Engine) unsettledLive(u UnsettledCall) (bool, error) {
+	l := u.Lease
+	if parts := strings.SplitN(u.Call, "/", 3); len(parts) == 3 && l.ID != "" {
+		s, err := e.Session(parts[0], parts[1])
+		switch {
+		case errors.Is(err, ErrNotFound) || errors.Is(err, store.ErrInvalidID):
+		case err != nil:
+			return false, err
+		case s.Lease != nil && s.Lease.ID == l.ID:
+			l = *s.Lease
+		}
+	}
+	return e.suspectLive(Suspect{Lease: l, Since: u.Since})
 }
 
 // ClearSuspectHeld drops the thread's suspect for the call of the
@@ -900,7 +930,9 @@ func (e *Engine) settleGuestKeyHeld(held *store.Locks, wt, key string, synced bo
 	}
 	delete(g.Windows, key)
 	delete(g.Suspects, key)
-	if !slices.Contains(g.Settled, key) {
+	// Only a key whose sync succeeded is settled: a failed one's retried
+	// end syncs the checkout again (crediting no one).
+	if synced && !slices.Contains(g.Settled, key) {
 		g.Settled = append(g.Settled, key)
 		if n := len(g.Settled); n > maxGuestSettled {
 			g.Settled = slices.Clone(g.Settled[n-maxGuestSettled:])
@@ -1175,9 +1207,40 @@ func (e *Engine) GuestSettled(thread, agent, session, call string) (bool, error)
 	return slices.Contains(t.Settled, agent+"/"+session+"/"+call), nil
 }
 
+// UnsettledCall is a tool call whose end failed to settle some of its
+// guest windows (Turn.Unsettled).
+type UnsettledCall struct {
+	// Call is AGENT/SESSION/CALL.
+	Call string `json:"call"`
+	// Guests are the targets it failed to settle.
+	Guests []GuestRef `json:"guests"`
+	// Lease is the session's lease at the end, and Since when it ended:
+	// once its process is gone no retry can come, and the call is
+	// dropped as a stopped suspect is.
+	Lease Lease     `json:"lease"`
+	Since time.Time `json:"since"`
+}
+
+// GuestUnsettled returns the targets the thread's call's end failed to
+// settle, and whether its end left any.
+func (e *Engine) GuestUnsettled(thread, agent, session, call string) ([]GuestRef, bool, error) {
+	t, err := e.Turn(thread)
+	if err != nil {
+		return nil, false, err
+	}
+	key := agent + "/" + session + "/" + call
+	for _, u := range t.Unsettled {
+		if u.Call == key {
+			return u.Guests, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
 // MarkGuestSettledHeld remembers that the thread's call settled its
-// guest windows. The caller holds the thread's lock.
-func (e *Engine) MarkGuestSettledHeld(held *store.Locks, thread, agent, session, call string) error {
+// guest windows, but for those of failed: those it keeps instead, for a
+// retried end to settle. The caller holds the thread's lock.
+func (e *Engine) MarkGuestSettledHeld(held *store.Locks, thread, agent, session, call string, failed []GuestRef, lease *Lease) error {
 	if call == "" {
 		return nil
 	}
@@ -1186,12 +1249,35 @@ func (e *Engine) MarkGuestSettledHeld(held *store.Locks, thread, agent, session,
 	if err != nil {
 		return err
 	}
-	if slices.Contains(t.Settled, call) {
+	i := slices.IndexFunc(t.Unsettled, func(u UnsettledCall) bool { return u.Call == call })
+	if len(failed) > 0 {
+		// Kept until a retry settles them or the session's process is
+		// gone (pruneSuspects), however many: never cut by a count.
+		u := UnsettledCall{Call: call, Guests: slices.Clone(failed), Since: e.now()}
+		if lease != nil {
+			u.Lease = *lease
+		}
+		if i >= 0 {
+			t.Unsettled[i] = u
+		} else {
+			t.Unsettled = append(t.Unsettled, u)
+		}
+		if err := e.failAt("guest-unsettled"); err != nil {
+			return err
+		}
+		return e.SaveTurnHeld(held, thread, t)
+	}
+	if i < 0 && slices.Contains(t.Settled, call) {
 		return nil
 	}
-	t.Settled = append(t.Settled, call)
-	if n := len(t.Settled); n > maxSettled {
-		t.Settled = slices.Clone(t.Settled[n-maxSettled:])
+	if i >= 0 {
+		t.Unsettled = slices.Delete(t.Unsettled, i, i+1)
+	}
+	if !slices.Contains(t.Settled, call) {
+		t.Settled = append(t.Settled, call)
+		if n := len(t.Settled); n > maxSettled {
+			t.Settled = slices.Clone(t.Settled[n-maxSettled:])
+		}
 	}
 	return e.SaveTurnHeld(held, thread, t)
 }
