@@ -17,8 +17,7 @@ own worktrees (recorded file histories), which are materialized as checkouts
 
 **The MVP issues are all done** (the table below is their record). What's
 next: the follow-ups still open (`gh issue list --state open` without
-the `roadmap` label, and anything labelled `dogfood` or `mvp`: #98,
-which needs a recording from an authenticated Claude Code, and #72,
+the `roadmap` label, and anything labelled `dogfood` or `mvp`: #72,
 which is notes until one of its cases bites), then the roadmap (`gh
 issue list --label roadmap`), in an order the lead picks. GitHub issues are the
 source of truth; each links the design sections it implements: read

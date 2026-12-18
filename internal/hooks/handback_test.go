@@ -3,6 +3,8 @@ package hooks
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -121,6 +123,146 @@ func TestHandbackPayloads(t *testing.T) {
 	}
 	if tu := e.turn(thread); len(tu.Windows) != 0 || tu.Open != nil {
 		t.Errorf("turn left %+v", tu)
+	}
+}
+
+// TestHandbackRecorded replays two hand-backs recorded from Claude Code
+// 2.1.351 (#98): a general-purpose and a claude background subagent,
+// each writing sub.txt (with Write, then with Bash) and handing its
+// report back. Unlike 2.1.341's, they send SubagentStart and
+// SubagentStop, SubagentHandback runs its PostToolUse, and no task
+// notification follows. The stop comes after the hand-back's prompt in
+// the first, before it in the second, carrying no report either way
+// (the subagent's last message is the SubagentHandback call). So the
+// report is recorded once, as the hand-back, in full; the subagent ends
+// stopped, and the edit is the launching turn's.
+func TestHandbackRecorded(t *testing.T) {
+	for _, tc := range []struct{ fixture, sub string }{
+		{"handback.jsonl", "a2df9f71ea78df1a8"},
+		{"handback-claude.jsonl", "a9976044d92fa48c9"},
+	} {
+		t.Run(tc.fixture, func(t *testing.T) {
+			e := newEnv(t)
+			ins := payloads(t, tc.fixture, e.repo.Dir)
+			var thread, handback string
+			var before *engine.Subagent
+			e.replay(ins, func(i int, in map[string]any) {
+				if in["hook_event_name"] == "SessionEnd" {
+					// The session's end forgets its subagents.
+					if sa, ok := e.turn(thread).Subagents[tc.sub]; ok {
+						before = &sa
+					}
+				}
+				if in["hook_event_name"] == PostToolUse && in["tool_name"] == "Bash" {
+					if err := os.WriteFile(filepath.Join(e.repo.Dir, "sub.txt"), []byte("hello"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if p, _ := in["prompt"].(string); strings.HasPrefix(p, "<agent-message") {
+					if ParseHandback(p) == nil {
+						t.Fatalf("the recorded hand-back isn't recognized: %q", p)
+					}
+					handback = p
+					thread = e.owner()
+				}
+			})
+			if handback == "" {
+				t.Fatal("no hand-back in the fixture")
+			}
+			first := firstPrompt(t, e, thread)
+			if ev := lastEvent(t, e, "sub.txt"); ev != first {
+				t.Errorf("sub.txt credited to %d, want the launching turn %d", ev, first)
+			}
+			var users, systems []engine.Event
+			for _, ev := range e.events(thread) {
+				switch {
+				case ev.Kind != engine.EventMessage:
+				case ev.Role == engine.RoleUser:
+					users = append(users, ev)
+				case ev.Role == engine.RoleSystem && ev.Author == Agent:
+					systems = append(systems, ev)
+				}
+			}
+			if len(users) != 1 || users[0].Seq != first {
+				t.Errorf("user messages %+v", users)
+			}
+			if len(systems) != 1 || systems[0].Text != handback {
+				t.Errorf("claude-code's system messages %+v", systems)
+			}
+			if reps := subagentReports(e, thread); len(reps) != 0 {
+				t.Errorf("reports %+v", reps)
+			}
+			title := engine.TitleFrom(ins[1]["prompt"].(string))
+			if th, _ := e.eng.Thread(thread); th.Title != title {
+				t.Errorf("title %q", th.Title)
+			}
+			if before == nil || before.Running() || !before.Background {
+				t.Errorf("before the session's end, the subagent is %+v", before)
+			}
+			if tu := e.turn(thread); len(tu.Windows) != 0 || tu.Open != nil {
+				t.Errorf("turn left %+v", tu)
+			}
+		})
+	}
+}
+
+// TestHandbackResumed replays a run recorded from Claude Code 2.1.351
+// (#98) whose background subagent writes sub.txt, hands back, is
+// resumed by SendMessage in the turn its hand-back opened, rewrites the
+// file and hands back again. The resumed run sends a SubagentStart of
+// its own, and its hooks name the resuming turn's prompt, not the
+// launching one. The design credits a resumed background subagent's
+// edits to the turn that first launched it, and so does this record:
+// both hand-backs are recorded, each opening a turn.
+func TestHandbackResumed(t *testing.T) {
+	e := newEnv(t)
+	ins := payloads(t, "handback-resumed.jsonl", e.repo.Dir)
+	const sub = "a6bfcaf182dafa784"
+	var thread string
+	var handbacks []string
+	var before *engine.Subagent
+	e.replay(ins, func(i int, in map[string]any) {
+		if p, _ := in["prompt"].(string); strings.HasPrefix(p, "<agent-message") {
+			handbacks = append(handbacks, p)
+			thread = e.owner()
+		}
+		if in["hook_event_name"] == "SessionEnd" {
+			if sa, ok := e.turn(thread).Subagents[sub]; ok {
+				before = &sa
+			}
+		}
+	})
+	if len(handbacks) != 2 {
+		t.Fatalf("%d hand-backs in the fixture", len(handbacks))
+	}
+	first := firstPrompt(t, e, thread)
+	// Both runs' writes are recorded, each credited to the launching turn.
+	if eds := e.edits()["sub.txt"]; len(eds) != 2 {
+		t.Errorf("sub.txt has %d edits, want 2: %+v", len(eds), eds)
+	} else {
+		for _, ed := range eds {
+			if ed.Event == nil || *ed.Event != first {
+				t.Errorf("an edit of sub.txt is credited to %v, want the launching turn %d", ed.Event, first)
+			}
+		}
+	}
+	if b, err := os.ReadFile(filepath.Join(e.repo.Dir, "sub.txt")); err != nil || string(b) != "hello world" {
+		t.Errorf("sub.txt %q, %v", b, err)
+	}
+	var systems []string
+	for _, ev := range e.events(thread) {
+		if ev.Kind == engine.EventMessage && ev.Role == engine.RoleSystem && ev.Author == Agent {
+			systems = append(systems, ev.Text)
+			if !ev.Opens() {
+				t.Errorf("hand-back %d opens no turn", ev.Seq)
+			}
+		}
+	}
+	if len(systems) != 2 || systems[0] != handbacks[0] || systems[1] != handbacks[1] {
+		t.Errorf("claude-code's system messages %q", systems)
+	}
+	if before == nil || before.Running() || !before.Background || before.Event != first {
+		t.Errorf("before the session's end, the subagent is %+v", before)
 	}
 }
 

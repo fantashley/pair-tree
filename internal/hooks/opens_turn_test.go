@@ -2,6 +2,8 @@ package hooks
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -86,6 +88,36 @@ func TestOpensTurnHandback(t *testing.T) {
 	}
 	if turns != 3 || handbacks != 1 {
 		t.Errorf("%d turns, %d opened by a hand-back; want 3 and 1", turns, handbacks)
+	}
+}
+
+// TestOpensTurnHandbackRecorded replays the hand-backs recorded from
+// Claude Code 2.1.351: the prompt and the hand-back each open a turn (no
+// task notification follows).
+func TestOpensTurnHandbackRecorded(t *testing.T) {
+	for _, name := range []string{"handback.jsonl", "handback-claude.jsonl"} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.replay(payloads(t, name, e.repo.Dir), func(i int, in map[string]any) {
+				if in["hook_event_name"] == PostToolUse && in["tool_name"] == "Bash" {
+					if err := os.WriteFile(filepath.Join(e.repo.Dir, "sub.txt"), []byte("hello"), 0o644); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+			th := checkOpenings(t, e, e.owner(), func(ev engine.Event) bool {
+				return ev.Role == engine.RoleUser || ev.Role == engine.RoleSystem && ev.Author == Agent
+			}, nil)
+			turns := 0
+			for _, it := range th.Items {
+				if it.Turn != nil {
+					turns++
+				}
+			}
+			if turns != 2 {
+				t.Errorf("%d turns, want 2", turns)
+			}
+		})
 	}
 }
 

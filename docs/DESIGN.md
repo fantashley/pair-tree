@@ -1555,8 +1555,8 @@ with `legacy_checked`, below):
   no foreground record of its session is forgotten, so such a report
   waits across the session's prompts and replies.
 * An agent can end a subagent without a stop hook (Claude Code 2.1.341
-  doesn't send `SubagentStop`, or `SubagentStart`, for a background
-  subagent that ends by handing its report back): a `notification` with
+  didn't send `SubagentStop`, or `SubagentStart`, for a background
+  subagent that ends by handing its report back; 2.1.351 sends both): a `notification` with
   `stopped` that names it (Claude Code's task notifications and
   hand-backs) marks it stopped too, after its message is recorded. So
   does a `turn.end` whose `running_subagents` lists the session's
@@ -1616,7 +1616,10 @@ with `legacy_checked`, below):
 
 A background subagent resumed after it stopped (the agent sends it a
 new message) is still recorded while its session's lease lasts, so its
-edits are credited to the turn that first launched it. A foreground one
+edits are credited to the turn that first launched it. (Claude Code
+2.1.351 sends a resumed run a `SubagentStart` of its own, and its hooks
+name the prompt of the turn that resumed it, not the launching one; a
+resumed subagent that was forgotten is recovered into that turn.) A foreground one
 resumed is recorded afresh by its start.
 
 ### Guest checkouts
@@ -10366,10 +10369,16 @@ When a background subagent ends by handing its report back (Claude
 Code 2.1.341's `SubagentHandback` tool), Claude Code submits that report
 to the session as a prompt of its own too: an `<agent-message
 from="AGENT_ID">` block whose report, indented, follows Claude Code's
-frame line (`[Subagent hand-back] …`). No `SubagentStop` reaches the
-hooks for such a subagent (nor `SubagentStart`: the `Agent` tool's
-result records it), and its `SubagentHandback` tool runs no
-`PostToolUse`. The hook recognizes a hand-back by its text,
+frame line (`[Subagent hand-back] …`). In 2.1.341 no `SubagentStop`
+reached the hooks for such a subagent (nor `SubagentStart`: the
+`Agent` tool's result records it), and its `SubagentHandback` tool ran
+no `PostToolUse`. Recorded runs of 2.1.351 send both, run both of the
+tool's hooks, and send no task notification after the hand-back; the
+prompt carries no `agent_id`, and the `SubagentStop`, before or after
+it, carries no report of its own (no `last_assistant_message`; the
+subagents' transcripts in those runs held no assistant text, only
+tool calls ending with `SubagentHandback`, so the transcript fallback
+found none either), so the hand-back was the report's only record. The hook recognizes a hand-back by its text,
 conservatively: the whole prompt, but for surrounding white space, is
 one block, its first line the opening tag with a valid ID, its last the
 closing tag, and every line at column zero between them Claude Code's
@@ -10379,7 +10388,7 @@ by `claude-code`, the full text (a short note naming the subagent and
 the report's event when `SubagentStop` already recorded its report),
 after the same sync as the person, opening a turn, titling nothing and
 labelling no session; and it marks the subagent stopped. A task
-notification usually follows it.
+notification may follow it (2.1.341's did).
 
 A hook never blocks the session, with one exception: `PreToolUse` denies
 tools to a revoked session, while the thread is being reverted, or in

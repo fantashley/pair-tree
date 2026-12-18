@@ -398,9 +398,10 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   `background-command.jsonl` are hook inputs recorded from Claude Code
   2.1.337 (folders as `@CWD@`), replayed by `subagent_test.go` and
   `notification_test.go`.
-* Subagent ends (#95, #96): Claude Code 2.1.341 sends no `SubagentStart`
+* Subagent ends (#95, #96): Claude Code 2.1.341 sent no `SubagentStart`
   or `SubagentStop` for a background subagent that ends by handing its
-  report back; the report arrives as a prompt, one `<agent-message
+  report back (2.1.351 sends both, its stop without a report); the
+  report arrives as a prompt, one `<agent-message
   from="ID">` block. `ParseHandback(prompt)` → the ID (whole prompt one
   block, column-zero lines only Claude Code's, the `[Subagent hand-back]`
   frame among them); `ClaudeCodeEvent` makes it a `notification` with
@@ -449,9 +450,17 @@ Claude Code integration (issue 10), `internal/engine/turn.go`,
   a session's first binding (`bind`, `bindShared`), consumed by its
   first prompt (or the handover); `fixLabel` drops a label taken from a
   hand-back or a notification (`generatedLabel`).
-  `testdata/handback-handwritten.jsonl` is hand-written (an isolated
-  `claude -p` couldn't log in to record one), its prompts' text from the
-  lead's recorded session; `handback_test.go` replays it.
+  `testdata/handback-handwritten.jsonl` is hand-written in 2.1.341's
+  shape (no start or stop, a task notification after the hand-back),
+  its prompts' text from the lead's recorded session;
+  `testdata/handback.jsonl` (general-purpose, `Write`) and
+  `handback-claude.jsonl` (claude, `Bash`) and `handback-resumed.jsonl`
+  (resumed by `SendMessage` after its hand-back) are recorded from 2.1.351
+  (#98: `claude -p` in a temporary repository with a temporary
+  `$PAIRTREE_HOME` and `$PAIRTREE_HOOK_RECORD`; folders as `@CWD@`,
+  transcript paths dropped). `handback_test.go`
+  (`TestHandbackPayloads`, `TestHandbackRecorded`, `TestHandbackResumed`) and
+  `opens_turn_test.go` replay them.
 * `gitx.TopLevel(ctx, dir)`. CLI: `hook claude-code` (opens the store
   itself so it never fails), `session list [--all] [--here]|release`
   (`internal/cli/listing.go`: `shortIDs`, `homePath`, `cut`, `printable`; ended
