@@ -999,3 +999,55 @@ func TestRemoteReverts(t *testing.T) {
 		t.Fatalf("merge3: %s %v", merged["reverts"], conflicts)
 	}
 }
+
+// TestRemoteSplitRewrittenThreadStaleCheckout: a session of a thread
+// only here, rewritten in place by a split, bound in a checkout that
+// stays with the original worktree, is unbound, as a forked thread's
+// is.
+func TestRemoteSplitRewrittenThreadStaleCheckout(t *testing.T) {
+	a, b, _ := twoMachines(t)
+	ctx := context.Background()
+	wt, thread, coA := a.start(t)
+	a.work(t, thread, coA, "base.txt", "base\n")
+	if _, _, err := a.e.Detach(ctx, wt, thread); err != nil {
+		t.Fatal(err)
+	}
+	a.push(t)
+	b.pull(t)
+	create(t, b.e, CreateOptions{Repo: b.repo})
+	co := mount(t, b.e, MountOptions{Worktree: wt, Dir: filepath.Join(t.TempDir(), "co")}).Path
+	id := mustCheckoutAt(t, b.e, co)
+	if _, err := a.e.CreateThread(ctx, ThreadOptions{Prompt: "on a", Author: "ashley", Worktree: wt}); err != nil {
+		t.Fatal(err)
+	}
+	a.push(t)
+	tb, err := b.e.CreateThread(ctx, ThreadOptions{Prompt: "on b", Author: "ashley", Worktree: wt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The checkout synced before the worktree's line splits: it stays.
+	rec, _ := b.e.Checkout(id)
+	st0, err := b.e.StateAt(wt, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.Synced = newSynced(0, st0.Manifest)
+	rec.Stat = nil
+	if err := b.e.saveCheckout(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(co, "base.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.e.SaveSession(&Session{ID: "s-stays", Agent: "claude-code", Thread: tb.Thread.ID, Checkout: id}); err != nil {
+		t.Fatal(err)
+	}
+	res := b.pullWith(t, PullOptions{Fork: true})
+	forkOf(t, res, worktreeKey(wt))
+	if c, _ := b.e.Checkout(id); c.Worktree != wt {
+		t.Fatalf("the checkout moved to %s", c.Worktree)
+	}
+	if s, _ := b.e.Session("claude-code", "s-stays"); s.Thread != tb.Thread.ID || s.Unbound != UnboundSplit {
+		t.Errorf("stayed session: %+v", s)
+	}
+}

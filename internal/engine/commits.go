@@ -260,9 +260,13 @@ func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Ch
 	if broughtOnly && len(commits) == 0 {
 		return nil, warnings, nil
 	}
-	changes, err := repo.CommitChanges(ctx, commits)
-	if err != nil {
-		return nil, nil, err
+	// Brought commits are recorded without their changes: with only
+	// those, nothing is diffed or hashed.
+	var changes map[string][]gitx.TreeChange
+	if !broughtOnly || mv.to != head {
+		if changes, err = repo.CommitChanges(ctx, commits); err != nil {
+			return nil, nil, err
+		}
 	}
 	// Hash only the committed blobs at paths the worktree has written.
 	var oids []string
@@ -279,11 +283,13 @@ func (e *Engine) recordNewCommits(ctx context.Context, held *store.Locks, co *Ch
 	slices.Sort(oids)
 	oids = slices.Compact(oids)
 	hashes := map[string]string{}
-	if err := repo.ReadBlobs(ctx, oids, func(oid string, data []byte) error {
-		hashes[oid] = store.HashBytes(data)
-		return nil
-	}); err != nil {
-		return nil, nil, err
+	if len(oids) > 0 {
+		if err := repo.ReadBlobs(ctx, oids, func(oid string, data []byte) error {
+			hashes[oid] = store.HashBytes(data)
+			return nil
+		}); err != nil {
+			return nil, nil, err
+		}
 	}
 	seq := int64(len(lg.recs))
 	now := e.now()

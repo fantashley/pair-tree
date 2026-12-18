@@ -479,21 +479,9 @@ func (e *Engine) syncHeldGuests(ctx context.Context, held *store.Locks, checkout
 			}
 		}
 	}
-	if mv != nil {
-		// The commits it brought, recorded before anything relies on
-		// them.
-		recs, warns, err := e.recordNewCommits(ctx, held, co, w, repo, pinned, mv, "", true)
-		res.Warnings = append(res.Warnings, warns...)
-		if err != nil {
-			if isStopped(err) || ctx.Err() != nil {
-				return res, err
-			}
-			res.Warnings = append(res.Warnings, fmt.Sprintf("recording the commits brought into %s: %v", co.Path, err))
-			mv = nil
-		}
-		res.Commits = append(res.Commits, recs...)
-		res.Seq = co.Synced.Seq
-	}
+	// A resolve that would be refused is refused before anything is
+	// recorded (the commits brought included). Brought commits change
+	// no path, so what it checks is the same after them.
 	resolve := opts.Resolve
 	if len(resolve) > 0 {
 		head, err := e.Head(w.ID)
@@ -519,6 +507,21 @@ func (e *Engine) syncHeldGuests(ctx context.Context, held *store.Locks, checkout
 				return res, fmt.Errorf("%s: %w; sync first, look at what it writes there, then resolve", c, ErrConflictNotShown)
 			}
 		}
+	}
+	if mv != nil {
+		// The commits it brought, recorded before anything relies on
+		// them.
+		recs, warns, err := e.recordNewCommits(ctx, held, co, w, repo, pinned, mv, "", true)
+		res.Warnings = append(res.Warnings, warns...)
+		if err != nil {
+			if isStopped(err) || ctx.Err() != nil {
+				return res, err
+			}
+			res.Warnings = append(res.Warnings, fmt.Sprintf("recording the commits brought into %s: %v", co.Path, err))
+			mv = nil
+		}
+		res.Commits = append(res.Commits, recs...)
+		res.Seq = co.Synced.Seq
 	}
 	for round := 0; round < maxRounds; round++ {
 		if err := ctx.Err(); err != nil {

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -720,4 +721,28 @@ func TestCheckoutEditsRecentReflogGap(t *testing.T) {
 	git(t, dir, "checkout", "-q", mine)
 	res := doSync(t, e, dir, SyncOptions{Author: "Bob"})
 	wantSyncEdit(t, editsOf(res)["mine.txt"], "Bob")
+}
+
+// A resolve refused after HEAD moved onto brought commits records
+// nothing: the brought commits wait for the next sync.
+func TestCheckoutEditsRefusedResolve(t *testing.T) {
+	sc := newMoveScene(t)
+	e := sc.e
+	sc.fastForward(t)
+	co := checkoutAt(t, e, sc.dir)
+	before := co.Synced.Seq
+	if _, err := e.Resolve(context.Background(), sc.dir, map[string]string{"f.txt": ResolveDisk}, SyncOptions{}); !errors.Is(err, ErrNotConflicted) {
+		t.Fatalf("resolve: %v", err)
+	}
+	if recs := commitRecords(t, e, sc.wt, sc.c); len(recs) != 0 {
+		t.Fatalf("a refused resolve recorded %+v", recs)
+	}
+	if co := checkoutAt(t, e, sc.dir); co.Synced.Seq != before {
+		t.Fatalf("a refused resolve moved the checkout to %d from %d", co.Synced.Seq, before)
+	}
+	res := doSync(t, e, sc.dir, SyncOptions{Author: "Bob"})
+	wantCheckoutEdit(t, editsOf(res)["f.txt"], sc.c)
+	if recs := commitRecords(t, e, sc.wt, sc.c); len(recs) != 1 || !recs[0].Brought {
+		t.Fatalf("records of %s: %+v", sc.c, recs)
+	}
 }

@@ -1295,7 +1295,9 @@ func (e *Engine) planMoves(sp *split, db *localDB, strict bool, ref *RemoteRefus
 		}
 		f, forked := sp.th[s.Thread]
 		switch {
-		case forked && stayedOnFork[s.Checkout]:
+		case (forked || s.Thread != "" && sp.members[threadKey(s.Thread)]) && stayedOnFork[s.Checkout]:
+			// Its thread forked, or was rewritten in place: either way
+			// its checkout stays on the line the remote's history takes.
 			sp.moves.Sessions = append(sp.moves.Sessions, sessionMove{Agent: s.Agent, ID: s.ID, Thread: s.Thread, Unbind: true})
 		case forked:
 			sp.moves.Sessions = append(sp.moves.Sessions, sessionMove{Agent: s.Agent, ID: s.ID, Thread: s.Thread, To: f})

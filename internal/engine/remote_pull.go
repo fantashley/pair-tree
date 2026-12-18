@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1199,6 +1200,23 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 	plan := &pullPlan{appended: map[string]int{}}
 	j := &pullJournal{Remote: name, Gen: nv.Gen, Digest: nv.Digest, StartRefs: map[string]string{}, Op: store.NewID(store.PrefixOp)}
 	whole := opts.Select.everything()
+	if whole {
+		// The caller found touched reading PairDB without locks: what is
+		// behind the remote in this plan's own read (a log cut since) is
+		// touched too.
+		var more []string
+		for k := range db.behindSet(nv, rec) {
+			if !touched[k] {
+				more = append(more, k)
+			}
+		}
+		if len(more) > 0 {
+			touched = maps.Clone(touched)
+			for _, k := range more {
+				touched[k] = true
+			}
+		}
+	}
 	newRec := rec.clone()
 	newRec.setRead(nv.Gen, nv.Digest, whole)
 	newRec.Op = j.Op
