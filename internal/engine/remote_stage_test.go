@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -15,8 +16,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	"github.com/fantashley/pair-tree/internal/remote"
 	"github.com/fantashley/pair-tree/internal/remote/gcsfake"
 	"github.com/fantashley/pair-tree/internal/store"
 )
@@ -723,5 +726,31 @@ func TestPullStagePutReplacesDamaged(t *testing.T) {
 	j := &pullJournal{Forks: []journalFork{{Key: "w/wt_x", StartSHA: digest}}}
 	if err := e.spool(st, j); !errors.Is(err, errUnstaged) {
 		t.Fatalf("spool of a damaged staged start: %v", err)
+	}
+}
+
+// goneMidBody is a remote whose objects' bodies fail partway through
+// with ErrNotFound, as a resumed read of an object gc deleted does.
+type goneMidBody struct{ remote.Remote }
+
+func (goneMidBody) Get(context.Context, string) (io.ReadCloser, error) {
+	return io.NopCloser(io.MultiReader(strings.NewReader("x\x9c"), iotest.ErrReader(fmt.Errorf("resuming: %w", remote.ErrNotFound)))), nil
+}
+
+// TestPullStageGoneMidBody: an object or blob found gone partway through
+// its body is a stale read (movedOn reads the remote again), not
+// damage.
+func TestPullStageGoneMidBody(t *testing.T) {
+	st := &pullStage{dir: filepath.Join(t.TempDir(), "remote", stagingFolder), counts: map[string]int{}, parsed: map[string]bool{}, blobs: map[string]bool{}, synced: map[string]bool{}}
+	ctx := context.Background()
+	var se *staleError
+	err := st.fetchObject(ctx, goneMidBody{}, "t/x/b/b_1", "t/x/b/b_1", sha([]byte("x")), "a batch")
+	if !errors.As(err, &se) || se.key != "t/x/b/b_1" {
+		t.Errorf("an object gone mid-body: %v", err)
+	}
+	h := strings.Repeat("ab", 32)
+	err = st.fetchBlob(ctx, goneMidBody{}, h, blobKey(h))
+	if !errors.As(err, &se) || se.key != blobKey(h) {
+		t.Errorf("a blob gone mid-body: %v", err)
 	}
 }
