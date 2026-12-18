@@ -539,8 +539,9 @@ func (e *Engine) finishHandover(held *store.Locks, w *Worktree) error {
 	}
 	// Its turn opens on the prompt (the session records nothing in its
 	// new thread before the record is cleared: its hooks finish it
-	// first).
-	if err == nil && exists && s.Thread == h.To {
+	// first), unless its lease was released meanwhile: nothing would
+	// close that turn.
+	if err == nil && exists && s.Thread == h.To && s.Lease != nil {
 		turn, err := e.Turn(h.To)
 		if err != nil {
 			return err

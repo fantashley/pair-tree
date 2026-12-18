@@ -371,3 +371,44 @@ func TestHandoverPendingSync(t *testing.T) {
 	doSync(t, e, h.a, SyncOptions{})
 	h.check(t, false)
 }
+
+// TestHandoverFinishedAfterRelease: a committed handover whose session's
+// lease was released before it was finished (the agent gone, its lease
+// released as stale) opens no turn for it: nothing would ever close it.
+func TestHandoverFinishedAfterRelease(t *testing.T) {
+	h := newHandoverEnv(t)
+	e := h.e
+	ctx := context.Background()
+	crash := errors.New("crash")
+	e.step = func(n string) error {
+		if n == "handover-commit" {
+			return crash
+		}
+		return nil
+	}
+	if err := h.handOver(ctx); !errors.Is(err, crash) {
+		t.Fatalf("handover: %v", err)
+	}
+	e.step = nil
+	s, err := e.Session(handoverAgent, "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Lease = nil
+	if err := e.SaveSession(s); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.FinishOwnerEvents(ctx, h.w.ID); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := e.Session(handoverAgent, "s1"); s.Thread != h.to {
+		t.Errorf("session on %q, want %s", s.Thread, h.to)
+	}
+	turn, err := e.Turn(h.to)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if turn.Open != nil {
+		t.Errorf("turn opened for a released session: %+v", turn.Open)
+	}
+}

@@ -1054,3 +1054,62 @@ func TestAutoReftable(t *testing.T) {
 		t.Fatalf("reftable push: %d generations, gaps %+v", g, st.Gaps)
 	}
 }
+
+// TestAutoInspectNewerRequest: a sync that asks, while the worker looks,
+// for a state the look didn't see keeps its request: the worker looks
+// again.
+func TestAutoInspectNewerRequest(t *testing.T) {
+	a, _, _, _ := autoScene(t)
+	a.configure(AutoOptions{Push: true})
+	a.pushCode("one.txt")
+	looks := 0
+	a.e.step = func(name string) error {
+		if name != "auto-inspect" {
+			return nil
+		}
+		looks++
+		if looks > 1 {
+			return nil
+		}
+		return a.e.updateAutoState(context.Background(), a.project, func(_ *AutoMapping, st *AutoState) (bool, error) {
+			for _, i := range st.Inspect {
+				i.Signature = "newer"
+			}
+			return true, nil
+		})
+	}
+	a.sync()
+	a.e.step = nil
+	if st := a.state(); looks != 2 || len(st.Inspect) != 0 || len(st.Repos) != 1 {
+		t.Fatalf("%d looks; inspect %+v, repos %+v", looks, st.Inspect, st.Repos)
+	}
+}
+
+// TestAutoInspectGoneFolder: a request whose folder is gone, unchanged
+// since the worker read it, is dropped.
+func TestAutoInspectGoneFolder(t *testing.T) {
+	a, _, _, _ := autoScene(t)
+	a.configure(AutoOptions{Push: true})
+	gone := filepath.Join(t.TempDir(), "gone")
+	err := a.e.updateAutoState(context.Background(), a.project, func(_ *AutoMapping, st *AutoState) (bool, error) {
+		common, err := gitCommonDir(a.dir)
+		if err != nil {
+			return false, err
+		}
+		m, err := a.e.AutoMappingOf(a.project)
+		if err != nil {
+			return false, err
+		}
+		st.Inspect = map[string]*AutoInspect{common: {Dir: gone, Signature: "s", Mapping: m.ID, Asked: a.e.now()}}
+		return true, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.run(); err != nil {
+		t.Fatal(err)
+	}
+	if st := a.state(); len(st.Inspect) != 0 {
+		t.Fatalf("request kept: %+v", st.Inspect)
+	}
+}

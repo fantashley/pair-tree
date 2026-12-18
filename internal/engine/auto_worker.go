@@ -587,9 +587,13 @@ func (e *Engine) autoInspect(ctx context.Context, project, common string) error 
 	if ins == nil {
 		return nil
 	}
-	drop := func() error {
+	// drop removes the request; with same, only if it is still the one
+	// read here (a sync in another checkout of the repository may have
+	// replaced it, for a folder this pass didn't look at).
+	drop := func(same bool) error {
 		return e.updateAutoState(ctx, project, func(_ *AutoMapping, st *AutoState) (bool, error) {
-			if st.Inspect[common] == nil {
+			i := st.Inspect[common]
+			if i == nil || same && *i != *ins {
 				return false, nil
 			}
 			delete(st.Inspect, common)
@@ -597,7 +601,7 @@ func (e *Engine) autoInspect(ctx context.Context, project, common string) error 
 		})
 	}
 	if m == nil || e.AutoUsable(m) != "" {
-		return drop()
+		return drop(false)
 	}
 	later := func() error {
 		return e.updateAutoState(ctx, project, func(_ *AutoMapping, st *AutoState) (bool, error) {
@@ -611,10 +615,15 @@ func (e *Engine) autoInspect(ctx context.Context, project, common string) error 
 	o, err := e.observe(ctx, ins.Dir, m)
 	if err != nil {
 		// The folder may be gone: a later dispatch asks again.
-		return drop()
+		return drop(true)
 	}
-	if o == nil || o.common != common {
+	if o == nil {
 		return later()
+	}
+	if o.common != common {
+		// The folder is another repository now: this one's request is
+		// over.
+		return drop(true)
 	}
 	// The observation is made under m (checked again when it is saved);
 	// moves since a cursor taken under m too are m's to act on.
@@ -643,7 +652,13 @@ func (e *Engine) autoInspect(ctx context.Context, project, common string) error 
 			i.Mapping, i.After = m2.ID, now
 			return true, nil
 		}
-		delete(st.Inspect, common)
+		// A request a sync made meanwhile, for a state this look didn't
+		// see, stays: the next pass inspects it, from this cursor.
+		if i.Signature == ins.Signature || i.Signature == o.signature {
+			delete(st.Inspect, common)
+		} else {
+			i.After = now
+		}
 		if st.Repos == nil {
 			st.Repos = map[string]*AutoCursor{}
 		}

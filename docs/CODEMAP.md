@@ -1460,8 +1460,8 @@ DESIGN.md, "New conversations":
   detach (`Event.To`), To's attach (`Event.From`) and first message
   (`appendOnce`; `appendEvents(…, mustExist=false)` before thread.json
   exists), thread.json titled by the prompt, the session moved (thread,
-  epoch, lease kept, `Session.Label`), its turn opened, the record
-  cleared. Steps `handover-commit`, `-detach`, `-attach`, `-prompt`,
+  epoch, lease kept, `Session.Label`), its turn opened (not for a
+  session whose lease was released meanwhile), the record cleared. Steps `handover-commit`, `-detach`, `-attach`, `-prompt`,
   `-thread`, `-session`, `-turn`, `-clear` (`handoverStep`: also
   `Engine.Fail` points of the same names, for hook tests). Abandoned
   guest windows are closed (`checkNoGuestsHeld`); live ones block.
@@ -1923,7 +1923,9 @@ Automatic push and pull (#92), `internal/engine/auto.go`,
   (`reportAuto`).
 * `e.AutoRun(ctx)`: one worker per PairDB (`LockAuto`, nonblocking,
   `ErrLockBusy`); passes over projects until nothing is due, rechecking
-  after releasing. `autoInspect` observes (`observe`: refs, reflogs
+  after releasing. `autoInspect` (which keeps a request a sync renewed
+  meanwhile, and drops one whose folder is another repository now)
+  observes (`observe`: refs, reflogs
   (`gitx.ReadReflogFile`, with old oids; `RefReflog` for reftables,
   whose moves are gaps),
   jj's operation log, bracketed) and `classify`s each ref's new reflog

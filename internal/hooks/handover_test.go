@@ -541,3 +541,38 @@ func TestDisplacedAdviceAfterDelete(t *testing.T) {
 		t.Fatalf("fork at %d: %+v %v", at, f, err)
 	}
 }
+
+// TestHandoverCommittedThenSessionEnd: a session whose prompt committed
+// a handover and stopped ends: SessionEnd finishes the handover, then
+// ends the session in its new thread, leaving no lease and no open turn
+// there.
+func TestHandoverCommittedThenSessionEnd(t *testing.T) {
+	for _, step := range []string{"handover-commit", "handover-thread"} {
+		t.Run(step, func(t *testing.T) {
+			e := newEnv(t)
+			e.start("s1")
+			e.prompt("s1", "first")
+			e.hook(map[string]any{"hook_event_name": SessionEnd, "session_id": "s1", "reason": "other"})
+			e.start("s2")
+			pending := e.session("s2").Handover
+			e.eng.Fail = func(n string) error {
+				if n == step {
+					return errors.New("interrupted")
+				}
+				return nil
+			}
+			e.prompt("s2", "second")
+			e.eng.Fail = nil
+			e.hook(map[string]any{"hook_event_name": SessionEnd, "session_id": "s2", "reason": "other"})
+			if w, _ := e.eng.Worktree(e.wt); w.Handover != nil || w.Owner != pending {
+				t.Fatalf("worktree %+v", w)
+			}
+			if s := e.session("s2"); s.Thread != pending || s.Lease != nil {
+				t.Fatalf("s2 %+v", s)
+			}
+			if tr := e.turn(pending); tr.Open != nil {
+				t.Fatalf("turn left open: %+v", tr.Open)
+			}
+		})
+	}
+}

@@ -2560,7 +2560,9 @@ edits.
   a thread that may not exist yet. Each step is skipped when done: an event or the
   prompt when its batch is in its log, `thread.json` when it exists, the
   session's move when its record no longer names the old thread with
-  this `handover`, the turn when one is open. So the old thread's
+  this `handover`, the turn when one is open, or when the session's
+  lease was released meanwhile (its agent gone: nothing would close a
+  turn opened for it). So the old thread's
   `detach` precedes any message appended to it after the commit, the new
   thread's `attach` and first message precede anything else in it, and a session that
   started in the checkout meanwhile binds to the new thread and finds
@@ -5612,7 +5614,13 @@ below), then repeats until there is nothing to do:
    Git remote filter may differ) and the repository looked at again
    under the current one; one whose cursor is another mapping's (or
    that has none) requests nothing and only becomes the repository's
-   new cursor, a **baseline** under the current mapping.
+   new cursor, a **baseline** under the current mapping. A request a
+   sync made while the worker looked, for a signature the look didn't
+   end on, stays (due at once) when the cursor is saved: the worker
+   looks again from that cursor. A request whose folder is another
+   repository now (another Git common directory), or is gone, is
+   dropped, if it is still the request read: one a sync replaced
+   meanwhile, from another checkout of the repository, stays.
    So a repository seen for the first time, or first seen since the
    mapping was replaced, has its moves before that never acted on, and a
    move noticed under an old mapping never publishes under a new one.
@@ -10428,7 +10436,7 @@ whole run, so hooks, `sync`, `watch` and revert never interleave.
 | `SubagentStop` | Mark the subagent stopped; for a background one, append its report (`last_assistant_message`, else the last assistant text in `agent_transcript_path`) as an `agent` message naming the subagent and its current run's turn, without syncing (its tools synced). |
 | `PermissionDenied` (matcher `*`) | Close this `tool_use_id`'s window without a sync: the tool didn't run. |
 | `Stop` | Close any window still open as abandoned (changes become `unknown`), but a running subagent's; mark stopped the running background subagents the main agent launched that `background_tasks` (when sent) doesn't list; then sync as the person (as the agent while a subagent's window is open), append the reply as an `agent` message with heads taken after that sync, and close the turn. The reply is the hook input's `last_assistant_message`, or the last assistant text in `transcript_path` after the last prompt if that field is missing or empty. Without a reply, it only syncs. |
-| `SessionEnd` | Release the lease, close the session's open turn and forget its running subagents. The session record stays, so a revert can still revoke it. |
+| `SessionEnd` | Finish a committed handover or return of the session's first, then, in the thread the session is bound to after it, release the lease, close the session's open turn and forget its running subagents. The session record stays, so a revert can still revoke it. |
 
 When a background task (a subagent, a shell command, a monitor)
 finishes or reports, Claude Code submits a prompt of its own: a

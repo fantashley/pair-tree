@@ -2782,7 +2782,23 @@ func (h *handler) sessionEnd() error {
 	if err != nil || s == nil || s.Thread == "" || s.Lease == nil || !h.ownsLease(s.Lease) {
 		return err
 	}
-	thread := s.Thread
+	// A committed handover finished below moves the session to its new
+	// thread, with its lease and a turn open there: it ends there, under
+	// that thread's locks.
+	err = errSessionMoved
+	for attempt := 0; attempt < 3 && errors.Is(err, errSessionMoved); attempt++ {
+		if s, err = h.session(); err != nil || s == nil || s.Thread == "" || s.Lease == nil || !h.ownsLease(s.Lease) {
+			return err
+		}
+		err = h.endIn(s.Thread)
+	}
+	return err
+}
+
+// endIn ends the session bound to thread, holding its locks: its lease
+// released, its turn and subagents there forgotten. It returns
+// errSessionMoved if finishing a committed handover moved the session.
+func (h *handler) endIn(thread string) error {
 	return h.withThreadLocks(thread, func(held *store.Locks) error {
 		// A committed handover or return is finished first, so it
 		// doesn't open a turn for the session after it ended.
@@ -2790,6 +2806,9 @@ func (h *handler) sessionEnd() error {
 			return err
 		}
 		s, err := h.session()
+		if err == nil && s != nil && s.Thread != thread && s.Thread != "" {
+			return errSessionMoved
+		}
 		if err != nil || s == nil || s.Thread != thread || s.Lease == nil || !h.ownsLease(s.Lease) {
 			return err
 		}
