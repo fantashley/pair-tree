@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"regexp"
@@ -1198,6 +1199,12 @@ func (h *handler) toolStart() error {
 		return nil
 	}
 	if s == nil || s.Thread == "" {
+		// A session not bound (its start may have met the journal) takes
+		// no lock that would refuse: in a checkout, an unfinished pull or
+		// join still denies its tools, as it does a bound session's.
+		if err := h.journalPendingHere(); err != nil {
+			return err
+		}
 		h.denyIfCheckoutReverting()
 		return nil
 	}
@@ -1429,6 +1436,62 @@ func (h *handler) denyIfCheckoutReverting() {
 			h.deny(reason)
 		}
 	}
+}
+
+// journalPendingHere returns an error wrapping store.ErrPullPending (or
+// store.ErrJoinPending) if the hook runs in a checkout, or names a path
+// in one, while an interrupted pull's (or join's) journal exists, nil
+// otherwise. Seeing a journal, it takes the blob guard alone, as any
+// lock set does: that waits out a pull or join still running (for
+// lockWait) and finishes an automatic one's journal, so only one left
+// for a person to finish denies the tool.
+func (h *handler) journalPendingHere() error {
+	pending, err := h.journalPending()
+	if err != nil || pending == nil || h.checkoutWorktree() == nil && !h.pathsInCheckout() {
+		return err
+	}
+	lctx, cancel := context.WithTimeout(h.ctx, h.lockWait())
+	defer cancel()
+	held, err := h.eng.Store().Lock(lctx)
+	if err == nil {
+		return held.Release()
+	}
+	// The guard not taken in time (or recovery failing) must not let the
+	// tool run: a journal still there denies it.
+	if p, perr := h.journalPending(); perr == nil && p != nil && !errors.Is(err, store.ErrPullPending) && !errors.Is(err, store.ErrJoinPending) {
+		return fmt.Errorf("%w (%v)", p, err)
+	}
+	return err
+}
+
+// journalPending returns store.ErrJoinPending or store.ErrPullPending if
+// that journal exists (a join's first, as taking locks checks), else nil.
+func (h *handler) journalPending() (error, error) {
+	for _, j := range []struct {
+		path string
+		err  error
+	}{{h.eng.Store().JoinPendingPath(), store.ErrJoinPending}, {h.eng.Store().PullPendingPath(), store.ErrPullPending}} {
+		if _, err := os.Lstat(j.path); err == nil {
+			return j.err, nil
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+	}
+	return nil, nil
+}
+
+// pathsInCheckout reports whether a path the event names resolves to a
+// checkout.
+func (h *handler) pathsInCheckout() bool {
+	if len(h.ev.Paths) == 0 {
+		return false
+	}
+	var paths []string
+	for _, p := range h.ev.Paths {
+		paths = append(paths, absPath(h.ev.Cwd, p))
+	}
+	targets, _, err := h.eng.ResolveTargets(paths, h.ev.Cwd)
+	return err == nil && len(targets) > 0
 }
 
 // revertReason says why tools are denied in a checkout of w: its owner

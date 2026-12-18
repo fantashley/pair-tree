@@ -1583,14 +1583,17 @@ DESIGN.md, "Remotes":
   on a cache hit.
 * Pull (`RemotePull`): downloads without locks, plans under the
   exclusive guard (`planPull`: prefixes, `merge3`, local deletes
-  skipped unless a pulled object needs them, `checkPullBusy`), errors
+  skipped unless a pulled object needs them, judged by the owner the
+  pull keeps, `pulledOwner`; `checkPullBusy`, whose turn test,
+  `threadBusy`, the applied delete shares), errors
   as `*RemoteRefusal{Op, Diverged, Conflicts, Busy, Missing, Damaged}`;
   then blobs, the journal `remotes/pull-pending.json`
   (`store.PullPendingPath`), appends, docs, receipt, journal removed
   (steps `remote-pull-blobs`, `-journal`, `-append`, `-docs`,
   `-receipt`, `-clear`). **While the journal exists every guard taker
   fails with `store.ErrPullPending`** (hooks deny tools with the
-  advice); `RemotePull` recovers it first (`recoverPull(ctx, name)`,
+  advice, an unbound session's in a checkout too: `journalPendingHere`, which
+  takes the blob guard alone once it sees a journal); `RemotePull` recovers it first (`recoverPull(ctx, name)`,
   `LockExclusive(ctx, true)`, under the journal's remote's lock; a
   journal whose receipt is saved is dropped, not reapplied). **A manual
   pull finishes only its own remote's journal** (and an automatic

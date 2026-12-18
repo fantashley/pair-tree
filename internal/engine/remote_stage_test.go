@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -658,4 +659,37 @@ func TestRemotePullStagedNamesDurable(t *testing.T) {
 	if !st.synced[filepath.Join(st.dir, stagingBlobs)] {
 		t.Error("staging/ wasn't synced again for blobs/")
 	}
+}
+
+// TestRemotePullIdleTurnFile: a turn.json that holds only what outlives
+// a turn (settled calls, stopped subagents) doesn't make a pull busy;
+// a running subagent or a suspect does.
+func TestRemotePullIdleTurnFile(t *testing.T) {
+	a, b, _ := twoMachines(t)
+	ctx := context.Background()
+	_, thread, coA := a.start(t)
+	a.push(t)
+	b.pull(t)
+	p, _ := b.e.threadPath(thread, TurnFile)
+	busy := []string{
+		`{"subagents":{"a1":{"session":"s","event":1}}}`,
+		`{"suspects":[{"thread":"` + thread + `","session":"s","agent":"claude-code","call":"c","lease":{"id":"l"},"since":"2026-12-10T00:00:00Z"}]}`,
+	}
+	for i, doc := range busy {
+		a.work(t, thread, coA, fmt.Sprintf("busy%d.txt", i), "x\n")
+		a.push(t)
+		if err := os.WriteFile(p, []byte(doc), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var ref *RemoteRefusal
+		if _, err := b.e.RemotePull(ctx, "shared", PullOptions{}); !errors.As(err, &ref) || len(ref.Busy) == 0 {
+			t.Fatalf("pull with %s: %v", doc, err)
+		}
+	}
+	idle := `{"settled":["claude-code/s/c"],"subagents":{"a1":{"session":"s","event":1,"stopped":"2026-12-10T00:00:00Z"}}}`
+	if err := os.WriteFile(p, []byte(idle), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b.pull(t)
+	sameHistory(t, a, b)
 }

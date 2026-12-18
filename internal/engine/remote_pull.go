@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/fantashley/pair-tree/internal/remote"
@@ -1460,6 +1462,37 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 		kind, id, _ := parseObjectKey(k)
 		return kind == objWorktree && mode[k] == modeUpdate && db.worktrees[id] != nil && db.worktrees[id].Tombstone
 	}
+	// pulledOwner is the owner the worktree k has once pulled, given the
+	// remote's document d: the three-way merge's for one updated here
+	// (the remote's where a split decides it; an owner conflict can't be
+	// settled, so a pull meeting one is refused), else the remote's; ""
+	// for a tombstone, which keeps its own.
+	pulledOwner := func(k string, d doc) (string, error) {
+		if keepsLocalOwner(k) {
+			return "", nil
+		}
+		var w Worktree
+		if err := applyPortable(&w, d, worktreeFields); err != nil {
+			return "", fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
+		}
+		_, id, _ := parseObjectKey(k)
+		if mode[k] != modeUpdate || db.worktrees[id] == nil || sp != nil && (sp.forked[k] != "" || sp.follow[k]) {
+			return w.Owner, nil
+		}
+		local, err := db.localDocFor(k, d)
+		if err != nil {
+			return "", err
+		}
+		merged, conflicts, _ := merge3(rec.Agreed[k], local, d)
+		if slices.Contains(conflicts, "owner") {
+			return w.Owner, nil
+		}
+		var mw Worktree
+		if err := applyPortable(&mw, merged, worktreeFields); err != nil {
+			return "", fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
+		}
+		return mw.Owner, nil
+	}
 	for len(queue) > 0 {
 		k := queue[0]
 		queue = queue[1:]
@@ -1554,8 +1587,12 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 				if err := applyPortable(&w, d, worktreeFields); err != nil {
 					return nil, nil, fmt.Errorf("%w: %s: %v", ErrRemoteChanged, k, err)
 				}
-				if w.Owner != "" && !keepsLocalOwner(k) {
-					refer(k, threadKey(w.Owner), 0)
+				owner, err := pulledOwner(k, d)
+				if err != nil {
+					return nil, nil, err
+				}
+				if owner != "" {
+					refer(k, threadKey(owner), 0)
 				}
 				// A fork origin is new to this machine with the
 				// worktree, or when the remote's fields are.
@@ -1795,8 +1832,12 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 			if w.ForkOrigin != nil && (!exists(worktreeKey(w.ForkOrigin.Worktree)) || count(worktreeKey(w.ForkOrigin.Worktree)) < w.ForkOrigin.Seq) {
 				ref.Missing = append(ref.Missing, fmt.Sprintf("%s at %d (the fork origin of %s)", w.ForkOrigin.Worktree, w.ForkOrigin.Seq, id))
 			}
-			if w.Owner != "" && !keepsLocalOwner(k) && !exists(threadKey(w.Owner)) {
-				ref.Missing = append(ref.Missing, fmt.Sprintf("%s (the owner of %s)", w.Owner, id))
+			owner, err := pulledOwner(k, d)
+			if err != nil {
+				return nil, nil, err
+			}
+			if owner != "" && !exists(threadKey(owner)) {
+				ref.Missing = append(ref.Missing, fmt.Sprintf("%s (the owner of %s)", owner, id))
 			}
 			// A worktree here that a join moved keeps its project, whatever
 			// the remote's document still says.
@@ -2027,6 +2068,38 @@ func (db *localDB) updatedObject(k string, d doc) (json.RawMessage, error) {
 
 // checkPullBusy adds to ref what the pull would change under a running
 // tool, a live session or an unfinished operation.
+// threadBusy says what keeps the thread id busy for a pull or an
+// applied delete: an open turn, a tool window, a running subagent, a
+// capture in progress or a tool that may still be writing (turn.json's
+// contents: one holding only settled calls or stopped subagents isn't
+// busy), or an unfinished revert, delete or rename.
+func (e *Engine) threadBusy(id string) ([]string, error) {
+	var out []string
+	t, err := e.Turn(id)
+	if err != nil {
+		return nil, err
+	}
+	running := false
+	for _, sa := range t.Subagents {
+		running = running || sa.Running()
+	}
+	if t.Open != nil || len(t.Windows) > 0 || t.Closing != nil || len(t.Suspects) > 0 || running {
+		out = append(out, "an open turn or tool")
+	}
+	for _, f := range []string{RevertFile, DeleteFile, RenameFile} {
+		p, err := e.threadPath(id, f)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := os.Lstat(p); err == nil {
+			out = append(out, "an unfinished "+strings.TrimSuffix(f, ".json"))
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 func (e *Engine) checkPullBusy(db *localDB, nv *remoteView, j *pullJournal, ref *RemoteRefusal) error {
 	changedWT := map[string]bool{}
 	threads := map[string]bool{}
@@ -2081,18 +2154,12 @@ func (e *Engine) checkPullBusy(db *localDB, nv *remoteView, j *pullJournal, ref 
 		if t == nil {
 			continue
 		}
-		for _, f := range []string{TurnFile, RevertFile, DeleteFile, RenameFile} {
-			p, err := e.threadPath(id, f)
-			if err != nil {
-				return err
-			}
-			if _, err := os.Lstat(p); err == nil {
-				what := "an open turn or tool"
-				if f != TurnFile {
-					what = "an unfinished " + f
-				}
-				ref.Busy = append(ref.Busy, fmt.Sprintf("%s (%s)", id, what))
-			}
+		busy, err := e.threadBusy(id)
+		if err != nil {
+			return err
+		}
+		for _, what := range busy {
+			ref.Busy = append(ref.Busy, fmt.Sprintf("%s (%s)", id, what))
 		}
 		sessions, err := e.ThreadSessions(id)
 		if err != nil {

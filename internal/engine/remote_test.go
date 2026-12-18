@@ -895,3 +895,37 @@ func TestRemoteIntentOnReplacedFolder(t *testing.T) {
 		sameHistory(t, a, b)
 	})
 }
+
+// TestRemotePullOwnerMerged: a worktree detached here from a thread
+// deleted here keeps no owner when another machine's edits to it are
+// pulled, and the deleted thread stays deleted: the remote document
+// still naming it as owner isn't what the pull keeps.
+func TestRemotePullOwnerMerged(t *testing.T) {
+	a, b, _ := twoMachines(t)
+	ctx := context.Background()
+	wt, thread, coA := a.start(t)
+	a.push(t)
+	b.pull(t)
+	if _, _, err := b.e.Detach(ctx, wt, thread); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.e.DeleteThread(ctx, thread, true); err != nil {
+		t.Fatal(err)
+	}
+	a.work(t, thread, coA, "x.txt", "x\n")
+	a.push(t)
+	b.pull(t)
+	if _, err := b.e.Thread(thread); !errors.Is(err, ErrNotFound) {
+		t.Errorf("the thread deleted here came back: %v", err)
+	}
+	w, err := b.e.Worktree(wt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.Owner != "" {
+		t.Errorf("owner %q", w.Owner)
+	}
+	if h, err := b.e.Head(wt); err != nil || h.Manifest["x.txt"].Type == "" {
+		t.Errorf("the edit wasn't pulled: %v", err)
+	}
+}

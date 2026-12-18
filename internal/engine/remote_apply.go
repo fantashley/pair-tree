@@ -641,20 +641,12 @@ func (e *Engine) checkApplyBusy(units []*DeleteUnit, threads []Thread, wts []Wor
 			}
 		}
 		if t := u.Thread; t != "" {
-			for _, f := range []string{TurnFile, RevertFile, DeleteFile, RenameFile} {
-				p, err := e.threadPath(t, f)
-				if err != nil {
-					return err
-				}
-				if _, err := os.Lstat(p); err == nil {
-					what := "an open turn or tool"
-					if f != TurnFile {
-						what = "an unfinished " + strings.TrimSuffix(f, ".json")
-					}
-					u.keep("%s has %s", threadKey(t), what)
-				} else if !errors.Is(err, fs.ErrNotExist) {
-					return err
-				}
+			busy, err := e.threadBusy(t)
+			if err != nil {
+				return err
+			}
+			for _, what := range busy {
+				u.keep("%s has %s", threadKey(t), what)
 			}
 			sessions, err := e.ThreadSessions(t)
 			if err != nil {

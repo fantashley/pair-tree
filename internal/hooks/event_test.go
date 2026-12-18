@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fantashley/pair-tree/internal/engine"
 	"github.com/fantashley/pair-tree/internal/proc"
+	"github.com/fantashley/pair-tree/internal/store"
 )
 
 var update = flag.Bool("update", false, "rewrite the golden files in testdata/golden")
@@ -37,7 +39,7 @@ func (e *env) event(fields map[string]any) (Result, string) {
 	var out, errb bytes.Buffer
 	agent := e.agent
 	if code := RunEvent(context.Background(), e.eng, bytes.NewReader(data), &out, &errb, Options{
-		FindAgent: func() *proc.Process { return agent },
+		FindAgent: func() *proc.Process { return agent }, LockWait: e.lockWait,
 	}); code != 0 {
 		e.t.Fatalf("event %v exited %d", fields, code)
 	}
@@ -870,6 +872,27 @@ func TestEventPullPending(t *testing.T) {
 	if !strings.Contains(res.Warning, "pair-tree remote pull") || res.Deny != "" {
 		t.Fatalf("turn.end: %+v", res)
 	}
+	// A session whose start met the journal isn't bound: its tools in
+	// the checkout are denied too.
+	res, _ = e.event(map[string]any{"event": EventSessionStart, "session": "s2", "source": "startup"})
+	if res.Deny != "" {
+		t.Fatalf("session.start: %+v", res)
+	}
+	res, _ = e.event(map[string]any{"event": EventToolStart, "session": "s2", "call": "c3", "tool": "edit"})
+	if !strings.Contains(res.Deny, "pair-tree remote pull") {
+		t.Fatalf("an unbound session's tool.start: %+v", res)
+	}
+	// Outside any checkout, naming a file in one: denied too.
+	outside := t.TempDir()
+	res, _ = e.event(map[string]any{"event": EventToolStart, "session": "s2", "call": "c4", "tool": "write",
+		"cwd": outside, "paths": []string{e.repo.Path("new.txt")}, "scoped": true})
+	if !strings.Contains(res.Deny, "pair-tree remote pull") {
+		t.Fatalf("a tool.start naming a checkout's path: %+v", res)
+	}
+	res, _ = e.event(map[string]any{"event": EventToolStart, "session": "s2", "call": "c5", "tool": "bash", "cwd": outside})
+	if res.Deny != "" {
+		t.Fatalf("a tool.start outside any checkout: %+v", res)
+	}
 	os.Remove(e.eng.Store().PullPendingPath())
 	e.mustEvent(map[string]any{"event": EventToolStart, "session": "s1", "call": "c2", "tool": "edit"})
 }
@@ -915,5 +938,69 @@ func TestValidateRunningSubagents(t *testing.T) {
 		if err := ev.Validate(); (err == nil) != c.ok {
 			t.Errorf("%s %v: %v", c.event, c.ids, err)
 		}
+	}
+}
+
+// TestEventPullRunning: an unbound session's tool in a checkout, while a
+// pull runs (holding the blob guard exclusive, its journal written),
+// waits for it instead of being denied.
+func TestEventPullRunning(t *testing.T) {
+	e := newEnv(t)
+	other, err := store.Open(e.eng.Store().Root())
+	if err != nil {
+		t.Fatal(err)
+	}
+	held, err := other.LockExclusive(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(other.PullPendingPath(), []byte(`{"remote":"shared"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(300 * time.Millisecond)
+		os.Remove(other.PullPendingPath())
+		held.Release()
+	}()
+	res, _ := e.event(map[string]any{"event": EventToolStart, "session": "s2", "call": "c1", "tool": "edit"})
+	<-done
+	if res.Deny != "" {
+		t.Fatalf("a tool.start while a pull runs: %+v", res)
+	}
+}
+
+// TestEventJournalGuardTimeout: an unbound session's tool in a checkout,
+// while the blob guard stays held past the hook's wait with a journal
+// on disk, is denied: never let through on the timeout.
+func TestEventJournalGuardTimeout(t *testing.T) {
+	for _, c := range []struct {
+		name, want string
+		path       func(*store.Store) string
+	}{
+		{"pull", "pair-tree remote pull", (*store.Store).PullPendingPath},
+		{"join", "pair-tree project join", (*store.Store).JoinPendingPath},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e := newEnv(t)
+			e.lockWait = 200 * time.Millisecond
+			other, err := store.Open(e.eng.Store().Root())
+			if err != nil {
+				t.Fatal(err)
+			}
+			held, err := other.LockExclusive(context.Background(), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer held.Release()
+			if err := os.WriteFile(c.path(other), []byte(`{}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			res, _ := e.event(map[string]any{"event": EventToolStart, "session": "s2", "call": "c1", "tool": "edit"})
+			if !strings.Contains(res.Deny, c.want) {
+				t.Fatalf("a tool.start while the guard stays held: %+v", res)
+			}
+		})
 	}
 }

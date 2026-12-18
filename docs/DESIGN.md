@@ -4646,8 +4646,10 @@ selections](#pull-selections) choose), as one transaction:
      here stays as it is (see Deleting on a remote).
    * **Busy.** Pull refuses when a thread it affects (one whose log or
      fields change, or the current or new owner of a worktree whose log or
-     fields change) has an open turn, tool windows, running subagents or a
-     capture in progress (`turn.json`), a session holding a live lease, or
+     fields change) has an open turn, tool windows, running subagents, a
+     tool that may still be writing (a suspect) or a capture in progress
+     (what `turn.json` holds: one holding only settled calls or stopped
+     subagents isn't busy), a session holding a live lease, or
      an unfinished revert, delete or rename; when any session's tool window
      or joined guest checkout names a checkout of a worktree it changes;
      and when such a worktree has a pending owner event, a reservation, or
@@ -4690,7 +4692,12 @@ selections](#pull-selections) choose), as one transaction:
 **An interrupted pull** leaves the journal. While it exists, every command
 that takes PairDB's locks or the blob guard (every lock set, hook, sync,
 watch, gc, blame, diff, push) refuses with "an interrupted remote pull: run
-`pair-tree remote pull`" (hooks deny the tool and say so); an automatic
+`pair-tree remote pull`" (hooks deny the tool and say so, also for a
+session not bound, which takes no other lock, when the tool starts in
+a checkout or names a path in one: seeing a journal, it takes the blob
+guard alone, so it waits for a pull still running and finishes an
+automatic one's journal, as any lock set does, and a journal still
+there when the wait runs out denies the tool too); an automatic
 pull's journal is finished instead by whatever meets it while taking
 its locks holding no other ([Automatic push and
 pull](#automatic-push-and-pull)). The next `remote
