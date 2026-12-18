@@ -1,8 +1,12 @@
 package jjx
 
 import (
+	"context"
 	"reflect"
+	"strings"
 	"testing"
+
+	"github.com/fantashley/pair-tree/internal/gittest"
 )
 
 func TestParseVersion(t *testing.T) {
@@ -54,5 +58,37 @@ func TestWarnings(t *testing.T) {
 	}
 	if got := Warnings(stderr); !reflect.DeepEqual(got, want) {
 		t.Errorf("%q", got)
+	}
+}
+
+// TestCommitOriginsWithoutOperation: a commit rewritten from one that
+// existed before jj was set up has a predecessor no operation made: it
+// is left out, and the rewritten commit's origin is still read.
+func TestCommitOriginsWithoutOperation(t *testing.T) {
+	gittest.Setup(t)
+	gittest.RequireJJ(t)
+	r := gittest.Init(t)
+	r.Write("a.txt", "a\n", 0o644)
+	old := r.Commit("a")
+	gittest.JJ(t, r.Dir, "git", "init", "--colocate")
+	gittest.JJ(t, r.Dir, "describe", "-r", "@-", "-m", "a2")
+	j, err := Find(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	origins, err := j.CommitOrigins(context.Background(), r.Dir, "@-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := origins[old]; ok {
+		t.Errorf("the commit from before jj has an origin: %+v", origins)
+	}
+	if len(origins) != 1 {
+		t.Fatalf("origins %+v", origins)
+	}
+	for _, o := range origins {
+		if !strings.HasPrefix(o.Description, "describe commit ") {
+			t.Errorf("origin %+v", o)
+		}
 	}
 }

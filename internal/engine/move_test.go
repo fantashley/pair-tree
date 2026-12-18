@@ -5,9 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/fantashley/pair-tree/internal/gittest"
 	"github.com/fantashley/pair-tree/internal/gitx"
@@ -647,4 +650,74 @@ func TestCheckoutEditsBroughtNotRewriteSource(t *testing.T) {
 	if _, ok := rf.held[sc.c]; !ok {
 		t.Errorf("recorded %s isn't a rewrite candidate", sc.c)
 	}
+}
+
+// A gap among old reflog entries (gc expires unreachable ones without
+// rewriting the rest), however old its entries say they are, leaves the
+// move unproved: reflog times can be set, so none bounds what the gap
+// hides. The fast-forward's files are ordinary sync edits.
+func TestCheckoutEditsOldReflogGap(t *testing.T) {
+	sc := newMoveScene(t)
+	e := sc.e
+	logs := git(t, sc.dir, "rev-parse", "--git-path", "logs/HEAD")
+	if !filepath.IsAbs(logs) {
+		logs = filepath.Join(sc.dir, logs)
+	}
+	data, err := os.ReadFile(logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An old entry whose new commit isn't the next entry's old one, as
+	// an expiry leaves it, ahead of the rest. The entries before the
+	// last look's (whose hash is the anchor) are 40 days older, behind
+	// gc's default cutoff, as a gap gc leaves is.
+	zero, other := strings.Repeat("0", 40), strings.Repeat("1", 40)
+	out := zero + " " + other + " Old <old@example.com> 1000000000 +0000\tcommit (initial): long ago\n"
+	lines := strings.SplitAfter(strings.TrimSuffix(string(data), "\n"), "\n")
+	stamp := regexp.MustCompile(`> (\d+) `)
+	for i, l := range lines {
+		if i < len(lines)-1 {
+			l = stamp.ReplaceAllStringFunc(l, func(m string) string {
+				n, _ := strconv.ParseInt(stamp.FindStringSubmatch(m)[1], 10, 64)
+				return fmt.Sprintf("> %d ", n-40*24*3600)
+			})
+		}
+		out += l
+	}
+	if err := os.WriteFile(logs, []byte(out+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sc.fastForward(t)
+	res := doSync(t, e, sc.dir, SyncOptions{Author: "Bob"})
+	eds := editsOf(res)
+	wantSyncEdit(t, eds["f.txt"], "Bob")
+	wantSyncEdit(t, eds["new.txt"], "Bob")
+}
+
+// A gap may hide a local commit's entry: a commit made here, dated ahead
+// (so the committer check doesn't catch it), whose entry was deleted by
+// hand, isn't taken as brought.
+func TestCheckoutEditsRecentReflogGap(t *testing.T) {
+	e := newEngine(t)
+	r := gittest.Init(t)
+	r.Write("f.txt", "one\n", 0o644)
+	base := r.Commit("first")
+	_, _, dir := threadWith(t, e, r.Dir)
+	git(t, dir, "checkout", "-q", "-b", "topic")
+	write(t, dir, "mine.txt", "mine\n", 0o644)
+	git(t, dir, "add", "mine.txt")
+	old := os.Getenv("GIT_COMMITTER_DATE")
+	os.Setenv("GIT_COMMITTER_DATE", time.Now().Add(time.Hour).Format(time.RFC3339))
+	git(t, dir, "commit", "-qm", "mine")
+	os.Setenv("GIT_COMMITTER_DATE", old)
+	mine := git(t, dir, "rev-parse", "HEAD")
+	git(t, dir, "checkout", "-q", "--detach", base)
+	git(t, dir, "reflog", "delete", "HEAD@{1}")
+	if log := git(t, dir, "reflog", "--format=%gs"); strings.Contains(log, "commit: mine") {
+		t.Fatalf("not deleted:\n%s", log)
+	}
+	doSync(t, e, dir, SyncOptions{Author: "Bob"})
+	git(t, dir, "checkout", "-q", mine)
+	res := doSync(t, e, dir, SyncOptions{Author: "Bob"})
+	wantSyncEdit(t, editsOf(res)["mine.txt"], "Bob")
 }

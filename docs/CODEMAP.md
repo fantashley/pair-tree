@@ -1681,14 +1681,15 @@ Checked-out commits (#76), `internal/engine/move.go`; DESIGN.md,
   entry when `commit` was saved: `headLogAnchor`), allowing only commit
   entries and moves (`reflogKind`: checkout, `isFastForward`; a reset
   proves nothing), and marks local any range commit some non-move
-  entry created (the whole last MiB read, one chain, which must reach
-  HEAD's creation or predate the range; the anchor and the range
+  entry created (the whole last MiB read, one chain with no gap, which
+  must reach HEAD's creation or predate the range; the anchor and the range
   must be newer than gc's cutoff, `gitx.ReflogExpiry`) or that this repository's
   committer (`gitx.CommitterEmail`, `CommitMeta.Committer`) made no
   later than the `head_log` entry (expiry leaves no gap); local range
   commits count with their first-parent change (amends). jj (`isJJCheckout`): `jjLocal` reads
   each range commit's creating operation (`jjx.CommitOrigins`, jj's
-  evolog; `jjWorkspaceName`, `sameWorkspace`): another workspace's or a
+  evolog, skipping predecessors no operation made: from before `jj git
+  init` or a clone; `jjWorkspaceName`, `sameWorkspace`): another workspace's or a
   fetch's is brought, this workspace's local, an import or unknown
   unproved (`maxMoveCommits` 200). Paths a local commit touched are left
   out of `headMove.paths`.

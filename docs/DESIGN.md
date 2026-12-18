@@ -1354,7 +1354,12 @@ ordinary, and so is every path of a move that isn't proved:
   read must be one chain (each entry's old value the next older entry's
   new one) whose oldest entry created `HEAD` or is older than every
   commit of the range (committer time), else a local one may be out of
-  reach and the move isn't proved. Expiring entries can drop a local
+  reach and the move isn't proved. A gap anywhere in it (`git gc`
+  expires old unreachable entries without rewriting the rest) leaves the
+  move unproved too, however old: a reflog entry's time is whatever
+  `GIT_COMMITTER_DATE` said, so no time bounds what a gap hides. Such a
+  checkout's moves fall back to ordinary sync edits until the gap is
+  past the last MiB read. Expiring entries can drop a local
   commit's entry without breaking the chain. `git gc` expires none newer
   than its cutoff (the latest of `gc.reflogExpire` and
   `gc.reflogExpireUnreachable`, by default 90 and 30 days ago, and

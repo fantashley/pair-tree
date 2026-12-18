@@ -367,7 +367,7 @@ type CommitOrigin struct {
 // working copy.
 func (j *JJ) CommitOrigins(ctx context.Context, dir, revset string) (map[string]CommitOrigin, error) {
 	out, err := j.run(ctx, dir, "--ignore-working-copy", "evolog", "--no-graph", "-r", revset, "-T",
-		`commit.commit_id() ++ "\t" ++ json(operation.workspace_name()) ++ "\t" ++ json(operation.description()) ++ "\n"`)
+		`if(operation, commit.commit_id() ++ "\t" ++ json(operation.workspace_name()) ++ "\t" ++ json(operation.description()) ++ "\n")`)
 	if err != nil {
 		return nil, err
 	}
