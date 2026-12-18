@@ -736,6 +736,36 @@ func (e *Engine) checkApplyBusy(units []*DeleteUnit, threads []Thread, wts []Wor
 			}
 		}
 	}
+	// Live sessions that joined a member worktree's checkout as a guest
+	// (a member thread's own live sessions keep its unit above).
+	sessions, err := e.Sessions()
+	if err != nil {
+		return err
+	}
+	for i := range sessions {
+		s := &sessions[i]
+		joined := s.JoinedGuests()
+		if len(joined) == 0 {
+			continue
+		}
+		// A revoked or unbound session's joins hold nothing.
+		th, err := e.sessionThread(s)
+		if err != nil {
+			return err
+		}
+		st, err := e.LeaseState(s, th)
+		if err != nil {
+			return err
+		}
+		if st != LeaseLive {
+			continue
+		}
+		for _, g := range joined {
+			if u := member[worktreeKey(g.Worktree)]; u != nil {
+				u.keep("session %s joined %s", s.ID, worktreeKey(g.Worktree))
+			}
+		}
+	}
 	return nil
 }
 

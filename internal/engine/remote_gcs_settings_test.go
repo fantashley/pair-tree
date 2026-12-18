@@ -330,7 +330,9 @@ func TestRemoteGCSSettingsLost(t *testing.T) {
 	if _, err := a.e.RemoteMaintain(ctx, "shared", MaintainOptions{Off: true}); err != nil {
 		t.Fatalf("maintenance turned off: %v", err)
 	}
-	if c, _ := a.e.Remote("shared"); a.e.MaintainUsable(&RemoteMaintenance{Remote: "shared", RemoteConfig: c.ConfigID, RemoteKind: autoKind(c), RemoteLocation: c.Location()}) == "" {
+	// (With a configuration ID that matches, so only the loss refuses.)
+	if c, _ := a.e.Remote("shared"); !strings.Contains(maintainUsable(&RemoteConfig{Name: c.Name, Kind: c.Kind, Bucket: c.Bucket, Prefix: c.Prefix, ConfigID: "rc_1", lost: true},
+		&RemoteMaintenance{Remote: "shared", RemoteConfig: "rc_1", RemoteKind: autoKind(c), RemoteLocation: c.Location()}), "were lost") {
 		t.Fatal("maintenance of the lost remote is usable")
 	}
 	// A partial change leaves it lost.

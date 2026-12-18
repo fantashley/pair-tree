@@ -466,6 +466,42 @@ func TestRemoteApplyAdoptIntent(t *testing.T) {
 	wantUnits(t, "applies", res.Applied, worktreeKey(w))
 }
 
+// TestRemoteApplyGuestJoin: a live session of another thread that
+// joined a deleted worktree's checkout as a guest keeps it; once its
+// lease is gone, the delete applies.
+func TestRemoteApplyGuestJoin(t *testing.T) {
+	a, b, dir := twoMachines(t)
+	d := newDeleteScene(t, a, b, dir)
+	c := create(t, a.e, CreateOptions{Repo: a.repo})
+	w := c.Worktree.ID
+	a.push(t)
+	b.pull(t)
+	a.remoteDelete(t, RemoteDeleteOptions{Worktrees: []string{w}})
+	now := b.e.now()
+	sess := &Session{ID: "s1", Agent: "codex", Thread: d.t2, Bound: now, Started: now,
+		Lease:  &Lease{ID: "l1", Seen: now},
+		Guests: []GuestJoin{{Checkout: "co_x", Worktree: w, Lease: "l1", Joined: now}}}
+	if err := b.e.SaveSession(sess); err != nil {
+		t.Fatal(err)
+	}
+	res := b.applyDeletes(t, false)
+	if why := keptWhy(t, res, worktreeKey(w)); !strings.Contains(why, "session s1 joined") {
+		t.Fatalf("why: %s", why)
+	}
+	// A revert revoking the session (its thread's epoch past the
+	// session's) frees it, though its lease is still live.
+	th, err := b.e.Thread(d.t2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	th.Epoch = sess.Epoch + 1
+	if err := b.e.saveThread(th); err != nil {
+		t.Fatal(err)
+	}
+	res = b.applyDeletes(t, false)
+	wantUnits(t, "applies", res.Applied, worktreeKey(w))
+}
+
 // TestRemoteApplyGoneNeeder: history of a worktree no longer here
 // keeps nothing.
 func TestRemoteApplyGoneNeeder(t *testing.T) {
