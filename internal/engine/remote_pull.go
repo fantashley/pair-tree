@@ -537,18 +537,7 @@ func (e *Engine) pullFrom(ctx context.Context, name string, c *RemoteConfig, r r
 		if err != nil {
 			return nil, err
 		}
-		if len(c.Projects) > 0 && !all {
-			// A selection's projects count within the list.
-			list := map[string]bool{}
-			for _, p := range c.Projects {
-				list[p], list[db.projectOf(p)] = true, true
-			}
-			for p := range set {
-				if !list[p] && !list[db.projectOf(p)] {
-					delete(set, p)
-				}
-			}
-		}
+		withinList(db, c, set, all)
 		js, err := e.relevantJoins(db, nv, set, all)
 		if err != nil {
 			return nil, err
@@ -2257,4 +2246,22 @@ func asTombstone(raw json.RawMessage) (json.RawMessage, error) {
 	}
 	w.Tombstone, w.Owner = true, ""
 	return json.Marshal(&w)
+}
+
+// withinList keeps, on a remote restricted to some projects, only the
+// projects of set its list allows (a selection's projects count within
+// the list); all, or an unrestricted remote, keeps set as it is.
+func withinList(db *localDB, c *RemoteConfig, set map[string]bool, all bool) {
+	if len(c.Projects) == 0 || all {
+		return
+	}
+	list := map[string]bool{}
+	for _, p := range c.Projects {
+		list[p], list[db.projectOf(p)] = true, true
+	}
+	for p := range set {
+		if !list[p] && !list[db.projectOf(p)] {
+			delete(set, p)
+		}
+	}
 }

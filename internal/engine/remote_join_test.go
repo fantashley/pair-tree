@@ -669,6 +669,20 @@ func TestRemoteJoinIrrelevant(t *testing.T) {
 			t.Fatalf("push %+v: %v", sel, err)
 		}
 	}
+	// Restricted to the other project here, a push of the survivor is
+	// out of scope, not refused for a join a pull of the list wouldn't
+	// apply.
+	if _, err := b.e.RemoteProjects(ctx, "shared", RemoteProjectsOptions{Projects: []string{qp}}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := b.e.RemotePush(ctx, "shared", PushOptions{Select: PushSelection{Projects: []string{sa.canon}}})
+	var ref *RemoteRefusal
+	if errors.Is(err, ErrJoinUnapplied) || !errors.As(err, &ref) || !slices.ContainsFunc(ref.OutOfScope, func(s string) bool { return strings.Contains(s, sa.canon) }) {
+		t.Fatalf("push of the survivor to the restricted remote: %v", err)
+	}
+	if _, err := b.e.RemoteProjects(ctx, "shared", RemoteProjectsOptions{Unrestricted: true}); err != nil {
+		t.Fatal(err)
+	}
 	// Naming a worktree of the dropped project applies it.
 	res = b.pullSel(t, PushSelection{Worktrees: []string{sa.wOld}})
 	if len(res.Joined) != 1 || len(res.JoinsLeft) != 0 {

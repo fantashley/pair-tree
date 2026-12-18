@@ -330,6 +330,11 @@ func (e *Engine) movedOn(ctx context.Context, name string, r remote.Remote, rec 
 	if _, lerr := fetchGens(ctx, r, v); lerr != nil {
 		return false
 	}
+	if _, ok := v.forgotten(se.key); ok {
+		// A compaction forgot the key's retirements (its object deleted,
+		// or its project joined): loc says the key again, but it moved.
+		return true
+	}
 	return v.loc(se.key) != se.loc
 }
 

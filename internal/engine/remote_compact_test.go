@@ -778,6 +778,18 @@ func TestRemoteCompactForgets(t *testing.T) {
 		t.Fatalf("finishing: %+v", res)
 	}
 
+	// A reader that found a payload of the deleted thread gone, once
+	// its retirements are forgotten, reads the remote again: the key
+	// moved, though the view names it at the key again.
+	rec, err := a.e.readReceipt("shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gonek := batchKey(threadKey(d.t1), "b_gone0000gone")
+	if !a.e.movedOn(ctx, "shared", r, rec, &staleError{key: gonek, loc: gonek, err: remote.ErrNotFound}) {
+		t.Error("a forgotten key's reader doesn't read again")
+	}
+
 	// An upload arriving late under a forgotten key is dead, retired at
 	// the time the compaction kept: a longer grace keeps it, and no
 	// generation retires it again.

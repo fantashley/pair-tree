@@ -180,6 +180,10 @@ func (e *Engine) remotePush(ctx context.Context, name string, opts PushOptions) 
 		if err != nil {
 			return err
 		}
+		// On a restricted remote, only the projects its list allows:
+		// the push refuses the others as out of scope, which a pull
+		// wouldn't settle.
+		withinList(db, c, set, all)
 		js, err := e.relevantJoins(db, view, set, all)
 		if err != nil {
 			return err
