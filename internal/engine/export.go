@@ -287,17 +287,8 @@ func unlinkDir(root *os.Root, name string) {
 // with symbolic links resolved), that is inside PairDB, a checkout or
 // a Git or jj repository.
 func (e *Engine) exportPlace(ctx context.Context, parent, dir string) error {
-	kind, where, err := e.placeIn(ctx, parent)
-	if err != nil {
+	if err := e.exportAround(ctx, parent, dir); err != nil {
 		return err
-	}
-	switch kind {
-	case placePairDB:
-		return fmt.Errorf("%w: %s is inside PairDB (%s)", ErrExportDir, dir, where)
-	case placeCheckout:
-		return fmt.Errorf("%w: %s is inside the checkout %s, whose next sync would record the files as changes", ErrExportDir, dir, where)
-	case placeJJ, placeGit:
-		return fmt.Errorf("%w: %s is inside the %s %s, which a command run there would find", ErrExportDir, dir, kind, where)
 	}
 	// A checkout whose folder is gone (deleted, not unmounted) is still
 	// recorded there: an export at or above its path would be taken for
@@ -312,6 +303,26 @@ func (e *Engine) exportPlace(ctx context.Context, parent, dir string) error {
 				return fmt.Errorf("%w: %s is where the checkout %s of worktree %s is recorded (its folder is gone: unmount it first)", ErrExportDir, dir, c.ID, w.ID)
 			}
 		}
+	}
+	return nil
+}
+
+// exportAround is exportPlace's check of what parent is inside, for a
+// folder that is already there and kept, so checkouts recorded below it
+// are its own business: the temporary folder a model's command gets a
+// new folder in.
+func (e *Engine) exportAround(ctx context.Context, parent, dir string) error {
+	kind, where, err := e.placeIn(ctx, parent)
+	if err != nil {
+		return err
+	}
+	switch kind {
+	case placePairDB:
+		return fmt.Errorf("%w: %s is inside PairDB (%s)", ErrExportDir, dir, where)
+	case placeCheckout:
+		return fmt.Errorf("%w: %s is inside the checkout %s, whose next sync would record the files as changes", ErrExportDir, dir, where)
+	case placeJJ, placeGit:
+		return fmt.Errorf("%w: %s is inside the %s %s, which a command run there would find", ErrExportDir, dir, kind, where)
 	}
 	return nil
 }

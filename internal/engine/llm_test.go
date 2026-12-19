@@ -526,6 +526,40 @@ i=0; while [ $i -lt 400 ]; do printf '%0300d' 0 | tr 0 a; printf 'é' >&2; print
 	if made, _ := filepath.Glob(filepath.Join(r.Dir, "pair-tree-llm-*")); len(made) != 0 {
 		t.Errorf("made in the repository: %v", made)
 	}
+	// So is a relative one that leads there: "." in a jj repository's
+	// subfolder is checked where it is, not from "." upward.
+	jj := t.TempDir()
+	sub := filepath.Join(jj, "sub")
+	for _, d := range []string{filepath.Join(jj, ".jj", "repo"), sub} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(sub)
+	t.Setenv("TMPDIR", ".")
+	if _, err = e.AskLLM(ctx, &LLMProvider{Name: "m", Argv: []string{exe}}, req, 0); err == nil || !strings.Contains(err.Error(), "TMPDIR") {
+		t.Fatalf("a relative temporary folder in a jj repository: %v", err)
+	}
+	if made, _ := filepath.Glob(filepath.Join(sub, "pair-tree-llm-*")); len(made) != 0 {
+		t.Errorf("made in the repository's subfolder: %v", made)
+	}
+	// ".." after a link is taken from where the link leads: link/..
+	// beside a link to the repository's subfolder is the repository,
+	// relative or not.
+	scratch := t.TempDir()
+	if err := os.Symlink(sub, filepath.Join(scratch, "link")); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(scratch)
+	for _, tmp := range []string{"link/..", filepath.Join(scratch, "link") + "/.."} {
+		t.Setenv("TMPDIR", tmp)
+		if _, err = e.AskLLM(ctx, &LLMProvider{Name: "m", Argv: []string{exe}}, req, 0); err == nil || !strings.Contains(err.Error(), "TMPDIR") {
+			t.Fatalf("%s, the jj repository: %v", tmp, err)
+		}
+	}
+	if made, _ := filepath.Glob(filepath.Join(scratch, "pair-tree-llm-*")); len(made) != 0 {
+		t.Errorf("made beside the link: %v", made)
+	}
 }
 
 // TestAskLLMRequest: a question's request holds excerpts of the

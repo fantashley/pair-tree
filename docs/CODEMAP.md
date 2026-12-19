@@ -3284,9 +3284,12 @@ Summaries and answers by a language model (#15),
   never recorded text. It reads only.
 * `e.AskLLM(ctx, provider, request, timeout)` → `*LLMAnswer{Text,
   Truncated, Stderr, StderrTruncated, Unknown}`: runs argv directly in
-  a new temporary folder that `exportPlace` accepts (checked on
-  `os.TempDir()` before the folder is made, then on it; outside PairDB,
-  checkouts and repositories), `req.Bytes` on stdin, `gitx.Env()`
+  a new temporary folder that `exportPlace` accepts (`os.TempDir()`,
+  resolved by `resolveDir`, which puts a relative path after the
+  working folder uncleaned so `..` after a link follows the link, is checked with `exportAround` before the folder is
+  made, since checkouts recorded below it are no concern; then the
+  folder itself with `exportPlace`; outside PairDB, checkouts and
+  repositories), `req.Bytes` on stdin, `gitx.Env()`
   plus `PWD` as its environment, output through `capped` writers
   (`LLMAnswerBytes`, `LLMStderrBytes`; never blocks the command), **in
   a process group of its own that is killed on cancellation, at the

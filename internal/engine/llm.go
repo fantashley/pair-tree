@@ -597,6 +597,21 @@ func (c *capped) text() string {
 
 var citationRE = regexp.MustCompile(`thread_[0-9a-z]+#[0-9]+`)
 
+// resolveDir is where the folder path leads, symbolic links resolved,
+// as an absolute path. A relative path is put after the working folder
+// uncleaned: ".." after a link is taken from where the link leads, as
+// the system would, not by dropping the name before it.
+func resolveDir(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		path = wd + string(filepath.Separator) + path
+	}
+	return filepath.EvalSymlinks(path)
+}
+
 // AskLLM runs the provider's command with the request on its standard
 // input and returns what it printed. The command runs directly (no
 // shell) in a new empty folder outside every repository, for at most
@@ -619,11 +634,11 @@ func (e *Engine) AskLLM(ctx context.Context, p *LLMProvider, req *LLMRequest, ti
 	}
 	// Where the folder is made is checked first, so nothing is made in
 	// a place the command may not run.
-	tmp, err := filepath.EvalSymlinks(os.TempDir())
+	tmp, err := resolveDir(os.TempDir())
 	if err != nil {
 		return nil, fmt.Errorf("the temporary folder for the provider's command: %w", err)
 	}
-	if err := e.exportPlace(ctx, tmp, tmp); err != nil {
+	if err := e.exportAround(ctx, tmp, tmp); err != nil {
 		return nil, fmt.Errorf("the temporary folder for the provider's command (set $TMPDIR elsewhere): %w", err)
 	}
 	dir, err := os.MkdirTemp(tmp, "pair-tree-llm-")
