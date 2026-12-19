@@ -522,6 +522,10 @@ i=0; while [ $i -lt 400 ]; do printf '%0300d' 0 | tr 0 a; printf 'é' >&2; print
 	if _, err = e.AskLLM(ctx, &LLMProvider{Name: "m", Argv: []string{exe}}, req, 0); err == nil || !strings.Contains(err.Error(), "TMPDIR") {
 		t.Fatalf("a temporary folder in a repository: %v", err)
 	}
+	// And nothing was made there, even for a moment's check.
+	if made, _ := filepath.Glob(filepath.Join(r.Dir, "pair-tree-llm-*")); len(made) != 0 {
+		t.Errorf("made in the repository: %v", made)
+	}
 }
 
 // TestAskLLMRequest: a question's request holds excerpts of the

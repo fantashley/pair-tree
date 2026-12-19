@@ -31,21 +31,45 @@ var askTerminal = func() io.Reader {
 	return os.Stdin
 }
 
+// termRisky reports whether a terminal would act on r: a control
+// character (but newline and tab) or one that reorders a line.
+func termRisky(r rune) bool {
+	return unicode.IsControl(r) && r != '\n' && r != '\t' || r >= 0x202A && r <= 0x202E || r >= 0x2066 && r <= 0x2069
+}
+
+// termJSON returns the JSON document b, the same value, with every
+// character a terminal would act on written as a \u escape. JSON escapes
+// only the controls below space: DEL, the 8-bit controls and the
+// characters that reorder a line it leaves as they are. Outside its
+// strings JSON has none of them.
+func termJSON(b []byte) []byte {
+	s := strings.ToValidUTF8(string(b), "�")
+	if !strings.ContainsFunc(s, termRisky) {
+		return []byte(s)
+	}
+	var out strings.Builder
+	for _, r := range s {
+		if termRisky(r) {
+			fmt.Fprintf(&out, `\u%04x`, r)
+			continue
+		}
+		out.WriteRune(r)
+	}
+	return []byte(out.String())
+}
+
 // termText makes text from outside safe to print: control characters
 // (but newlines and tabs) and the characters that reorder a line are
 // escaped as Go quotes them, so nothing in it moves the cursor, hides
 // text or sets the terminal's title.
 func termText(s string) string {
-	risky := func(r rune) bool {
-		return unicode.IsControl(r) && r != '\n' && r != '\t' || r >= 0x202A && r <= 0x202E || r >= 0x2066 && r <= 0x2069
-	}
 	s = strings.ToValidUTF8(s, "�")
-	if !strings.ContainsFunc(s, risky) {
+	if !strings.ContainsFunc(s, termRisky) {
 		return s
 	}
 	var b strings.Builder
 	for _, r := range s {
-		if risky(r) {
+		if termRisky(r) {
 			q := strconv.QuoteRune(r)
 			b.WriteString(q[1 : len(q)-1])
 			continue
@@ -396,8 +420,8 @@ func (a *app) sendModel(cmd *cobra.Command, f *modelFlags, r modelRun) error {
 		if in == nil {
 			return errors.New("not a terminal, so nobody can approve what is sent: --preview prints the request, --send sends it")
 		}
-		// The request is JSON: its strings escape control characters.
-		if _, err := a.stderr.Write(req.Bytes); err != nil {
+		// Shown as the same JSON with nothing a terminal acts on.
+		if _, err := a.stderr.Write(termJSON(req.Bytes)); err != nil {
 			return err
 		}
 		fmt.Fprintf(a.stderr, "%s\nSend this to %s? [y/N] ", r.what, to)

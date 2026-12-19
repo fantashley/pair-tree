@@ -731,3 +731,69 @@ func TestReviewApplyNone(t *testing.T) {
 		t.Fatalf("without a verdict: %v", err)
 	}
 }
+
+// TestReviewRemoteSplitJoint: a review here only whose reviewed thread
+// and base both fork, with only one of them past the common prefix when
+// the review started, follows this machine's line as one: its parent,
+// records, base and candidate's fork_origin all name the forks, so its
+// verdicts are noted in the reviewed thread's fork and applied there.
+func TestReviewRemoteSplitJoint(t *testing.T) {
+	for _, past := range []string{"worktree", "thread"} {
+		t.Run(past, func(t *testing.T) {
+			a, b, _ := twoMachines(t)
+			ctx := context.Background()
+			wt, thread, coA := a.start(t)
+			a.work(t, thread, coA, "base.txt", "base\n")
+			a.push(t)
+			b.pull(t)
+			create(t, b.e, CreateOptions{Repo: b.repo})
+			coB := mount(t, b.e, MountOptions{Worktree: wt, Dir: filepath.Join(t.TempDir(), "cob")}).Path
+			a.work(t, thread, coA, "a.txt", "from a\n")
+			a.push(t)
+			edit := func() {
+				write(t, coB, "b.txt", "from b\n", 0o644)
+				doSync(t, b.e, coB, SyncOptions{Author: "bob"})
+			}
+			if past == "worktree" {
+				edit() // the worktree moves on, the thread has no event of it
+			} else if _, err := b.e.AppendMessage(ctx, thread, MessageOptions{Role: RoleUser, Author: "bob", Text: "look at it"}); err != nil {
+				t.Fatal(err)
+			}
+			f, err := b.e.StartReview(ctx, thread, ReviewOptions{Author: "rev"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			review := f.Thread.ID
+			cwt, cdir := forkedWorktree(t, b.e, f)
+			write(t, cdir, "c.txt", "suggested\n", 0o644)
+			doSync(t, b.e, cdir, SyncOptions{Author: "rev"})
+			// The verdict's note makes the thread move on here too.
+			v, err := b.e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewApprove, Author: "rev"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if past == "thread" {
+				edit()
+			}
+
+			res := b.pullWith(t, PullOptions{Fork: true})
+			wf, tf := forkOf(t, res, worktreeKey(wt)), forkOf(t, res, threadKey(thread))
+			rv, err := b.e.Review(review)
+			if err != nil {
+				t.Fatalf("after the pull: %v", err)
+			}
+			if rv.Of.Thread != tf || rv.Base.Worktree != wf {
+				t.Fatalf("the review straddles the lines: of %+v, base %+v (forks %s, %s)", rv.Of, rv.Base, tf, wf)
+			}
+			if c, err := b.e.Worktree(cwt); err != nil || c.ForkOrigin == nil || *c.ForkOrigin != rv.Base {
+				t.Fatalf("the candidate's fork_origin: %+v, %v", c, err)
+			}
+			if _, err := b.e.ApplyVerdict(ctx, review, v.Event.Seq, MergeOptions{Author: "ann"}); err != nil {
+				t.Fatalf("applying the verdict: %v", err)
+			}
+			if !hasPath(t, b.e, wf, "c.txt") {
+				t.Error("the suggestion wasn't merged into the worktree's fork")
+			}
+		})
+	}
+}

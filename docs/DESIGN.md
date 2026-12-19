@@ -9261,7 +9261,16 @@ Pairtree names no tool it may come from.
   each pinned state as every state reference is (a state past the
   common prefix is its fork's). A review of a thread that forked here
   is thus still a review, of the fork, and a verdict's pin never comes
-  to mean the other line's state at the same sequence. The review
+  to mean the other line's state at the same sequence. A review here
+  only whose reviewed thread and base worktree both fork is mapped as
+  one when either its event or its base is past its object's common
+  prefix (and the base isn't before the worktree's): its parent, its
+  records' reviewed thread and base, and its candidate's `fork_origin`
+  all name the forks (the base at `s − P`, 0 for the prefix's end;
+  event numbers mean the same in both lines). Mapped one at a time, a
+  review of the thread's prefix on a state past the worktree's would
+  name the remote's line while its base is the fork's, and its
+  verdicts would be noted in one line and applied in the other. The review
   thread a record names is left as it is: when a review thread itself
   diverged, the remote's line stays the review and this machine's
   line is a fork of it, where the records are history, as in any fork.
@@ -9758,8 +9767,10 @@ elsewhere, is the command's business and the person's decision.
   the provider's name and command, and the person is asked; anything
   but `y` or `yes` sends nothing. Where nobody can be asked (standard
   input or error is no terminal: a pipe, an agent's shell) the command
-  refuses unless `--send` is given. What is sent is the bytes that were
-  shown.
+  refuses unless `--send` is given. What is sent is the request that
+  was shown: the same JSON, shown with the characters a terminal would
+  act on (DEL, the 8-bit controls, those that reorder a line, which
+  JSON leaves as they are) written as `\u` escapes.
 * **Running the command.** Directly, without a shell, in a new empty
   temporary folder outside PairDB, every checkout and every Git or jj
   repository (so an agent's command line finds no project

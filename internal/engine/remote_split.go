@@ -96,8 +96,13 @@ type split struct {
 	pseq    map[string]int64  // forked member key → records (or events) kept
 	wt      map[string]splitWT
 	th      map[string]string // forked thread → its fork
-	stayed  map[string][]CheckoutRef
-	own     map[string]*ownLog // forked worktree → how its moving records map
+	// joint holds the reviews here only whose reviewed thread and base
+	// both fork, and that follow this machine's line: review thread →
+	// its start record. Its parent and records name the thread's fork,
+	// its base and candidate's fork_origin the worktree's (reviewJoint).
+	joint  map[string]*ReviewRecord
+	stayed map[string][]CheckoutRef
+	own    map[string]*ownLog // forked worktree → how its moving records map
 	// bindings indexes, per worktree, its commit records' (commit, path,
 	// seq) bindings: the first and last batch holding each.
 	bindings map[string]map[string][2]int
@@ -367,6 +372,9 @@ func (e *Engine) planSplit(db *localDB, nv *remoteView, rec *receipt, strict boo
 		}
 	}
 
+	if err := sp.reviewJoint(db, nv); err != nil {
+		return nil, err
+	}
 	if err := e.planForks(sp, db, nv); err != nil {
 		return nil, err
 	}
@@ -504,16 +512,29 @@ func (sp *split) mapReview(ev *Event) {
 		return
 	}
 	old := r.ref()
-	if r.Of != nil {
-		if f, ok := sp.th[r.Of.Thread]; ok && r.Of.Event > sp.pseq[threadKey(r.Of.Thread)] {
-			r.Of = &ThreadParent{Thread: f, Event: r.Of.Event}
+	if j := sp.joint[r.Review]; j != nil {
+		// Its lineage is one: the reviewed thread and base both follow
+		// this machine's line.
+		if r.Of != nil && *r.Of == *j.Of {
+			r.Of = &ThreadParent{Thread: sp.th[r.Of.Thread], Event: r.Of.Event}
+		}
+		if r.Base != nil && *r.Base == *j.Base {
+			r.Base = &StateRef{Worktree: sp.wt[r.Base.Worktree].fork, Seq: r.Base.Seq - sp.wt[r.Base.Worktree].p}
+		}
+	} else {
+		if r.Of != nil {
+			if f, ok := sp.th[r.Of.Thread]; ok && r.Of.Event > sp.pseq[threadKey(r.Of.Thread)] {
+				r.Of = &ThreadParent{Thread: f, Event: r.Of.Event}
+			}
+		}
+		if r.Base != nil {
+			n := sp.mapState(*r.Base)
+			r.Base = &n
 		}
 	}
-	for _, s := range []**StateRef{&r.Base, &r.Candidate} {
-		if *s != nil {
-			n := sp.mapState(**s)
-			*s = &n
-		}
+	if r.Candidate != nil {
+		n := sp.mapState(*r.Candidate)
+		r.Candidate = &n
 	}
 	ref := r.ref()
 	if ref == old {
@@ -906,6 +927,60 @@ func (sp *split) mapShares(ws []string) []string {
 	return out
 }
 
+// reviewJoint finds the reviews here only whose reviewed thread T and
+// base W both fork, when either the review's event in T or its base in
+// W is past the common prefix (and the base is at or past W's): the
+// review is of this machine's line, so its parent and records name T's
+// fork and its base W's fork, together. Mapped one at a time, a review
+// of T's prefix on a state of W past it would name T while its base is
+// W's fork, which T's fork owns (docs/DESIGN.md, "The forks").
+func (sp *split) reviewJoint(db *localDB, nv *remoteView) error {
+	sp.joint = map[string]*ReviewRecord{}
+	for _, id := range slices.Sorted(maps.Keys(db.threads)) {
+		k := threadKey(id)
+		t := db.threads[id]
+		if _, onRemote := nv.Docs[k]; onRemote || t.Parent == nil {
+			continue
+		}
+		if _, ok := sp.th[t.Parent.Thread]; !ok {
+			continue
+		}
+		_, bs := localOnly(db, nv, k, k)
+		var start *ReviewRecord
+		err := eachEvent(bs, func(ev Event) error {
+			if r := ReviewRecordOf(&ev); start == nil && r != nil && r.Kind == ReviewStart && r.Review == id {
+				start = r
+			}
+			return nil
+		})
+		if err != nil {
+			return fmt.Errorf("%s: %w", k, err)
+		}
+		if start == nil || start.Of == nil || start.Base == nil || *start.Of != *t.Parent {
+			continue
+		}
+		w, ok := sp.wt[start.Base.Worktree]
+		if !ok || start.Base.Seq < w.p {
+			continue
+		}
+		if start.Of.Event > sp.pseq[threadKey(start.Of.Thread)] || start.Base.Seq > w.p {
+			sp.joint[id] = start
+		}
+	}
+	return nil
+}
+
+// jointCandidate returns the start record of the joint review whose
+// candidate is worktree id, if any.
+func (sp *split) jointCandidate(id string) *ReviewRecord {
+	for _, r := range sp.joint {
+		if r.Candidate != nil && r.Candidate.Worktree == id {
+			return r
+		}
+	}
+	return nil
+}
+
 // planRewrites rewrites in place the local-only part of every object
 // that refers to the forks' lines, and the members the remote doesn't
 // have.
@@ -946,7 +1021,11 @@ func (e *Engine) planRewrites(sp *split, db *localDB, nv *remoteView, ref *Remot
 					}
 				}
 				if w.ForkOrigin != nil {
-					if n := sp.mapState(*w.ForkOrigin); n != *w.ForkOrigin {
+					n := sp.mapState(*w.ForkOrigin)
+					if j := sp.jointCandidate(id); j != nil && *w.ForkOrigin == *j.Base {
+						n = StateRef{Worktree: sp.wt[j.Base.Worktree].fork, Seq: j.Base.Seq - sp.wt[j.Base.Worktree].p}
+					}
+					if n != *w.ForkOrigin {
 						w.ForkOrigin, changed = &n, true
 					}
 				}
@@ -954,7 +1033,9 @@ func (e *Engine) planRewrites(sp *split, db *localDB, nv *remoteView, ref *Remot
 			} else {
 				t := *db.threads[id]
 				if t.Parent != nil {
-					if f, ok := sp.th[t.Parent.Thread]; ok && t.Parent.Event > sp.pseq[threadKey(t.Parent.Thread)] {
+					f, ok := sp.th[t.Parent.Thread]
+					j := sp.joint[id]
+					if ok && (t.Parent.Event > sp.pseq[threadKey(t.Parent.Thread)] || j != nil && *t.Parent == *j.Of) {
 						t.Parent, changed = &ThreadParent{Thread: f, Event: t.Parent.Event}, true
 					}
 				}
