@@ -379,7 +379,7 @@ func (rq *request) commitFile(project, commit string) {
 	}
 	at := rq.q.Get("path")
 	body := commitFileBody{Info: commitInfo{Commit: commit, Short: short(commit), URL: s.commitURL(p.ID, commit)}, Path: at,
-		TreeURL: s.commitTreeURL(p.ID, commit, strings.TrimSuffix(path.Dir(at), "."))}
+		TreeURL: s.commitTreeURL(p.ID, commit, commitDir(at))}
 	cb, err := s.eng.CommitBlob(rq.ctx, p.ID, commit, at, MaxBlameBytes)
 	if err != nil {
 		rq.failCommit(err)
@@ -420,11 +420,14 @@ func (rq *request) commitFile(project, commit string) {
 			return
 		}
 		var res *engine.BlameResult
-		err := rq.withGuard(func() (err error) {
-			res, err = v.BlameCommit(rq.ctx, p.ID, commit, at, MaxBlameBytes)
-			return err
-		})
-		<-s.blames
+		err := func() error {
+			// Given back however the blame ends, a panic included.
+			defer func() { <-s.blames }()
+			return rq.withGuard(func() (err error) {
+				res, err = v.BlameCommit(rq.ctx, p.ID, commit, at, MaxBlameBytes)
+				return err
+			})
+		}()
 		if errors.Is(err, engine.ErrTooLarge) && rq.ctx.Err() == nil {
 			body.Kind = "plain"
 			body.Note = "Who wrote this file's lines can't be shown here: its history is more of the repository than a page reads."
@@ -447,4 +450,12 @@ func (rq *request) commitFile(project, commit string) {
 		highlightFile(at, body.Lines, body.Runs)
 	}
 	rq.render(http.StatusOK, "cfile", path.Base(at)+" · commit "+short(commit), rq.commitCrumbs(p, commit, at, true), warnings, body)
+}
+
+// commitDir returns the folder of the file at, "" for the top folder.
+func commitDir(at string) string {
+	if dir := path.Dir(at); dir != "." {
+		return dir
+	}
+	return ""
 }

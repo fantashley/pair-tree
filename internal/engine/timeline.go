@@ -227,7 +227,8 @@ func (v *HistoryView) Timeline(ctx context.Context, wt string, to int64, limit i
 				return nil, 0, err
 			}
 			k := timelineKey{ed.Thread, ev, ed.Author, ed.Origin, ed.Guest}
-			if cur == nil || cur.Kind != TimelineEdits || k != key {
+			// A merge's entry takes only the edits of its own batch.
+			if cur == nil || cur.Kind != TimelineEdits || k != key || cur.Merge != nil && batch != cur.Batch {
 				if full {
 					return entries, seq, nil
 				}

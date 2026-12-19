@@ -2861,14 +2861,16 @@ DESIGN.md, "Browsing the history":
   reverse of `CommitTurns` through `pathIndex.boundary`),
   `v.BlameCommit(ctx, project, commit, path, maxBytes)` (a `blamer`
   with the view's index and live aliases; `blamer.revisionLines`,
-  shared with `revision`; under a budget `blamer.rewrites` and
-  `gitText` abstain on `gitx.ErrBudget` instead of failing). gitx:
+  shared with `revision`; under a budget `gitText` returns
+  `gitx.ErrBudget`, never remembered, and `blamer.rewrites` turns it
+  into a warning, the commit not followed, instead of failing). gitx:
   `PathAt`, `LsDir`, `ObjectSizes`; `Budget{Object, Output, Total, Alloc}`,
   `WithBudget`, `ErrBudget` (checked in `runCmd`'s output writer and
   `readObjects` before an object is allocated; `Alloc` is
   `GIT_ALLOC_LIMIT`, the engine's `maxCommitAlloc`, a var); `ReadOnly`
-  now also overrides `log.showSignature` (`readOnlyConfig`, as `-c` on
-  the command line) and makes `Blame` pass `--no-ignore-revs-file
+  now also overrides `log.showSignature` and clears `core.fsmonitor`
+  (`readOnlyConfig`, as `-c` on the command line: **empty, never
+  "false", which Git up to 2.35 runs as a hook**) and makes `Blame` pass `--no-ignore-revs-file
   --no-ignore-rev`; `Blame` reads `--porcelain` (`parseBlame` keeps
   each commit's metadata from its first mention). web:
   `rq.runs(v, res, project)` (Git runs link to commit pages, followed

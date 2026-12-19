@@ -311,3 +311,12 @@ func recordWorktrees(page string, wts ...string) []string {
 	}
 	return out
 }
+
+// TestCommitDir: a file's folder, kept whole, "" for the top folder.
+func TestCommitDir(t *testing.T) {
+	for at, want := range map[string]string{"main.go": "", "v1./main.go": "v1.", "a/b/c.go": "a/b", ".x/y": ".x"} {
+		if got := commitDir(at); got != want {
+			t.Errorf("commitDir(%q) = %q, want %q", at, got, want)
+		}
+	}
+}
