@@ -132,8 +132,15 @@ func (e *Engine) RemoteTrim(ctx context.Context, name string, opts RemoteTrimOpt
 		return nil, err
 	}
 	defer unlock()
-	for range maxRelist {
+	stale := 0
+	for range maxRelist + maxStale {
 		res, retry, err := e.remoteTrim(ctx, name, r, rec, opts)
+		if err != nil && stale < maxStale && e.movedOn(ctx, name, r, rec, err) {
+			// A batch it read was replaced or collected meanwhile: the
+			// remote is read again.
+			stale++
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -253,7 +260,9 @@ func (e *Engine) remoteTrim(ctx context.Context, name string, r remote.Remote, r
 	for _, k := range slices.Sorted(mapsKeys(view.Docs)) {
 		docRefs(k, view.Docs[k], want)
 	}
-	for lk := range view.Logs {
+	// In order: of two referrers at the same sequence, the first named
+	// is the one shown.
+	for _, lk := range slices.Sorted(mapsKeys(view.Logs)) {
 		kind, _, err := parseLogKey(lk)
 		if err != nil {
 			return nil, false, err

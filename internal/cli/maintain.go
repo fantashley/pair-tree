@@ -55,6 +55,13 @@ the same bucket whose --credentials carry it. See docs/DESIGN.md,
 			if opts.Off && (opts.GC || opts.Compact || cmd.Flags().Changed("every") || cmd.Flags().Changed("grace")) {
 				return errors.New("--off takes no other flag")
 			}
+			// The engine takes 0 as unset; given, it is below the least.
+			if cmd.Flags().Changed("every") && opts.Every < engine.MinMaintainEvery {
+				return fmt.Errorf("--every: automatic maintenance runs at most every %s", strings.TrimSuffix(engine.MinMaintainEvery.String(), "0m0s"))
+			}
+			if cmd.Flags().Changed("grace") && opts.Grace < engine.MinMaintainGrace {
+				return fmt.Errorf("--grace: automatic maintenance keeps a grace of at least %s: run pair-tree remote gc or compact by hand for less", strings.TrimSuffix(engine.MinMaintainGrace.String(), "0m0s"))
+			}
 			if set {
 				m, err := a.eng.RemoteMaintain(cmd.Context(), name, opts)
 				if err != nil {

@@ -903,6 +903,9 @@ func TestRemoteMaintainCLI(t *testing.T) {
 	}
 	mustFail(t, "at most every 24h", "remote", "maintain", "shared", "--gc", "--every", "1h")
 	mustFail(t, "at least 24h", "remote", "maintain", "shared", "--gc", "--grace", "1h")
+	// Given as 0, they are below the least too, not the defaults.
+	mustFail(t, "at most every 24h", "remote", "maintain", "shared", "--gc", "--every", "0s")
+	mustFail(t, "at least 24h", "remote", "maintain", "shared", "--gc", "--grace", "0s")
 	mustFail(t, "--gc, --compact or both", "remote", "maintain", "shared", "--every", "48h")
 	mustFail(t, "--off takes no other flag", "remote", "maintain", "shared", "--off", "--gc")
 	mustFail(t, "no such remote", "remote", "maintain", "nope", "--gc")
