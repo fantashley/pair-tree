@@ -482,3 +482,68 @@ func TestRemotePullDryRunNoIndex(t *testing.T) {
 		t.Fatalf("owners.json after a dry run: %v", err)
 	}
 }
+
+// TestRemotePullSelectionDeletedRoot: a thread deleted here that owned a
+// worktree of the selected project, and that the remote has since tied
+// to another project, stays deleted: the pull neither follows it into
+// the other project (refusing as crossing) nor lists it.
+func TestRemotePullSelectionDeletedRoot(t *testing.T) {
+	s := newTwoProjects(t)
+	a, b := s.a, s.b
+	ctx := context.Background()
+	b.pull(t)
+	if _, err := b.e.DeleteThread(ctx, s.tp, true); err != nil {
+		t.Fatal(err)
+	}
+	other := otherProject(t, a).Worktree.ID
+	if _, _, err := a.e.Attach(ctx, other, s.tp); err != nil {
+		t.Fatal(err)
+	}
+	a.work(t, s.t0, s.coP, "c.txt", "c\n")
+	a.push(t)
+	// On a remote restricted to P too: it isn't refused as out of scope.
+	for _, restricted := range []bool{true, false} {
+		if restricted {
+			if _, err := b.e.RemoteProjects(ctx, "shared", RemoteProjectsOptions{Projects: []string{s.p}}); err != nil {
+				t.Fatal(err)
+			}
+		} else if _, err := b.e.RemoteProjects(ctx, "shared", RemoteProjectsOptions{Unrestricted: true}); err != nil {
+			t.Fatal(err)
+		}
+		res, err := b.e.RemotePull(ctx, "shared", PullOptions{Select: PushSelection{Projects: []string{s.p}}, DryRun: restricted})
+		if err != nil {
+			t.Fatalf("restricted %v: %v", restricted, err)
+		}
+		if slices.Contains(pulledKeys(res), threadKey(s.tp)) {
+			t.Errorf("restricted %v: the deleted thread was pulled: %v", restricted, pulledKeys(res))
+		}
+	}
+	if _, err := b.e.Thread(s.tp); !errors.Is(err, ErrNotFound) {
+		t.Errorf("the deleted thread: %v", err)
+	}
+}
+
+// TestRemotePullSelectionJoinedBack: a project joined away here, which
+// a remote brings back with only a new alias under it, is a root of a
+// selected pull of its survivor, not a deleted one: its alias log is
+// followed and it is pulled.
+func TestRemotePullSelectionJoinedBack(t *testing.T) {
+	ctx := context.Background()
+	a, b, _ := twoMachines(t)
+	sa := duplicate(t, a)
+	a.push(t)
+	b.pull(t)
+	a.join(t, sa.old, sa.canon)
+	addAlias(t, b, sa.old, alias("c7", "b"))
+	b.push(t)
+	res, err := a.e.RemotePull(ctx, "shared", PullOptions{Select: PushSelection{Projects: []string{sa.canon}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(pulledKeys(res), projectKey(sa.old)) {
+		t.Errorf("the project back isn't among the pull's: %v", pulledKeys(res))
+	}
+	if got := liveAuthors(t, a, sa.old); got["c7"] != "b" {
+		t.Errorf("the alias under the dropped ID: %v", got)
+	}
+}

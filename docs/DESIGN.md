@@ -5073,8 +5073,17 @@ or is rewritten:
   (same epoch, which the fork keeps, so it isn't revoked; a revert the
   remote's line made raises only `T`'s epoch). A session bound to a
   checkout that stayed is unbound (`unbound` says the remote split it), so
-  its next SessionStart binds afresh to `W`'s owner. Joined guest
-  checkouts follow their checkout's worktree.
+  its next SessionStart binds afresh to `W`'s owner. A returning
+  session (see [New conversations](#new-conversations)) whose return
+  names a worktree that splits follows its checkout too: with its
+  checkout moved and its thread forked, or rewritten in place (under
+  its own ID it then follows this machine's line), its return names the
+  worktree's fork; with its checkout moved and its thread left on the
+  remote's line, a return would hand that line back while the
+  checkout holds this machine's, so it returns no longer and is
+  unbound (`unbound` says why); any session a split unbinds returns no
+  longer. Joined
+  guest checkouts follow their checkout's worktree.
 * **Claims** naming a member thread, or a moved checkout, are removed:
   they last minutes; claim again.
 * **Guest marks**: the `dirty` checkouts in a member's `guests.json` follow

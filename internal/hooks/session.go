@@ -164,8 +164,9 @@ func (h *handler) retirePredecessor(held *store.Locks, s *engine.Session, t *eng
 	if err != nil || c.Thread != t.ID {
 		return err
 	}
-	if c.Lease != nil || c.Unbound == "" {
-		c.Lease, c.Unbound = nil, fmt.Sprintf("session %s continues it", s.ID)
+	if c.Lease != nil || c.Unbound == "" || c.Return != nil || c.Shared != nil {
+		// Returning itself or not, it records nothing again.
+		c.Lease, c.Unbound, c.Return, c.Shared = nil, fmt.Sprintf("session %s continues it", s.ID), nil, nil
 		if err := h.eng.SaveSession(c); err != nil {
 			return err
 		}

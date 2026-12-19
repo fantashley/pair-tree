@@ -1517,8 +1517,14 @@ DESIGN.md, "New conversations":
   lease is this process's) unbinds the predecessor, clearing its lease
   in the same write, then closes its open turn: so a refused
   continuation changes nothing and an interrupted one is finished at
-  the next binding. Tests:
-  `continues_test.go`, `testdata/event/continues.jsonl`.
+  the next binding. A returning continuation takes its lease in
+  `finishHandover`, which retires the predecessor there (before the
+  session's save, so a finish after a crash does it again; a
+  returning predecessor's `Return` and `Shared` cleared too, as in
+  `retirePredecessor`); `returnCheckout` takes the predecessor's lease
+  over unless it is live in another process, which blocks.
+  Tests: `continues_test.go`, `testdata/event/continues.jsonl`,
+  `TestReturnRetiresPredecessor`.
 * Returns (#93), `internal/hooks/return.go`; engine `handover.go`;
   DESIGN.md, "New conversations" (returning, the return): a resumed
   session whose checkout's worktree left its thread only by handovers
@@ -1649,7 +1655,11 @@ pull --fork`, `--ours SPEC`, `--theirs SPEC`; DESIGN.md, "Divergence" and
   `mapEvent(ev, copy)`), `planRewrites` (in place: local-only members
   and referrers, new batch IDs; alias spans through `mapAlias` /
   `commitBinding`), `planMoves` (checkouts with `synced.seq ≥ P`,
-  sessions follow their checkout or are unbound with `UnboundSplit`,
+  sessions follow their checkout or are unbound with `UnboundSplit`
+  (a returning session whose return's worktree splits: `sessionMove.Return`
+  names the fork when its thread forks or is a member rewritten in
+  place, else `Why: UnboundSplitReturn`; an unbind clears `Return` and
+  `Shared`),
   claims removed, `guests.json` dirty marks; busy: guest windows,
   adopt/workspace intents). `split.addTo` puts it in the journal:
   `journalLog.Cut` (the batches after `From` to truncate), `Forks`

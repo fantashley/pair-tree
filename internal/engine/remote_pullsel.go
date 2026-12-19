@@ -562,6 +562,19 @@ func (e *Engine) selectPull(db *localDB, nv, frozen *remoteView, takes func(stri
 	if err != nil {
 		return nil, nil, err
 	}
+	// A root deleted here stays an ID, as a reference to it does, unless
+	// a replay brings it back (refer): left out before its scope is
+	// told (one named explicitly is still checked below). A project
+	// joined away that comes back (returned) isn't deleted: its alias log
+	// is followed.
+	back := db.returned(nv)
+	rs.keys = slices.DeleteFunc(rs.keys, func(k string) bool {
+		if db.has(k) || slices.Contains(back, k) {
+			return false // here, or a joined project coming back
+		}
+		_, agreed := rec.Agreed[k]
+		return agreed
+	})
 	if sc != nil {
 		ref := &RemoteRefusal{Op: "pull"}
 		// What the selection names explicitly must be in scope, on the
@@ -1179,7 +1192,9 @@ func checkAllowed(j *pullJournal, db *localDB, nv *remoteView, allowed map[strin
 			}
 		}
 	}
-	for wt := range j.Starts {
+	// Every worktree the journal starts (planned starts are staged,
+	// StartRefs) or writes the document of.
+	for _, wt := range j.startKeys() {
 		check(worktreeKey(wt))
 	}
 	for _, l := range j.Logs {
@@ -1192,8 +1207,8 @@ func checkAllowed(j *pullJournal, db *localDB, nv *remoteView, allowed map[strin
 	for _, f := range j.Forks {
 		check(f.From)
 	}
-	if scope != nil {
-		for _, d := range j.Docs {
+	for _, d := range j.Docs {
+		if kind, _, err := parseObjectKey(d.Key); scope != nil || err == nil && kind == objWorktree {
 			check(d.Key)
 		}
 	}

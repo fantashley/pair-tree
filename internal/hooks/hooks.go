@@ -177,6 +177,9 @@ type handler struct {
 	// editLeft are the edit note's works that ran out of time: each is
 	// closed once its work has ended (see within).
 	editLeft []<-chan struct{}
+	// returnSaid is what markReturning put in res.Warning and
+	// res.Context, taken back if the checkout comes back meanwhile.
+	returnSaid struct{ warning, context string }
 	// syncedDirs are the checkouts the handler's syncs synced (owned
 	// and guest ones), by project and folder: automatic push and pull
 	// looks at each once the handler's locks are released.

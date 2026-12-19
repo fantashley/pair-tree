@@ -506,6 +506,22 @@ func (e *Engine) finishHandover(held *store.Locks, w *Worktree) error {
 		return err
 	}
 	if err == nil && h.Back && s.Thread == h.To && s.Return != nil && s.Return.Worktree == w.ID {
+		// A continuation retires the session it continues as it takes
+		// the lease (before it is saved, so a finish after a crash
+		// does it again); its open turn gives way to the prompt's.
+		if s.Continues != "" {
+			c, err := e.Session(s.Agent, s.Continues)
+			if err != nil && !errors.Is(err, ErrNotFound) {
+				return err
+			}
+			if err == nil && c.Thread == h.To && (c.Lease != nil || c.Unbound == "" || c.Return != nil || c.Shared != nil) {
+				// Returning itself or not, it records nothing again.
+				c.Lease, c.Unbound, c.Return, c.Shared = nil, fmt.Sprintf("session %s continues it", s.ID), nil, nil
+				if err := e.SaveSession(c); err != nil {
+					return err
+				}
+			}
+		}
 		s.Return, s.Unbound, s.Shared, s.Lease, s.Bound = nil, "", nil, h.Lease, e.now()
 		if s.LabelNext {
 			if s.Label == "" {

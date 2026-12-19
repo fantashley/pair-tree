@@ -1060,3 +1060,60 @@ func TestRemoteSplitRewrittenThreadStaleCheckout(t *testing.T) {
 		t.Errorf("stayed session: %+v", s)
 	}
 }
+
+// TestRemoteSplitReturning: a returning session whose return's worktree
+// splits, its checkout going with this machine's line, returns to the
+// worktree's fork when its thread forks too; when its thread doesn't, it
+// returns no longer (the return would hand the remote's line back) and
+// is unbound.
+func TestRemoteSplitReturning(t *testing.T) {
+	a, b, wt, thread, _, coB := diverge(t)
+	other := threadOn(t, b, "something else", "")
+	co := mustCheckoutAt(t, b.e, coB)
+	for _, s := range []*Session{
+		{ID: "s-forks", Agent: "claude-code", Thread: thread, Checkout: co, Return: &Return{Worktree: wt}, Unbound: "returning"},
+		{ID: "s-stays", Agent: "claude-code", Thread: other, Checkout: co, Return: &Return{Worktree: wt}, Unbound: "returning"},
+	} {
+		if err := b.e.SaveSession(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res := b.pullWith(t, PullOptions{Fork: true})
+	tf, wf := forkOf(t, res, threadKey(thread)), forkOf(t, res, worktreeKey(wt))
+	if c, _ := b.e.Checkout(co); c.Worktree != wf {
+		t.Fatalf("the checkout is on %s, not the fork %s", c.Worktree, wf)
+	}
+	if s, _ := b.e.Session("claude-code", "s-forks"); s.Thread != tf || s.Return == nil || s.Return.Worktree != wf {
+		t.Errorf("the session whose thread forked: %+v (return %+v)", s, s.Return)
+	}
+	if s, _ := b.e.Session("claude-code", "s-stays"); s.Thread != other || s.Return != nil || s.Unbound != UnboundSplitReturn {
+		t.Errorf("the session whose thread stayed: %+v", s)
+	}
+	sameHistory(t, a, b)
+}
+
+// TestRemoteSplitReturningInPlace: a returning session of a thread here
+// only, which the split rewrites in place to follow this machine's line
+// under its own ID, keeps returning, to the worktree's fork.
+func TestRemoteSplitReturningInPlace(t *testing.T) {
+	a, b, wt, thread, _, coB := diverge(t)
+	ctx := context.Background()
+	if _, _, err := b.e.Detach(ctx, wt, thread); err != nil {
+		t.Fatal(err)
+	}
+	local := threadOn(t, b, "carry on here", wt)
+	co := mustCheckoutAt(t, b.e, coB)
+	if err := b.e.SaveSession(&Session{ID: "s-local", Agent: "claude-code", Thread: local, Checkout: co, Return: &Return{Worktree: wt}, Unbound: "returning"}); err != nil {
+		t.Fatal(err)
+	}
+	res := b.pullWith(t, PullOptions{Fork: true})
+	wf := forkOf(t, res, worktreeKey(wt))
+	if c, _ := b.e.Checkout(co); c.Worktree != wf {
+		t.Fatalf("the checkout is on %s, not the fork %s", c.Worktree, wf)
+	}
+	s, _ := b.e.Session("claude-code", "s-local")
+	if s.Thread != local || s.Return == nil || s.Return.Worktree != wf {
+		t.Errorf("the session of the thread rewritten in place: %+v (return %+v)", s, s.Return)
+	}
+	sameHistory(t, a, b)
+}

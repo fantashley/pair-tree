@@ -744,3 +744,100 @@ func returnInterruptedEnd(t *testing.T, step string) {
 		t.Fatalf("turn after a sync %+v", tr.Open)
 	}
 }
+
+// TestReturnRetiresPredecessor: a continuation that starts returning (its
+// thread lost the checkout to a new conversation) and takes its lease
+// back at its first prompt retires the session it continues, whose late
+// prompt then isn't recorded.
+func TestReturnRetiresPredecessor(t *testing.T) {
+	e := newEnv(t)
+	first := e.bindContract("s1")
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s1", "text": "first"})
+	e.mustEvent(map[string]any{"event": EventSessionEnd, "session": "s1"})
+	e.mustEvent(map[string]any{"event": EventSessionStart, "session": "s2", "source": "new"})
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s2", "text": "second"})
+	e.mustEvent(map[string]any{"event": EventSessionEnd, "session": "s2"})
+	e.mustEventWarned(map[string]any{"event": EventSessionStart, "session": "s3", "source": "startup", "continues": "s1"})
+	if s := e.contractSession("s3"); s.Return == nil {
+		t.Fatalf("s3 isn't returning: %+v", s)
+	}
+	e.mustEventWarned(map[string]any{"event": EventPrompt, "session": "s3", "text": "back"})
+	if e.owner() != first {
+		t.Fatalf("owner %s", e.owner())
+	}
+	if s := e.contractSession("s3"); s.Lease == nil {
+		t.Fatalf("s3 %+v", s)
+	}
+	if s := e.contractSession("s1"); s.Lease != nil || !strings.Contains(s.Unbound, "continues it") {
+		t.Fatalf("s1 not retired: %+v", s)
+	}
+	n := len(e.events(first))
+	e.event(map[string]any{"event": EventPrompt, "session": "s1", "text": "late"})
+	if len(e.events(first)) != n {
+		t.Fatal("the predecessor's late prompt was recorded")
+	}
+}
+
+// TestReturnRetiresReturningPredecessor: the session a returning
+// continuation continues, itself resumed returning meanwhile, is retired
+// as the continuation takes the checkout back: its late prompt isn't
+// recorded, though the checkout is its thread's again.
+func TestReturnRetiresReturningPredecessor(t *testing.T) {
+	e := newEnv(t)
+	first := e.bindContract("s1")
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s1", "text": "first"})
+	e.mustEvent(map[string]any{"event": EventSessionEnd, "session": "s1"})
+	e.mustEvent(map[string]any{"event": EventSessionStart, "session": "s2", "source": "new"})
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s2", "text": "second"})
+	e.mustEvent(map[string]any{"event": EventSessionEnd, "session": "s2"})
+	e.mustEventWarned(map[string]any{"event": EventSessionStart, "session": "s1", "source": "resume"})
+	if e.contractSession("s1").Return == nil {
+		t.Fatal("s1 isn't returning")
+	}
+	e.mustEventWarned(map[string]any{"event": EventSessionStart, "session": "s3", "source": "startup", "continues": "s1"})
+	e.mustEventWarned(map[string]any{"event": EventPrompt, "session": "s3", "text": "back"})
+	if e.owner() != first {
+		t.Fatalf("owner %s", e.owner())
+	}
+	if s := e.contractSession("s1"); s.Return != nil || s.Lease != nil || !strings.Contains(s.Unbound, "continues it") {
+		t.Fatalf("s1 not retired: %+v", s)
+	}
+	e.mustEvent(map[string]any{"event": EventSessionEnd, "session": "s3"})
+	n := len(e.events(first))
+	e.event(map[string]any{"event": EventPrompt, "session": "s1", "text": "late"})
+	if len(e.events(first)) != n {
+		t.Fatal("the predecessor's late prompt was recorded")
+	}
+}
+
+// TestReturnPredecessorElsewhere: a returning continuation whose
+// predecessor holds a live lease on the thread in another process isn't
+// handed the checkout: that lease blocks it, as it blocks any
+// continuation.
+func TestReturnPredecessorElsewhere(t *testing.T) {
+	e := newEnv(t)
+	e.bindContract("s1")
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s1", "text": "first"})
+	e.mustEvent(map[string]any{"event": EventSessionEnd, "session": "s1"})
+	e.mustEvent(map[string]any{"event": EventSessionStart, "session": "s2", "source": "new"})
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s2", "text": "second"})
+	e.mustEvent(map[string]any{"event": EventSessionEnd, "session": "s2"})
+	second := e.owner()
+	e.mustEventWarned(map[string]any{"event": EventSessionStart, "session": "s3", "source": "startup", "continues": "s1"})
+	// s1 is live again in another process.
+	s1 := e.contractSession("s1")
+	p2 := proc2
+	s1.Lease, s1.Unbound = e.eng.NewLease(&p2), ""
+	if err := e.eng.SaveSession(s1); err != nil {
+		t.Fatal(err)
+	}
+	e.setAlive(proc2, true)
+	e.lockWait = blockedWait
+	e.event(map[string]any{"event": EventPrompt, "session": "s3", "text": "back"})
+	if e.owner() != second {
+		t.Fatalf("the checkout went back past a live predecessor elsewhere: owner %s", e.owner())
+	}
+	if s := e.contractSession("s1"); s.Lease == nil {
+		t.Fatalf("s1's live lease was taken: %+v", s)
+	}
+}

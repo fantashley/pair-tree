@@ -67,6 +67,11 @@ type sessionMove struct {
 	Thread string `json:"thread"`
 	To     string `json:"to,omitempty"`
 	Unbind bool   `json:"unbind,omitempty"`
+	// Why, with Unbind, replaces UnboundSplit as its reason; Return, with
+	// To, is the fork a returning session's return now names (its
+	// checkout moved there with its thread).
+	Why    string `json:"why,omitempty"`
+	Return string `json:"return,omitempty"`
 }
 
 type guestMove struct {
@@ -78,6 +83,11 @@ type guestMove struct {
 // UnboundSplit is why a session a split unbound records nothing: its
 // checkout stayed with the remote's line.
 const UnboundSplit = "split by remote pull: its checkout stayed with the remote's line"
+
+// UnboundSplitReturn is why a returning session a split unbound records
+// nothing: the worktree it returned to split, its checkout going with
+// this machine's line, its thread not.
+const UnboundSplitReturn = "split by remote pull: the worktree it was returning to split, and its checkout went with this machine's line"
 
 // splitWT is a member worktree the remote has: its fork, and the
 // sequence it forks at.
@@ -1294,13 +1304,31 @@ func (e *Engine) planMoves(sp *split, db *localDB, strict bool, ref *RemoteRefus
 			}
 		}
 		f, forked := sp.th[s.Thread]
+		// A returning session whose return's worktree splits: the
+		// checkout it returns from went to the fork, or stayed.
+		retMoved := ""
+		if s.Return != nil {
+			if _, splits := sp.wt[s.Return.Worktree]; splits {
+				retMoved = movedTo[s.Checkout]
+			}
+		}
 		switch {
 		case (forked || s.Thread != "" && sp.members[threadKey(s.Thread)]) && stayedOnFork[s.Checkout]:
 			// Its thread forked, or was rewritten in place: either way
 			// its checkout stays on the line the remote's history takes.
 			sp.moves.Sessions = append(sp.moves.Sessions, sessionMove{Agent: s.Agent, ID: s.ID, Thread: s.Thread, Unbind: true})
+		case retMoved != "" && !forked && sp.members[threadKey(s.Thread)]:
+			// Its thread is rewritten in place: under its own ID it
+			// follows this machine's line, its checkout's, and so does
+			// its return.
+			sp.moves.Sessions = append(sp.moves.Sessions, sessionMove{Agent: s.Agent, ID: s.ID, Thread: s.Thread, To: s.Thread, Return: retMoved})
+		case retMoved != "" && !forked:
+			// Its checkout went with this machine's line, its thread
+			// stayed on the remote's: a return would hand the remote's
+			// line back.
+			sp.moves.Sessions = append(sp.moves.Sessions, sessionMove{Agent: s.Agent, ID: s.ID, Thread: s.Thread, Unbind: true, Why: UnboundSplitReturn})
 		case forked:
-			sp.moves.Sessions = append(sp.moves.Sessions, sessionMove{Agent: s.Agent, ID: s.ID, Thread: s.Thread, To: f})
+			sp.moves.Sessions = append(sp.moves.Sessions, sessionMove{Agent: s.Agent, ID: s.ID, Thread: s.Thread, To: f, Return: retMoved})
 		case joins:
 			sp.moves.Sessions = append(sp.moves.Sessions, sessionMove{Agent: s.Agent, ID: s.ID, Thread: s.Thread, To: s.Thread})
 		}
@@ -1481,12 +1509,20 @@ func (e *Engine) applySplit(held *store.Locks, j *pullJournal, st *pullStage) er
 			}
 			if s.Thread == mv.Thread {
 				if mv.Unbind {
-					if s.Unbound == UnboundSplit {
+					why := UnboundSplit
+					if mv.Why != "" {
+						why = mv.Why
+					}
+					if s.Unbound == why {
 						continue
 					}
-					s.Unbound, s.Lease = UnboundSplit, nil
+					// Unbound, it returns no longer.
+					s.Unbound, s.Lease, s.Return, s.Shared = why, nil, nil, nil
 				} else {
 					s.Thread = mv.To
+					if mv.Return != "" && s.Return != nil {
+						s.Return.Worktree = mv.Return
+					}
 				}
 			}
 			for i, g := range s.Guests {

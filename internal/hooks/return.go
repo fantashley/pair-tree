@@ -99,8 +99,10 @@ func (h *handler) markReturning(s *engine.Session, thread string, r *engine.Retu
 	}
 	h.warn("%s", msg)
 	h.res.Warning = msg
+	h.returnSaid.warning, h.returnSaid.context = msg, ""
 	if holder != nil && h.sharedDenied(holder) {
 		h.res.Context = msg + " Pairtree blocks this session's tools until then (the project's .pairtree/settings.json sets \"shared_checkout\": \"deny\"). Tell the user this before doing anything else."
+		h.returnSaid.context = h.res.Context
 	}
 	return nil
 }
@@ -188,7 +190,15 @@ func (h *handler) returning(held *store.Locks, s *engine.Session, t *engine.Thre
 		}
 	}
 	if err == nil && w.Owner == t.ID && !w.Tombstone {
+		// Handed back meanwhile: recorded as usual, and what an earlier
+		// attempt of this hook said about returning no longer holds.
 		s.Return, s.Unbound, s.Shared = nil, "", nil
+		if h.res.Warning == h.returnSaid.warning {
+			h.res.Warning = ""
+		}
+		if h.res.Context == h.returnSaid.context {
+			h.res.Context = ""
+		}
 		return false, h.eng.SaveSession(s)
 	}
 	sh, err := h.returnShared(s)
@@ -256,7 +266,9 @@ func (h *handler) returnCheckout(held *store.Locks, s *engine.Session, t *engine
 		msg := fmt.Sprintf("Pairtree: this prompt wasn't recorded: this session's checkout can't be handed back to its thread %s any more "+
 			"(it was detached, deleted or attached by hand meanwhile). %s", t.ID, advice)
 		h.warn("%s", msg)
-		h.res.Warning = msg
+		// What a returning mark said this hook (its tools blocked until
+		// the return) no longer holds.
+		h.res.Warning, h.res.Context = msg, ""
 		return nil
 	}
 	from := w.Owner
@@ -278,6 +290,17 @@ func (h *handler) returnCheckout(held *store.Locks, s *engine.Session, t *engine
 			state, err := h.eng.LeaseState(&o, th)
 			if err != nil {
 				return err
+			}
+			if id == t.ID && o.ID == s.Continues && o.Agent == s.Agent {
+				// The session this one continues: the return retires
+				// it, its lease too if it is this process's; a live one
+				// of another process blocks, as it blocks any
+				// continuation.
+				if state == engine.LeaseLive && (p == nil || o.Lease == nil || o.Lease.PID != p.PID || o.Lease.Start != p.Start) {
+					return fmt.Errorf("%w: the session %s it continues records thread %s in another process", engine.ErrHandoverBlocked, o.ID, id)
+				}
+				takeover = append(takeover, engine.SessionRef{Agent: o.Agent, Session: o.ID})
+				continue
 			}
 			if state != engine.LeaseLive {
 				continue
@@ -309,7 +332,10 @@ func (h *handler) returnCheckout(held *store.Locks, s *engine.Session, t *engine
 	h.recording = true
 	msg := fmt.Sprintf("Pairtree: this checkout went back to this session's thread %s from thread %s (another conversation).", t.ID, from)
 	h.warn("%s", msg)
-	h.res.Warning = msg
+	// A returning mark made by this hook (an agent that says nothing
+	// when it resumes is marked at its prompt) told the agent it isn't
+	// recorded: it is now.
+	h.res.Warning, h.res.Context = msg, ""
 	return nil
 }
 
