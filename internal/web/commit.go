@@ -192,7 +192,6 @@ func (rq *request) commit(project, commit string) {
 	// latest record first: its turns are the ones listed first.
 	holds := func(of string, list bool) bool {
 		recs := v.CommitRecords(p.ID, of)
-		slices.Reverse(recs)
 		if len(recs) > MaxCommitRecords {
 			if list {
 				body.MoreRecords = len(recs) - MaxCommitRecords

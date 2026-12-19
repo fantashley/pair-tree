@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -260,4 +261,53 @@ func TestCommitAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	sc.page(c.u(c.second, "file", "path", "greet.go"), prompt4)
+}
+
+// TestCommitRecordsLatestFirst: a commit recorded twice lists its latest
+// record first, and when the list is cut, keeps the latest.
+func TestCommitRecordsLatestFirst(t *testing.T) {
+	c := newCommits(t)
+	sc := c.scene
+	// Another worktree of the project, adopted at the first commit,
+	// moves to the second: a later record of it.
+	ctx := context.Background()
+	lw := filepath.Join(t.TempDir(), "lw")
+	sc.repo.Git("worktree", "add", "-q", "--detach", lw, c.first)
+	ad, err := sc.eng.AdoptFolder(ctx, lw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := ad.Worktree.ID
+	gitIn(t, lw, nil, "checkout", "-q", "--detach", c.second)
+	if _, err := sc.eng.Sync(ctx, lw, engine.SyncOptions{Author: "Ashley"}); err != nil {
+		t.Fatal(err)
+	}
+	sc.serve()
+	page := sc.page(c.u(c.second, ""), "seen in worktree")
+	if got := recordWorktrees(page, later, sc.wt); !slices.Equal(got, []string{later, sc.wt}) {
+		t.Fatalf("records listed %v, want the latest (%s) first:\n%s", got, later, page)
+	}
+	old := MaxCommitRecords
+	t.Cleanup(func() { MaxCommitRecords = old })
+	MaxCommitRecords = 1
+	cut := sc.page(c.u(c.second, ""), "and 1 earlier records")
+	if got := recordWorktrees(cut, later, sc.wt); !slices.Equal(got, []string{later}) {
+		t.Fatalf("the cut list keeps %v, want the latest, %s", got, later)
+	}
+}
+
+// recordWorktrees returns which of the worktrees each commit record a
+// commit's page lists is in, in order.
+func recordWorktrees(page string, wts ...string) []string {
+	var out []string
+	for _, part := range strings.Split(page, "seen in worktree")[1:] {
+		row, _, _ := strings.Cut(part, "</li>")
+		for _, wt := range wts {
+			if strings.Contains(row, wt) {
+				out = append(out, wt)
+				break
+			}
+		}
+	}
+	return out
 }
