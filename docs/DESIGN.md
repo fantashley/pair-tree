@@ -5440,13 +5440,19 @@ if it is in scope (an out-of-scope one among them is left out, not
 refused): for push, every other thread here; for pull, the threads
 either side has that share one of the listed projects' worktrees
 (shared forks), and the remote's forks of a thread the pull brings
-in, transitively. A remote thread tied to the list some other
+in, transitively. A pull tells those threads' scope in each plan, with
+that plan's PairDB and the remote's events (a parent may be tied to
+the list only by events this machine hasn't pulled), so one deleted
+here meanwhile is left out. A remote thread tied to the list some other
 way (a fork of a thread the pull doesn't bring in) comes when named
 (`--thread`) or referenced: telling the scope of every thread on the
 remote would download every thread's events on every pull.
 Ownership still ties a project's worktrees to every thread that owned
 them: an out-of-scope one refuses. An explicit `--project`, `--thread`
-or `--worktree` out of scope refuses, naming it. Push then checks its whole plan (every document,
+or `--worktree` out of scope refuses, naming it. A split (`pull
+--fork`) that must rewrite something of a project off the list is
+refused as out of scope; one of a listed project the selection doesn't
+allow crosses (a wider selection takes it), as on any remote. Push then checks its whole plan (every document,
 start object, batch and alias log) against the list before it uploads a
 blob.
 

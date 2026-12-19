@@ -516,20 +516,53 @@ type pullSelector struct {
 // it and select again.
 func (e *Engine) selectPull(db *localDB, nv, frozen *remoteView, takes func(string) (bool, error), rec *receipt, idx *ownerIndex, dl *pullStage, need *pullNeed, opts PullOptions, extra map[string]string) (*publication, map[string]bool, error) {
 	sel, allow := opts.Select, opts.Allow
-	rs, err := selectRoots(db, nv, idx, sel)
-	if err != nil {
-		return nil, nil, err
-	}
 	pub := emptyPublication(nil)
+	var sc *remoteScope
 	if opts.scoped != nil {
 		// A restricted remote's roots, and what a split adds, must be in
 		// scope; a thread's scope reads its remote events, staged.
-		sc := newScope(opts.scoped, db, nv)
-		sc.optional = opts.optional
+		sc = newScope(opts.scoped, db, nv)
 		sc.more = func(t string, add func(string)) (bool, error) {
 			return eachRemoteTie(db, nv, dl, need, t, add)
 		}
 		pub.scope = sc
+		// A whole pull's optional roots (threads either side had,
+		// sharing a listed project's worktree, when the pull began) are
+		// checked here, with this plan's PairDB and the remote's
+		// events: one gone since is left out, and so is one out of
+		// scope, before its worktrees become roots of their own. One
+		// whose scope needs events not yet staged waits for them. Only
+		// those kept stay optional: one left out that comes back as a
+		// root some other way (a selected project's owner) is checked
+		// as any root, refusing out of scope.
+		var threads []string
+		for _, t := range sel.Threads {
+			if !opts.optional[t] {
+				threads = append(threads, t)
+				continue
+			}
+			k := threadKey(t)
+			if _, onRemote := nv.Docs[k]; !db.has(k) && !onRemote {
+				continue
+			}
+			v, err := sc.check(k)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !v.complete {
+				pub.deferred++
+			} else if v.in {
+				threads = append(threads, t)
+				sc.optional[t] = true
+			}
+		}
+		sel.Threads = threads
+	}
+	rs, err := selectRoots(db, nv, idx, sel)
+	if err != nil {
+		return nil, nil, err
+	}
+	if sc != nil {
 		ref := &RemoteRefusal{Op: "pull"}
 		// What the selection names explicitly must be in scope, on the
 		// remote or not (the roots keep only what the remote has).
@@ -1103,7 +1136,10 @@ func (s *pullSelector) followProject(k, id string) error {
 // or alias log of a project the selection doesn't allow: what a split
 // requires there (a fork, a follower, a rewrite) is never dropped.
 func checkAllowed(j *pullJournal, db *localDB, nv *remoteView, allowed map[string]bool, scope *remoteScope) error {
-	out := map[string]bool{}
+	// out holds the writes off the selection's allowed projects (a
+	// crossing: a wider selection takes them), scoped those a restricted
+	// remote's list doesn't allow (no selection takes them).
+	out, scoped := map[string]bool{}, map[string]bool{}
 	// A fork is checked as the object it forks.
 	forkOf := map[string]string{}
 	for _, f := range j.Forks {
@@ -1128,7 +1164,8 @@ func checkAllowed(j *pullJournal, db *localDB, nv *remoteView, allowed map[strin
 				return
 			}
 			if !v.in || !v.complete {
-				out[k] = true
+				scoped[k] = true
+				return
 			}
 		}
 		switch kind {
@@ -1163,16 +1200,15 @@ func checkAllowed(j *pullJournal, db *localDB, nv *remoteView, allowed map[strin
 	if serr != nil {
 		return serr
 	}
-	if len(out) == 0 {
+	if len(out)+len(scoped) == 0 {
 		return nil
 	}
 	ref := &RemoteRefusal{Op: "pull"}
+	for _, k := range slices.Sorted(mapsKeys(scoped)) {
+		ref.OutOfScope = append(ref.OutOfScope, k+" (a write the pull requires)")
+	}
 	for _, k := range slices.Sorted(mapsKeys(out)) {
-		if scope != nil {
-			ref.OutOfScope = append(ref.OutOfScope, k+" (a write the pull requires)")
-		} else {
-			ref.Crossing = append(ref.Crossing, k+" (a write the pull requires)")
-		}
+		ref.Crossing = append(ref.Crossing, k+" (a write the pull requires)")
 	}
 	return ref
 }

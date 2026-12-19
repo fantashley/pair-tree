@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/fantashley/pair-tree/internal/remote"
 	"github.com/fantashley/pair-tree/internal/store"
 )
 
@@ -607,4 +608,114 @@ func TestRestrictedPullCaps(t *testing.T) {
 		_, err := b.e.RemotePull(ctx, "shared", PullOptions{Select: sel})
 		outOfScope(t, err, s.q)
 	}
+}
+
+// TestRestrictedPullOptionalGone: a thread here sharing a listed
+// project's worktree, deleted while a restricted remote's whole pull
+// downloads, is left out of the pull, not refused as not found.
+func TestRestrictedPullOptionalGone(t *testing.T) {
+	s := newScopeScene(t)
+	a, b := s.a, s.b
+	ctx := context.Background()
+	a.push(t)
+	if _, err := b.e.RemoteProjects(ctx, "shared", RemoteProjectsOptions{Projects: []string{s.p}}); err != nil {
+		t.Fatal(err)
+	}
+	b.pull(t)
+	mine, err := b.e.ForkThread(ctx, s.tp, ForkOptions{Author: "ashley", Share: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.work(t, s.tp, s.coP, "dotfile", "set -o emacs\n")
+	a.push(t)
+	r := remoteOf(t, b)
+	deleted := false
+	b.e.remoteOpener = func(*RemoteConfig) (remote.Remote, error) {
+		return &keyHook{Remote: r, match: func(k string) bool { return strings.HasPrefix(k, threadKey(s.tp)+"/") && strings.Contains(k, "/b/") },
+			hook: func() {
+				deleted = true
+				if _, err := b.e.DeleteThread(ctx, mine.Thread.ID, true); err != nil {
+					t.Error(err)
+				}
+			}}, nil
+	}
+	b.pull(t)
+	b.e.remoteOpener = nil
+	if !deleted {
+		t.Fatal("the pull downloaded no batch of " + s.tp)
+	}
+	if _, err := b.e.Thread(mine.Thread.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("the deleted fork: %v", err)
+	}
+}
+
+// TestRestrictedSplitRefusals: a split that must rewrite a worktree of
+// another project is refused as crossing when the remote's list allows
+// that project (a wider selection takes it), and as out of scope when
+// it doesn't (no selection does).
+func TestRestrictedSplitRefusals(t *testing.T) {
+	s := newTwoProjects(t)
+	a, b := s.a, s.b
+	ctx := context.Background()
+	b.pull(t)
+	// P's thread diverges; b's own event of it is credited in Q's
+	// worktree, so splitting it rewrites that worktree.
+	if _, err := a.e.AppendMessage(ctx, s.tp, MessageOptions{Role: RoleAgent, Author: "claude-code", Text: "on a"}); err != nil {
+		t.Fatal(err)
+	}
+	a.push(t)
+	if _, err := b.e.AppendMessage(ctx, s.tp, MessageOptions{Role: RoleUser, Author: "ashley", Text: "on b"}); err != nil {
+		t.Fatal(err)
+	}
+	guestEditAt(t, b.e, s.wq, s.tp, lastEvent(t, b.e, s.tp), "q-note", "x\n")
+
+	if _, err := b.e.RemoteProjects(ctx, "shared", RemoteProjectsOptions{Projects: []string{s.p, s.q}}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := b.e.RemotePull(ctx, "shared", PullOptions{Select: PushSelection{Projects: []string{s.p}}, Fork: true})
+	ref := refusal(t, err)
+	if len(ref.OutOfScope) > 0 || !strings.Contains(strings.Join(ref.Crossing, "\n"), worktreeKey(s.wq)) {
+		t.Errorf("a remote listing both: crossing %q, out of scope %q", ref.Crossing, ref.OutOfScope)
+	}
+
+	if _, err := b.e.RemoteProjects(ctx, "shared", RemoteProjectsOptions{Projects: []string{s.p}}); err != nil {
+		t.Fatal(err)
+	}
+	_, err = b.e.RemotePull(ctx, "shared", PullOptions{Fork: true})
+	ref = refusal(t, err)
+	if len(ref.Crossing) > 0 || !strings.Contains(strings.Join(ref.OutOfScope, "\n"), worktreeKey(s.wq)) {
+		t.Errorf("a remote listing P only: crossing %q, out of scope %q", ref.Crossing, ref.OutOfScope)
+	}
+}
+
+// TestRestrictedPullOwnerOutOfScope: a shared fork that also owns a
+// listed project's worktree, tied here to another project's, is out of
+// scope; a restricted whole pull refuses it as that worktree's owner,
+// not leaving it out as a shared fork it needn't bring.
+func TestRestrictedPullOwnerOutOfScope(t *testing.T) {
+	s := newScopeScene(t)
+	a, b := s.a, s.b
+	ctx := context.Background()
+	fk, err := a.e.ForkThread(ctx, s.tp, ForkOptions{Author: "ashley", Share: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w3 := create(t, a.e, CreateOptions{Repo: a.repo}).Worktree.ID
+	if _, _, err := a.e.Attach(ctx, w3, fk.Thread.ID); err != nil {
+		t.Fatal(err)
+	}
+	a.push(t)
+	if _, err := b.e.RemoteProjects(ctx, "shared", RemoteProjectsOptions{Projects: []string{s.p}}); err != nil {
+		t.Fatal(err)
+	}
+	b.pull(t)
+	if _, _, err := b.e.Attach(ctx, otherProject(t, b).Worktree.ID, fk.Thread.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.e.AppendMessage(ctx, fk.Thread.ID, MessageOptions{Role: RoleUser, Author: "ashley", Text: "more"}); err != nil {
+		t.Fatal(err)
+	}
+	a.push(t)
+	_, err = b.e.RemotePull(ctx, "shared", PullOptions{})
+	outOfScope(t, err, threadKey(fk.Thread.ID))
 }

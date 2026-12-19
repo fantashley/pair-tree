@@ -349,9 +349,12 @@ func (s *remoteScope) check(k string) (scopeVerdict, error) {
 // selection returns what --all means on the restricted remote: each
 // listed project this machine has (with remoteToo, or the remote has),
 // and as optional roots for a push every thread here in scope, for a
-// pull (remoteToo) those either side has in scope sharing one of the
-// listed projects' worktrees (its selection checks them again with the
-// remote's events, and adds forks of what it brings in).
+// pull (remoteToo) every thread either side has sharing one of the
+// listed projects' worktrees, unchecked: its selection checks each, with
+// each plan's PairDB and the remote's events, leaving out one gone or
+// out of scope, and adds forks of what it brings in. (So the pull's
+// selection reads no log, and can't miss a tie only the remote's events
+// have.)
 func (s *remoteScope) selection(remoteToo bool) (PushSelection, error) {
 	var sel PushSelection
 	for _, p := range s.list {
@@ -386,16 +389,11 @@ func (s *remoteScope) selection(remoteToo bool) (PushSelection, error) {
 			continue
 		}
 		for _, w := range s.sharesOf(t) {
-			if !s.projects[projectOfWorktree(s.db, s.nv, w)] {
-				continue
-			}
-			if v, err := s.thread(t); err != nil {
-				return sel, err
-			} else if v.in {
+			if s.projects[projectOfWorktree(s.db, s.nv, w)] {
 				sel.Threads = append(sel.Threads, t)
 				s.optional[t] = true
+				break
 			}
-			break
 		}
 	}
 	return sel, nil

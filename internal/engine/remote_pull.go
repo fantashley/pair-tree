@@ -1320,6 +1320,11 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 			if kind == objWorktree {
 				proj = projectOfWorktree(orig, nv, id)
 			}
+			if kind != objThread && pub.scope != nil && !pub.scope.projects[proj] {
+				// Off a restricted remote's list: no selection takes it.
+				ref.OutOfScope = append(ref.OutOfScope, fmt.Sprintf("%s (project %s; remote %s takes only %s) ← the split of what the pull brings in", k, proj, pub.scope.remote, strings.Join(pub.scope.list, ", ")))
+				continue
+			}
 			if kind != objThread && !allowed[proj] {
 				ref.Crossing = append(ref.Crossing, fmt.Sprintf("%s (project %s) ← the split of what the pull brings in", k, proj))
 				continue
@@ -1338,6 +1343,10 @@ func (e *Engine) planPull(name string, db *localDB, nv *remoteView, rec *receipt
 			proj := projectOfWorktree(orig, nv, id)
 			pk := projectKey(proj)
 			if proj == "" || pub.aliases[proj] || extra[pk] != "" {
+				continue
+			}
+			if pub.scope != nil && !pub.scope.projects[proj] {
+				ref.OutOfScope = append(ref.OutOfScope, fmt.Sprintf("%s (its commit aliases; remote %s takes only %s) ← the split of %s", pk, pub.scope.remote, strings.Join(pub.scope.list, ", "), k))
 				continue
 			}
 			if !allowed[proj] {

@@ -2128,7 +2128,12 @@ DESIGN.md, "Restricted remotes":
   place yet (`publication.deferred`: roots, references, forks) to the
   round after its downloads, and checks named objects the remote
   doesn't have too. `selection(remoteToo)` is `--all` (listed projects plus
-  optional thread roots, `optional`).
+  optional thread roots, `optional`; for a pull unchecked, reading no
+  log: `selectPull` checks each with the plan's PairDB and `more`,
+  leaving out one gone or out of scope before its worktrees become
+  roots, deferring one whose events aren't staged; only those kept
+  are in `sc.optional`, so one left out that a project's ownership
+  roots again refuses out of scope).
 * Selections: `selectPush(…, scope)`, `selectPull(…, opts, extra)`
   (`PullOptions.scoped`/`optional`, set by `RemotePull`, which also
   caps `Allow` at the list); `scopeRoots`, `scopeRefer` (before
@@ -2140,7 +2145,9 @@ DESIGN.md, "Restricted remotes":
   `refCredit`). `RemoteRefusal.OutOfScope`; `PushResult.Withheld`,
   `PullResult.Withheld`; pull's `scopedForks` (whole pull: the remote's
   forks of what it brings in); `checkAllowed(…, scope)` checks docs and
-  thread logs too, forks as what they fork.
+  thread logs too, forks as what they fork: off the list is
+  `OutOfScope`, off the selection's `allowed` `Crossing` (so is
+  `planPull`'s split, by `pub.scope.projects`).
 * Auto: `configureLocked` refuses a project off the list
   (`ErrNotAllowed`), `AutoUsable` says why (`scopeNote`), and
   `autoSession` makes it `ErrAutoStale`. `RemoteStatusResult.Projects`
