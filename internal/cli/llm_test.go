@@ -264,3 +264,25 @@ func TestThreadAsk(t *testing.T) {
 	mustFail(t, "--threads: at least 1", "thread", "ask", "cache?", "--project", r.Dir, "--threads", "0", "--preview")
 	mustFail(t, "give one", "thread", "ask", "cache?", "--project", r.Dir, "--preview", "--send")
 }
+
+// TestTermJSON: a request shown for approval is the same JSON value,
+// with nothing a terminal would act on: not DEL, the 8-bit controls or
+// the characters that reorder a line, which JSON leaves as they are.
+func TestTermJSON(t *testing.T) {
+	text := "a\x7fb\u009b31mc\u009d0;title\u0007d\u202eevil\u2066e\n\tf"
+	raw, err := json.Marshal(map[string]string{"text": text})
+	if err != nil {
+		t.Fatal(err)
+	}
+	shown := termJSON(raw)
+	if strings.ContainsFunc(string(shown), termRisky) {
+		t.Errorf("shown with risky characters: %q", shown)
+	}
+	var back map[string]string
+	if err := json.Unmarshal(shown, &back); err != nil || back["text"] != text {
+		t.Errorf("not the same JSON: %q, %v", back["text"], err)
+	}
+	if plain := []byte(`{"a":"b"}`); string(termJSON(plain)) != string(plain) {
+		t.Errorf("plain JSON changed: %s", termJSON(plain))
+	}
+}

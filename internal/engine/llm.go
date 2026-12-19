@@ -617,7 +617,16 @@ func (e *Engine) AskLLM(ctx context.Context, p *LLMProvider, req *LLMRequest, ti
 	if err != nil {
 		return nil, err
 	}
-	dir, err := os.MkdirTemp("", "pair-tree-llm-")
+	// Where the folder is made is checked first, so nothing is made in
+	// a place the command may not run.
+	tmp, err := filepath.EvalSymlinks(os.TempDir())
+	if err != nil {
+		return nil, fmt.Errorf("the temporary folder for the provider's command: %w", err)
+	}
+	if err := e.exportPlace(ctx, tmp, tmp); err != nil {
+		return nil, fmt.Errorf("the temporary folder for the provider's command (set $TMPDIR elsewhere): %w", err)
+	}
+	dir, err := os.MkdirTemp(tmp, "pair-tree-llm-")
 	if err != nil {
 		return nil, err
 	}

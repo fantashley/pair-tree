@@ -3127,7 +3127,10 @@ Thread notes (#138), `internal/engine/note.go`; CLI `thread note`
   (it isn't a `.json` file).
 * **Lines are found lazily**: `Event.lines` (unexported, set by
   `claudeCodeLines` and `codexPatchLines`) is called per file being
-  looked at; a contract event names them in `Event.Lines`. Codex:
+  looked at; a contract event names them in `Event.Lines`. Claude
+  Code: `editLines` applies an `Edit`'s or `MultiEdit`'s `textEdit`s
+  in turn, keeping which stretches of the text are still the file's
+  (`TestEditLinesInTurn`). Codex:
   `codexHunks` parses the patch, `placeHunks` / `seekLines` place
   hunks as Codex's apply_patch does and name removed lines only.
   **When lines can't be told exactly, name none (the whole file): a
@@ -3209,6 +3212,13 @@ start|guide|verdict|apply|show` (`internal/cli/review.go`); DESIGN.md,
 * `split.mapReview` (remote_split.go, from `mapEvent`) maps a
   record's `of=` as `planRewrites` maps `Thread.Parent` and its states
   with `mapState`, in the text and, if set, `Ref`; `review=` stays.
+  **A review here only whose reviewed thread and base both fork maps
+  as one** (`split.reviewJoint`, before `planForks`: `split.joint`,
+  review thread → start record, when its event or base is past the
+  prefix and the base isn't before it): `of=` and the thread's
+  `Parent` to the thread's fork, `base=` and the candidate's
+  `ForkOrigin` (`jointCandidate`) to the worktree's
+  (`TestReviewRemoteSplitJoint`).
   `split.mapVerdictNote` maps the `R#EVENT` reference of a `review`
   note when R forked and the event is past its prefix.
 * `e.ApplyVerdict(ctx, review, event, MergeOptions)` →
@@ -3274,7 +3284,8 @@ Summaries and answers by a language model (#15),
   never recorded text. It reads only.
 * `e.AskLLM(ctx, provider, request, timeout)` → `*LLMAnswer{Text,
   Truncated, Stderr, StderrTruncated, Unknown}`: runs argv directly in
-  a new temporary folder that `exportPlace` accepts (outside PairDB,
+  a new temporary folder that `exportPlace` accepts (checked on
+  `os.TempDir()` before the folder is made, then on it; outside PairDB,
   checkouts and repositories), `req.Bytes` on stdin, `gitx.Env()`
   plus `PWD` as its environment, output through `capped` writers
   (`LLMAnswerBytes`, `LLMStderrBytes`; never blocks the command), **in
@@ -3311,7 +3322,10 @@ Summaries and answers by a language model (#15),
   (`--project`, the only one, or the current folder's among several);
   without `--send` it asks on `askTerminal()` (nil unless stdin and
   stderr are terminals, `unix.IoctlGetTermios`; a variable tests
-  replace) after writing the request to stderr. `termText` escapes
+  replace) after writing the request to stderr as `termJSON` gives it
+  (the same JSON, with DEL, 8-bit controls and the characters that
+  reorder a line as `\u` escapes, which encoding/json leaves raw;
+  `TestTermJSON`; `--preview` writes the exact bytes). `termText` escapes
   what is printed from the command (`commandLine` for its argv).
   `modelFlags.set` refuses the flags with other formats; `--all` is
   refused with these two.

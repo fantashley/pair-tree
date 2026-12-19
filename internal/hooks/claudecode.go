@@ -7,6 +7,7 @@ import (
 	"io"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -493,13 +494,9 @@ func claudeCodeLines(in *Input, paths []string) func(string) []LineRange {
 		if real, ok := realFile(paths[0]); !ok || real != file {
 			return nil
 		}
-		type edit struct {
-			Old string `json:"old_string"`
-			All bool   `json:"replace_all"`
-		}
 		var input struct {
-			edit
-			Edits []edit `json:"edits"`
+			textEdit
+			Edits []textEdit `json:"edits"`
 		}
 		if err := json.Unmarshal(in.ToolInput, &input); err != nil {
 			return nil
@@ -508,24 +505,11 @@ func claudeCodeLines(in *Input, paths []string) func(string) []LineRange {
 		if !ok {
 			return nil
 		}
-		edits := []edit{input.edit}
+		edits := []textEdit{input.textEdit}
 		if in.ToolName == "MultiEdit" {
 			edits = input.Edits
 		}
-		// Every edit's lines are told, or none: one whose text isn't
-		// in the file as it is (empty, or written by an edit before it
-		// in the same call) leaves the whole file to look at.
-		var lines []LineRange
-		for _, e := range edits {
-			found, ok := locate(file, content, e.Old, e.All)
-			if !ok || len(found) == 0 {
-				return nil
-			}
-			if lines = append(lines, found...); len(lines) > maxLineRanges {
-				return nil
-			}
-		}
-		return lines
+		return editLines(file, content, edits)
 	}
 }
 
@@ -535,4 +519,98 @@ func absPath(dir, path string) string {
 		return filepath.Clean(path)
 	}
 	return filepath.Join(dir, path)
+}
+
+// textEdit is one replacement of an Edit or MultiEdit tool.
+type textEdit struct {
+	Old string `json:"old_string"`
+	New string `json:"new_string"`
+	All bool   `json:"replace_all"`
+}
+
+// editLines returns the lines of content (the file at path as it is)
+// that edits change, applied in turn as the tool applies them: each to
+// the text the ones before it left. Every edit's lines are told, or
+// none (nil): an edit whose text is empty or not found, or whose match
+// isn't wholly text of the file as it is (an earlier edit wrote it,
+// joined it or took part of it), leaves the whole file to look at.
+func editLines(path, content string, edits []textEdit) []LineRange {
+	// seg is a stretch of the working text copied from content.
+	type seg struct{ cur, orig, n int }
+	cur, segs := content, []seg{{0, 0, len(content)}}
+	var lines []LineRange
+	for j, e := range edits {
+		if e.Old == "" {
+			return nil
+		}
+		var at []int // where in cur the edit replaces
+		for from := 0; ; {
+			i := strings.Index(cur[from:], e.Old)
+			if i < 0 {
+				break
+			}
+			if len(lines)+len(at) == maxLineRanges {
+				return nil // more places than a note tells
+			}
+			at = append(at, from+i)
+			if !e.All {
+				break
+			}
+			from += i + len(e.Old)
+		}
+		if len(at) == 0 {
+			return nil
+		}
+		n := strings.Count(strings.TrimSuffix(e.Old, "\n"), "\n")
+		for _, p := range at {
+			k := slices.IndexFunc(segs, func(s seg) bool { return s.cur <= p && p+len(e.Old) <= s.cur+s.n })
+			if k < 0 {
+				return nil
+			}
+			o := segs[k].orig + p - segs[k].cur
+			line := 1 + strings.Count(content[:o], "\n")
+			lines = append(lines, LineRange{Path: path, Start: line, End: line + n})
+		}
+		if j == len(edits)-1 {
+			break // nothing after it needs the text it leaves
+		}
+		// The text it leaves is kept no larger than a file read for its
+		// lines may be.
+		if len(cur)+len(at)*(len(e.New)-len(e.Old)) > maxLinesFile {
+			return nil
+		}
+		// Apply it: the stretches around each match stay the file's,
+		// moved by what the matches before them changed in length.
+		var next []seg
+		for _, s := range segs {
+			shift, start := 0, s.cur
+			for _, p := range at {
+				if p+len(e.Old) <= start {
+					shift += len(e.New) - len(e.Old)
+				}
+			}
+			end := s.cur + s.n
+			for _, p := range at {
+				q := p + len(e.Old)
+				if q <= start || p >= end {
+					continue
+				}
+				if p > start {
+					next = append(next, seg{start + shift, s.orig + start - s.cur, p - start})
+				}
+				shift += len(e.New) - len(e.Old)
+				start = max(start, q)
+			}
+			if start < end {
+				next = append(next, seg{start + shift, s.orig + start - s.cur, end - start})
+			}
+		}
+		segs = next
+		if e.All {
+			cur = strings.ReplaceAll(cur, e.Old, e.New)
+		} else {
+			cur = strings.Replace(cur, e.Old, e.New, 1)
+		}
+	}
+	return lines
 }
