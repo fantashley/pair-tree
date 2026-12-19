@@ -1021,8 +1021,10 @@ func TestRemoteJoinCompactGC(t *testing.T) {
 		if p, _ := b.e.remoteFile("shared", remoteView6File); !fileExists(p) {
 			t.Error("no view-6.json")
 		}
-		// What gc finds under the dropped ID afterwards (a late upload)
-		// counts as retired then, and goes.
+		// What gc finds under the dropped ID afterwards (a late upload,
+		// or a live batch the join left, which no generation retired)
+		// is retired from now, so a reader still at the join keeps its
+		// grace, and goes after it.
 		stray := g1.Retired[0]
 		if _, key, ok := parseRehome(stray); ok {
 			stray = key
@@ -1032,8 +1034,13 @@ func TestRemoteJoinCompactGC(t *testing.T) {
 		}
 		a.pull(t)
 		g2 := a.remoteGC(t, RemoteGCOptions{Grace: DefaultRemoteGCGrace})
-		if len(g2.Retired) != 0 || !slices.Contains(g2.Deleted, stray) || under() != 0 {
+		if !slices.Equal(g2.Retired, []string{stray}) || len(g2.Deleted) != 0 || under() != 1 {
 			t.Fatalf("gc after the compaction: retired %v, deleted %v, %d left", g2.Retired, g2.Deleted, under())
+		}
+		a.e.Now = func() time.Time { return time.Now().Add(49*time.Hour + DefaultRemoteGCGrace + time.Hour) }
+		g3 := a.remoteGC(t, RemoteGCOptions{Grace: DefaultRemoteGCGrace})
+		if len(g3.Retired) != 0 || !slices.Contains(g3.Deleted, stray) || under() != 0 {
+			t.Fatalf("gc past the grace: retired %v, deleted %v, %d left", g3.Retired, g3.Deleted, under())
 		}
 		// Later compactions stay of format 6 without being asked, and
 		// keep the mark; a new machine reads it.

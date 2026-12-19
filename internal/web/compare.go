@@ -267,7 +267,6 @@ func (rq *request) compareFile(wt string) {
 	case errors.Is(err, engine.ErrTooLarge):
 		body.Note = tooLarge
 	case err != nil:
-		rq.q.Del("fragment")
 		rq.failErr(err)
 		return
 	default:
@@ -275,7 +274,6 @@ func (rq *request) compareFile(wt string) {
 		rq.credit(v, w.Project, engine.StateRef{Worktree: wt, Seq: from}, ref, d.Files, body.Files, nil)
 	}
 	if err := rq.ctx.Err(); err != nil {
-		rq.q.Del("fragment")
 		rq.failErr(err)
 		return
 	}
@@ -683,21 +681,18 @@ func (rq *request) mergeFile(dest string) {
 			body.Note = tooLarge
 		}
 	case err != nil:
-		rq.q.Del("fragment")
 		rq.failErr(err)
 		return
 	default:
 		body.Files = diffFiles(d.Files)
 		files, _, err := s.eng.StateFilesContext(rq.ctx, src)
 		if err != nil {
-			rq.q.Del("fragment")
 			rq.failErr(err)
 			return
 		}
 		rq.credit(v, dw.Project, engine.StateRef{Worktree: dest, Seq: dseq}, src, d.Files, body.Files, files)
 	}
 	if err := rq.ctx.Err(); err != nil {
-		rq.q.Del("fragment")
 		rq.failErr(err)
 		return
 	}

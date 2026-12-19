@@ -1006,13 +1006,22 @@ func (e *Engine) remoteGC(ctx context.Context, name string, r remote.Remote, rec
 			res.Unknown = append(res.Unknown, loc)
 			continue
 		}
-		if at, ok := view.forgotten(key); ok {
-			// A deleted object's key: never a location again.
-			dead = append(dead, deadObj{loc: loc, at: &at})
+		if view.loc(key) == loc {
+			// Its key's current location (the key itself, or where a
+			// kept retirement moved it), which no generation retired: a
+			// payload a delete or join left, or an aborted push's, even
+			// beside a sibling whose retirement a compaction forgot. It
+			// is retired from now, with its grace.
+			retire = append(retire, loc)
 			continue
 		}
-		if view.loc(key) == loc {
-			retire = append(retire, loc)
+		if at, ok := view.forgotAt(key); ok && view.retiredBy(key, loc) == 0 {
+			// A rehomed location of a deleted object's key or a joined
+			// project's alias batch whose retirement a compaction
+			// forgot: retired then (also once the key itself was
+			// retired again since, which leaves it no retirement on
+			// record).
+			dead = append(dead, deadObj{loc: loc, at: &at})
 			continue
 		}
 		dead = append(dead, deadObj{loc: loc, gen: view.retiredBy(key, loc)})

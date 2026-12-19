@@ -270,7 +270,7 @@ func (e *Engine) RemoteStatus(ctx context.Context, name string) (*RemoteStatusRe
 		}
 		projs = append(projs, k)
 	}
-	if res.Duplicates, err = e.projectDuplicates(view, projs); err != nil {
+	if res.Duplicates, err = e.projectDuplicates(view, projs, false); err != nil {
 		return nil, err
 	}
 	if res.Joins, err = e.remoteJoins(view); err != nil {

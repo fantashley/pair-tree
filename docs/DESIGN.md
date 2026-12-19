@@ -7510,10 +7510,22 @@ the receipt's `read`, which recovery would take for a finished pull):
    either a **location** (the current location of its key: it needs
    retiring) or **dead** (a location a generation retired, or a key no
    generation made a location there: an upload that arrived after its
-   key moved; or a batch or start of a deleted object, or an alias
-   batch of a project joined into another, whose retirements
-   a compaction forgot, which counts as retired at the time that
-   compaction kept for the object or the join).
+   key moved; or a rehomed location of a batch or start of a deleted
+   object, or an alias batch of a project joined into another, whose
+   retirements a compaction forgot, which counts as retired at the
+   time that compaction kept for the object or the join, also once the
+   key was retired again since, leaving that location no retirement on
+   record). The current location of a key is a location even then,
+   whether the key itself or a rehomed one a kept retirement moved it
+   to, for a deleted object or a joined project alike: the retirements
+   forgotten may all be from before the delete or join (an orphan
+   batch's, or a sibling key's), so it may be a payload the delete or
+   join left that no generation retired, and only a retirement from now
+   keeps the grace for a reader of it. One gap remains: a key whose
+   only retirement was forgotten has the key itself as its current
+   location again, so a payload live at the rehomed location that
+   retirement made, until the delete or join, counts as retired at
+   `forgot`; only a later compaction format could keep it.
 3. **Retire.** If any listed object is an unreachable location, create
    generation `M+1`, of format 2, retiring every one of them, and save
    the receipt's `read` there (as a push does) and the view. If another
@@ -7627,8 +7639,11 @@ generations alone:
   ([Deleting on a remote](#deleting-on-a-remote)), so no generation
   will name those keys: forgetting them can't make one a location
   again, whatever any clock says. gc treats an object it lists under
-  such a key as dead, retired at `forgot`, so its grace for slow readers
-  still holds (`forget_before` is the compaction's time less `--grace`,
+  such a key, at a rehomed location that isn't its current one, as
+  dead, retired at `forgot`, so its grace for slow readers still
+  holds; one at its current location it retires again, from now
+  (above: `forgot` may come from retirements made before the delete,
+  which say nothing of what the delete left) (`forget_before` is the compaction's time less `--grace`,
   24 hours by default). Times of generations no retirement refers to
   any more leave the state too.
 * A compaction generation **of format 6** forgets, by the same rule,

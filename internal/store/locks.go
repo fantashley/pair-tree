@@ -561,10 +561,8 @@ func (s *Store) LockRemote(ctx context.Context, name string) (func() error, erro
 	if err := CheckObjectID(name); err != nil {
 		return nil, fmt.Errorf("remote name: %w", err)
 	}
+	// (lockOutside makes the folder, once it found the store writable.)
 	p := filepath.Join(s.root, "locks", "remote", name+".lock")
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return nil, err
-	}
 	return s.gated(s.lockOutside(ctx, p, "remote:"+name, true))
 }
 

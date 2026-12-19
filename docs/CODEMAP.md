@@ -2393,8 +2393,10 @@ Remote deletes and remote gc (#79), `internal/engine/remote_gc.go`; CLI
   batches of a project in `Joined` (`joinedOwner`; #123), keeping the latest in a
   copy of its `viewJoin` with `Forgot` set (`ckptJoin.forgot`, left
   out when unset; clones of a view share their joins); gc counts an
-  object under such a key as
-  dead, retired then (`remoteView.forgotten`). The checkpoint
+  object under such a key at a rehomed location that isn't the key's
+  current one as dead, retired then (`remoteView.forgotAt`, whatever
+  the key's own retirements), and **retires one at its current
+  location (`view.loc(key) == loc`, checked first) from now**. The checkpoint
   `ckpt/<%012d K>` (`ckptKey`, `ckptBytes(view, history)`: canonical
   bytes through the `ckpt*` structs, members in name order, document
   field values as written, pinned by `TestCheckpointEncoding`'s golden

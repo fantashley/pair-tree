@@ -464,6 +464,20 @@ func (v *remoteView) forgotten(key string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// forgotAt returns the time a compaction kept for the key's forgotten
+// retirements (its deleted owner's, or its joined project's), whether or
+// not the key was retired again since.
+func (v *remoteView) forgotAt(key string) (time.Time, bool) {
+	owner := payloadOwner(key)
+	if d, ok := v.Deleted[owner]; ok && d.Forgot != nil {
+		return *d.Forgot, true
+	}
+	if j := v.joinedOwner(owner); j != nil && j.Forgot != nil {
+		return *j.Forgot, true
+	}
+	return time.Time{}, false
+}
+
 // joinedOwner returns the join of the project owner names ("p/<id>"),
 // if a generation joined it into another: nothing can name a key under
 // it again.

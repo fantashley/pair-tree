@@ -472,9 +472,9 @@ type ProjectDuplicate struct {
 
 // projectDuplicates returns the duplicates among the view's projects
 // (keys, project object keys; nil is every project the view has).
-func (e *Engine) projectDuplicates(view *remoteView, keys []string) ([]ProjectDuplicate, error) {
-	// Keys given are what a pull brings in: here once it is applied.
-	imported := keys != nil
+func (e *Engine) projectDuplicates(view *remoteView, keys []string, imported bool) ([]ProjectDuplicate, error) {
+	// imported: keys are what a pull brings in, here once it is
+	// applied (else what the remote holds; nil, all of it).
 	if keys == nil {
 		for k := range view.Docs {
 			keys = append(keys, k)
