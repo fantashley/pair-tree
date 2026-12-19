@@ -421,8 +421,9 @@ func (rq *request) creditMerged(v *engine.HistoryView, project string, src engin
 		return cant
 	}
 	read := func(e *engine.Entry) ([]string, bool) {
-		data, err := rq.s.eng.Store().GetBlob(e.Hash)
-		if err != nil || len(data) > MaxBlameBytes {
+		// Refused over the limit before it is inflated.
+		data, err := rq.s.eng.Store().GetBlobMax(e.Hash, MaxBlameBytes)
+		if err != nil {
 			return nil, false
 		}
 		return difftext.Lines(data), true

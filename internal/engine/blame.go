@@ -157,13 +157,19 @@ type blameKey struct {
 
 // blamer replays files' histories. It reads each worktree's log once.
 type blamer struct {
-	e        *Engine
-	ctx      context.Context
-	logs     map[string]*worktreeLog
-	missing  map[string]bool
-	memo     map[blameKey]*fileBlame
-	busy     map[blameKey]bool
+	e       *Engine
+	ctx     context.Context
+	logs    map[string]*worktreeLog
+	missing map[string]bool
+	memo    map[blameKey]*fileBlame
+	busy    map[blameKey]bool
+	// lines holds versions read ahead of a walk, by hash, while need
+	// counts the walks' steps still to apply each (nested walks add
+	// theirs): content keeps a version only while some step needs it,
+	// and gives it up at the last, so what the blamer holds stays within
+	// its windows and the kept blames.
 	lines    map[string][]string
+	need     map[string]int
 	starts   map[[3]string]*lineOrigin
 	events   map[string][]Event
 	entries  map[blameKey]*Entry
@@ -324,7 +330,7 @@ func (e *Engine) newBlamer(ctx context.Context) *blamer {
 		e: e, ctx: ctx,
 		logs: map[string]*worktreeLog{}, missing: map[string]bool{},
 		memo: map[blameKey]*fileBlame{}, busy: map[blameKey]bool{}, keepBudget: memoBudget, refs: map[*fileBlame]int{},
-		lines: map[string][]string{}, starts: map[[3]string]*lineOrigin{},
+		lines: map[string][]string{}, need: map[string]int{}, starts: map[[3]string]*lineOrigin{},
 		events: map[string][]Event{}, entries: map[blameKey]*Entry{},
 		rewritten: map[string][]rewriteSource{}, gitBlobs: map[string]gitBlob{},
 		revs: map[[2]string][]revLine{}, revBusy: map[[2]string]bool{}, files: map[[2]string]*commitFile{},
@@ -388,6 +394,9 @@ func (b *blamer) content(path string, ent *Entry) (string, []string, error) {
 		return "", nil, nil
 	}
 	if l, ok := b.lines[ent.Hash]; ok {
+		if b.need[ent.Hash] <= 0 {
+			delete(b.lines, ent.Hash)
+		}
 		return ent.Hash, l, nil
 	}
 	data, err := b.blob(ent.Hash)
@@ -395,7 +404,9 @@ func (b *blamer) content(path string, ent *Entry) (string, []string, error) {
 		return "", nil, err
 	}
 	l := difftext.Lines(data)
-	b.lines[ent.Hash] = l
+	if b.need[ent.Hash] > 0 {
+		b.lines[ent.Hash] = l
+	}
 	return ent.Hash, l, nil
 }
 
@@ -461,7 +472,7 @@ func (b *blamer) prefetch(lg *worktreeLog, ahead []int64) {
 	}
 	wg.Wait()
 	for i, h := range hashes {
-		if read[i] {
+		if read[i] && b.need[h] > 0 {
 			b.lines[h] = out[i]
 		}
 	}
@@ -613,20 +624,26 @@ func (b *blamer) at(wt string, seq int64, path string) (*fileBlame, error) {
 		fb = &fileBlame{}
 	}
 	// chain is newest first and applied oldest first: the versions are
-	// read ahead a window of the walk at a time, in that order. need
-	// counts, by hash, the versions of the window not applied yet.
+	// read ahead a window of the walk at a time, in that order. pending
+	// counts, by hash, the versions of the window not applied yet (in
+	// b.need too, given back however the walk ends).
 	var ahead []int64
-	need := map[string]int{}
+	pending := map[string]int{}
+	defer func() {
+		for h, n := range pending {
+			b.needed(h, -n)
+		}
+	}()
 	for j := len(chain) - 1; j >= 0; j-- {
 		n := len(chain) - 1 - j
 		if n%prefetchWindow == 0 {
 			ahead = ahead[:0]
-			clear(need)
 			for k := j; k >= 0 && k > j-prefetchWindow; k-- {
 				ahead = append(ahead, chain[k])
 				ed := lg.recs[chain[k]-1].edit
 				if f := fileOf(ed.Path, ed.After); f != nil {
-					need[f.Hash]++
+					pending[f.Hash]++
+					b.needed(f.Hash, 1)
 				}
 			}
 			if len(chain) >= prefetchMin {
@@ -634,18 +651,15 @@ func (b *blamer) at(wt string, seq int64, path string) (*fileBlame, error) {
 			}
 		}
 		ed := lg.recs[chain[j]-1].edit
-		if f := fileOf(ed.Path, ed.After); f != nil {
-			need[f.Hash]--
-		}
-		prev := fb
 		if fb, err = b.apply(lg, chain[j], fb); err != nil {
 			return nil, err
 		}
-		// The walk is past the version before: its lines aren't held
-		// for it, unless a version of the window is the same content
-		// (content reads them again if another walk comes by).
-		if prev != nil && prev.hash != "" && (fb == nil || fb.hash != prev.hash) && need[prev.hash] <= 0 {
-			delete(b.lines, prev.hash)
+		// This step is done with its version.
+		if f := fileOf(ed.Path, ed.After); f != nil {
+			if pending[f.Hash]--; pending[f.Hash] == 0 {
+				delete(pending, f.Hash)
+			}
+			b.needed(f.Hash, -1)
 		}
 		if j == 0 || n%memoEvery == memoEvery-1 {
 			b.keep(blameKey{wt, chain[j], ed.Path, nested}, fb)
@@ -655,10 +669,25 @@ func (b *blamer) at(wt string, seq int64, path string) (*fileBlame, error) {
 	return fb, nil
 }
 
+// needed adds n to the steps still needing version h; at none, its
+// lines aren't held for them.
+func (b *blamer) needed(h string, n int) {
+	if b.need[h] += n; b.need[h] <= 0 {
+		delete(b.need, h)
+		delete(b.lines, h)
+	}
+}
+
 // startOf returns the blame of the file at path in a worktree's start:
 // its parent's at the fork, or, for a worktree recorded from Git, lines
 // git-only.
 func (b *blamer) startOf(lg *worktreeLog, path string, ent *Entry) (*fileBlame, error) {
+	// Its version is needed until its parent's blame is carried onto
+	// it: a chain of forks that left the file alone shares one copy.
+	if f := fileOf(path, ent); f != nil {
+		b.needed(f.Hash, 1)
+		defer b.needed(f.Hash, -1)
+	}
 	hash, lines, err := b.content(path, ent)
 	if err != nil {
 		return nil, err
