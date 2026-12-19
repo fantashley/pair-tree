@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -676,6 +678,61 @@ type VerdictApplied struct {
 // thread's it checks that the thread is a review whose lineage holds
 // (Review), that the verdict is one of its own, and that the reviewed
 // thread still owns the worktree reviewed.
+// verdictDest is the worktree a review's verdicts are merged into,
+// from what the review recorded, never from what the thread holds now:
+// the worktree it pinned, unless a split of diverged history (remote
+// pull --fork) moved the reviewed thread's line on without it. Such a
+// split maps the reviewed event's worktrees to their forks, while a
+// review whose pin can't be named in the fork keeps it exactly, now
+// the remote line's. So only when the reviewed event no longer names
+// the pinned worktree is the destination the worktree the event names
+// that forks from the pinned one, through fork origins, after the
+// pinned state (a split of a review's pin is always at a later state;
+// a fork an unsplit review could have seen is at or before its pin).
+// The owner check then requires the reviewed thread to hold it still.
+func (e *Engine) verdictDest(rv *Review) (string, error) {
+	evs, err := e.Events(rv.Of.Thread)
+	if err != nil {
+		return "", err
+	}
+	owned := OwnedAt(evs, rv.Of.Event)
+	if _, ok := owned[rv.Base.Worktree]; ok {
+		return rv.Base.Worktree, nil
+	}
+	var found []string
+	for _, id := range slices.Sorted(maps.Keys(owned)) {
+		if id != rv.Candidate && e.forksAfter(id, rv.Base) {
+			found = append(found, id)
+		}
+	}
+	switch len(found) {
+	case 0:
+		return rv.Base.Worktree, nil
+	case 1:
+		return found[0], nil
+	}
+	return "", fmt.Errorf("review %s: thread %s held %s at #%d, each forked from the state reviewed: merge one with pair-tree worktree merge %s --into WORKTREE",
+		rv.Thread, rv.Of.Thread, strings.Join(found, ", "), rv.Of.Event, rv.Candidate)
+}
+
+// forksAfter reports whether worktree id forks, through its fork
+// origins, from base's worktree at a state after base's.
+func (e *Engine) forksAfter(id string, base StateRef) bool {
+	seen := map[string]bool{}
+	for cur := id; !seen[cur] && cur != base.Worktree; {
+		seen[cur] = true
+		w, err := e.Worktree(cur)
+		if err != nil || w.ForkOrigin == nil {
+			return false
+		}
+		if w.ForkOrigin.Worktree == base.Worktree {
+			return w.ForkOrigin.Seq > base.Seq
+		}
+		cur = w.ForkOrigin.Worktree
+	}
+	return false
+}
+
 func (e *Engine) ApplyVerdict(ctx context.Context, review string, event int64, opts MergeOptions) (*VerdictApplied, error) {
 	if opts.Author != "" && opts.Agent != "" {
 		return nil, errors.New("a merge is attributed to a person (--author) or an agent (--agent), not both")
@@ -685,7 +742,11 @@ func (e *Engine) ApplyVerdict(ctx context.Context, review string, event int64, o
 	if err != nil {
 		return nil, err
 	}
-	src, dest := first.Candidate, first.Base.Worktree
+	src := first.Candidate
+	dest, err := e.verdictDest(first)
+	if err != nil {
+		return nil, err
+	}
 	var res *VerdictApplied
 	err = e.s.WithLocks(ctx, func() ([]store.LockKey, error) {
 		for _, id := range []string{src, dest} {
@@ -705,7 +766,11 @@ func (e *Engine) ApplyVerdict(ctx context.Context, review string, event int64, o
 		if err != nil {
 			return err
 		}
-		if rv.Candidate != src || rv.Base.Worktree != dest {
+		again, err := e.verdictDest(rv)
+		if err != nil {
+			return err
+		}
+		if rv.Candidate != src || again != dest {
 			return fmt.Errorf("review %s changed while its verdict was being applied: try again", review)
 		}
 		var v *ReviewNote
@@ -724,7 +789,7 @@ func (e *Engine) ApplyVerdict(ctx context.Context, review string, event int64, o
 		if err != nil {
 			return err
 		}
-		if dw.Owner != rv.Of.Thread {
+		if dw.Owner != rv.Of.Thread || dw.Tombstone {
 			return fmt.Errorf("thread %s, which review %s reviews, no longer owns worktree %s: the verdict's changes are for that thread's files (pair-tree worktree merge %s --into WORKTREE merges the review's worktree, at its head, anywhere)",
 				rv.Of.Thread, review, dest, src)
 		}

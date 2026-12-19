@@ -9286,7 +9286,15 @@ Pairtree names no tool it may come from.
   event numbers mean the same in both lines). Mapped one at a time, a
   review of the thread's prefix on a state past the worktree's would
   name the remote's line while its base is the fork's, and its
-  verdicts would be noted in one line and applied in the other. The review
+  verdicts would be noted in one line and applied in the other. A
+  review whose reviewed event is past the thread's common prefix but
+  whose base is before the worktree's (a worktree-only push published
+  later work) can't be mapped as one, since the base can't be named in
+  the worktree's fork: its parent and reviewed thread move to the
+  thread's fork, and its base, its verdicts' and its candidate's
+  `fork_origin` keep the exact pin, which this machine still replays.
+  Where its verdicts are applied is what the reviewed event recorded
+  (below). The review
   thread a record names is left as it is: when a review thread itself
   diverged, the remote's line stays the review and this machine's
   line is a fork of it, where the records are history, as in any fork.
@@ -9305,7 +9313,16 @@ Pairtree names no tool it may come from.
 * **Applying a verdict.** `pair-tree thread review apply [R|R#EVENT]`
   brings a verdict's suggested changes into the reviewed thread: it
   merges the candidate **at the record the verdict pinned**, not at
-  its head, into the base's worktree. `R#EVENT` is the reference of
+  its head, into the base's worktree. Only when a split of diverged
+  history (above) moved the reviewed thread's line on without it does
+  it go elsewhere: when the reviewed event no longer names the base's
+  worktree, to the worktree
+  the event names that forks from the base's (through fork origins)
+  at a state after the base's, the fork the split mapped it to (a
+  split leaving a review's pin behind is always past it, while a fork
+  an unsplit review could have seen is at or before it). That is taken
+  from what the review recorded, never from what the thread holds now,
+  so a fork the thread took since can't receive it. `R#EVENT` is the reference of
   the note the verdict left in the reviewed thread; R alone means the
   review's last verdict, the one that stands. Either kind of verdict
   can be applied: a request for changes is often the one that carries
@@ -9328,8 +9345,8 @@ Pairtree names no tool it may come from.
   thread is a review whose lineage holds, that the event is a verdict
   of this review (a verdict copied into a fork of the review
   authorizes nothing: the fork is no review), and that the reviewed
-  thread still owns the base's worktree: the changes were suggested
-  for that thread's files, and `worktree merge` remains for merging a
+  thread still owns that destination, which is no tombstone: the
+  changes were suggested for that thread's files, and `worktree merge` remains for merging a
   review's worktree anywhere else, at its head. It records nothing in
   either conversation: the merge record is its history.
 * **Not designed.** Inline comments on lines, and reviews of a thread

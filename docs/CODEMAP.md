@@ -3228,10 +3228,15 @@ start|guide|verdict|apply|show` (`internal/cli/review.go`); DESIGN.md,
   note when R forked and the event is past its prefix.
 * `e.ApplyVerdict(ctx, review, event, MergeOptions)` →
   `*VerdictApplied{Review, Of, Verdict, Merge}` (event 0: the last
-  verdict): under `mergeLocks(candidate, base worktree)` and the
-  review thread's lock it reads the review again, finds the verdict
-  among `Review.Verdicts`, checks the reviewed thread owns the base's
-  worktree, and calls `mergeHeld` with **`MergeOptions.srcSeq`
+  verdict): the destination is `verdictDest` (the base's worktree,
+  unless `OwnedAt` the reviewed event doesn't name it, as after a
+  split, whoever owns it now: then the worktree there,
+  not the candidate, that `forksAfter` the base, at a state strictly
+  after it; ambiguous refuses), resolved again under
+  `mergeLocks(candidate, destination)` and the review thread's lock,
+  where it reads the review again, finds the verdict among
+  `Review.Verdicts`, checks the reviewed thread owns the destination
+  (no tombstone), and calls `mergeHeld` with **`MergeOptions.srcSeq`
   (unexported): the source is `StateAt(src, seq)`, its checkouts
   aren't synced and `mergeIncluded` is skipped**. It appends no event.
   CLI `reportMerge` (merge.go) prints a merge for `worktree merge` and

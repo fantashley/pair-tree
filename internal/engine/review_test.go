@@ -797,3 +797,180 @@ func TestReviewRemoteSplitJoint(t *testing.T) {
 		})
 	}
 }
+
+// TestReviewRemoteSplitBaseBeforePrefix (#161): a review here only of
+// an event past the thread's common prefix, whose base is before the
+// worktree's (a worktree-only push published later work): the split
+// moves the review to the thread's fork and keeps its exact pin, and
+// its verdict is applied to the worktree's fork, which the reviewed
+// event names there, with the pinned state as the merge base. Once the
+// fork no longer holds that worktree the verdict is refused.
+func TestReviewRemoteSplitBaseBeforePrefix(t *testing.T) {
+	a, b, _ := twoMachines(t)
+	ctx := context.Background()
+	wt, thread, coA := a.start(t)
+	a.work(t, thread, coA, "base.txt", "base\n")
+	a.push(t)
+	b.pull(t)
+	create(t, b.e, CreateOptions{Repo: b.repo})
+	coB := mount(t, b.e, MountOptions{Worktree: wt, Dir: filepath.Join(t.TempDir(), "cob")}).Path
+	// The reviewed event, here only, at the pinned state s.
+	msg, err := b.e.AppendMessage(ctx, thread, MessageOptions{Role: RoleUser, Author: "bob", Text: "look at it"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := headOf(t, b.e, wt).Seq
+	// Later work on the worktree, published alone: the worktree's
+	// common prefix passes s, the thread's stays before the event.
+	write(t, coB, "mid.txt", "mid\n", 0o644)
+	doSync(t, b.e, coB, SyncOptions{Author: "bob"})
+	if _, err := b.e.RemotePush(ctx, "shared", PushOptions{Select: PushSelection{Worktrees: []string{wt}}}); err != nil {
+		t.Fatal(err)
+	}
+	// Both diverge.
+	a.pull(t)
+	a.work(t, thread, coA, "a.txt", "from a\n")
+	a.push(t)
+	write(t, coB, "b.txt", "from b\n", 0o644)
+	doSync(t, b.e, coB, SyncOptions{Author: "bob"})
+	at := msg.Event.Seq
+	f, err := b.e.StartReview(ctx, thread, ReviewOptions{Author: "rev", At: &at})
+	if err != nil {
+		t.Fatal(err)
+	}
+	review := f.Thread.ID
+	cwt, cdir := forkedWorktree(t, b.e, f)
+	write(t, cdir, "c.txt", "suggested\n", 0o644)
+	doSync(t, b.e, cdir, SyncOptions{Author: "rev"})
+	v, err := b.e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewApprove, Author: "rev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := b.pullWith(t, PullOptions{Fork: true})
+	wf, tf := forkOf(t, res, worktreeKey(wt)), forkOf(t, res, threadKey(thread))
+	rv, err := b.e.Review(review)
+	if err != nil {
+		t.Fatalf("after the pull: %v", err)
+	}
+	pin := StateRef{Worktree: wt, Seq: s}
+	if rv.Of.Thread != tf || rv.Base != pin {
+		t.Fatalf("the review: of %+v, base %+v (forks %s, %s; pinned %+v)", rv.Of, rv.Base, tf, wf, pin)
+	}
+	if c, err := b.e.Worktree(cwt); err != nil || c.ForkOrigin == nil || *c.ForkOrigin != pin {
+		t.Fatalf("the candidate's fork_origin: %+v, %v", c, err)
+	}
+	if len(rv.Verdicts) != 1 || rv.Verdicts[0].Base == nil || *rv.Verdicts[0].Base != pin {
+		t.Fatalf("the verdicts: %+v", rv.Verdicts)
+	}
+	remoteLine := headOf(t, b.e, wt).Seq
+	ap, err := b.e.ApplyVerdict(ctx, review, v.Event.Seq, MergeOptions{Author: "ann"})
+	if err != nil {
+		t.Fatalf("applying the verdict: %v", err)
+	}
+	if ap.Merge.Dest != wf || ap.Merge.Base == nil || ap.Merge.Base.State == nil || *ap.Merge.Base.State != pin {
+		t.Fatalf("the merge: into %s, base %+v (want %s, %+v)", ap.Merge.Dest, ap.Merge.Base, wf, pin)
+	}
+	for _, p := range []string{"c.txt", "mid.txt", "b.txt"} {
+		if !hasPath(t, b.e, wf, p) {
+			t.Errorf("the worktree's fork lacks %s", p)
+		}
+	}
+	if headOf(t, b.e, wt).Seq != remoteLine || hasPath(t, b.e, wt, "c.txt") {
+		t.Error("the remote's line of the worktree changed")
+	}
+	if again, err := b.e.ApplyVerdict(ctx, review, v.Event.Seq, MergeOptions{Author: "ann"}); err != nil || !again.Merge.UpToDate {
+		t.Fatalf("applying it again: %+v, %v", again, err)
+	}
+
+	// The thread's fork takes the pinned worktree too: the verdict is
+	// still for the worktree's fork, which the event named.
+	if _, _, err := b.e.Detach(ctx, wt, thread); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.e.Attach(ctx, wt, tf); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := b.e.ApplyVerdict(ctx, review, v.Event.Seq, MergeOptions{Author: "ann"}); err != nil || again.Merge.Dest != wf {
+		t.Fatalf("applying it with the pinned worktree held too: %+v, %v", again, err)
+	}
+	if hasPath(t, b.e, wt, "c.txt") {
+		t.Error("the suggestion went to the pinned worktree")
+	}
+	// Once the thread's fork lets go of the worktree's fork, the
+	// verdict is refused, though it holds the pinned worktree.
+	if _, _, err := b.e.Detach(ctx, wf, tf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.e.ApplyVerdict(ctx, review, v.Event.Seq, MergeOptions{Author: "ann"}); err == nil || !strings.Contains(err.Error(), "no longer owns worktree "+wf) {
+		t.Fatalf("applying it once the fork let go: %v", err)
+	}
+}
+
+// TestReviewApplyPinnedWorktree: a review of a thread that owns the
+// worktree it pinned is applied there, whatever worktree the reviewed
+// event names (owner events still pending when it started): only a
+// split of diverged history moves a verdict to a fork of it.
+func TestReviewApplyPinnedWorktree(t *testing.T) {
+	e := newEngine(t)
+	ctx := context.Background()
+	r := syncRepo(t)
+	t0, b, _ := threadWith(t, e, r.Dir)
+	f, err := e.ForkThread(ctx, t0, ForkOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1, fw := f.Thread.ID, f.Worktrees[0].Worktree
+	// t1 lets go of its fork and takes b, both interrupted before their
+	// events: the events still say t1 holds the fork.
+	stopAt(e, "owner-event")
+	if _, _, err := e.Detach(ctx, fw, t1); !errors.Is(err, errCrash) {
+		t.Fatalf("the detach: %v", err)
+	}
+	e.step = nil
+	if _, _, err := e.Detach(ctx, b, t0); err != nil {
+		t.Fatal(err)
+	}
+	stopAt(e, "owner-event")
+	if _, _, err := e.Attach(ctx, b, t1); !errors.Is(err, errCrash) {
+		t.Fatalf("the attach: %v", err)
+	}
+	e.step = nil
+	rs, err := e.StartReview(ctx, t1, ReviewOptions{Author: "rev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	review := rs.Thread.ID
+	if rv, err := e.Review(review); err != nil || rv.Base.Worktree != b {
+		t.Fatalf("the review pins %+v, %v; want %s", rv, err, b)
+	}
+	_, cdir := forkedWorktree(t, e, rs)
+	write(t, cdir, "c.txt", "suggested\n", 0o644)
+	doSync(t, e, cdir, SyncOptions{Author: "rev"})
+	v, err := e.AddVerdict(ctx, review, VerdictOptions{Decision: ReviewApprove, Author: "rev"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// t1 holds the fork again too.
+	if _, _, err := e.Attach(ctx, fw, t1); err != nil {
+		t.Fatal(err)
+	}
+	ap, err := e.ApplyVerdict(ctx, review, v.Event.Seq, MergeOptions{Author: "ann"})
+	if err != nil || ap.Merge.Dest != b {
+		t.Fatalf("applied %+v, %v; want into %s", ap, err, b)
+	}
+	if hasPath(t, e, fw, "c.txt") || !hasPath(t, e, b, "c.txt") {
+		t.Error("the suggestion went to the fork")
+	}
+	// Handed back to the thread t1 was forked from, b is refused, and
+	// nothing goes to the fork t1 holds.
+	if _, _, err := e.Detach(ctx, b, t1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := e.Attach(ctx, b, t0); err != nil {
+		t.Fatal(err)
+	}
+	if ap, err := e.ApplyVerdict(ctx, review, v.Event.Seq, MergeOptions{Author: "ann"}); err == nil || !strings.Contains(err.Error(), "no longer owns worktree "+b) {
+		t.Fatalf("applied once b went back: %+v, %v", ap, err)
+	}
+}
