@@ -184,6 +184,35 @@ func TestExportState(t *testing.T) {
 			t.Errorf("exporting to a gone checkout's place %q: %v", d, err)
 		}
 	}
+	// So is the folder above it in other letters where the file system
+	// ignores letter case, as its staging folder shows, and nothing is
+	// left of the export.
+	assumeCaseInsensitive = true
+	t.Cleanup(func() { assumeCaseInsensitive = false })
+	for _, d := range []string{filepath.Join(base, "gonedir"), filepath.Join(base, "GONEDIR")} {
+		if _, err := ro.ExportState(ctx, ExportOptions{Worktree: wt, Dir: d}); !errors.Is(err, ErrExportDir) {
+			t.Errorf("exporting to a gone checkout's place in other letters %q: %v", d, err)
+		}
+	}
+	assumeCaseInsensitive = false
+	only("empty", "export", "link", "old", "start")
+	// Where it doesn't, that is another folder. This volume answers for
+	// itself (a macOS runner's ignores letter case).
+	other := filepath.Join(base, "gonedir")
+	res, err = ro.ExportState(ctx, ExportOptions{Worktree: wt, Dir: other})
+	if foundInOtherCase(filepath.Join(base, "export")) {
+		if !errors.Is(err, ErrExportDir) {
+			t.Errorf("exporting to a gone checkout's place in other letters on this volume: %v", err)
+		}
+	} else if err != nil {
+		t.Errorf("exporting next to a gone checkout's place in other letters: %v", err)
+	} else {
+		res.Close()
+	}
+	if err := os.RemoveAll(other); err != nil {
+		t.Fatal(err)
+	}
+	only("empty", "export", "link", "old", "start")
 	only("empty", "export", "link", "old", "start")
 
 	// Refused by where it is: in a checkout, also through a link out

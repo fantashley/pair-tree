@@ -3036,7 +3036,12 @@ DESIGN.md, "Browsing the history":
   up the ancestors), a checkout (`FindCheckout`), a Git repository
   (`gitx.GitDir`: working tree, bare, Git directory) or a jj one
   (`.jj/repo` above), and a recorded checkout's path at or below it
-  (`listWorktrees`: one whose folder is gone). It writes nothing in PairDB and registers
+  (`listWorktrees`: one whose folder is gone; `recordedIn` finds its
+  nearest ancestor that is the export's parent by `os.SameFile`, then
+  compares the next name, with `sameFolded` where `foundInOtherCase`
+  says the file system ignores case: of the folder itself when it is
+  there (`AskLLM`'s), else of `ExportState`'s staging folder, checked
+  again by `goneCheckoutAt` right after it is made). It writes nothing in PairDB and registers
   nothing. **`engine.New` installs automatic pull recovery only on a
   writable store**: a read-only handle's locks refuse a journal.
 * `internal/cli/export.go`: `worktreeExportCommand`,

@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/fantashley/pair-tree/internal/remote"
 )
 
 func (m *machine) trim(t *testing.T, dry bool) *RemoteTrimResult {
@@ -378,4 +380,37 @@ func TestTrimGenerationRules(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+}
+
+// TestRemoteTrimMovedOn: a batch the trim reads is cut and collected
+// by another machine's trim meanwhile: the remote is read again, and
+// nothing is left to trim.
+func TestRemoteTrimMovedOn(t *testing.T) {
+	a, b, dir := twoMachines(t)
+	ctx := context.Background()
+	s, whole := trimScene(t, a, b)
+	before := freshViewAt(t, a).Tombstoned[s.wk]
+	last := batchKey(s.wk, before.Logs[s.wk][whole-1].ID)
+	// c holds nothing, so it reads every batch from the remote.
+	c := newMachineLike(t, a, dir, nil)
+	hooked := &getHook{Remote: remoteOf(t, c), key: last, hook: func() {
+		if res, err := a.e.RemoteTrim(ctx, "shared", RemoteTrimOptions{}); err != nil || len(res.Trimmed) != 1 {
+			t.Errorf("the other trim: %+v, %v", res, err)
+		}
+		if _, err := a.e.RemoteGC(ctx, "shared", RemoteGCOptions{}); err != nil {
+			t.Errorf("the other gc: %v", err)
+		}
+	}}
+	c.e.remoteOpener = func(*RemoteConfig) (remote.Remote, error) { return hooked, nil }
+	res, err := c.e.RemoteTrim(ctx, "shared", RemoteTrimOptions{Jobs: 2})
+	if hooked.hook != nil {
+		t.Fatal("the trim never read the last batch")
+	}
+	if err != nil || len(res.Trimmed) != 0 || res.Gen != 0 {
+		t.Fatalf("a trim across another: %+v, %v", res, err)
+	}
+	if _, err := remote.ReadAll(ctx, remoteOf(t, a), last); !errors.Is(err, remote.ErrNotFound) {
+		t.Fatalf("the cut batch is still there: %v", err)
+	}
+	checkRemote(t, a, true)
 }

@@ -2967,7 +2967,12 @@ export often sits in a shared temporary folder.
   around it (its version lookups would describe that repository, and
   its writes change it). So is the place, or a folder above it, where
   a checkout is still recorded though its folder is gone (deleted, not
-  unmounted): a later hook or sync would take the export for it.
+  unmounted): a later hook or sync would take the export for it. The
+  recorded path is compared as the file system would find it: by the
+  folder the export is made in, however it is spelled, and by name in
+  other letters too where that file system ignores letter case (which
+  the export's empty staging folder there shows, before anything is
+  written).
 * **PairDB is only read.** The commands open it as `serve` does, and
   the engine refuses to export through a handle that can write: a
   PairDB that isn't there isn't made, and the blob guard is taken

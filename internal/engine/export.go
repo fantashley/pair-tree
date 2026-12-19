@@ -182,6 +182,15 @@ func (e *Engine) ExportState(ctx context.Context, opts ExportOptions) (*Exported
 	if err := root.Mkdir(tmp, 0o700); err != nil {
 		return nil, err
 	}
+	// The staging folder tells whether this file system ignores letter
+	// case (the folder it is made in may have no name that does): if
+	// it does, a gone checkout's place in other letters is refused too.
+	if foundInOtherCase(staging) {
+		if err := e.goneCheckoutAt(dir, true); err != nil {
+			unlinkDir(root, tmp)
+			return nil, err
+		}
+	}
 	top, held, made, err := exportOpen(root, tmp)
 	if err != nil {
 		// Made a moment ago and empty: nothing but an empty folder is
@@ -292,19 +301,54 @@ func (e *Engine) exportPlace(ctx context.Context, parent, dir string) error {
 	}
 	// A checkout whose folder is gone (deleted, not unmounted) is still
 	// recorded there: an export at or above its path would be taken for
-	// it by a later hook or sync.
+	// it by a later hook or sync. A folder that is there already tells
+	// whether its file system ignores letter case; for one still to be
+	// made, ExportState asks its staging folder before writing.
+	_, err := os.Lstat(dir)
+	return e.goneCheckoutAt(dir, err == nil && foundInOtherCase(dir))
+}
+
+// goneCheckoutAt refuses dir where a checkout is recorded at or below
+// it, compared as the file system finds paths: by the folder dir is in,
+// whatever its spelling, and by dir's name, folded when folds says the
+// file system ignores letter case.
+func (e *Engine) goneCheckoutAt(dir string, folds bool) error {
+	pfi, err := os.Stat(filepath.Dir(dir))
+	if err != nil {
+		return err
+	}
+	name := filepath.Base(dir)
 	wts, err := e.listWorktrees("", false)
 	if err != nil {
 		return err
 	}
 	for _, w := range wts {
 		for _, c := range w.Checkouts {
-			if c.Path == dir || strings.HasPrefix(c.Path, dir+string(filepath.Separator)) {
+			if c.Path == dir || strings.HasPrefix(c.Path, dir+string(filepath.Separator)) || recordedIn(c.Path, pfi, name, folds) {
 				return fmt.Errorf("%w: %s is where the checkout %s of worktree %s is recorded (its folder is gone: unmount it first)", ErrExportDir, dir, c.ID, w.ID)
 			}
 		}
 	}
 	return nil
+}
+
+// recordedIn reports whether the recorded path c is the entry name of
+// the folder pfi, or below it: c's nearest ancestor that is that
+// folder, by what it is, is followed by name (compared folded when
+// folds). Ancestors that are gone are passed over, so a checkout below
+// an absent folder is found too.
+func recordedIn(c string, pfi os.FileInfo, name string, folds bool) bool {
+	for up := c; ; {
+		next := filepath.Dir(up)
+		if next == up {
+			return false
+		}
+		if fi, err := os.Stat(next); err == nil && os.SameFile(fi, pfi) {
+			n := filepath.Base(up)
+			return n == name || folds && sameFolded(n, name)
+		}
+		up = next
+	}
 }
 
 // exportAround is exportPlace's check of what parent is inside, for a
