@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -529,5 +530,63 @@ func TestEditNoteKeptPastBudget(t *testing.T) {
 	res, errs := e.event(map[string]any{"event": EventToolStart, "session": "s1", "call": "c2", "tool": "patch", "scoped": true, "paths": []string{file, slow}, "edit_notes": true})
 	if !strings.Contains(res.Context, "f.txt") || errs != "" {
 		t.Fatalf("the note made in time: %+v %q", res, errs)
+	}
+}
+
+// TestEditLinesInTurn: a MultiEdit's edits apply in turn, so a later
+// edit's text is found where the earlier ones left it: its lines are
+// told as the file is now, or the whole file when its match isn't the
+// file's own text.
+func TestEditLinesInTurn(t *testing.T) {
+	const f = "/f"
+	r := func(a, b int) LineRange { return LineRange{Path: f, Start: a, End: b} }
+	for _, c := range []struct {
+		what    string
+		content string
+		edits   []textEdit
+		want    []LineRange
+	}{
+		{"the first occurrence taken by an earlier edit", "prefix target\ntarget\n",
+			[]textEdit{{Old: "prefix target", New: "changed"}, {Old: "target", New: "done"}}, []LineRange{r(1, 1), r(2, 2)}},
+		{"lines moved by an earlier edit", "a\nb\nc\n",
+			[]textEdit{{Old: "a\n", New: "x\ny\nz\n"}, {Old: "c", New: "C"}}, []LineRange{r(1, 1), r(3, 3)}},
+		{"every occurrence, around an earlier edit", "x\nk\nx\nx\n",
+			[]textEdit{{Old: "k", New: "x"}, {Old: "x\n", New: "y\n", All: true}}, nil},
+		{"every occurrence, all the file's", "x\nk\nx\n",
+			[]textEdit{{Old: "k", New: "m"}, {Old: "x", New: "y", All: true}}, []LineRange{r(2, 2), r(1, 1), r(3, 3)}},
+		{"text an earlier edit joined", "ab\n",
+			[]textEdit{{Old: "a", New: "c"}, {Old: "cb", New: "d"}}, nil},
+		{"text an earlier edit wrote", "a\n",
+			[]textEdit{{Old: "a", New: "A"}, {Old: "A", New: "B"}}, nil},
+		{"text an earlier edit took", "abc\n",
+			[]textEdit{{Old: "ab", New: ""}, {Old: "b", New: "B"}}, nil},
+		{"an empty edit", "a\n", []textEdit{{Old: "", New: "b"}}, nil},
+		{"more places than a note tells", strings.Repeat("x\n", maxLineRanges+1),
+			[]textEdit{{Old: "x", New: "y", All: true}}, nil},
+		{"a text grown past what is read", "a\nb\n",
+			[]textEdit{{Old: "a", New: strings.Repeat("y", maxLinesFile)}, {Old: "b", New: "c"}}, nil},
+		{"not found", "a\n", []textEdit{{Old: "z", New: "b"}}, nil},
+	} {
+		if got := editLines(f, c.content, c.edits); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s: %+v, want %+v", c.what, got, c.want)
+		}
+	}
+	// A file of the largest size read, every byte a match: it stops at
+	// the cap, without collecting every place.
+	allocated := func(content string, edits []textEdit) uint64 {
+		var m0, m1 runtime.MemStats
+		runtime.ReadMemStats(&m0)
+		editLines(f, content, edits)
+		runtime.ReadMemStats(&m1)
+		return m1.TotalAlloc - m0.TotalAlloc
+	}
+	big := strings.Repeat("x", maxLinesFile)
+	if d := allocated(big, []textEdit{{Old: "x", New: "y", All: true}}); d > 1<<20 {
+		t.Errorf("%d bytes allocated for a file of matches", d)
+	}
+	// The last edit's text isn't made.
+	grow := []textEdit{{Old: "x", New: strings.Repeat("y", 1<<17), All: true}}
+	if d := allocated(strings.Repeat("x", 100), grow); d > 1<<20 {
+		t.Errorf("%d bytes allocated for the last edit", d)
 	}
 }

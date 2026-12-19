@@ -3125,7 +3125,10 @@ Thread notes (#138), `internal/engine/note.go`; CLI `thread note`
   (it isn't a `.json` file).
 * **Lines are found lazily**: `Event.lines` (unexported, set by
   `claudeCodeLines` and `codexPatchLines`) is called per file being
-  looked at; a contract event names them in `Event.Lines`. Codex:
+  looked at; a contract event names them in `Event.Lines`. Claude
+  Code: `editLines` applies an `Edit`'s or `MultiEdit`'s `textEdit`s
+  in turn, keeping which stretches of the text are still the file's
+  (`TestEditLinesInTurn`). Codex:
   `codexHunks` parses the patch, `placeHunks` / `seekLines` place
   hunks as Codex's apply_patch does and name removed lines only.
   **When lines can't be told exactly, name none (the whole file): a

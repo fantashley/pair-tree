@@ -10265,7 +10265,11 @@ What asked for them: pair-tree blame /repo/internal/x.go -L 12,51 --why
   themselves, and only for a file that is being looked at (nothing is
   read for a tool that gets no note):
   * Claude Code, for `Edit` and `MultiEdit`: where each `old_string`
-    is in the file (every occurrence with `replace_all`).
+    is in the file (every occurrence with `replace_all`), a
+    `MultiEdit`'s edits applied in turn as the tool applies them, each
+    found where the ones before it left the text. One whose match
+    isn't wholly the file's own text (an earlier edit wrote, joined or
+    took part of it) leaves the whole file.
   * Codex, for `apply_patch`: the lines each hunk of the file's update
     **removes**, the hunk placed as Codex places it: after the lines
     its `@@` headers name, from where the hunk before ended, at the
