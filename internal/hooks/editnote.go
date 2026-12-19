@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -37,6 +38,10 @@ const (
 // and blaming them. Past it, the tool starts without, and the work is
 // left behind, unfinished.
 var editNoteBudget = 2 * time.Second
+
+// editNoteLooking, if set (by tests), is called before each path a
+// tool.start's edit notes look at.
+var editNoteLooking func(ctx context.Context, path string)
 
 // within runs fn and returns what it returns, unless it takes longer
 // than d: then it returns false at once, cancelling fn's context and
@@ -116,24 +121,31 @@ func showable(path string) bool {
 //
 // A file is marked as looked at before it is blamed, so it is looked at
 // once whatever other tools of the session start meanwhile. All of it
-// runs beside the hook: past editNoteBudget there is no note, and the
-// tool starts.
+// runs beside the hook: past editNoteBudget the tool starts with the
+// notes made by then, and the rest are left.
 func (h *handler) editNote() {
 	if !h.ev.EditNotes && !h.ad.EditNotes || !h.ev.Scoped || h.ev.human() || len(h.ev.Paths) == 0 {
 		return
 	}
 	paths := h.ev.Paths
-	if len(paths) > editNoteFiles {
-		paths = paths[:editNoteFiles]
-	}
 	type notes struct{ texts, warnings []string }
 	eng, ev, agent, session, thread := h.eng, h.ev, h.agentName(), h.editSession, h.editThread
-	n, ok, left := within(h.ctx, editNoteBudget, func(ctx context.Context) notes {
-		var n notes
+	// What is done is kept as it is done: a note made in time stands when
+	// looking at later files runs out of it.
+	var mu sync.Mutex
+	var done notes
+	hook := editNoteLooking // read here: work left behind outlives a test's
+	_, _, left := within(h.ctx, editNoteBudget, func(ctx context.Context) struct{} {
 		var seen []string
+		// The first editNoteFiles files looked at: a new file, one
+		// outside a checkout or one looked at before doesn't count.
+		looked := 0
 		for _, p := range paths {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || looked == editNoteFiles {
 				break
+			}
+			if hook != nil {
+				hook(ctx, p)
 			}
 			file, ok := realFile(absPath(ev.Cwd, p))
 			if !ok || !showable(file) || slices.Contains(seen, file) {
@@ -157,7 +169,9 @@ func (h *handler) editNote() {
 			}
 			on, err := st.NoteEdits()
 			if err != nil {
-				n.warnings = append(n.warnings, err.Error())
+				mu.Lock()
+				done.warnings = append(done.warnings, err.Error())
+				mu.Unlock()
 			}
 			if !on || ctx.Err() != nil {
 				continue
@@ -165,18 +179,21 @@ func (h *handler) editNote() {
 			if marked, err := eng.MarkEditNoted(agent, session, file); !marked || err != nil {
 				continue // another tool of the session looks at it
 			}
-			if text := editNoteFor(ctx, eng, ev, file, thread); text != "" {
-				n.texts = append(n.texts, text)
+			looked++
+			if text := editNoteFor(ctx, eng, ev, file, thread); text != "" && ctx.Err() == nil {
+				mu.Lock()
+				done.texts = append(done.texts, text)
+				mu.Unlock()
 			}
 		}
-		return n
+		return struct{}{}
 	})
 	if left != nil {
 		h.editLeft = append(h.editLeft, left)
 	}
-	if !ok {
-		return
-	}
+	mu.Lock()
+	n := notes{texts: slices.Clone(done.texts), warnings: slices.Clone(done.warnings)}
+	mu.Unlock()
 	for _, w := range n.warnings {
 		h.warn("%s", w)
 	}

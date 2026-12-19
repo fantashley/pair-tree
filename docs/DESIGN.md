@@ -2965,7 +2965,9 @@ export often sits in a shared temporary folder.
   repository (a working tree, a bare repository, a Git directory) or jj
   repository, checkout or not, which a command run in DIR would find
   around it (its version lookups would describe that repository, and
-  its writes change it).
+  its writes change it). So is the place, or a folder above it, where
+  a checkout is still recorded though its folder is gone (deleted, not
+  unmounted): a later hook or sync would take the export for it.
 * **PairDB is only read.** The commands open it as `serve` does, and
   the engine refuses to export through a handle that can write: a
   PairDB that isn't there isn't made, and the blob guard is taken
@@ -10279,8 +10281,9 @@ What asked for them: pair-tree blame /repo/internal/x.go -L 12,51 --why
   the hook, under one limit of two seconds for the `tool.start`:
   finding the files, marking them, finding the lines and blaming them.
   When the limit passes the work is left behind, unfinished, and the
-  tool starts without a note (a file marked by then stays marked: the
-  next edit wouldn't be faster). Notes add no write and no wait to the
+  tool starts with the notes finished by then, the others' files
+  getting none (a file marked by then stays marked: the next edit
+  wouldn't be faster). Notes add no write and no wait to the
   hook's own path. The hook doesn't wait for work it left behind; it
   only leaves automatic push and pull to the tool's end if that work
   still reads the store. Nothing about a note can deny the tool or fail

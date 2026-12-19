@@ -3023,7 +3023,8 @@ DESIGN.md, "Browsing the history":
   with symbolic links resolved, a place inside PairDB (`os.SameFile`
   up the ancestors), a checkout (`FindCheckout`), a Git repository
   (`gitx.GitDir`: working tree, bare, Git directory) or a jj one
-  (`.jj/repo` above). It writes nothing in PairDB and registers
+  (`.jj/repo` above), and a recorded checkout's path at or below it
+  (`listWorktrees`: one whose folder is gone). It writes nothing in PairDB and registers
   nothing. **`engine.New` installs automatic pull recovery only on a
   writable store**: a read-only handle's locks refuse a journal.
 * `internal/cli/export.go`: `worktreeExportCommand`,
@@ -3090,11 +3091,15 @@ Thread notes (#138), `internal/engine/note.go`; CLI `thread note`
 * `internal/hooks/editnote.go`: `handler.editNote`, called by
   `toolStart` after its locks are released when the window was opened
   and nothing denied the tool. Through `within` (`editNoteBudget`), for
-  the first three files of a scoped agent tool: `realFile`, `showable`,
+  the first three files a scoped agent tool's paths have that are
+  looked at (counted after the checks, not cut before): `realFile`, `showable`,
   `Engine.EditNoted`, the checkout's settings, `Engine.MarkEditNoted`,
   then `editNoteFor` (`editRanges`, `Engine.Blame` with
   `BlameOptions.Recorded`, lines of other threads' `sync` edits grouped
-  by author and turn); the texts are added to `Result.Context`.
+  by author and turn); the texts are added to `Result.Context`. Each
+  note and warning is kept, under a mutex, as it is made, so those made
+  before the limit stand when it passes (`editNoteLooking` is a test's
+  hook into each path).
 * **Everything a note costs runs through `within`: in a goroutine,
   under the limit, abandoned when it passes. Nothing for a note may run
   on the hook's own path, under its locks or as a synced write. The
