@@ -100,9 +100,14 @@ func command(ctx context.Context, dir string, args ...string) *exec.Cmd {
 // readOnlyConfig is the configuration every command under ReadOnly
 // runs with, whatever the repository's, the person's or the
 // environment's says: no signature is checked while commits are listed
-// (log.showSignature would run the configured verifier, a program).
+// (log.showSignature would run the configured verifier, a program), and
+// no file system monitor is asked what changed (core.fsmonitor names a
+// hook, a program, or starts Git's daemon). It is cleared, not set to
+// false: Git up to 2.35 takes "false" for a hook's path, and every
+// version takes an empty value for none.
 var readOnlyConfig = []string{
 	"log.showSignature=false",
+	"core.fsmonitor=",
 }
 
 // isReadOnly reports whether ctx is a ReadOnly one.

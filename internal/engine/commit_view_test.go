@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -99,6 +100,9 @@ func TestCommitViewBudget(t *testing.T) {
 	res, err = v.BlameCommit(ctx, w.Project, rewritten, "small.txt", 1<<20)
 	if err != nil || len(res.Lines) != 2 || res.Lines[1].Edit != nil || res.Lines[1].Commit == nil || res.Lines[1].Commit.Commit != rewritten {
 		t.Fatalf("the rewritten commit's blame: %+v, %v", res, err)
+	}
+	if !slices.ContainsFunc(res.Warnings, func(w string) bool { return strings.Contains(w, "wasn't followed") }) {
+		t.Errorf("the blame doesn't say the commit wasn't followed: %q", res.Warnings)
 	}
 	if cb, err := ro.CommitBlob(ctx, w.Project, c, "big.txt", 1<<20); err != nil || cb.Data != nil || cb.Size != 3<<20 {
 		t.Errorf("a file over the limit: size %d, %d bytes read, %v", cb.Size, len(cb.Data), err)

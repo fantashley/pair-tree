@@ -120,12 +120,9 @@ func (b *blamer) gitText(repo *gitx.Repo, oid string) ([]string, bool, error) {
 		data = d
 		return nil
 	})
-	if errors.Is(err, gitx.ErrBudget) && b.ctx.Err() == nil {
-		// Too large for a reader with a budget: like a binary file,
-		// it has no lines to compare.
-		b.gitBlobs[oid] = gitBlob{}
-		return nil, false, nil
-	}
+	// Too large for a reader with a budget (gitx.ErrBudget): never
+	// taken for a binary file, nor remembered, so the commit it would
+	// tell about isn't followed and its caller says so (rewrites).
 	if err != nil {
 		return nil, false, err
 	}

@@ -11,7 +11,7 @@ import (
 // it; other commands don't.
 func TestReadOnlyConfig(t *testing.T) {
 	args := strings.Join(command(ReadOnly(context.Background()), "/x", "log").Args, " ")
-	if args != "git -C /x -c log.showSignature=false log" {
+	if args != "git -C /x -c log.showSignature=false -c core.fsmonitor= log" {
 		t.Errorf("a read-only command: %s", args)
 	}
 	if args := strings.Join(command(context.Background(), "/x", "log").Args, " "); args != "git -C /x log" {

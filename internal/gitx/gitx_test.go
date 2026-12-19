@@ -401,6 +401,45 @@ func TestReadOnlyRunsNoVerifier(t *testing.T) {
 	}
 }
 
+// TestReadOnlyRunsNoFSMonitor: a tree diff under ReadOnly doesn't run
+// the repository's file system monitor hook.
+func TestReadOnlyRunsNoFSMonitor(t *testing.T) {
+	gittest.Setup(t)
+	r := gittest.Init(t)
+	ctx := context.Background()
+	r.Write("a", "1\n", 0o644)
+	r.Commit("one")
+	from := r.Git("rev-parse", "HEAD")
+	r.Write("a", "2\n", 0o644)
+	r.Commit("two")
+	to := r.Git("rev-parse", "HEAD")
+	mark := filepath.Join(t.TempDir(), "asked")
+	hook := filepath.Join(t.TempDir(), "fsmonitor")
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\n: > '"+mark+"'\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r.Git("config", "core.fsmonitor", hook)
+	repo, err := gitx.Open(ctx, r.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.TreeDiff(ctx, from, to); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(mark); err != nil {
+		t.Skipf("git didn't run the hook for a plain tree diff (%v): the test proves nothing here", err)
+	}
+	if err := os.Remove(mark); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.TreeDiff(gitx.ReadOnly(ctx), from, to); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(mark); err == nil {
+		t.Error("a read-only tree diff ran the fsmonitor hook")
+	}
+}
+
 // TestBlameAllocLimit: a blame under a budget with an allocation limit
 // stops when a version of the file in its history is larger, whatever
 // the size of the version asked for.
