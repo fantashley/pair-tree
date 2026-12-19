@@ -2780,7 +2780,9 @@ DESIGN.md, "Browsing the history":
   `projectMark` (its worktrees and their last batches). `/mark?t=T |
   w=W | p=P` (`request.mark`, no lock): `Server.polled` runs one poll
   at a time and makes a new view only when
-  `e.HistorySignature()` (stats of every worktree's document and log)
+  `e.HistorySignature()` (stats of every worktree's document and log:
+  size, modification and change times, device and inode, so a
+  same-size replacement within one tick shows; `TestHistorySignatureReplaced`)
   changed since the last poll's (`History.refresh` skips a log whose
   file is the one it read: `historyLog.stat`, trusted once older than
   `HistoryRacy`; `TestHistoryViewStat`); a thread's last event batch comes

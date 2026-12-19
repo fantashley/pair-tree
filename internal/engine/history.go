@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/fantashley/pair-tree/internal/store"
@@ -371,6 +372,13 @@ func (e *Engine) HistorySignature() (string, error) {
 		for _, name := range []string{WorktreeFile, EditsLog} {
 			if st, err := os.Lstat(filepath.Join(dir, ent.Name(), name)); err == nil {
 				fmt.Fprintf(h, " %d %d", st.Size(), st.ModTime().UnixNano())
+				// Which file it is, and when it last changed: a document
+				// replaced by one of the same size within one tick of a
+				// coarse clock is another file (a rename makes a new one).
+				if sys, ok := st.Sys().(*syscall.Stat_t); ok {
+					_, ctime := statTimes(sys)
+					fmt.Fprintf(h, " %d:%d %d", uint64(sys.Dev), uint64(sys.Ino), ctime)
+				}
 			} else {
 				fmt.Fprint(h, " -")
 			}

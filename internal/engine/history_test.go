@@ -902,3 +902,44 @@ func blameStateBudget(t *testing.T, earlier, message string) {
 	// A command's blame has no budget.
 	wantWho(t, blameFile(t, e, filepath.Join(dir, "f.txt"), BlameOptions{}), "git "+base, agent)
 }
+
+// TestHistorySignatureReplaced: a worktree document replaced by one of
+// the same size with the same modification time (a coarse clock's one
+// tick) changes the signature.
+func TestHistorySignatureReplaced(t *testing.T) {
+	e := newEngine(t)
+	r := gittest.Init(t)
+	r.Write("a.txt", "a\n", 0o644)
+	r.Commit("first")
+	_, wt, _ := threadWith(t, e, r.Dir)
+	before, err := e.HistorySignature()
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := filepath.Join(e.s.Root(), "worktrees", wt, WorktreeFile)
+	st, err := os.Stat(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := doc + ".new"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(tmp, st.ModTime(), st.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(tmp, doc); err != nil {
+		t.Fatal(err)
+	}
+	after, err := e.HistorySignature()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after == before {
+		t.Error("the signature didn't change when the document was replaced")
+	}
+}
