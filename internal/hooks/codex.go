@@ -348,8 +348,9 @@ func placeHunks(path, content string, hunks []patchHunk) []LineRange {
 		}
 		old := h.old
 		i := seekLines(lines, old, pos, h.eof)
-		if i < 0 && old[len(old)-1] == "" {
-			// The file's last line end, written as an empty line.
+		if i < 0 && len(old) > 1 && old[len(old)-1] == "" && !h.removed[len(old)-1] {
+			// The file's last line end, written as an empty context
+			// line (never all the hunk has, nor a line it removes).
 			old = old[:len(old)-1]
 			i = seekLines(lines, old, pos, h.eof)
 		}

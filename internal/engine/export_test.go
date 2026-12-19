@@ -172,6 +172,20 @@ func TestExportState(t *testing.T) {
 	}
 	only("empty", "export", "link", "old", "start")
 
+	// Where a checkout whose folder was deleted (not unmounted) is still
+	// recorded, and above it.
+	goneDir := filepath.Join(base, "goneDir")
+	mount(t, e, MountOptions{Worktree: wt, Dir: filepath.Join(goneDir, "co")})
+	if err := os.RemoveAll(goneDir); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{filepath.Join(goneDir, "co"), goneDir} {
+		if _, err := ro.ExportState(ctx, ExportOptions{Worktree: wt, Dir: d}); !errors.Is(err, ErrExportDir) {
+			t.Errorf("exporting to a gone checkout's place %q: %v", d, err)
+		}
+	}
+	only("empty", "export", "link", "old", "start")
+
 	// Refused by where it is: in a checkout, also through a link out
 	// of it and a link into it; in PairDB; in a Git repository that is
 	// no checkout; in a jj repository.

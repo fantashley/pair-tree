@@ -508,10 +508,20 @@ func claudeCodeLines(in *Input, paths []string) func(string) []LineRange {
 		if !ok {
 			return nil
 		}
+		edits := []edit{input.edit}
+		if in.ToolName == "MultiEdit" {
+			edits = input.Edits
+		}
+		// Every edit's lines are told, or none: one whose text isn't
+		// in the file as it is (empty, or written by an edit before it
+		// in the same call) leaves the whole file to look at.
 		var lines []LineRange
-		for _, e := range append([]edit{input.edit}, input.Edits...) {
+		for _, e := range edits {
 			found, ok := locate(file, content, e.Old, e.All)
-			if lines = append(lines, found...); !ok || len(lines) > maxLineRanges {
+			if !ok || len(found) == 0 {
+				return nil
+			}
+			if lines = append(lines, found...); len(lines) > maxLineRanges {
 				return nil
 			}
 		}

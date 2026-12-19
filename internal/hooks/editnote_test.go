@@ -270,6 +270,15 @@ func TestEditNoteLines(t *testing.T) {
 	if want := []LineRange{{file, 1, 1}, {file, 6, 6}}; !reflect.DeepEqual(editRanges(ev, file), want) {
 		t.Errorf("MultiEdit: %+v", editRanges(ev, file))
 	}
+	// One edit whose text isn't in the file (an earlier edit of the call
+	// writes it), or is empty: the whole file, not the other edits' lines.
+	for _, second := range []string{"A", ""} {
+		ev = ClaudeCodeEvent(&Input{HookEventName: PreToolUse, SessionID: "s", Cwd: dir, ToolName: "MultiEdit",
+			ToolInput: raw(map[string]any{"file_path": file, "edits": []map[string]any{{"old_string": "a", "new_string": "A"}, {"old_string": second, "new_string": "B"}}})})
+		if got := editRanges(ev, file); got != nil {
+			t.Errorf("MultiEdit with an edit of %q: %+v", second, got)
+		}
+	}
 	ev = ClaudeCodeEvent(&Input{HookEventName: PreToolUse, SessionID: "s", Cwd: dir, ToolName: "Edit",
 		ToolInput: raw(map[string]any{"file_path": "many.txt", "old_string": "x", "new_string": "y", "replace_all": true})})
 	if got := editRanges(ev, filepath.Join(dir, "many.txt")); got != nil {
@@ -460,5 +469,65 @@ func TestEditNoteText(t *testing.T) {
 		if got := spans(lines); got != want {
 			t.Errorf("spans(%v) = %q, want %q", lines, got, want)
 		}
+	}
+}
+
+// TestEditNoteFirstThreeLooked: the three files a tool.start looks at are
+// the first that exist, in a checkout, not looked at before: new files
+// named first don't use them up.
+func TestEditNoteFirstThreeLooked(t *testing.T) {
+	e := newEnv(t)
+	e.bindContract("s0")
+	dir, err := filepath.EvalSymlinks(e.repo.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "f.txt")
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s0", "turn": "p0", "text": "write f"})
+	e.mustEvent(map[string]any{"event": EventToolStart, "session": "s0", "call": "c1", "tool": "edit", "scoped": true, "paths": []string{file}})
+	e.repo.Write("f.txt", "one\ntwo\n", 0o644)
+	e.mustEvent(map[string]any{"event": EventToolEnd, "session": "s0", "call": "c1", "tool": "edit", "outcome": OutcomeCompleted, "scoped": true, "paths": []string{file}})
+	e.mustEvent(map[string]any{"event": EventTurnEnd, "session": "s0", "reply": "done"})
+	e.mustEvent(map[string]any{"event": EventSessionEnd, "session": "s0"})
+	e.mustEvent(map[string]any{"event": EventSessionStart, "session": "s1", "source": "startup"})
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s1", "turn": "p1", "text": "change f"})
+	paths := []string{filepath.Join(dir, "n1.txt"), filepath.Join(dir, "n2.txt"), filepath.Join(dir, "n3.txt"), file}
+	res, errs := e.event(map[string]any{"event": EventToolStart, "session": "s1", "call": "c2", "tool": "patch", "scoped": true, "paths": paths, "edit_notes": true})
+	if !strings.Contains(res.Context, "f.txt") || errs != "" {
+		t.Fatalf("a changed file named after three new ones: %+v %q", res, errs)
+	}
+}
+
+// TestEditNoteKeptPastBudget: a note made in time stands when looking at
+// the tool's later paths runs out of it.
+func TestEditNoteKeptPastBudget(t *testing.T) {
+	e := newEnv(t)
+	e.bindContract("s0")
+	dir, err := filepath.EvalSymlinks(e.repo.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "f.txt")
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s0", "turn": "p0", "text": "write f"})
+	e.mustEvent(map[string]any{"event": EventToolStart, "session": "s0", "call": "c1", "tool": "edit", "scoped": true, "paths": []string{file}})
+	e.repo.Write("f.txt", "one\ntwo\n", 0o644)
+	e.mustEvent(map[string]any{"event": EventToolEnd, "session": "s0", "call": "c1", "tool": "edit", "outcome": OutcomeCompleted, "scoped": true, "paths": []string{file}})
+	e.mustEvent(map[string]any{"event": EventTurnEnd, "session": "s0", "reply": "done"})
+	e.mustEvent(map[string]any{"event": EventSessionEnd, "session": "s0"})
+	e.mustEvent(map[string]any{"event": EventSessionStart, "session": "s1", "source": "startup"})
+	e.mustEvent(map[string]any{"event": EventPrompt, "session": "s1", "turn": "p1", "text": "change f"})
+
+	slow := filepath.Join(dir, "slow.txt")
+	oldBudget, oldLooking := editNoteBudget, editNoteLooking
+	t.Cleanup(func() { editNoteBudget, editNoteLooking = oldBudget, oldLooking })
+	editNoteBudget = time.Second
+	editNoteLooking = func(ctx context.Context, p string) {
+		if p == slow {
+			<-ctx.Done() // past the budget
+		}
+	}
+	res, errs := e.event(map[string]any{"event": EventToolStart, "session": "s1", "call": "c2", "tool": "patch", "scoped": true, "paths": []string{file, slow}, "edit_notes": true})
+	if !strings.Contains(res.Context, "f.txt") || errs != "" {
+		t.Fatalf("the note made in time: %+v %q", res, errs)
 	}
 }

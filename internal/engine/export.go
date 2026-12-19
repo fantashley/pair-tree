@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"golang.org/x/sys/unix"
 
@@ -297,6 +298,20 @@ func (e *Engine) exportPlace(ctx context.Context, parent, dir string) error {
 		return fmt.Errorf("%w: %s is inside the checkout %s, whose next sync would record the files as changes", ErrExportDir, dir, where)
 	case placeJJ, placeGit:
 		return fmt.Errorf("%w: %s is inside the %s %s, which a command run there would find", ErrExportDir, dir, kind, where)
+	}
+	// A checkout whose folder is gone (deleted, not unmounted) is still
+	// recorded there: an export at or above its path would be taken for
+	// it by a later hook or sync.
+	wts, err := e.listWorktrees("", false)
+	if err != nil {
+		return err
+	}
+	for _, w := range wts {
+		for _, c := range w.Checkouts {
+			if c.Path == dir || strings.HasPrefix(c.Path, dir+string(filepath.Separator)) {
+				return fmt.Errorf("%w: %s is where the checkout %s of worktree %s is recorded (its folder is gone: unmount it first)", ErrExportDir, dir, c.ID, w.ID)
+			}
+		}
 	}
 	return nil
 }
