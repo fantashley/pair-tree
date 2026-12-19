@@ -410,11 +410,11 @@ func TestBlamePrefetchWindow(t *testing.T) {
 		doSync(t, e, dir, SyncOptions{Agent: "claude-code"})
 	}
 	head := lastSeq(t, e, wt)
-	// Whole: the lines credited, and the lines of no version the walk
-	// has passed still held.
+	// Whole: the lines credited, and the lines of no version still held
+	// once the walk is done.
 	b := e.newBlamer(ctx)
 	fb, err := b.at(wt, head, "f.txt")
-	if err != nil || len(fb.lines) != versions+1 || len(b.lines) != 1 {
+	if err != nil || len(fb.lines) != versions+1 || len(b.lines) != 0 {
 		t.Fatalf("the whole history: %v, %d versions' lines held", err, len(b.lines))
 	}
 	for i, a := range fb.attrs[1:] {
@@ -437,8 +437,11 @@ func TestBlamePrefetchWindow(t *testing.T) {
 	if _, err := b.at(wt, head, "f.txt"); !errors.Is(err, ErrTooLarge) {
 		t.Errorf("a version over the limit: %v", err)
 	}
-	if n := len(b.lines); n > prefetchWindow {
+	if n := b.reads.Load(); n > prefetchWindow {
 		t.Errorf("%d versions were read before the walk failed on the third", n)
+	}
+	if len(b.lines) > 0 || len(b.need) > 0 {
+		t.Errorf("a failed walk left %d versions' lines held, %d counted", len(b.lines), len(b.need))
 	}
 	// It is missing.
 	if err := os.Remove(filepath.Join(e.s.Root(), "blobs", third[:2], third[2:])); err != nil {
@@ -448,7 +451,7 @@ func TestBlamePrefetchWindow(t *testing.T) {
 	if _, err := b.at(wt, head, "f.txt"); !errors.Is(err, store.ErrBlobNotFound) {
 		t.Errorf("a missing version: %v", err)
 	}
-	if n := len(b.lines); n > prefetchWindow {
+	if n := b.reads.Load(); n > prefetchWindow {
 		t.Errorf("%d versions were read before the walk failed on the third", n)
 	}
 }

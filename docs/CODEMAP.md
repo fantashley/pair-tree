@@ -2952,8 +2952,14 @@ DESIGN.md, "Browsing the history":
   `b.order`, `b.refs`); past it `keep` drops every other key, least
   lately kept or used first (`b.used`: a memo hit, a walk's start),
   never the keys of the last `memoKeep` (2) distinct versions,
-  whatever their size. A walk deletes a passed version's `b.lines` unless its
-  window still needs that hash (`need`). `at`'s walk back stops at
+  whatever their size. **`b.lines` holds a version only while
+  `b.need` counts a walk's step still to apply it**: `at` adds each
+  window's hashes (`blamer.needed`), gives each back once applied and
+  the rest however it ends (nested walks share the counts); `content`
+  and `prefetch` store only a needed hash (`startOf` needs its own
+  while it follows its parent, so a chain of forks shares one copy; a
+  conflict's read is never held), and nothing is left after a blame.
+  `at`'s walk back stops at
   any kept version, so nothing may rely on a record of a chain being
   in `b.memo`, or on one edit having one `*lineOrigin` (a start's
   does: `b.starts`). `b.reads` counts versions read, for tests (#135;

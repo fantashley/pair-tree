@@ -60,8 +60,8 @@ func TestBlameKeepsFewVersions(t *testing.T) {
 	if got, most := len(b.memo), edits/memoEvery+2; got > most || got < edits/memoEvery {
 		t.Errorf("%d versions kept, want about %d", got, most)
 	}
-	if got := len(b.lines); got > 2 {
-		t.Errorf("the lines of %d versions kept after the walk", got)
+	if len(b.lines) > 0 || len(b.need) > 0 {
+		t.Errorf("the lines of %d versions kept after the walk, %d still counted", len(b.lines), len(b.need))
 	}
 	if b.kept <= 0 || b.kept > b.keepBudget || len(b.order) != len(b.memo) || b.kept != heldBy(b) {
 		t.Errorf("kept %d bytes of a budget of %d, %d keys for %d versions", b.kept, b.keepBudget, len(b.order), len(b.memo))
@@ -110,6 +110,10 @@ func TestBlameKeepsFewVersions(t *testing.T) {
 				t.Fatalf("%s: %d bytes counted, %d held; %d keys for %d versions", name, bl.kept, sum, len(bl.order), len(bl.memo))
 			}
 			asked++
+		}
+		// Versions read ahead aren't held past their walks.
+		if len(bl.lines) > 0 || len(bl.need) > 0 {
+			t.Errorf("%s: the lines of %d versions held after the walks, %d still counted", name, len(bl.lines), len(bl.need))
 		}
 		reads := bl.reads.Load()
 		t.Logf("%s: %d versions kept, %d read for %d states", name, len(bl.memo), reads, asked)
@@ -363,5 +367,34 @@ func TestStateShows(t *testing.T) {
 	}
 	if !shows(m, "folder/sub/b") || shows(m, "folder") || !shows(m, "theirtree") || shows(m, "gone") {
 		t.Error(fmt.Sprint("the conflicts' disk forms aren't what the test expects: ", files))
+	}
+}
+
+// TestBlameForkChainReadsOnce: a file no fork of a chain changed is read
+// once for the chain, and not held after the blame.
+func TestBlameForkChainReadsOnce(t *testing.T) {
+	e := newEngine(t)
+	ctx := context.Background()
+	r := gittest.Init(t)
+	r.Write("f.txt", "x\n", 0o644)
+	r.Commit("first")
+	thread, wt, dir := threadWith(t, e, r.Dir)
+	write(t, dir, "f.txt", "x\ny\n", 0o644)
+	doSync(t, e, dir, SyncOptions{Agent: "claude-code"})
+	for range 6 {
+		f := fork(t, e, thread, ForkOptions{})
+		thread = f.Thread.ID
+		wt, _ = forkedWorktree(t, e, f)
+	}
+	b := e.newBlamer(ctx)
+	fb, err := b.at(wt, 0, "f.txt")
+	if err != nil || fb == nil || len(fb.lines) != 2 || fb.attrs[1].o.edit == nil {
+		t.Fatalf("the last fork's blame: %+v, %v", fb, err)
+	}
+	if n := b.reads.Load(); n > 2 {
+		t.Errorf("%d versions read for a file two versions long", n)
+	}
+	if len(b.lines) > 0 || len(b.need) > 0 {
+		t.Errorf("%d versions' lines held after the blame, %d counted", len(b.lines), len(b.need))
 	}
 }
