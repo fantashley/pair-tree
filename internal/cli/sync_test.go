@@ -152,7 +152,22 @@ func TestSyncCLI(t *testing.T) {
 	if len(res.Batches) != 1 || len(res.Batches[0].Edits) != 1 || res.Batches[0].Edits[0].Author != (engine.Author{Kind: engine.AuthorAgent, Name: "claude-code"}) {
 		t.Errorf("result: %+v", res)
 	}
-	mustFail(t, "if any flags in the group [author agent] are set none of the others can be", "sync", dir, "--agent", "x", "--author", "y")
+	mustFail(t, "if any flags in the group [author agent unknown] are set none of the others can be", "sync", dir, "--agent", "x", "--author", "y")
+	mustFail(t, "if any flags in the group [author agent unknown] are set none of the others can be", "sync", dir, "--unknown", "--author", "y")
+
+	// --unknown credits no one.
+	os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main // by someone\n"), 0o644)
+	out, _ = mustRun(t, "--json", "sync", dir, "--unknown")
+	res = engine.SyncResult{}
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if len(res.Batches) != 1 || len(res.Batches[0].Edits) != 1 {
+		t.Fatalf("unknown sync: %+v", res)
+	}
+	if ed := res.Batches[0].Edits[0]; ed.Author != (engine.Author{Kind: engine.AuthorUnknown}) || ed.Event != nil && *ed.Event != 0 {
+		t.Errorf("unknown sync's edit: %+v", ed)
+	}
 	mustFail(t, "not in a checkout", "sync", r.Dir)
 	if code, _, _ := run(t, "sync", r.Dir); code != ExitNotCheckout {
 		t.Errorf("sync outside a checkout exited %d", code)
@@ -163,7 +178,7 @@ func TestSyncCLI(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &st); err != nil {
 		t.Fatal(err)
 	}
-	if st.Worktree != wt || st.SyncedSeq != 1 || len(st.Local) != 0 {
+	if st.Worktree != wt || st.SyncedSeq != 2 || len(st.Local) != 0 {
 		t.Errorf("status: %+v", st)
 	}
 

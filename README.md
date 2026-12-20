@@ -234,7 +234,8 @@ synced co_efcndvbif2i5 with wt_ql6ed2i3mb5j at seq 2: 1 edit recorded, 0 paths w
 * `pair-tree sync` records the checkout's changes and writes back what the
   worktree gained elsewhere (another checkout, a merge, a revert). Changes
   are credited to Git's `user.name`, or `--author NAME`; `--agent NAME`
-  credits them to an agent.
+  credits them to an agent, and `--unknown` to no one (for changes no
+  one can vouch for, like an unrecorded agent session's).
 * `pair-tree watch` syncs whenever the checkout or its worktree changes,
   until you stop it with Ctrl-C.
 * `pair-tree status` shows what the next sync would record and write,

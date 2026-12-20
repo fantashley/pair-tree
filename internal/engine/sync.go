@@ -420,6 +420,8 @@ func (e *Engine) syncHeldGuests(ctx context.Context, held *store.Locks, checkout
 	if err := e.checkSyncAllowed(w, opts); err != nil {
 		return nil, err
 	}
+	// The caller's own choice (guests below may make a sync unknown).
+	explicitUnknown := opts.Unknown && !opts.Hook
 	// Guests in the checkout: whom the sync credits. See docs/DESIGN.md,
 	// "Guest checkouts".
 	if *gsp, err = e.decideGuests(held, w, co.ID, &opts); err != nil {
@@ -442,6 +444,17 @@ func (e *Engine) syncHeldGuests(ctx context.Context, held *store.Locks, checkout
 	// While a tool window is open, only the hooks capture: see
 	// docs/DESIGN.md, "Attribution".
 	if !opts.Hook && w.Owner != "" {
+		if explicitUnknown {
+			// Closing windows captures what they wrote, credited by
+			// their own rules, in every checkout of the thread: a sync
+			// that credits no one leaves them alone instead.
+			if windows, err := e.hasWindows(w.Owner); err != nil {
+				return res, err
+			} else if windows {
+				return res, fmt.Errorf("thread %s: %w: tool windows are open or abandoned there, and closing them records what they wrote; "+
+					"sync --unknown records nothing until they are closed (`pair-tree status` shows them)", w.Owner, ErrToolRunning)
+			}
+		}
 		if res.Abandoned, err = e.checkWindowsHeld(ctx, held, w.Owner); err != nil {
 			return res, err
 		}

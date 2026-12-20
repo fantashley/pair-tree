@@ -452,3 +452,45 @@ func TestExpireSubagents(t *testing.T) {
 		t.Errorf("past the grace: forgot %v, want %s (%v)", x.Forgot, want, err)
 	}
 }
+
+// TestSyncUnknownLeavesWindows: a sync that credits no one refuses while
+// the owner thread has tool windows, abandoned ones included, leaving
+// them and the checkout's changes for the capture that closes them.
+func TestSyncUnknownLeavesWindows(t *testing.T) {
+	e := newEngine(t)
+	w, thread, dir := windowThread(t, e)
+	sess := &Session{ID: "s1", Agent: "codex", Thread: thread, Bound: e.now(), Lease: &Lease{ID: "l1", Seen: e.now()}, Started: e.now()}
+	if err := e.SaveSession(sess); err != nil {
+		t.Fatal(err)
+	}
+	saveTurn(t, e, thread, &Turn{
+		Open:    &OpenTurn{Session: "s1", Agent: "codex", Started: e.now(), Prompt: 5},
+		Windows: map[string]Window{"fg": {Session: "s1", Agent: "codex", Tool: "Bash", Opened: e.now().Add(-time.Hour), Lease: "l1", Turn: 5}},
+	})
+	write(t, dir, "found.txt", "found\n", 0o644)
+	res, err := e.Sync(context.Background(), dir, SyncOptions{Unknown: true})
+	if !errors.Is(err, ErrToolRunning) || !strings.Contains(err.Error(), "sync --unknown records nothing") {
+		t.Fatalf("sync --unknown: %v", err)
+	}
+	if res != nil && res.Abandoned != nil {
+		t.Fatalf("it closed windows: %+v", res.Abandoned)
+	}
+	if tu, err := e.Turn(thread); err != nil || len(tu.Windows) != 1 {
+		t.Fatalf("windows %+v, %v", tu, err)
+	}
+	log, err := e.s.WorktreeLog(w.ID, EditsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batches, err := log.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range batches {
+		for _, raw := range b.Records {
+			if strings.Contains(string(raw), "found.txt") {
+				t.Fatalf("recorded: %s", raw)
+			}
+		}
+	}
+}

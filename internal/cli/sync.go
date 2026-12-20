@@ -29,7 +29,7 @@ func dirArg(args []string) (string, error) {
 func (a *app) syncCommand() *cobra.Command {
 	var opts engine.SyncOptions
 	cmd := &cobra.Command{
-		Use:   "sync [DIR] [--author NAME | --agent NAME]",
+		Use:   "sync [DIR] [--author NAME | --agent NAME | --unknown]",
 		Short: "Record the checkout's changes and write back the worktree's",
 		Long: `Sync the checkout at DIR (default: the checkout containing the current
 folder) with its worktree.
@@ -37,7 +37,12 @@ folder) with its worktree.
 Changes on disk since the last sync are recorded as edits in the worktree,
 attributed to the person named by --author (default: Git's user.name in
 the checkout) or to the agent named by --agent, and to the worktree's
-owner thread. While an agent's tool is running (a tool window is open on
+owner thread. With --unknown they are attributed to no one and to no
+turn: for changes no one can vouch for, such as those an unrecorded
+agent session made. A sync with --unknown closes no tool windows: while
+the owner thread has any, open or abandoned, it records nothing and
+exits with an error (a plain sync, or the agent's next hook, closes
+abandoned ones, crediting what they wrote as usual). While an agent's tool is running (a tool window is open on
 the owner thread), sync records nothing: the agent's hooks sync when the
 tool finishes. Windows left open by a cancelled tool or a dead agent are
 abandoned, and sync closes them, recording what changed as unknown. Changes the worktree has from elsewhere (another checkout of
@@ -67,7 +72,8 @@ before anything else.`,
 	}
 	cmd.Flags().StringVar(&opts.Author, "author", "", "the person who made the changes (default: Git's user.name)")
 	cmd.Flags().StringVar(&opts.Agent, "agent", "", "the agent that made the changes, instead of a person")
-	cmd.MarkFlagsMutuallyExclusive("author", "agent")
+	cmd.Flags().BoolVar(&opts.Unknown, "unknown", false, "attribute the changes to no one (made by someone unknown)")
+	cmd.MarkFlagsMutuallyExclusive("author", "agent", "unknown")
 	return cmd
 }
 

@@ -9954,7 +9954,10 @@ pair-tree worktree merge SRC --into DEST [--author NAME | --agent NAME]
 pair-tree status [DIR]                  checkout, owner thread, turn, tool windows,
                                         sessions and leases, conflicts, unfinished
                                         revert
-pair-tree sync [DIR] [--author NAME | --agent NAME]
+pair-tree sync [DIR] [--author NAME | --agent NAME | --unknown]
+                                        --unknown: credit no one and no turn;
+                                        refused while the owner thread has
+                                        tool windows open or abandoned
 pair-tree watch [DIR] [--author NAME | --agent NAME]
                                         sync continuously until interrupted
 pair-tree add PATH... [--force]         record ignored or untracked paths
