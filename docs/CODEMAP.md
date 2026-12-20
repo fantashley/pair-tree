@@ -1450,6 +1450,22 @@ New conversations (#89), `internal/engine/handover.go`; hooks'
 `bind`, `displaced`, `handOver`, `withSession` (`internal/hooks/`);
 DESIGN.md, "New conversations":
 
+* **A deleted thread's sessions keep its epoch** (#148):
+  `markDeletedSessions` / `markDeletedThread` (`session.go`) write
+  `Session.Deleted` (`DeletedBinding{Thread, Epoch}`, never lowered)
+  on every session bound to the thread, from `deleteHeld` before the
+  thread's folder goes and from an apply's thread removal
+  (`remote-apply-sessions`), each save behind step `delete-session`.
+  `Revoked(s, t)` checks it with the live epoch, and counts it only
+  while `Deleted.Thread == s.Thread`; `DeletedCurrent` is its
+  not-revoked side. Every revocation check in the hooks passes `nil`
+  for a thread that is gone (`LeaseState` too). `resume` decides under
+  the thread's locks: gone and revoked → `revokedContext`; gone,
+  pending and `DeletedCurrent` → `clearDeletedBinding` (bound afresh);
+  otherwise `displaced`, which decides again under its lock.
+  `continueSession` copies `Deleted`. Tests: `session_deleted_test.go`,
+  hooks' `deleted_test.go`, `TestAutoStaleAfterRefusedPush`.
+
 * A session never bound before is a new conversation, whatever its
   `source`; one bound before continues its own thread (or stays unbound,
   `displaced`, if its thread lost the checkout or is gone: no
@@ -1975,8 +1991,12 @@ Automatic push and pull (#92), `internal/engine/auto.go`,
   (`ErrPushIntentPending`, skipped). The guard wait is bounded
   (`ErrGuardBusy`, skipped). Outcomes `AutoOK` / `AutoSkipped` /
   `AutoFailed`; retries back off 1m → 1h; a pull polls again after 1, 2,
-  4 and 8 minutes (`autoPollDelays`) within `autoPullWindow`. Steps
-  `auto-inspect`, `auto-claim`, `auto-record`.
+  4 and 8 minutes (`autoPollDelays`) within `autoPullWindow`. A run
+  that ends in `ErrAutoStale` (also the pull after a push refused as
+  behind, when the mapping changed between them, #148) records no
+  outcome: `autoTransfer` drops the claimed request and keeps one asked
+  meanwhile. Steps `auto-inspect`, `auto-claim`, `auto-pull-after-push`,
+  `auto-record`.
 * An automatic pull's journal (`pullJournal.Auto`) is finished by the
   next lock taker that holds nothing (`store.SetPullRecovery`:
   `recoverAutoPull`, from `Lock`, `LockExclusive`, `LockGCExclusive`);

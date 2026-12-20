@@ -2182,6 +2182,15 @@ before a revert must not continue the rewound thread.
 * A session whose epoch is older than its thread's epoch is **revoked**: its
   hooks record nothing, and resuming it never rebinds it, even if it ended
   cleanly before the revert.
+* **A revocation outlives its thread.** Deleting a thread (`thread delete`,
+  or a `remote pull --apply-deletes` that removes it) first records the
+  thread's epoch on every session still bound to it (`deleted`: the
+  thread and its epoch), so a session revoked before the delete stays
+  revoked once the thread is gone, and so does its continuation under a
+  new ID. Both epochs count while both are known: a copy of the thread
+  from before the revert, pulled back after the delete, revives no
+  session it revoked. A record kept for another thread counts for
+  nothing.
 * A revoked session **cannot write**: its `PreToolUse` hook denies every tool
   with a message telling the user to start a new session. Processes it
   started earlier in the background are not stopped; their writes are
@@ -2596,7 +2605,11 @@ edits.
   revoked first, as before, and a thread being reverted or deleted
   refuses it with a warning. A session still pending (it never recorded
   a prompt) isn't a continuation: it binds afresh, pending, to the
-  checkout's owner. Otherwise S is **returning** when all of these hold:
+  checkout's owner. When its thread was deleted, that is decided under
+  the thread's lock from what the delete recorded: a pending session
+  current when its thread went binds afresh, one revoked before is told
+  so, and one with no record (a delete by an older binary) can't be told
+  from a revoked one, so it isn't recorded. Otherwise S is **returning** when all of these hold:
   its SessionStart runs in that registered checkout (its folder is in
   it); W exists, isn't tombstoned or reserved, and is owned by a thread
   O; and W left T only by handovers. That last is read from the events
@@ -5684,7 +5697,12 @@ below), then repeats until there is nothing to do:
      the mapping's, its direction still on, and the remote's kind,
      location, endpoint and billing project the ones the mapping
      recorded. Otherwise the request is
-     stale and dropped, nothing transferred. Since `remote auto` takes
+     stale and dropped, nothing transferred and no outcome recorded. A
+     push refused because the remote is ahead pulls (pull switch on)
+     before it tries again: a mapping changed between the two (`remote
+     auto` runs while the remote's lock is free) makes that pull stale,
+     and with it the push, since every change writes a new mapping ID;
+     a request asked under the new mapping meanwhile stands. Since `remote auto` takes
      the same lock, a transfer that passed the check finishes under the
      consent it checked, and a change to the mapping applies to every
      transfer that starts after it.

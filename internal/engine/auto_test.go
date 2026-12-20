@@ -1113,3 +1113,92 @@ func TestAutoInspectGoneFolder(t *testing.T) {
 		t.Fatalf("request kept: %+v", st.Inspect)
 	}
 }
+
+// TestAutoStaleAfterRefusedPush: a push refused because the remote is
+// ahead pulls with the pull switch on; when the mapping changes between
+// the refusal and that pull (the pull switch turned off, or automatic
+// transfers off altogether), the request is dropped as stale, recording
+// no failure, and a request made meanwhile stands.
+func TestAutoStaleAfterRefusedPush(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		opts         AutoOptions
+		newer, crash bool
+	}{
+		{"pull off", AutoOptions{Push: true}, false, false},
+		{"off", AutoOptions{Off: true}, false, false},
+		{"pull off, asked again", AutoOptions{Push: true}, true, false},
+		{"pull off, stopped before the record", AutoOptions{Push: true}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, b, _, remoteDir := autoScene(t)
+			ctx := context.Background()
+			// B's history reaches the remote by hand, its code nowhere:
+			// A's code push needs no fetch, so A asks for a push alone.
+			b.change("one.txt", "one\n")
+			b.sync()
+			if _, err := b.e.RemotePush(ctx, "shared", PushOptions{Select: PushSelection{Projects: []string{b.project}}}); err != nil {
+				t.Fatal(err)
+			}
+			a.configure(AutoOptions{Push: true, Pull: true})
+			a.e.StartAuto = nil
+			a.change("two.txt", "two\n")
+			git(t, a.dir, "push", "-q", "origin", "main")
+			a.sync()
+			var newer *AutoRequest
+			pulled := false
+			a.e.step = func(name string) error {
+				if name == "auto-record" && tc.crash {
+					return errors.New("interrupted")
+				}
+				if name != "auto-pull-after-push" || pulled {
+					return nil
+				}
+				pulled = true
+				m := a.configure(tc.opts)
+				if tc.newer {
+					now := a.now.Add(time.Second)
+					newer = &AutoRequest{Mapping: m.ID, Refs: []string{"refs/remotes/origin/main"}, Asked: now, Next: now}
+					if err := a.e.updateAutoState(ctx, a.project, func(_ *AutoMapping, st *AutoState) (bool, error) {
+						st.Push = newer
+						return true, nil
+					}); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+			a.now = a.now.Add(time.Second)
+			if err := a.run(); err != nil && !tc.crash {
+				t.Fatal(err)
+			}
+			if !pulled {
+				t.Fatal("the push wasn't refused")
+			}
+			a.e.step = nil
+			if tc.crash {
+				// The next worker finds the claimed request stale.
+				a.now = a.now.Add(time.Minute)
+				if err := a.run(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			st := a.state()
+			if st.LastPush != nil {
+				t.Fatalf("a stale push recorded: %+v", st.LastPush)
+			}
+			switch {
+			case newer == nil && st.Push != nil:
+				t.Fatalf("the stale request stays: %+v", st.Push)
+			case newer != nil && (st.Push == nil || st.Push.Mapping != newer.Mapping || st.Push.Claimed != nil):
+				t.Fatalf("the newer request: %+v", st.Push)
+			}
+			if g := remoteGen(t, remoteDir); g != 1 {
+				t.Fatalf("A pushed: %d generations", g)
+			}
+			if w := a.sync(); len(w) != 0 {
+				t.Fatalf("warnings %v", w)
+			}
+		})
+	}
+}

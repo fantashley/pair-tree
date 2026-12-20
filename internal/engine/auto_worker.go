@@ -742,7 +742,18 @@ func (e *Engine) autoTransfer(ctx context.Context, project, dir string) error {
 	now := e.now()
 	return e.updateAutoState(ctx, project, func(_ *AutoMapping, st *AutoState) (bool, error) {
 		r := st.request(dir)
-		if r == nil || r.Mapping != req.Mapping || !r.Asked.Equal(req.Asked) {
+		same := r != nil && r.Mapping == req.Mapping && r.Asked.Equal(req.Asked)
+		if errors.Is(terr, ErrAutoStale) {
+			// Its consent went while it ran: dropped, nothing recorded.
+			// A request made meanwhile stands.
+			if same {
+				st.setRequest(dir, nil)
+			} else if r != nil {
+				r.Claimed = nil
+			}
+			return true, nil
+		}
+		if !same {
 			// Asked again meanwhile: the new request stands, due now.
 			if r != nil {
 				r.Claimed = nil
@@ -752,9 +763,6 @@ func (e *Engine) autoTransfer(ctx context.Context, project, dir string) error {
 		}
 		r.Claimed = nil
 		switch {
-		case errors.Is(terr, ErrAutoStale):
-			st.setRequest(dir, nil)
-			return true, nil
 		case out == AutoOK && dir == DirPull:
 			// A fetch's pull polls through its window: the other
 			// machine's history may come later than its code.
@@ -936,15 +944,17 @@ func (e *Engine) runTransfer(ctx context.Context, m *AutoMapping, req *AutoReque
 		if errors.As(err, &behind) {
 			keys = behind.Keys
 		}
+		if err := e.atStep("auto-pull-after-push"); err != nil {
+			return AutoFailed, 0, held, nil, err
+		}
 		pres, perr := pull(keys)
 		if pres != nil {
 			held += pres.Held
 		}
 		if perr != nil {
-			if errors.Is(perr, ErrAutoStale) {
-				// The pull switch went off: the push's refusal stands.
-				return AutoFailed, 0, held, nil, err
-			}
+			// A stale pull (ErrAutoStale) means a stale push too: the
+			// mapping changed meanwhile (every change writes a new ID),
+			// and the request is dropped unrecorded (autoTransfer).
 			return classifyOutcome(perr), 0, held, nil, perr
 		}
 		res, err = push()

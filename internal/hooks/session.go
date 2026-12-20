@@ -115,11 +115,12 @@ func (h *handler) continueSession() error {
 			if err != nil && !errors.Is(err, engine.ErrNotFound) {
 				return err
 			}
-			if c.Handover != "" && (t == nil || !engine.Revoked(c, t)) {
+			if c.Handover != "" && !engine.Revoked(c, t) {
 				return nil // a new conversation still
 			}
 			n := &engine.Session{ID: h.ev.Session, Agent: h.agentName(), Started: h.now(), Bound: h.now(),
-				Thread: thread, Epoch: c.Epoch, Checkout: c.Checkout, Label: c.Label, Model: c.Model, Continues: c.ID}
+				Thread: thread, Epoch: c.Epoch, Checkout: c.Checkout, Label: c.Label, Model: c.Model, Continues: c.ID,
+				Deleted: c.Deleted}
 			return h.eng.SaveSession(n)
 		})
 		if !errors.Is(err, errSessionMoved) {
@@ -260,10 +261,39 @@ func (h *handler) displaced(thread string) error {
 			advice = "Start a new session to record a new conversation."
 		}
 	}
+	rebind, revoked := false, false
 	err := h.withThreadLocks(thread, func(*store.Locks) error {
 		s, err := h.session()
 		if err != nil || s == nil || s.Thread != thread {
 			return err
+		}
+		// Decided again under the lock: the thread may have gone (or
+		// come back) since.
+		t, terr := h.eng.Thread(thread)
+		if terr != nil && !errors.Is(terr, engine.ErrNotFound) {
+			return terr
+		}
+		gone := terr != nil
+		if gone {
+			t = nil
+		}
+		if engine.Revoked(s, t) {
+			// Revoked meanwhile (a revert, or a copy pulled back at a
+			// later epoch): told so, its record left as it is.
+			revoked = true
+			return nil
+		}
+		if gone && s.Handover != "" && engine.DeletedCurrent(s) {
+			// A new conversation whose thread was deleted meanwhile:
+			// bound afresh, as resume does.
+			rebind = true
+			return h.clearDeletedBinding(s)
+		}
+		if gone != (where == "is gone") {
+			where, advice = "is gone", "Start a new session to record a new conversation."
+			if !gone {
+				where = "no longer owns this checkout"
+			}
 		}
 		if s.Unbound == "" || s.Lease != nil {
 			s.Lease, s.Unbound = nil, "its thread "+where
@@ -274,19 +304,35 @@ func (h *handler) displaced(thread string) error {
 	if err != nil {
 		return err
 	}
+	if rebind {
+		return h.bind()
+	}
+	if revoked {
+		h.revokedContext(thread)
+		return nil
+	}
 	msg := fmt.Sprintf("Pairtree: this session isn't recorded: its thread %s %s. %s", thread, where, advice)
 	h.warn("%s", msg)
 	h.res.Warning = msg
 	return nil
 }
 
+// clearDeletedBinding unbinds a pending session whose thread was deleted
+// while it was current (engine.DeletedCurrent), so it binds afresh where
+// it starts now. The caller holds the thread's lock.
+func (h *handler) clearDeletedBinding(s *engine.Session) error {
+	if dir := h.startCwd(); dir != "" {
+		s.Dir = dir
+	}
+	s.Thread, s.Epoch, s.Handover, s.Deleted = "", 0, "", nil
+	s.Lease, s.Return, s.Shared, s.Unbound = nil, nil, nil, ""
+	return h.eng.SaveSession(s)
+}
+
 // resume handles SessionStart for a session bound to thread. done is
 // false if the session must be bound afresh: its thread is gone, or its
 // checkout no longer belongs to it.
 func (h *handler) resume(thread string) (done bool, err error) {
-	if _, err := h.eng.Thread(thread); errors.Is(err, engine.ErrNotFound) {
-		return false, nil
-	}
 	p := h.findAgent()
 	err = h.withThreadLocks(thread, func(held *store.Locks) error {
 		s, err := h.session()
@@ -313,6 +359,22 @@ func (h *handler) resume(thread string) (done bool, err error) {
 		}
 		t, err := h.eng.Thread(thread)
 		if errors.Is(err, engine.ErrNotFound) {
+			// Its thread is gone (decided under its locks: a pull may
+			// have brought it back meanwhile, and then it resumes as
+			// usual).
+			if engine.Revoked(s, nil) {
+				done = true
+				h.revokedContext(thread)
+				return nil
+			}
+			if s.Handover != "" && engine.DeletedCurrent(s) {
+				// Pending, and current when the thread was deleted:
+				// a new conversation still, bound afresh where it
+				// starts now. Without that record (a delete by an
+				// older binary) it can't be told from a revoked one,
+				// and stays unbound.
+				return h.clearDeletedBinding(s)
+			}
 			return nil
 		}
 		if err != nil {

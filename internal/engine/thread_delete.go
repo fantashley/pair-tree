@@ -487,6 +487,11 @@ func (e *Engine) deleteHeld(p *DeletePlan) error {
 	if err != nil {
 		return err
 	}
+	// The sessions still bound to it keep its epoch, so a revoked one
+	// stays revoked once it is gone.
+	if err := e.markDeletedThread(p.Thread); err != nil {
+		return err
+	}
 	if err := e.atStep("remove " + p.Thread); err != nil {
 		return err
 	}

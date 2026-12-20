@@ -250,6 +250,16 @@ func (e *Engine) finishApply(name string, rec *receipt, j *pullJournal) error {
 		if err != nil {
 			return err
 		}
+		if kind == objThread {
+			// As a local delete does: the sessions bound to it keep
+			// its epoch.
+			if err := e.atStep("remote-apply-sessions"); err != nil {
+				return err
+			}
+			if err := e.markDeletedThread(id); err != nil {
+				return err
+			}
+		}
 		if err := e.atStep("remote-apply-remove"); err != nil {
 			return err
 		}

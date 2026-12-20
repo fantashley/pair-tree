@@ -513,6 +513,9 @@ func (h *handler) withSessionOnce(fn func(held *store.Locks, s *engine.Session, 
 		}
 		t, err := h.eng.Thread(thread)
 		if errors.Is(err, engine.ErrNotFound) {
+			if engine.Revoked(s, nil) {
+				h.revoked = thread
+			}
 			return nil
 		}
 		if err != nil {
@@ -1223,7 +1226,7 @@ func (h *handler) toolStart() error {
 		}
 	}
 	// Deny at once, without waiting for locks, when the records say so.
-	if t, err := h.eng.Thread(s.Thread); err == nil && engine.Revoked(s, t) {
+	if t, err := h.eng.Thread(s.Thread); (err == nil || errors.Is(err, engine.ErrNotFound)) && engine.Revoked(s, t) {
 		h.deny(h.revokedReason(s.Thread))
 		return nil
 	}

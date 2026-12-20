@@ -91,6 +91,36 @@ type Session struct {
 	// session bound before labels existed has neither, so a later prompt
 	// (perhaps a hand-back's) never labels it.
 	LabelNext bool `json:"label_next,omitempty"`
+	// Deleted is the revert epoch Thread had when it was deleted,
+	// written on every session still bound to it before its folder goes,
+	// so the session's revocation outlives the thread (see Revoked). It
+	// counts only while Thread is the thread it names. See
+	// docs/DESIGN.md, "New conversations".
+	Deleted *DeletedBinding `json:"deleted,omitempty"`
+}
+
+// DeletedBinding records the epoch of a session's thread when the thread
+// was deleted.
+type DeletedBinding struct {
+	Thread string `json:"thread"`
+	Epoch  int64  `json:"epoch"`
+}
+
+// deletedEpoch returns the epoch Deleted recorded for the session's
+// thread, if it recorded one.
+func (s *Session) deletedEpoch() (int64, bool) {
+	if s.Deleted == nil || s.Thread == "" || s.Deleted.Thread != s.Thread {
+		return 0, false
+	}
+	return s.Deleted.Epoch, true
+}
+
+// DeletedCurrent reports whether the session's thread was deleted while
+// the session was bound at its current epoch: it wasn't revoked before
+// the thread went.
+func DeletedCurrent(s *Session) bool {
+	d, ok := s.deletedEpoch()
+	return ok && s.Epoch >= d
 }
 
 // Return is what a returning session's first prompt hands back: the
@@ -348,9 +378,60 @@ func (e *Engine) ThreadSessions(thread string) ([]Session, error) {
 }
 
 // Revoked reports whether the session is bound at an older revert epoch
-// than its thread's. t is the session's thread.
+// than its thread's: the thread's current one, or the one it had when it
+// was deleted (Session.Deleted). t is the session's thread, or nil if it
+// doesn't exist. Both count when both are known, so a copy of the thread
+// from before a revert, pulled back after the delete, revives nothing.
 func Revoked(s *Session, t *Thread) bool {
-	return s.Thread != "" && t != nil && t.ID == s.Thread && s.Epoch < t.Epoch
+	if s.Thread == "" {
+		return false
+	}
+	if d, ok := s.deletedEpoch(); ok && s.Epoch < d {
+		return true
+	}
+	return t != nil && t.ID == s.Thread && s.Epoch < t.Epoch
+}
+
+// markDeletedSessions records thread t's epoch on every session still
+// bound to it, before the thread is removed (Session.Deleted). A save
+// that fails stops the removal; a retry while the thread exists saves
+// each again. The epoch kept for a binding never goes down.
+func (e *Engine) markDeletedSessions(t *Thread) error {
+	ss, err := e.ThreadSessions(t.ID)
+	if err != nil {
+		return err
+	}
+	for i := range ss {
+		s := &ss[i]
+		// Saved again even when a retry finds it marked: an earlier
+		// save may have stopped between its rename and its folder's
+		// sync, and the thread mustn't go before the mark is durable.
+		epoch := t.Epoch
+		if d, ok := s.deletedEpoch(); ok && d > epoch {
+			epoch = d
+		}
+		s.Deleted = &DeletedBinding{Thread: t.ID, Epoch: epoch}
+		if err := e.atStep("delete-session"); err != nil {
+			return err
+		}
+		if err := e.SaveSession(s); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// markDeletedThread runs markDeletedSessions for thread id if it still
+// exists (a retry may find it removed already).
+func (e *Engine) markDeletedThread(id string) error {
+	t, err := e.Thread(id)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return e.markDeletedSessions(t)
 }
 
 // LeaseState says whether the session's lease is live, stale (its
@@ -359,10 +440,12 @@ func Revoked(s *Session, t *Thread) bool {
 // if it doesn't exist.
 func (e *Engine) LeaseState(s *Session, t *Thread) (string, error) {
 	switch {
-	case s.Thread == "" || t == nil:
+	case s.Thread == "":
 		return LeaseUnbound, nil
 	case Revoked(s, t):
 		return LeaseRevoked, nil
+	case t == nil:
+		return LeaseUnbound, nil
 	case s.Unbound != "":
 		return LeaseUnbound, nil
 	case s.Lease == nil:

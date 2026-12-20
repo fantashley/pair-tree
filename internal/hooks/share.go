@@ -199,7 +199,7 @@ func (h *handler) revokedBefore(s *engine.Session) (bool, error) {
 	}
 	t, err := h.eng.Thread(s.Thread)
 	if errors.Is(err, engine.ErrNotFound) {
-		return false, nil
+		t, err = nil, nil // deleted: its epoch then is on the session
 	}
 	if err != nil {
 		return false, err
@@ -216,7 +216,7 @@ func (h *handler) revokedBefore(s *engine.Session) (bool, error) {
 func (h *handler) revokedQuietly(s *engine.Session) bool {
 	t, err := h.eng.Thread(s.Thread)
 	if errors.Is(err, engine.ErrNotFound) {
-		return false
+		return engine.Revoked(s, nil)
 	}
 	return err != nil || engine.Revoked(s, t)
 }
