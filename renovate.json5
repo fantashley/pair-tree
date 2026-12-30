@@ -9,7 +9,9 @@
   enabledManagers: ['gomod', 'github-actions', 'nix'],
   automerge: true,
   platformAutomerge: false,
-  postUpdateOptions: ['gomodTidy'],
+  // A major Go module bump changes the module's import path: rewrite the
+  // imports too (without this option Renovate skips the tidy for majors).
+  postUpdateOptions: ['gomodTidy', 'gomodUpdateImportPaths'],
 
   // Renovate's nix manager is opt-in. flake.lock is refreshed as a whole
   // with `nix flake update`, once a week: that moves the two nixpkgs
