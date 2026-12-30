@@ -2,8 +2,10 @@
   description = "Pairtree: record every edit to a Git project with the conversation that caused it";
 
   inputs = {
-    # A stable channel: its Go must satisfy go.mod (checked below).
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+    # Its Go must satisfy go.mod (checked below). Unstable, not a release:
+    # the weekly refresh of flake.lock keeps it current, and Renovate can't
+    # move it from one release to the next.
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
     # Nixpkgs 26.11 dropped x86_64-darwin; 26.05 keeps it (with security
     # fixes until the end of 2026), so that system builds from it.
     nixpkgs-x86_64-darwin.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
