@@ -40,5 +40,19 @@
       matchUpdateTypes: ['major', 'minor', 'patch', 'digest', 'pin', 'pinDigest'],
       enabled: false,
     },
+    {
+      description: 'Indirect Go modules too, which Renovate leaves out by default. In a PR of their own, so that one that fails CI holds up no direct update.',
+      matchManagers: ['gomod'],
+      matchDepTypes: ['indirect'],
+      enabled: true,
+      groupName: 'indirect Go modules',
+    },
+    {
+      description: "Not their majors: the modules that import them haven't moved to those yet.",
+      matchManagers: ['gomod'],
+      matchDepTypes: ['indirect'],
+      matchUpdateTypes: ['major'],
+      enabled: false,
+    },
   ],
 }
