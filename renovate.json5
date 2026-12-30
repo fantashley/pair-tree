@@ -14,8 +14,8 @@
   postUpdateOptions: ['gomodTidy', 'gomodUpdateImportPaths'],
 
   // Renovate's nix manager is opt-in. flake.lock is refreshed as a whole
-  // with `nix flake update`, once a week: that moves the two nixpkgs
-  // inputs that follow a branch. nixpkgs-pi names a commit in flake.nix,
+  // with `nix flake update`, once a week: that moves the nixpkgs
+  // input that follows a branch. nixpkgs-pi names a commit in flake.nix,
   // so the refresh leaves it alone (see "Updating pi" in
   // integrations/pi/README.md).
   nix: { enabled: true },

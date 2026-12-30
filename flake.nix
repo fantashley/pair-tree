@@ -2,11 +2,10 @@
   description = "Pairtree: record every edit to a Git project with the conversation that caused it";
 
   inputs = {
-    # A stable channel: its Go must satisfy go.mod (checked below).
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
-    # Nixpkgs 26.11 dropped x86_64-darwin; 26.05 keeps it (with security
-    # fixes until the end of 2026), so that system builds from it.
-    nixpkgs-x86_64-darwin.url = "github:NixOS/nixpkgs/nixpkgs-26.05-darwin";
+    # Its Go must satisfy go.mod (checked below). Unstable, not a release:
+    # the weekly refresh of flake.lock keeps it current, and Renovate can't
+    # move it from one release to the next.
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     # pi, which the pi extension (integrations/pi) is built and checked
     # against: a commit of nixpkgs-unstable, named here so that a refresh
     # of flake.lock (Renovate's weekly one) leaves it alone. piVersion
@@ -18,7 +17,6 @@
     {
       self,
       nixpkgs,
-      nixpkgs-x86_64-darwin,
       nixpkgs-pi,
     }:
     let
@@ -26,12 +24,9 @@
       systems = [
         "x86_64-linux"
         "aarch64-linux"
-        "x86_64-darwin"
         "aarch64-darwin"
       ];
-      pkgsFor =
-        system:
-        (if system == "x86_64-darwin" then nixpkgs-x86_64-darwin else nixpkgs).legacyPackages.${system};
+      pkgsFor = system: nixpkgs.legacyPackages.${system};
       # f pkgs s, where s is perSystem pkgs pi.
       forAllSystems =
         f:
@@ -49,14 +44,13 @@
       # runs its tests and live check), then change this and
       # integrations/pi/README.md.
       piVersion = "1.8.0";
-      # pi, where nixpkgs-pi has it (not on x86_64-darwin, which
-      # nixpkgs-unstable dropped), else null.
+      # pi, where nixpkgs-pi has it, else null.
       piFor =
         system:
         let
           p = nixpkgs-pi.legacyPackages.${system};
         in
-        if system != "x86_64-darwin" && lib.meta.availableOn p.stdenv.hostPlatform p.pi-coding-agent then
+        if lib.meta.availableOn p.stdenv.hostPlatform p.pi-coding-agent then
           p.pi-coding-agent
         else
           null;
@@ -83,12 +77,12 @@
       perSystem =
         pkgs: pi:
         let
-          # A flake that makes this one follow its own nixpkgs may have
-          # no go_1_27: its default Go then, which checkGo checks.
-          go = pkgs.go_1_27 or pkgs.go;
-          buildGoModule = pkgs.buildGoModule.override { inherit go; };
+          # nixpkgs' default Go, which moves with flake.lock. A flake that
+          # makes this one follow its own nixpkgs may have an older one:
+          # checkGo checks it.
+          inherit (pkgs) go buildGoModule;
           goOK = lib.all (lib.versionAtLeast go.version) goWants;
-          checkGo = lib.assertMsg goOK "pair-tree: go.mod needs Go ${lib.concatStringsSep " / " goWants}, but the flake's nixpkgs has ${go.version}: update the nixpkgs input or pick a newer go_1_xx in flake.nix";
+          checkGo = lib.assertMsg goOK "pair-tree: go.mod needs Go ${lib.concatStringsSep " / " goWants}, but the flake's nixpkgs has ${go.version}: update the nixpkgs input";
 
           # What pair-tree runs: proc looks processes up with ps on macOS
           # (/proc on Linux).
