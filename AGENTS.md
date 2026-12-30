@@ -396,10 +396,10 @@ notes; Edit notes; Review threads; Model-backed commands.
   help: a task in the lead's Renovate configuration writes the hash into
   the same commit, finding it as the only `vendorHash = "…";` line in
   `flake.nix`. Renovate also refreshes `flake.lock` each week
-  (`renovate.json5`), which moves the two nixpkgs inputs that follow a
+  (`renovate.json5`), which moves the nixpkgs input that follows a
   branch. When
   `go.mod`'s `go` line passes what the flake's nixpkgs has, the flake
-  says so: move the nixpkgs input or `go_1_xx` in `flake.nix` forward.
+  says so: refresh the nixpkgs input (`nix flake update nixpkgs`).
   `nix build` leaves a `result` link, which `.gitignore` keeps out of
   recordings. **pi** comes from a separate input, `nixpkgs-pi`
   (a commit of nixpkgs-unstable, named in `flake.nix` so the weekly
