@@ -106,7 +106,7 @@
             # Renovate's own updates do it themselves (renovate.json5).
             # Keep this the file's only `vendorHash = "…";` line: that is
             # how they find it.
-            vendorHash = "sha256-sJPAiP/15BiEkCgOLVTmODi0TQxvLJr2ZcrdH9pMu4w=";
+            vendorHash = "sha256-KENYXiaiMuEVyUVlPnLqDy9ompEmBYpArTrXL16W5u0=";
             subPackages = [ "cmd/pair-tree" ];
             ldflags = [
               "-s"
